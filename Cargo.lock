@@ -1256,6 +1256,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
+name = "wing-photovault-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
+ "wing-photovault-core",
+]
+
+[[package]]
 name = "wing-photovault-cli"
 version = "0.1.0"
 dependencies = [
@@ -1278,6 +1288,7 @@ name = "wing-photovault-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "chrono",
  "hex",
  "kamadak-exif",
  "serde",

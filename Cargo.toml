@@ -4,6 +4,7 @@ members = [
     "crates/wing-photovault-core",
     "crates/wing-photovault-db",
     "crates/wing-photovault-cli",
+    "crates/wing-photovault-agent",
 ]
 exclude = [
     "tools/wingpv-mini-ui",

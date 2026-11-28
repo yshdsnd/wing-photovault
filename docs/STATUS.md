@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-11-28
 - Current Phase: **Phase 2（操作ジャーナル・整合性検証・リムーバブル取り込み・安全隔離／復元）完了**
-- Branch: `main`（全 40 テスト合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0）
+- Branch: `main`（全 41 テスト合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0）
 
 > 別マシン（bhyve ゲスト等）で作業を引き継ぐ際は、`git pull` のあと [GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 
@@ -35,7 +35,7 @@
 
 ### CLI (`crates/wing-photovault-cli` / バイナリ名 `wingpv`)
 - `init` / `scan`（3 ステージ有界キュー・ストリーミングパイプライン、`PauseGate` 付きクールダウン制御、`--storage`, `--full`, `--export-jsonl`, `--cooldown-every`, `--cooldown-secs`, `--max-files`）
-- `export-manifest` / `import-manifest`（FreeBSD NAS ローカルスキャン → Windows DB 取り込み、`[exif.lens_aliases]` 自動適用）
+- `export-manifest` / `emit-manifest` / `import-manifest`（FreeBSD NAS ローカルスキャンおよび低メモリ 32bit ARM NAS 向け DB レス `wingpv-agent` からの JSONL 取り込み、`[exif.lens_aliases]` 自動適用）
 - `normalize-lenses`（再スキャン不要で既存 DB の `lens_model_raw` から `[exif.lens_aliases]` を再適用、`--dry-run` 読み取り専用プレビュー対応）
 - `link-derivatives`（Lightroom Classic 等のレタッチ済み／リサイズ書き出し JPEG を撮影日時 `captured_at`＋`subsec`/ファイル名/カメラ・シリアル互換ガードで元の論理 Asset に関連付け、`role = 'exported'` 付与・元 Asset ID 維持・曖昧時 Fail Closed・`--dry-run` 読み取り専用プレビュー対応）
 - `verify` / `journal`（Phase 2-1: 実体ファイルのハッシュ再計算によるサイレントビットロット・欠損・外部変更検知、他ストレージ上の健全コピー有無の即時表示、`--older-than-days` / `--limit` / `--cooldown-*` / `--dry-run` 対応、異常の `operation_journal` 記録と `journal [--incomplete]` 閲覧）

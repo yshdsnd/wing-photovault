@@ -5,6 +5,7 @@ pub mod copy;
 pub mod error;
 pub mod hashing;
 pub mod ingest;
+pub mod manifest_emit;
 pub mod metadata;
 pub mod model;
 pub mod scanner;
