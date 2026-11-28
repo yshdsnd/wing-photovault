@@ -341,6 +341,37 @@ enum Commands {
         dry_run: bool,
     },
 
+    /// Push unbacked files to a configured Managed Backup storage (verified copy + journal + DB index; refuses read_only/external backups)
+    SyncBackup {
+        /// Destination Managed Backup storage ID (must have tier="backup", backup_mode="managed", access_mode="managed")
+        #[arg(long)]
+        to: String,
+
+        /// Restrict source files to a single storage ID (default: all online non-destination storages)
+        #[arg(long)]
+        from: Option<String>,
+
+        /// Also sync sidecar files (.xmp, .thm)
+        #[arg(long)]
+        include_sidecars: bool,
+
+        /// Maximum number of unique contents to sync in this run (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+
+        /// Pause for `--cooldown-secs` every N synced files
+        #[arg(long, default_value_t = 0)]
+        cooldown_every: usize,
+
+        /// Cooldown sleep duration in seconds
+        #[arg(long, default_value_t = 0)]
+        cooldown_secs: u64,
+
+        /// Preview backup sync plan without creating directories, copying files, or modifying DB/journal
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Benchmark scanning/hashing/EXIF on a directory, or SQLite query/aggregation scale via `--db-scale <N>`
     Benchmark {
         /// Target directory to benchmark (read-only)
@@ -749,6 +780,28 @@ fn main() -> Result<()> {
         Commands::Restore { id, all, dry_run } => {
             cmd_restore(&cli.config, id, all, dry_run, cli.format)
         }
+        Commands::SyncBackup {
+            to,
+            from,
+            include_sidecars,
+            limit,
+            cooldown_every,
+            cooldown_secs,
+            dry_run,
+        } => cmd_sync_backup(
+            &cli.config,
+            SyncBackupOpts {
+                dst_storage_id: &to,
+                from_storage_id: from.as_deref(),
+                include_sidecars,
+                limit: (limit > 0).then_some(limit),
+                cooldown_every,
+                cooldown_secs,
+                dry_run,
+                quiet: cli.quiet,
+            },
+            cli.format,
+        ),
         Commands::Benchmark {
             path,
             limit,
@@ -1991,6 +2044,41 @@ fn format_stats_text(
         report.total_present_files,
         human_bytes(report.total_present_bytes.max(0) as u64)
     );
+    if report.by_backup_domain.len() >= 2 || report.backed_up_2plus_domains > 0 {
+        if show_percent {
+            let p2 = calc_backup_percent(report.backed_up_2plus_domains, report.total_contents);
+            let _ = writeln!(
+                out,
+                "2+ Backup Domains : {} / {} ({:.2}%)",
+                report.backed_up_2plus_domains, report.total_contents, p2
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "2+ Backup Domains : {} / {}",
+                report.backed_up_2plus_domains, report.total_contents
+            );
+        }
+        let _ = writeln!(out, "\nBy Backup Domain (Unique Contents):");
+        for d in &report.by_backup_domain {
+            let pct_col = if show_percent {
+                format!(
+                    " ({:>6.2}%)",
+                    calc_backup_percent(d.count, report.total_contents)
+                )
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "  - {:<20} {:>8} contents{}  ({})",
+                d.label,
+                d.count,
+                pct_col,
+                human_bytes(d.total_bytes.max(0) as u64)
+            );
+        }
+    }
 
     let _ = writeln!(out, "\nBy Format:");
     for b in &report.by_format {
@@ -2523,6 +2611,8 @@ fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Resul
                     backed_up_contents: i64,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     backed_up_percent: Option<f64>,
+                    backed_up_2plus_domains: i64,
+                    by_backup_domain: &'a [wing_photovault_db::BucketCount],
                     #[serde(skip_serializing_if = "Option::is_none")]
                     currency: Option<&'a str>,
                     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2553,6 +2643,8 @@ fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Resul
                             report.total_contents,
                         ))
                     }),
+                    backed_up_2plus_domains: report.backed_up_2plus_domains,
+                    by_backup_domain: &report.by_backup_domain,
                     currency: show_cost.then_some(currency),
                     split_extenders: split_extenders.then_some(true),
                     by_format: report
@@ -4507,6 +4599,409 @@ fn cmd_restore(
     Ok(())
 }
 
+struct SyncBackupOpts<'a> {
+    dst_storage_id: &'a str,
+    from_storage_id: Option<&'a str>,
+    include_sidecars: bool,
+    limit: Option<usize>,
+    cooldown_every: usize,
+    cooldown_secs: u64,
+    dry_run: bool,
+    quiet: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SyncBackupItemResult {
+    src_storage_id: String,
+    rel_path: String,
+    byte_size: u64,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SyncBackupReport {
+    dry_run: bool,
+    dst_storage_id: String,
+    dst_failure_domain: String,
+    candidates: u64,
+    copied: u64,
+    would_copy: u64,
+    skipped_identical: u64,
+    skipped_source_offline: u64,
+    conflicts: u64,
+    errors: u64,
+    bytes_copied: u64,
+    elapsed_ms: u128,
+    items: Vec<SyncBackupItemResult>,
+}
+
+fn cmd_sync_backup(
+    config_path: &Path,
+    opts: SyncBackupOpts<'_>,
+    format: OutputFormat,
+) -> Result<()> {
+    let started = Instant::now();
+    let cfg = Config::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+
+    let Some(dst_storage) = cfg.storages.iter().find(|s| s.id == opts.dst_storage_id) else {
+        anyhow::bail!(
+            "destination storage '{}' is not configured in {}",
+            opts.dst_storage_id,
+            config_path.display()
+        );
+    };
+
+    // Core Safety Invariant (Fail Closed):
+    // Only allow `sync-backup` into a writable Managed Backup storage (NEVER external/read_only!).
+    if dst_storage.tier != StorageTier::Backup
+        || dst_storage.backup_mode != BackupMode::Managed
+        || !dst_storage.allows_mutation()
+    {
+        anyhow::bail!(
+            "refusing to sync-backup into '{}' (tier={}, backup_mode={}, access_mode={}): destination must be a Managed Backup (tier='backup', backup_mode='managed', access_mode='managed')",
+            dst_storage.id,
+            dst_storage.tier,
+            dst_storage.backup_mode,
+            dst_storage.access_mode
+        );
+    }
+    if !dst_storage.root.is_dir() {
+        anyhow::bail!(
+            "destination backup storage '{}' root is offline/inaccessible: {}",
+            dst_storage.id,
+            dst_storage.root.display()
+        );
+    }
+
+    let mut db = if opts.dry_run {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        let db = Database::open(&cfg.general.db_path)?;
+        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
+        db
+    };
+
+    let expected_vid = dst_storage
+        .volume_id
+        .clone()
+        .or_else(|| db.get_storage_volume_id(&dst_storage.id).ok().flatten());
+    if !verify_volume_identity(&dst_storage.root, expected_vid.as_deref()).is_ok() {
+        anyhow::bail!(
+            "destination backup storage '{}' failed .wing-volume-id check (Fail Closed)",
+            dst_storage.id
+        );
+    }
+
+    if !opts.dry_run {
+        db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
+    }
+
+    let dst_domain = dst_storage
+        .failure_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&dst_storage.id)
+        .to_string();
+
+    let candidates = db.select_sync_backup_candidates(
+        &dst_storage.id,
+        &dst_domain,
+        opts.from_storage_id,
+        opts.include_sidecars,
+        opts.limit,
+    )?;
+
+    let storage_map: std::collections::HashMap<&str, &StorageConfig> = cfg
+        .storages
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+
+    let total = candidates.len() as u64;
+    let pb = if opts.quiet || total == 0 {
+        ProgressBar::hidden()
+    } else {
+        let p = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr());
+        p.set_style(
+            ProgressStyle::with_template(
+                "[{elapsed_precise}] sync-backup {pos}/{len} ({percent}%) {msg}",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        p
+    };
+
+    let op_group_id = format!("backup-{}", chrono::Utc::now().timestamp_millis());
+    let mut report = SyncBackupReport {
+        dry_run: opts.dry_run,
+        dst_storage_id: dst_storage.id.clone(),
+        dst_failure_domain: dst_domain,
+        candidates: total,
+        copied: 0,
+        would_copy: 0,
+        skipped_identical: 0,
+        skipped_source_offline: 0,
+        conflicts: 0,
+        errors: 0,
+        bytes_copied: 0,
+        elapsed_ms: 0,
+        items: Vec::new(),
+    };
+
+    let mut synced_inputs: Vec<UpsertFileInput> = Vec::new();
+    let mut since_cooldown = 0usize;
+
+    for cand in candidates {
+        pb.inc(1);
+        let Some(src_st) = storage_map.get(cand.src_storage_id.as_str()) else {
+            report.skipped_source_offline += 1;
+            continue;
+        };
+        if !src_st.root.is_dir() {
+            report.skipped_source_offline += 1;
+            continue;
+        }
+        let src_abs = match safe_join_rel_path(&src_st.root, &cand.rel_path, false) {
+            Ok(p) => p,
+            Err(err) => {
+                report.errors += 1;
+                report.items.push(SyncBackupItemResult {
+                    src_storage_id: cand.src_storage_id,
+                    rel_path: cand.rel_path,
+                    byte_size: cand.byte_size,
+                    status: "error".into(),
+                    detail: Some(err),
+                });
+                continue;
+            }
+        };
+        let dst_abs = match safe_join_rel_path(&dst_storage.root, &cand.rel_path, false) {
+            Ok(p) => p,
+            Err(err) => {
+                report.errors += 1;
+                report.items.push(SyncBackupItemResult {
+                    src_storage_id: cand.src_storage_id,
+                    rel_path: cand.rel_path,
+                    byte_size: cand.byte_size,
+                    status: "error".into(),
+                    detail: Some(err),
+                });
+                continue;
+            }
+        };
+
+        let journal_id = if !opts.dry_run {
+            Some(db.insert_journal_entry(&JournalEntryInput {
+                op_group_id: op_group_id.clone(),
+                op_type: "backup".to_string(),
+                state: "planned".to_string(),
+                host_id: Some(cfg.host.id.clone()),
+                asset_id: cand.asset_id,
+                file_id: Some(cand.file_id),
+                src_storage_id: Some(cand.src_storage_id.clone()),
+                src_rel_path: Some(cand.rel_path.clone()),
+                dst_storage_id: Some(dst_storage.id.clone()),
+                dst_rel_path: Some(cand.rel_path.clone()),
+                expected_algo: Some(cand.hash_algo.as_str().to_string()),
+                expected_hash: Some(cand.hash_hex.clone()),
+                actual_hash: None,
+                byte_size: Some(cand.byte_size as i64),
+                error_message: None,
+            })?)
+        } else {
+            None
+        };
+
+        let copy_res = verified_copy_file(
+            &src_abs,
+            &dst_abs,
+            cand.hash_algo,
+            Some(&cand.hash_hex),
+            opts.dry_run,
+        );
+
+        match copy_res.status {
+            CopyStatus::WouldCopy => {
+                report.would_copy += 1;
+                report.items.push(SyncBackupItemResult {
+                    src_storage_id: cand.src_storage_id,
+                    rel_path: cand.rel_path,
+                    byte_size: cand.byte_size,
+                    status: "would_copy".into(),
+                    detail: None,
+                });
+            }
+            CopyStatus::Copied | CopyStatus::SkippedIdentical => {
+                let is_copied = copy_res.status == CopyStatus::Copied;
+                if is_copied {
+                    report.copied += 1;
+                    report.bytes_copied += copy_res.byte_size;
+                } else {
+                    report.skipped_identical += 1;
+                }
+                if let Some(jid) = journal_id {
+                    db.update_journal_state(jid, "committed", Some(&cand.hash_hex), None)?;
+                }
+                let dst_role = if cand.role == "sidecar" {
+                    FileRole::Sidecar
+                } else {
+                    FileRole::Backup
+                };
+                synced_inputs.push(UpsertFileInput {
+                    storage_id: dst_storage.id.clone(),
+                    rel_path: cand.rel_path.clone(),
+                    file_name: cand.file_name,
+                    file_stem: cand.file_stem,
+                    ext: cand.ext,
+                    byte_size: cand.byte_size,
+                    mtime_ns: cand.mtime_ns,
+                    ctime_ns: cand.ctime_ns,
+                    media_kind: cand.media_kind,
+                    format: cand.format,
+                    role: dst_role,
+                    hash_algo: cand.hash_algo,
+                    hash_hex: cand.hash_hex,
+                    partial_hash: cand.partial_hash,
+                    metadata: None,
+                });
+                report.items.push(SyncBackupItemResult {
+                    src_storage_id: cand.src_storage_id,
+                    rel_path: cand.rel_path,
+                    byte_size: cand.byte_size,
+                    status: if is_copied {
+                        "copied".into()
+                    } else {
+                        "skipped_identical".into()
+                    },
+                    detail: copy_res.detail,
+                });
+            }
+            CopyStatus::ConflictDifferentContent => {
+                report.conflicts += 1;
+                if let Some(jid) = journal_id {
+                    db.update_journal_state(jid, "failed", None, copy_res.detail.as_deref())?;
+                }
+                report.items.push(SyncBackupItemResult {
+                    src_storage_id: cand.src_storage_id,
+                    rel_path: cand.rel_path,
+                    byte_size: cand.byte_size,
+                    status: "conflict".into(),
+                    detail: copy_res.detail,
+                });
+            }
+            CopyStatus::MissingSource | CopyStatus::Failed => {
+                report.errors += 1;
+                if let Some(jid) = journal_id {
+                    db.update_journal_state(jid, "failed", None, copy_res.detail.as_deref())?;
+                }
+                report.items.push(SyncBackupItemResult {
+                    src_storage_id: cand.src_storage_id,
+                    rel_path: cand.rel_path,
+                    byte_size: cand.byte_size,
+                    status: "error".into(),
+                    detail: copy_res.detail,
+                });
+            }
+        }
+
+        since_cooldown += 1;
+        pb.set_message(format!(
+            "copied={} ({})",
+            report.copied + report.would_copy,
+            human_bytes(report.bytes_copied)
+        ));
+        if opts.cooldown_every > 0
+            && opts.cooldown_secs > 0
+            && since_cooldown >= opts.cooldown_every
+        {
+            thread::sleep(Duration::from_secs(opts.cooldown_secs));
+            since_cooldown = 0;
+        }
+    }
+    pb.finish_and_clear();
+
+    if !opts.dry_run && !synced_inputs.is_empty() {
+        let scan_run_id = db.start_scan_run(&dst_storage.id, "sync-backup")?;
+        let batch_size = cfg.performance.db_batch_size.max(1);
+        let mut added = 0u64;
+        let mut updated = 0u64;
+        for chunk in synced_inputs.chunks(batch_size) {
+            let (a, u) = db.upsert_scanned_batch(chunk, scan_run_id)?;
+            added += a;
+            updated += u;
+        }
+        let sr = db.link_sidecar_files(&dst_storage.id)?;
+        let _ = sr;
+        db.finish_scan_run(
+            &ScanRunSummary {
+                scan_run_id,
+                storage_id: dst_storage.id.clone(),
+                mode: "sync-backup".to_string(),
+                status: "completed".to_string(),
+                files_scanned: report.candidates,
+                files_added: added,
+                files_updated: updated,
+                files_skipped: report.skipped_identical + report.skipped_source_offline,
+                files_missing: 0,
+                bytes_hashed: report.bytes_copied,
+                error_count: report.errors + report.conflicts,
+                raw_jpeg_merged: 0,
+            },
+            None,
+        )?;
+    }
+
+    report.elapsed_ms = started.elapsed().as_millis();
+
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Jsonl => {
+            for item in &report.items {
+                println!("{}", serde_json::to_string(item)?);
+            }
+        }
+        OutputFormat::Text => {
+            let prefix = if report.dry_run { "[dry-run] " } else { "" };
+            println!(
+                "{prefix}Sync-Backup -> [{}] (domain={}, {:.2}s): candidates={} copied={} would_copy={} skipped_identical={} src_offline={} conflicts={} errors={} bytes={}",
+                report.dst_storage_id,
+                report.dst_failure_domain,
+                report.elapsed_ms as f64 / 1000.0,
+                report.candidates,
+                report.copied,
+                report.would_copy,
+                report.skipped_identical,
+                report.skipped_source_offline,
+                report.conflicts,
+                report.errors,
+                human_bytes(report.bytes_copied)
+            );
+            for item in report.items.iter().take(30) {
+                let detail = item
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                println!(
+                    "  - [{:<17}] {}:{} -> {}{}",
+                    item.status, item.src_storage_id, item.rel_path, report.dst_storage_id, detail
+                );
+            }
+            if report.items.len() > 30 {
+                println!("  ... and {} more item(s)", report.items.len() - 30);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_verified_copy_to(
     cfg: &Config,
@@ -5261,6 +5756,8 @@ backup_mode = "external"
             total_present_files: 200,
             total_present_bytes: 1_000_000,
             backed_up_contents: 150,
+            backed_up_2plus_domains: 0,
+            by_backup_domain: vec![],
             by_format: vec![
                 BucketCount {
                     label: "cr3".into(),
@@ -5410,6 +5907,8 @@ backup_mode = "external"
             total_present_files: 0,
             total_present_bytes: 0,
             backed_up_contents: 0,
+            backed_up_2plus_domains: 0,
+            by_backup_domain: vec![],
             by_format: vec![],
             by_camera: vec![],
             by_lens: vec![],

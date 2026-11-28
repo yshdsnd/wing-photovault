@@ -177,6 +177,28 @@ pub struct JournalFilter {
 }
 
 #[derive(Debug, Clone)]
+pub struct SyncBackupCandidateRow {
+    pub file_id: i64,
+    pub asset_id: Option<i64>,
+    pub content_id: i64,
+    pub src_storage_id: String,
+    pub src_tier: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub file_stem: String,
+    pub ext: String,
+    pub byte_size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: Option<i64>,
+    pub media_kind: MediaKind,
+    pub format: String,
+    pub role: String,
+    pub hash_algo: HashAlgorithm,
+    pub hash_hex: String,
+    pub partial_hash: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct VerifyCandidateRow {
     pub file_id: i64,
     pub asset_id: Option<i64>,
@@ -283,6 +305,8 @@ pub struct StatsReport {
     pub total_present_files: i64,
     pub total_present_bytes: i64,
     pub backed_up_contents: i64,
+    pub backed_up_2plus_domains: i64,
+    pub by_backup_domain: Vec<BucketCount>,
     pub by_format: Vec<BucketCount>,
     pub by_camera: Vec<BucketCount>,
     pub by_lens: Vec<BucketCount>,
@@ -1942,6 +1966,109 @@ impl Database {
     }
 
 
+    /// Select present files whose `content_id` does not yet exist on the destination backup
+    /// failure domain (`dst_domain`), deduplicated per `content_id` preferring `hot` > `archive` > `inbox` > `backup`.
+    pub fn select_sync_backup_candidates(
+        &self,
+        dst_storage_id: &str,
+        dst_domain: &str,
+        src_storage_filter: Option<&str>,
+        include_sidecars: bool,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<SyncBackupCandidateRow>> {
+        let mut sql = String::from(
+            "SELECT f.id, f.asset_id, f.content_id, f.storage_id, s.tier, f.rel_path,
+                    f.file_name, f.file_stem, f.ext, f.byte_size, f.mtime_ns, f.ctime_ns,
+                    c.media_kind, c.format, f.role, c.hash_algo, c.hash_hex, c.partial_hash
+             FROM files f
+             JOIN storages s ON s.id = f.storage_id
+             JOIN contents c ON c.id = f.content_id
+             WHERE f.presence = 'present'
+               AND f.content_id IS NOT NULL
+               AND f.role != 'quarantined'
+               AND f.storage_id != ?
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM files fb
+                   JOIN storages sb ON sb.id = fb.storage_id
+                   WHERE fb.content_id = f.content_id
+                     AND fb.presence = 'present'
+                     AND (fb.storage_id = ? OR (sb.tier = 'backup' AND COALESCE(NULLIF(TRIM(sb.failure_domain), ''), sb.id) = ?))
+               )",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = vec![
+            dst_storage_id.to_string().into(),
+            dst_storage_id.to_string().into(),
+            dst_domain.to_string().into(),
+        ];
+        if !include_sidecars {
+            sql.push_str(" AND f.role != 'sidecar'");
+        }
+        if let Some(src) = src_storage_filter {
+            sql.push_str(" AND f.storage_id = ?");
+            binds.push(src.to_string().into());
+        }
+        sql.push_str(
+            " ORDER BY CASE s.tier
+                  WHEN 'hot' THEN 0
+                  WHEN 'archive' THEN 1
+                  WHEN 'inbox' THEN 2
+                  ELSE 3
+              END ASC, f.id ASC",
+        );
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+            let mk_str: String = r.get(12)?;
+            let media_kind = match mk_str.as_str() {
+                "image" => MediaKind::Image,
+                "raw" => MediaKind::Raw,
+                "video" => MediaKind::Video,
+                _ => MediaKind::Other,
+            };
+            let algo_str: String = r.get(15)?;
+            let hash_algo = match algo_str.as_str() {
+                "sha256" => HashAlgorithm::Sha256,
+                _ => HashAlgorithm::Blake3,
+            };
+            Ok(SyncBackupCandidateRow {
+                file_id: r.get(0)?,
+                asset_id: r.get(1)?,
+                content_id: r.get(2)?,
+                src_storage_id: r.get(3)?,
+                src_tier: r.get(4)?,
+                rel_path: r.get(5)?,
+                file_name: r.get(6)?,
+                file_stem: r.get(7)?,
+                ext: r.get(8)?,
+                byte_size: r.get::<_, i64>(9)?.max(0) as u64,
+                mtime_ns: r.get(10)?,
+                ctime_ns: r.get(11)?,
+                media_kind,
+                format: r.get(13)?,
+                role: r.get(14)?,
+                hash_algo,
+                hash_hex: r.get(16)?,
+                partial_hash: r.get(17)?,
+            })
+        })?;
+
+        let mut seen_contents: HashSet<i64> = HashSet::new();
+        let mut out = Vec::new();
+        for row in rows {
+            let item = row?;
+            if seen_contents.insert(item.content_id) {
+                out.push(item);
+                if let Some(lim) = limit {
+                    if lim > 0 && out.len() >= lim {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Select present files with recorded hashes on a storage for integrity verification,
     /// prioritized by never-verified first, then oldest `last_verified_at`.
     pub fn select_verify_candidates(
@@ -2366,6 +2493,8 @@ impl Database {
             total_present_files,
             total_present_bytes,
             backed_up_contents,
+            backed_up_2plus_domains,
+            by_backup_domain,
             by_format,
         ) = if !has_filter {
             let backed_up: i64 = self.conn.query_row(
@@ -2375,6 +2504,33 @@ impl Database {
                  WHERE f.presence = 'present' AND f.content_id IS NOT NULL AND s.tier = 'backup'",
                 [],
                 |r| r.get(0),
+            )?;
+            let backed_up_2plus: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM (
+                    SELECT f.content_id
+                    FROM files f
+                    JOIN storages s ON s.id = f.storage_id
+                    WHERE f.presence = 'present' AND f.content_id IS NOT NULL AND s.tier = 'backup'
+                    GROUP BY f.content_id
+                    HAVING COUNT(DISTINCT COALESCE(NULLIF(TRIM(s.failure_domain), ''), s.id)) >= 2
+                 )",
+                [],
+                |r| r.get(0),
+            )?;
+            let backup_domains = self.query_buckets(
+                "SELECT domain, COUNT(*), COALESCE(SUM(byte_size), 0)
+                 FROM (
+                    SELECT DISTINCT
+                           COALESCE(NULLIF(TRIM(s.failure_domain), ''), s.id) AS domain,
+                           f.content_id,
+                           c.byte_size
+                    FROM files f
+                    JOIN storages s ON s.id = f.storage_id
+                    JOIN contents c ON c.id = f.content_id
+                    WHERE f.presence = 'present' AND f.content_id IS NOT NULL AND s.tier = 'backup'
+                 )
+                 GROUP BY domain
+                 ORDER BY COUNT(*) DESC, domain ASC",
             )?;
             let fmt_buckets = self.query_buckets(
                 "SELECT COALESCE(c.format, 'unknown'), COUNT(*), COALESCE(SUM(f.byte_size), 0)
@@ -2390,6 +2546,8 @@ impl Database {
                 st.total_present_files,
                 st.total_present_bytes,
                 backed_up,
+                backed_up_2plus,
+                backup_domains,
                 fmt_buckets,
             )
         } else {
@@ -2424,6 +2582,40 @@ impl Database {
                 rusqlite::params_from_iter(b.clone()),
                 |r| r.get(0),
             )?;
+            let backed_up_2plus: i64 = self.conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM (
+                        SELECT f.content_id
+                        FROM files f
+                        JOIN assets a ON a.id = f.asset_id
+                        JOIN storages s ON s.id = f.storage_id
+                        {w} AND f.presence = 'present' AND f.content_id IS NOT NULL AND s.tier = 'backup'
+                        GROUP BY f.content_id
+                        HAVING COUNT(DISTINCT COALESCE(NULLIF(TRIM(s.failure_domain), ''), s.id)) >= 2
+                     )"
+                ),
+                rusqlite::params_from_iter(b.clone()),
+                |r| r.get(0),
+            )?;
+            let backup_domains = self.query_buckets_with_params(
+                &format!(
+                    "SELECT domain, COUNT(*), COALESCE(SUM(byte_size), 0)
+                     FROM (
+                        SELECT DISTINCT
+                               COALESCE(NULLIF(TRIM(s.failure_domain), ''), s.id) AS domain,
+                               f.content_id,
+                               c.byte_size
+                        FROM files f
+                        JOIN assets a ON a.id = f.asset_id
+                        JOIN storages s ON s.id = f.storage_id
+                        JOIN contents c ON c.id = f.content_id
+                        {w} AND f.presence = 'present' AND f.content_id IS NOT NULL AND s.tier = 'backup'
+                     )
+                     GROUP BY domain
+                     ORDER BY COUNT(*) DESC, domain ASC"
+                ),
+                b.clone(),
+            )?;
             let fmt_buckets = self.query_buckets_with_params(
                 &format!(
                     "SELECT COALESCE(c.format, 'unknown'), COUNT(*), COALESCE(SUM(f.byte_size), 0)
@@ -2442,6 +2634,8 @@ impl Database {
                 total_present_files,
                 total_present_bytes,
                 backed_up,
+                backed_up_2plus,
+                backup_domains,
                 fmt_buckets,
             )
         };
@@ -2515,6 +2709,8 @@ impl Database {
             total_present_files,
             total_present_bytes,
             backed_up_contents,
+            backed_up_2plus_domains,
+            by_backup_domain,
             by_format,
             by_camera,
             by_lens,
@@ -6418,5 +6614,109 @@ mod tests {
             .unwrap();
         assert_eq!(restored.asset_id, orig_aid);
         assert_eq!(restored.role, "original");
+    }
+
+    #[test]
+    fn multi_domain_backup_stats_and_sync_candidates_work() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "Main PC", "windows").unwrap();
+        let hot = StorageConfig {
+            id: "ssd_hot".into(),
+            root: PathBuf::from(r"G:\Photos"),
+            media: MediaType::Nvme,
+            tier: StorageTier::Hot,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc-nvme".into()),
+            volume_id: None,
+            exclude_paths: vec![],
+        };
+        let eagle = StorageConfig {
+            id: "nas_backup_eagle".into(),
+            root: PathBuf::from(r"\\eagle\photos"),
+            media: MediaType::Nas,
+            tier: StorageTier::Backup,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::Managed,
+            failure_domain: Some("nas-eagle".into()),
+            volume_id: None,
+            exclude_paths: vec![],
+        };
+        let saturn = StorageConfig {
+            id: "nas_backup_saturn".into(),
+            root: PathBuf::from(r"\\saturn\Photo"),
+            media: MediaType::Nas,
+            tier: StorageTier::Backup,
+            access_mode: AccessMode::ReadOnly,
+            backup_mode: BackupMode::External,
+            failure_domain: Some("nas-saturn".into()),
+            volume_id: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&hot, "pc", StorageStatus::Online).unwrap();
+        db.upsert_storage(&eagle, "pc", StorageStatus::Online).unwrap();
+        db.upsert_storage(&saturn, "pc", StorageStatus::Online).unwrap();
+        let r_h = db.start_scan_run("ssd_hot", "full").unwrap();
+        let r_e = db.start_scan_run("nas_backup_eagle", "full").unwrap();
+        let r_s = db.start_scan_run("nas_backup_saturn", "full").unwrap();
+
+        let mk = |sid: &str, rel: &str, hash: &str, role: FileRole| UpsertFileInput {
+            storage_id: sid.into(),
+            rel_path: rel.into(),
+            file_name: rel.rsplit('/').next().unwrap().into(),
+            file_stem: "IMG".into(),
+            ext: ".jpg".into(),
+            byte_size: 500,
+            mtime_ns: 1,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: None,
+        };
+
+        // c1: hot + eagle + saturn (2 backup domains!)
+        // c2: hot + eagle (1 backup domain)
+        // c3: hot only (0 backup domains -> sync candidate for eagle!)
+        db.upsert_scanned_batch(
+            &[
+                mk("ssd_hot", "2026/A.JPG", "h1", FileRole::Original),
+                mk("ssd_hot", "2026/B.JPG", "h2", FileRole::Original),
+                mk("ssd_hot", "2026/C.JPG", "h3", FileRole::Original),
+            ],
+            r_h,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[
+                mk("nas_backup_eagle", "2026/A.JPG", "h1", FileRole::Backup),
+                mk("nas_backup_eagle", "2026/B.JPG", "h2", FileRole::Backup),
+            ],
+            r_e,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[mk("nas_backup_saturn", "2026/A.JPG", "h1", FileRole::Backup)],
+            r_s,
+        )
+        .unwrap();
+
+        let st = db.stats().unwrap();
+        assert_eq!(st.total_contents, 3);
+        assert_eq!(st.backed_up_contents, 2);
+        assert_eq!(st.backed_up_2plus_domains, 1);
+        assert_eq!(st.by_backup_domain.len(), 2);
+        assert!(st.by_backup_domain.iter().any(|b| b.label == "nas-eagle" && b.count == 2));
+        assert!(st.by_backup_domain.iter().any(|b| b.label == "nas-saturn" && b.count == 1));
+
+        // Sync candidates for eagle: only C.JPG!
+        let cands = db
+            .select_sync_backup_candidates("nas_backup_eagle", "nas-eagle", None, false, None)
+            .unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].rel_path, "2026/C.JPG");
     }
 }

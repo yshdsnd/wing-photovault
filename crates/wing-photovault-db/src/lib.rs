@@ -6,12 +6,13 @@ pub mod repo;
 
 pub use error::{DbError, DbResult};
 pub use repo::{
-    CameraCropSummary, CopyCandidateRow, Database, DerivativeAmbiguousRow, DerivativeLinkOptions,
+    BucketCount, CameraCropSummary, CopyCandidateRow, Database, DerivativeAmbiguousRow,
+    DerivativeLinkOptions,
     DerivativeLinkReport, DerivativeMatchRow, DuplicateFileRow, DuplicateFilter, DuplicateGroup,
     DuplicateReport, ExistingFileSig, FindCursor, FindFilter, FindPage, FindRow,
     Focal35DistributionReport, FocalBucketRow, FocalDistributionReport, FocalExactRow,
     GearHistoryReport, GearTimelineRow, JournalEntryInput, JournalFilter, JournalRow,
     LensAliasChange, NormalizeLensesReport, PairReport, QuarantineRecordInput, QuarantineRecordRow,
     ScanRunSummary, SeedBenchmarkReport, SidecarLinkReport, StatsFilter, StatsReport, StatusReport,
-    StorageStatsRow, UpsertFileInput, VerifyCandidateRow, YearStatsRow,
+    StorageStatsRow, SyncBackupCandidateRow, UpsertFileInput, VerifyCandidateRow, YearStatsRow,
 };
