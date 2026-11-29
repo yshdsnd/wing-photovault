@@ -80,8 +80,10 @@
    - `eagle` を `Managed Backup`（`access_mode = "managed"`, `backup_mode = "managed"`）として運用する設定切り替え＆実運用テスト
 2. **ミニ UI (`wingpv-mini-ui`) の実用拡充**
    - `sync-backup` / `verify` / `quarantine` / `restore` 操作タブの追加、および 3-2-1 バックアップ状況の簡易ダッシュボード表示
-3. **Phase 3 検討（本格 GUI / 運用自動化）**
-   - 定期 `verify` スケジューリング、Windows / FreeBSD 間の DB 同期運用フロー整理、本格的なデスクトップ GUI 設計
+3. **Phase 3 検討（本格 GUI / マルチ環境パッケージング / 運用自動化）**
+   - 定期 `verify` スケジューリング、Windows / FreeBSD / Linux / macOS 間の DB・マニフェスト運用フロー整理
+   - 各種バックアップ先（Windows NAS / Linux x86_64・ARM64 NAS / FreeBSD NAS / 32bit ARM NAS / SMB 専用 NAS / USB HDD）向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布
+   - 本格的なデスクトップ GUI 設計
 
 ---
 

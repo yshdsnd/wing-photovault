@@ -264,6 +264,26 @@ wingpv --config wing-photovault.toml stats --percent
 
 ---
 
+### Stage 3 補足：バックアップ先の環境パターン別ガイド（OS・NAS 機種別）
+
+上の例では FreeBSD NAS と 32bit ARM NAS を挙げましたが、WING PhotoVault は **特定の OS や NAS に依存しない構成** を採っています。お使いのバックアップ先に応じて、以下のパターンを組み合わせて利用できます。
+
+| バックアップ先パターン | 推奨 `backup_mode` / `access_mode` | 同期方法 | インデックス登録（スキャン）方法 | 備考・ポイント |
+|---|---|---|---|---|
+| **1. 外付け USB HDD**（コールド保管） | `managed` / `managed`<br>（または `external` / `read_only`） | `wingpv sync-backup`（接続時） | 母艦で `wingpv scan` | **`.wing-volume-id` 必須**。普段は外しておいて OK（`offline` 維持） |
+| **2. Windows PC / Windows NAS**（SMB 共有） | `managed` / `managed` または `external` / `read_only` | SMB（`//host/share`）へ `sync-backup`、または Robocopy 等（External） | NAS 側で `wingpv.exe` ローカル実行 → `export-manifest` → 母艦へ `import-manifest`（小規模なら SMB 越しスキャン可） | Windows 同士なら `wingpv.exe` をそのままコピーして動かせる |
+| **3. Linux NAS / 自作サーバー**<br>（Ubuntu / Debian / TrueNAS SCALE / Synology x86・ARM64 等） | `managed` / `managed` または `external` / `read_only` | SMB へ `sync-backup`、または `rsync` / ZFS send（External） | SSH で `wingpv` または軽量 `wingpv-agent`（`x86_64` / `aarch64` 静的バイナリ）をローカル実行 → `import-manifest` | ローカルハッシュ化によりネットワーク帯域をほぼ消費しない |
+| **4. FreeBSD NAS**<br>（TrueNAS CORE / 自作 ZFS 等） | `managed` / `managed` または `external` / `read_only` | SMB へ `sync-backup`、または `rsync` / ZFS send | FreeBSD ネイティブ `wingpv` でローカル `scan` → `export-manifest` → `import-manifest` | 実運用 40 万ファイル（8.9 TB）で実証済み |
+| **5. 低メモリ・古い商用 NAS**<br>（32bit ARM / 512MB RAM / ExifTool なし：ASUSTOR, 旧 Synology・QNAP 等） | `external` / `read_only` 推奨 | NAS 独自同期 / `rsync` / 外部ツール | **`wingpv-agent`**（`armv7` 静的バイナリ約 1.6 MB）を SSH ストリーム実行 → `import-manifest` | DB も ExifTool も不要。512 MB RAM で実測 ~90 MB/s 稼働 |
+| **6. SSH 不可の SMB 専用 NAS**<br>（家庭用簡易 NAS 等） | `managed` / `managed` または `external` / `read_only` | 母艦から SMB マウント経由で `sync-backup` | 母艦から SMB マウント経由で `wingpv scan --cooldown-every ...` | ネットワーク越しの全件ハッシュは時間がかかるため `--limit` / クールダウン併用を推奨 |
+| **7. クラウド同期 / オブジェクトストレージ**<br>（将来拡張・オフサイト保管） | `external` / `read_only` | `rclone` / クラウド同期クライアント | ローカルミラー参照、または将来的なリモートマニフェスト取り込みで `failure_domain = "cloud-*"` として集計 | 3-2-1 の「1（オフサイト）」を可視化する用途を想定 |
+
+> **将来的なマルチプラットフォーム配布ターゲット（計画）**:
+> - `wingpv`（フル CLI）: Windows (`x86_64`), Linux (`x86_64` / `aarch64`), FreeBSD (`x86_64`), macOS (`aarch64` / `x86_64`)
+> - `wingpv-agent`（C 依存ゼロ静的バイナリ）: Linux `x86_64-musl`, `aarch64-musl`, `armv7-musleabihf`（各種 NAS へコピーするだけで即稼働）
+
+---
+
 ### おまけ：既存ライブラリの仕上げ（どの Stage でもいつでも実行可能）
 
 ```bash
