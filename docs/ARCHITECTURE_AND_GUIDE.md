@@ -87,14 +87,28 @@ flowchart TD
 
 ---
 
-## 3. 導入ガイド（ステップバイステップ）
+## 3. 段階的な導入ガイド（小さく始めて、必要に応じて広げる）
 
-### Step 1: バイナリの準備
-- **母艦 PC（Windows / Linux / FreeBSD）**: `wingpv` CLI（および Windows なら設定・取り込み用の `wingpv-mini-ui.exe`）を配置します。
-- **低メモリ ARM NAS がある場合**: クロスコンパイル済み `wingpv-agent` を NAS の `~/bin/wingpv-agent` にコピーします（依存ライブラリ不要）。
+WING PhotoVault は最初から NAS や複雑な設定を用意する必要はありません。**既存の DB やフォルダを壊さずに、`wing-photovault.toml` に `[[storages]]` を 1 ブロックずつ足していくだけ**で段階的に拡張できます。
 
-### Step 2: 設定ファイル `wing-photovault.toml` の作成
-テキストエディタ、または `wingpv-mini-ui` の **Tab 1（設定エディタ）** から作成します。
+```mermaid
+flowchart LR
+    S1["Stage 1: ライト導入\n取り込みソフト & ローカル管理\n(PC フォルダ 1 つ + SD/CFexpress)"]
+    S2["Stage 2: アーカイブ HDD 拡張\nHot ↔ Archive 運用\n(外付け HDD + volume_id + 隔離)"]
+    S3["Stage 3: 外部バックアップ NAS\nManaged & External (3-2-1)\n(FreeBSD NAS / 32bit ARM NAS)"]
+
+    S1 -- "SSD が手狭になったら\n[[storages]] を追記" --> S2
+    S2 -- "NAS を導入したら\n[[storages]] を追記" --> S3
+```
+
+---
+
+### Stage 1: ライトに導入する（取り込みソフト & ローカル管理）
+
+まずは **PC の写真フォルダ 1 つだけ** で始めます。設定はわずか十数行です。
+
+1. **バイナリ配置**: `wingpv`（Windows なら `wingpv-mini-ui.exe` も）を任意のフォルダに置きます。
+2. **最小 `wing-photovault.toml` を作成**（`wingpv-mini-ui` の Tab 1 から GUI 作成も可）:
 
 ```toml
 [database]
@@ -102,16 +116,11 @@ path = "./wing-photovault.db"
 
 [scan]
 hash_workers = 4
-hdd_io_workers = 1   # HDD のシーク負荷を抑えるため 1 推奨
+hdd_io_workers = 1
 
 [exif]
 backend = "auto"     # 高速 Rust ネイティブ優先 + 必要時のみ ExifTool 自動フォールバック
 
-# レンズ名の表記ゆれを統一したい場合
-[exif.lens_aliases]
-"RF24-70mm F2.8 L IS USM" = "Canon RF 24-70mm F2.8L IS USM"
-
-# --- ストレージ定義 ---
 [[storages]]
 id = "pc_hot"
 root = "D:/Photos"
@@ -121,7 +130,35 @@ access_mode = "managed"
 backup_mode = "none"
 failure_domain = "pc-local"
 enabled = true
+```
 
+3. **初期化・初回スキャン・カード取り込み**:
+
+```bash
+# DB 作成 & 既存フォルダをインデックス化
+wingpv --config wing-photovault.toml init
+wingpv --config wing-photovault.toml scan --storage pc_hot
+
+# 撮影後: SD / CFexpress から重複スキップ＋日付整理で取り込み（Mini UI Tab 4 でも実行可）
+wingpv --config wing-photovault.toml ingest G:\DCIM --to pc_hot --dry-run
+wingpv --config wing-photovault.toml ingest G:\DCIM --to pc_hot
+
+# これだけで使える機能: 状態確認・高速検索・機材統計
+wingpv --config wing-photovault.toml status
+wingpv --config wing-photovault.toml stats --percent --by-year --gear-history
+```
+
+> **Stage 1 で得られるメリット**: 取り込みソフトとしての重複排除・日付整理、RAW+JPEG 自動統合、カメラ・レンズ・焦点距離の高速検索と統計。
+
+---
+
+### Stage 2: アーカイブ用 HDD を追加する（Hot ↔ Archive 運用）
+
+PC の作業用 SSD（`Hot`）がいっぱいになってきたら、**保管用の内蔵 / 外付け HDD（`Archive`）** と **重複隔離フォルダ（`Quarantine`）** を設定に追記します。DB の作り直しは不要です。
+
+1. **`wing-photovault.toml` に追記**:
+
+```toml
 [[storages]]
 id = "ext_hdd_archive"
 root = "E:/PhotoArchive"
@@ -130,9 +167,55 @@ media = "hdd"
 access_mode = "managed"
 backup_mode = "none"
 failure_domain = "ext-hdd-01"
-volume_id = "WING-EXT-HDD-01"   # ルートに .wing-volume-id ファイルを配置（取り違え防止）
+volume_id = "WING-EXT-HDD-01"   # 外付け HDD の取り違え防止
 enabled = true
 
+[[storages]]
+id = "local_quarantine"
+root = "D:/Photos_Quarantine"
+tier = "quarantine"
+media = "ssd"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-local"
+enabled = true
+```
+
+2. **外付け HDD の本人確認ファイルを設置**（ドライブ文字 `E:`/`F:` の入れ替わり事故を Fail Closed で防止）:
+
+```text
+E:\PhotoArchive\.wing-volume-id
+内容: WING-EXT-HDD-01
+```
+
+3. **Archive のスキャン & Hot ↔ Archive 運用**:
+
+```bash
+# HDD 温度保護付きで Archive をスキャン
+wingpv --config wing-photovault.toml scan --storage ext_hdd_archive --cooldown-every 1000 --cooldown-secs 2
+
+# 普段は外付け HDD を外していても OK（offline 扱いになり、DB から全写真の検索・確認が可能）
+wingpv --config wing-photovault.toml find --camera "EOS R5" --lens "RF800"
+
+# Hot と Archive にまたがる重複を検出 → 安全隔離（元パス・Asset ID へいつでも復元可）
+wingpv --config wing-photovault.toml duplicates
+wingpv --config wing-photovault.toml quarantine --duplicates --to local_quarantine --dry-run
+```
+
+> **Stage 2 で得られるメリット**: SSD は直近の現像案件だけ残して軽く保ちつつ、過去の全写真をオフライン HDD ごと横断検索・重複整理できる。
+
+---
+
+### Stage 3: 外部バックアップ NAS へ拡張する（Managed & External / 3-2-1 構成）
+
+本格的に **3-2-1 バックアップ** を組みたくなったら、NAS を 1 台（または 2 台）設定に追記します。
+
+- **Managed Backup**（例: FreeBSD NAS `eagle`）: WING が検証付きコピー（`sync-backup`）で責任を持って同期するバックアップ先。
+- **External Backup**（例: 32bit ARM NAS `saturn` 等）: 別ツール・NAS 独自機能で同期する読み取り専用バックアップ先。WING からは**絶対に変更しない**（`read_only` 必須）。
+
+1. **`wing-photovault.toml` に追記**:
+
+```toml
 [[storages]]
 id = "nas_backup_eagle"
 root = "//eagle/Pictures"       # FreeBSD 上なら "/home/yoshi/Pictures"
@@ -152,58 +235,39 @@ access_mode = "read_only"       # external の場合は read_only 必須（Fail 
 backup_mode = "external"
 failure_domain = "nas-saturn"
 enabled = true
-
-[[storages]]
-id = "local_quarantine"
-root = "D:/Photos_Quarantine"
-tier = "quarantine"
-media = "ssd"
-access_mode = "managed"
-backup_mode = "none"
-failure_domain = "pc-local"
-enabled = true
 ```
 
-### Step 3: 外付け HDD の本人確認ファイル作成（該当する場合）
-Windows でドライブ文字（`E:` / `F:`）が入れ替わっても別ディスクを誤スキャン・誤書き込みしないよう、外付け HDD のルート直下に `.wing-volume-id` を置きます。
-
-```text
-E:\PhotoArchive\.wing-volume-id
-内容: WING-EXT-HDD-01
-```
-
-不一致または欠落時は、`scan` / `verify` / `ingest` が即座に安全停止（Fail Closed）します。
-
-### Step 4: DB 初期化と初回スキャン
-```bash
-# 1. DB 作成・マイグレーション適用
-wingpv --config wing-photovault.toml init
-
-# 2. ローカルストレージのスキャン（HDD 温度保護を入れる例）
-wingpv --config wing-photovault.toml scan --storage pc_hot --cooldown-every 1000 --cooldown-secs 2
-
-# 3. 状態確認
-wingpv --config wing-photovault.toml status
-```
-
-### Step 5: NAS（FreeBSD / 低メモリ ARM NAS）の取り込み
-ネットワーク越し（SMB）に数 TB を読むより、**NAS ローカルでハッシュ化して JSONL マニフェストだけ母艦へ取り込む**方が圧倒的に高速です。
+2. **既存 NAS の初回取り込み（ネットワーク負荷を抑えるローカルハッシュ方式）**:
 
 ```bash
 # 例 A: FreeBSD NAS (eagle) でローカルスキャンしてマニフェスト出力
 wingpv --config eagle.toml scan --storage nas_backup_eagle
 wingpv --config eagle.toml export-manifest --storage nas_backup_eagle -o eagle.jsonl
 
-# 例 B: 32bit ARM NAS (saturn) で DB レスエージェントを実行（SSH ストリーム）
+# 例 B: 32bit ARM NAS (saturn / 512 MB RAM) で軽量 wingpv-agent を実行（SSH ストリーム）
 ssh -4 yoshi@saturn.local "~/bin/wingpv-agent --storage nas_backup_saturn --native-exif --cooldown-every 500 --cooldown-secs 1 /volume1/Public/Photo" > saturn.jsonl
 
-# 母艦 DB へ取り込み（ハッシュ照合で既存 Asset と自動統合）
+# 母艦 DB へ取り込み（BLAKE3 ハッシュ照合で既存 Asset と自動統合）
 wingpv --config wing-photovault.toml import-manifest saturn.jsonl
 ```
 
-### Step 6: 既存ライブラリの仕上げ（任意）
+3. **日々のバックアップ同期 & 3-2-1 達成率確認**:
+
 ```bash
-# レンズ表記ゆれを再スキャンなしで一括正規化（まず --dry-run で確認）
+# 未バックアップ分だけを Managed Backup (eagle) へ検証付き同期
+wingpv --config wing-photovault.toml sync-backup --to nas_backup_eagle --dry-run
+wingpv --config wing-photovault.toml sync-backup --to nas_backup_eagle
+
+# 2 箇所以上の障害ドメインに保護されている割合（3-2-1 達成率）を確認
+wingpv --config wing-photovault.toml stats --percent
+```
+
+---
+
+### おまけ：既存ライブラリの仕上げ（どの Stage でもいつでも実行可能）
+
+```bash
+# レンズ表記ゆれを再スキャンなしで一括正規化（[exif.lens_aliases] 定義後）
 wingpv --config wing-photovault.toml normalize-lenses --dry-run
 wingpv --config wing-photovault.toml normalize-lenses
 
