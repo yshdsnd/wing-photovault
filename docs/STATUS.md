@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-11-29
 - Current Phase: **Phase 2（操作ジャーナル・整合性検証・リムーバブル取り込み・安全隔離／復元）＋ 3-2-1 バックアップ同期＆軽量 ARM エージェント完了**
-- Branch: `main`（全 42 テスト合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0 / `eagle.local` FreeBSD でも 42 テスト合格・ビルド済み）
+- Branch: `main`（全 43 テスト合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0 / `eagle.local` FreeBSD 検証済み）
 
 > 別マシン（FreeBSD NAS や別 PC 等）で作業を引き継ぐ際は、`git pull` のあと [GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 > ユーザー目線の全体構成・導入手順は [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md) を参照してください。
@@ -12,7 +12,7 @@
 ## 1. 実装済み機能（Phase 1 + Phase 2 + マルチ NAS 運用）
 
 ### Core (`crates/wing-photovault-core`)
-- 複数ストレージ定義（`[[storages]]`）：`media`（`nvme`/`ssd`/`hdd`/`nas`/`removable`）、`tier`（`hot`/`archive`/`backup`/`quarantine`/`removable`）、`access_mode`（`managed`/`read_only`）、`backup_mode`（`none`/`managed`/`external`）、`failure_domain`、`volume_id`、`exclude_paths`
+- 複数ストレージ定義（`[[storages]]`）：`media`（`nvme`/`ssd`/`hdd`/`nas`/`removable`）、`tier`（`inbox`/`hot`/`warm`/`archive`/`backup`/`quarantine`）、`priority`（省略時は `tier`×`media` から自動算出、`Hot+NVMe=100` > `Warm+SSD=65` > `Archive+HDD=30`）、`access_mode`（`managed`/`read_only`）、`backup_mode`（`none`/`managed`/`external`）、`failure_domain`、`volume_id`、`exclude_paths`、`nvme_io_workers` 分離対応
 - Fail Closed 設定検証（`backup_mode = "external"` は `access_mode = "read_only"` を必須強制）
 - ストリーミング BLAKE3 / SHA-256 ハッシュ＋部分ハッシュ（32-bit 安全 `u64`）
 - ハイブリッド EXIF 解析（`MetadataSession`）:
@@ -26,12 +26,13 @@
 - 低メモリ 32bit ARM NAS（ASUSTOR Linux 3.10.70 / 512 MB RAM 等）上でローカル高速読み取りし、BLAKE3 ハッシュ＋ネイティブ EXIF 付き JSONL マニフェストを SSH 経由で `stdout` ストリーミング出力（`--native-exif`, `--cooldown-every`, `--cooldown-secs`, `--max-files` 対応）
 
 ### DB (`crates/wing-photovault-db`)
-- SQLite WAL（`rusqlite` bundled）＋前方マイグレーション（**Schema v5** 適用済み）
+- SQLite WAL（`rusqlite` bundled）＋前方マイグレーション（**Schema v6** 適用済み）
   - v1: `storages`, `assets`, `contents`, `content_metadata`, `scan_runs`, `files`
   - v2: `hosts`, `storage_mounts`, `storages` 権限/状態/障害ドメイン、`assets.public_id`（UUIDv7）、`files.last_seen_at` / `last_verified_at`、ストレージ状態（`online`/`offline`/`failed`/`retired`）とファイル存在状態（`present`/`missing`/`corrupted`）の完全分離
   - v3: `idx_files_storage_presence_stem(storage_id, presence, file_stem)` 複合インデックス（大規模ストレージでのサイドカー親 Asset 検索・RAW+JPEG 統合を O(log N) 化）
   - v4: `operation_journal` テーブル（コピー・取り込み・バックアップ・移動・隔離・復元・整合性検証の監査ログ兼クラッシュリカバリ用状態遷移テーブル）
   - v5: `quarantine_records` テーブル（重複隔離元・隔離先・復元用メタデータ、Asset ID 維持復元対応）
+  - v6: `storages.priority` カラム（重複 `keep` 選定・`sync-backup` ＆ `find --copy-to` 読み出し元選定の優先度ソート対応）
 - 差分スキャン（未変更ファイルは `last_seen_at` のみ更新し `last_verified_at` を保持）
 - RAW + JPEG 論理 Asset 統合（同一フォルダ＋兄弟 `RAW/`・`JPEG/` フォルダ対応、曖昧時は非統合）
 - サイドカー認識・親 Asset 自動紐付け（`.xmp`, `.thm`, 二重拡張子 `.CR3.xmp` 対応、`FileRole::Sidecar`、偽 Asset 非生成・曖昧時 Fail Closed）＋動画（MP4/MOV/AVI）メタデータ対応

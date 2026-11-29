@@ -106,6 +106,9 @@ impl Default for HashConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerformanceConfig {
+    /// Optional dedicated I/O concurrency for NVMe SSDs; falls back to `ssd_io_workers` when omitted.
+    #[serde(default)]
+    pub nvme_io_workers: Option<usize>,
     #[serde(default = "default_ssd_workers")]
     pub ssd_io_workers: usize,
     #[serde(default = "default_hdd_workers")]
@@ -121,6 +124,7 @@ pub struct PerformanceConfig {
 impl Default for PerformanceConfig {
     fn default() -> Self {
         Self {
+            nvme_io_workers: None,
             ssd_io_workers: default_ssd_workers(),
             hdd_io_workers: default_hdd_workers(),
             nas_io_workers: default_nas_workers(),
@@ -133,7 +137,8 @@ impl Default for PerformanceConfig {
 impl PerformanceConfig {
     pub fn workers_for(&self, media: MediaType) -> usize {
         let n = match media {
-            MediaType::Nvme | MediaType::Ssd => self.ssd_io_workers,
+            MediaType::Nvme => self.nvme_io_workers.unwrap_or(self.ssd_io_workers),
+            MediaType::Ssd => self.ssd_io_workers,
             MediaType::Hdd | MediaType::Removable => self.hdd_io_workers,
             MediaType::Nas => self.nas_io_workers,
         };
@@ -214,11 +219,37 @@ pub struct StorageConfig {
     /// Optional volume identity matched against `<root>/.wing-volume-id` (Fail Closed guard for removable USB HDDs).
     #[serde(default)]
     pub volume_id: Option<String>,
+    /// Optional explicit storage priority (higher = preferred for duplicate keep & read source).
+    /// When omitted, `effective_priority()` derives a sensible default from `(tier, media)`:
+    /// e.g. Hot+NVMe (100) > Hot+SSD (85) > Warm+NVMe (80) > Warm+SSD (65) > Archive+HDD (30).
+    #[serde(default)]
+    pub priority: Option<i32>,
     #[serde(default)]
     pub exclude_paths: Vec<PathBuf>,
 }
 
 impl StorageConfig {
+    /// Effective priority score for this storage (explicit `priority` if set, otherwise derived from `tier` and `media`).
+    pub fn effective_priority(&self) -> i32 {
+        if let Some(p) = self.priority {
+            return p;
+        }
+        let tier_base = match self.tier {
+            StorageTier::Hot => 80,
+            StorageTier::Warm => 60,
+            StorageTier::Archive => 30,
+            StorageTier::Inbox => 20,
+            StorageTier::Backup => 10,
+            StorageTier::Quarantine => 0,
+        };
+        let media_bonus = match self.media {
+            MediaType::Nvme => 20,
+            MediaType::Ssd => 5,
+            MediaType::Hdd | MediaType::Nas | MediaType::Removable => 0,
+        };
+        tier_base + media_bonus
+    }
+
     /// Core invariant (Fail Closed): read_only or external backup storages are never mutable by WING.
     pub fn allows_mutation(&self) -> bool {
         self.access_mode == AccessMode::Managed && self.backup_mode != BackupMode::External
@@ -402,6 +433,7 @@ mod tests {
                 backup_mode: BackupMode::External,
                 failure_domain: Some("nas-eagle".into()),
                 volume_id: None,
+                priority: None,
                 exclude_paths: vec![],
             }],
         };
@@ -419,6 +451,7 @@ mod tests {
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         assert!(!ext.allows_mutation());
@@ -433,6 +466,7 @@ mod tests {
             backup_mode: BackupMode::Managed,
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         assert!(managed_backup.allows_mutation());

@@ -37,6 +37,8 @@ erDiagram
 > **実装状況の注記**:
 > - **Migration v1**（実装済み）: `schema_migrations`, `storages`, `assets`, `contents`, `content_metadata`, `scan_runs`, `files` の基本構造。
 > - **Migration v2**（実装済み）: `hosts`, `storage_mounts`, `storages` の権限/状態/障害ドメイン、`assets.public_id`、`files` の `last_seen_at` / `last_verified_at` および `presence` の純化（`offline` をストレージ側へ分離）。
+> - **Migration v3〜v5**（実装済み）: `idx_files_storage_presence_stem` 複合インデックス（v3）、`operation_journal`（v4）、`quarantine_records`（v5）。
+> - **Migration v6**（実装済み）: `storages.priority`（複数 NVMe / SATA SSD `warm` / HDD `archive` 間の優先度スコア）を追加。
 
 ### 3.1 `schema_migrations`
 適用済みマイグレーションのバージョン履歴を管理する。
@@ -70,7 +72,8 @@ CREATE TABLE IF NOT EXISTS storages (
     id              TEXT PRIMARY KEY,   -- 固定 Storage ID (例: 'ssd_hot_g', 'nas_backup_eagle')
     root_path       TEXT NOT NULL,      -- ローカル既定パス（v2以降は storage_mounts を正とする）
     media_type      TEXT NOT NULL,      -- 'nvme' | 'ssd' | 'hdd' | 'nas' | 'removable'
-    tier            TEXT NOT NULL,      -- 'inbox' | 'hot' | 'archive' | 'backup' | 'quarantine'
+    tier            TEXT NOT NULL,      -- 'inbox' | 'hot' | 'warm' | 'archive' | 'backup' | 'quarantine'
+    priority        INTEGER NOT NULL DEFAULT 0,        -- (v6) 優先度スコア（大きいほど高優先：keep・読出元選定）
     access_mode     TEXT NOT NULL DEFAULT 'managed',   -- (v2) 'managed' | 'read_only'
     backup_mode     TEXT NOT NULL DEFAULT 'none',      -- (v2) 'none' | 'managed' | 'external'
     status          TEXT NOT NULL DEFAULT 'online',    -- (v2) 'online' | 'offline' | 'failed' | 'retired'

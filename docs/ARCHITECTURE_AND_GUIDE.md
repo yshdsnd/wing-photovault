@@ -45,8 +45,9 @@ flowchart LR
 
 | ストレージ役割 | `tier` | `access_mode` | `backup_mode` | 特徴・挙動 |
 |---|---|---|---|---|
-| **作業用 SSD（母艦 PC）** | `hot` | `managed` | `none` | SD カードからの取り込み先・現像作業用 |
-| **保管用 HDD（内蔵 / 外付け）** | `archive` | `managed` | `none` | 長期保管用。外付け HDD は `.wing-volume-id` で取り違え防止 |
+| **作業用 NVMe SSD（母艦 PC）** | `hot` | `managed` | `none` | SD カードからの取り込み先・直近の現像作業用（既定 `priority=100`、複数 NVMe 間で明示設定可） |
+| **準高速 SATA SSD（母艦 PC）** | `warm` | `managed` | `none` | NVMe より 1 段下・HDD より高速な中間層（既定 `priority=65`）。今年の過去撮影分などに最適 |
+| **保管用 HDD（内蔵 / 外付け）** | `archive` | `managed` | `none` | 長期保管用（既定 `priority=30`）。外付け HDD は `.wing-volume-id` で取り違え防止 |
 | **管理バックアップ NAS** | `backup` | `managed` | `managed` | `wingpv sync-backup` で自動同期・検証する第 1 バックアップ |
 | **外部バックアップ NAS** | `backup` | `read_only` | `external` | 別ツール同期や別筐体 NAS。WING からは**絶対に変更しない**（読み取り専用） |
 | **重複隔離領域** | `quarantine` | `managed` | `none` | 重複ファイルを即削除せず一時退避（いつでも元パス・元 Asset ID へ復元可） |

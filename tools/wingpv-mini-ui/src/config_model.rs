@@ -18,6 +18,7 @@ pub struct StorageDraft {
     pub backup_mode: BackupMode,
     pub failure_domain: String,
     pub volume_id: String,
+    pub priority_text: String,
     /// One path per line in the UI.
     pub exclude_paths_text: String,
 }
@@ -33,6 +34,7 @@ impl StorageDraft {
             backup_mode: BackupMode::None,
             failure_domain: String::new(),
             volume_id: String::new(),
+            priority_text: String::new(),
             exclude_paths_text: String::new(),
         }
     }
@@ -47,6 +49,7 @@ impl StorageDraft {
             backup_mode: BackupMode::External,
             failure_domain: "nas-eagle".to_string(),
             volume_id: String::new(),
+            priority_text: String::new(),
             exclude_paths_text: String::new(),
         }
     }
@@ -74,6 +77,7 @@ impl StorageDraft {
             backup_mode: s.backup_mode,
             failure_domain: s.failure_domain.clone().unwrap_or_default(),
             volume_id: s.volume_id.clone().unwrap_or_default(),
+            priority_text: s.priority.map(|p| p.to_string()).unwrap_or_default(),
             exclude_paths_text,
         };
         draft.enforce_invariants();
@@ -104,6 +108,7 @@ impl StorageDraft {
                 Some(trimmed.to_string())
             }
         };
+        let priority = self.priority_text.trim().parse::<i32>().ok();
         let access_mode = if self.backup_mode == BackupMode::External {
             AccessMode::ReadOnly
         } else {
@@ -119,6 +124,7 @@ impl StorageDraft {
             backup_mode: self.backup_mode,
             failure_domain,
             volume_id,
+            priority,
             exclude_paths,
         }
     }
@@ -259,6 +265,7 @@ impl ConfigDraft {
                 partial_hash_enabled: self.partial_hash_enabled,
             },
             performance: PerformanceConfig {
+                nvme_io_workers: None,
                 ssd_io_workers: self.ssd_io_workers.max(1),
                 hdd_io_workers: self.hdd_io_workers.max(1),
                 nas_io_workers: self.nas_io_workers.max(1),

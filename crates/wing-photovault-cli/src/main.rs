@@ -1901,12 +1901,13 @@ fn cmd_status(config_path: &Path, format: OutputFormat) -> Result<()> {
             println!("\nStorages:");
             for s in &st.storages {
                 println!(
-                    "  - {:<18} [{:<7} / {:<4} / {:<9} / {:<7}] present={:<7} missing={:<5} size={:<10} domain={} root={}",
+                    "  - {:<18} [{:<7} / {:<4} / {:<9} / {:<7}] prio={:<3} present={:<7} missing={:<5} size={:<10} domain={} root={}",
                     s.storage_id,
                     s.tier,
                     s.media_type,
                     s.access_mode,
                     s.status,
+                    s.priority,
                     s.present_files,
                     s.missing_files,
                     human_bytes(s.total_bytes.max(0) as u64),
@@ -3587,6 +3588,7 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
         backup_mode: BackupMode::None,
         failure_domain: None,
         volume_id: None,
+        priority: None,
         exclude_paths: Vec::new(),
     };
     let allowed_exts = cfg.normalized_extensions();
@@ -5248,6 +5250,7 @@ fn cmd_benchmark(
         backup_mode: BackupMode::None,
         failure_domain: None,
         volume_id: None,
+        priority: None,
         exclude_paths: Vec::new(),
     };
 

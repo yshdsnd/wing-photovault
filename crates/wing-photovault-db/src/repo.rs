@@ -270,6 +270,7 @@ pub struct StorageStatsRow {
     pub root_path: String,
     pub media_type: String,
     pub tier: String,
+    pub priority: i32,
     pub access_mode: String,
     pub backup_mode: String,
     pub status: String,
@@ -652,16 +653,18 @@ impl Database {
             None
         };
         let root_str = storage.root.to_string_lossy();
+        let priority = storage.effective_priority();
         self.conn.execute(
             "INSERT INTO storages (
-                id, root_path, media_type, tier, volume_id, access_mode, backup_mode,
+                id, root_path, media_type, tier, priority, volume_id, access_mode, backup_mode,
                 status, failure_domain, last_seen_at, created_at, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
              ON CONFLICT(id) DO UPDATE SET
                root_path = excluded.root_path,
                media_type = excluded.media_type,
                tier = excluded.tier,
+               priority = excluded.priority,
                volume_id = COALESCE(excluded.volume_id, storages.volume_id),
                access_mode = excluded.access_mode,
                backup_mode = excluded.backup_mode,
@@ -674,6 +677,7 @@ impl Database {
                 root_str,
                 storage.media.as_str(),
                 storage.tier.as_str(),
+                priority,
                 storage.volume_id,
                 storage.access_mode.as_str(),
                 storage.backup_mode.as_str(),
@@ -2009,11 +2013,13 @@ impl Database {
             binds.push(src.to_string().into());
         }
         sql.push_str(
-            " ORDER BY CASE s.tier
+            " ORDER BY s.priority DESC,
+              CASE s.tier
                   WHEN 'hot' THEN 0
-                  WHEN 'archive' THEN 1
-                  WHEN 'inbox' THEN 2
-                  ELSE 3
+                  WHEN 'warm' THEN 1
+                  WHEN 'archive' THEN 2
+                  WHEN 'inbox' THEN 3
+                  ELSE 4
               END ASC, f.id ASC",
         );
 
@@ -3318,7 +3324,7 @@ impl Database {
         let mut sql = String::from(
             "SELECT f.content_id, c.hash_algo, c.hash_hex, c.format, c.byte_size,
                     f.id, f.asset_id, f.storage_id, f.rel_path,
-                    s.tier, s.access_mode, s.backup_mode, f.role
+                    s.tier, s.access_mode, s.backup_mode, f.role, s.priority
              FROM files f
              JOIN contents c ON c.id = f.content_id
              JOIN storages s ON s.id = f.storage_id
@@ -3369,6 +3375,7 @@ impl Database {
             access_mode: String,
             backup_mode: String,
             role: String,
+            priority: i32,
         }
 
         let mut grouped: BTreeMap<i64, Vec<RawRow>> = BTreeMap::new();
@@ -3389,6 +3396,7 @@ impl Database {
                     access_mode: r.get(10)?,
                     backup_mode: r.get(11)?,
                     role: r.get(12)?,
+                    priority: r.get(13)?,
                 })
             })?;
             for row in rows {
@@ -3432,12 +3440,12 @@ impl Database {
             }
 
             // Deterministic advisory keeper selection among managed copies:
-            // prefer non-hot (archive) slightly? Keep simple & predictable:
-            // shortest rel_path first, then lexicographical rel_path, then smallest file_id.
+            // highest storage priority first (e.g. Hot NVMe > Warm SATA SSD > Archive HDD),
+            // then shortest rel_path, then lexicographical rel_path, then smallest file_id.
             managed_rows.sort_by(|a, b| {
-                a.rel_path
-                    .len()
-                    .cmp(&b.rel_path.len())
+                b.priority
+                    .cmp(&a.priority)
+                    .then_with(|| a.rel_path.len().cmp(&b.rel_path.len()))
                     .then_with(|| a.rel_path.cmp(&b.rel_path))
                     .then_with(|| a.file_id.cmp(&b.file_id))
             });
@@ -3769,7 +3777,8 @@ impl Database {
              JOIN storages s ON s.id = f.storage_id
              LEFT JOIN contents c ON c.id = f.content_id
              WHERE f.asset_id = ?1 AND f.presence = 'present'
-             ORDER BY CASE s.tier WHEN 'hot' THEN 0 WHEN 'archive' THEN 1 WHEN 'backup' THEN 2 ELSE 3 END,
+             ORDER BY s.priority DESC,
+                      CASE s.tier WHEN 'hot' THEN 0 WHEN 'warm' THEN 1 WHEN 'archive' THEN 2 WHEN 'inbox' THEN 3 WHEN 'backup' THEN 4 ELSE 5 END,
                       f.id ASC",
         )?;
 
@@ -4000,6 +4009,7 @@ impl Database {
             backup_mode: BackupMode::None,
             failure_domain: Some("bench-nvme".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -4011,6 +4021,7 @@ impl Database {
             backup_mode: BackupMode::External,
             failure_domain: Some("bench-nas".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         self.upsert_storage(&hot, "bench-host", StorageStatus::Online)?;
@@ -4198,7 +4209,7 @@ impl Database {
 
     fn storage_stats(&self) -> DbResult<Vec<StorageStatsRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.root_path, s.media_type, s.tier,
+            "SELECT s.id, s.root_path, s.media_type, s.tier, s.priority,
                     s.access_mode, s.backup_mode, s.status, s.failure_domain,
                     COALESCE(SUM(CASE WHEN f.presence = 'present' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN f.presence = 'missing' THEN 1 ELSE 0 END), 0),
@@ -4215,14 +4226,15 @@ impl Database {
                 root_path: r.get(1)?,
                 media_type: r.get(2)?,
                 tier: r.get(3)?,
-                access_mode: r.get(4)?,
-                backup_mode: r.get(5)?,
-                status: r.get(6)?,
-                failure_domain: r.get(7)?,
-                present_files: r.get(8)?,
-                missing_files: r.get(9)?,
-                total_bytes: r.get(10)?,
-                last_seen_at: r.get(11)?,
+                priority: r.get(4)?,
+                access_mode: r.get(5)?,
+                backup_mode: r.get(6)?,
+                status: r.get(7)?,
+                failure_domain: r.get(8)?,
+                present_files: r.get(9)?,
+                missing_files: r.get(10)?,
+                total_bytes: r.get(11)?,
+                last_seen_at: r.get(12)?,
             })
         })?;
 
@@ -4565,6 +4577,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: Some("pc-nvme-g".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         let nas_win = StorageConfig {
@@ -4576,6 +4589,7 @@ mod tests {
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         let mut nas_bsd = nas_win.clone();
@@ -4659,6 +4673,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: None,
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "main-pc", StorageStatus::Online)
@@ -4720,6 +4735,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: None,
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "main-pc", StorageStatus::Online)
@@ -4899,6 +4915,7 @@ mod tests {
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&nas, "eagle", StorageStatus::Online)
@@ -5059,6 +5076,7 @@ mod tests {
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&nas, "eagle", StorageStatus::Online)
@@ -5199,6 +5217,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: None,
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&st, "pc", StorageStatus::Online).unwrap();
@@ -5290,6 +5309,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: None,
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&st, "pc", StorageStatus::Online).unwrap();
@@ -5487,6 +5507,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: None,
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&st, "pc", StorageStatus::Online).unwrap();
@@ -5646,6 +5667,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: Some("pc-nvme".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -5657,6 +5679,7 @@ mod tests {
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "pc", StorageStatus::Online).unwrap();
@@ -5775,6 +5798,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: None,
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -5786,6 +5810,7 @@ mod tests {
             backup_mode: BackupMode::External,
             failure_domain: None,
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "pc", StorageStatus::Online).unwrap();
@@ -5987,6 +6012,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: None,
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&st, "h1", StorageStatus::Online).unwrap();
@@ -6077,6 +6103,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: None,
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -6088,6 +6115,7 @@ mod tests {
             backup_mode: BackupMode::External,
             failure_domain: Some("eagle".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "h1", StorageStatus::Online).unwrap();
@@ -6422,7 +6450,7 @@ mod tests {
     #[test]
     fn operation_journal_lifecycle_and_verify_candidates_work() {
         let mut db = Database::open_in_memory().unwrap();
-        assert_eq!(db.status().unwrap().schema_version, 5);
+        assert_eq!(db.status().unwrap().schema_version, 6);
 
         db.upsert_host("h1", "Host", "windows").unwrap();
         let hot = StorageConfig {
@@ -6434,6 +6462,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: None,
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -6445,6 +6474,7 @@ mod tests {
             backup_mode: BackupMode::External,
             failure_domain: Some("eagle".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "h1", StorageStatus::Online).unwrap();
@@ -6629,6 +6659,7 @@ mod tests {
             backup_mode: BackupMode::None,
             failure_domain: Some("pc-nvme".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         let eagle = StorageConfig {
@@ -6640,6 +6671,7 @@ mod tests {
             backup_mode: BackupMode::Managed,
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         let saturn = StorageConfig {
@@ -6651,6 +6683,7 @@ mod tests {
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-saturn".into()),
             volume_id: None,
+            priority: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "pc", StorageStatus::Online).unwrap();
@@ -6718,5 +6751,119 @@ mod tests {
             .unwrap();
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].rel_path, "2026/C.JPG");
+    }
+
+    #[test]
+    fn warm_tier_and_storage_priority_ordering_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("warm_prio.db")).unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+
+        let mk_storage = |id: &str, media: MediaType, tier: StorageTier, priority: Option<i32>| StorageConfig {
+            id: id.into(),
+            root: dir.path().join(id),
+            media,
+            tier,
+            access_mode: AccessMode::Managed,
+            backup_mode: if tier == StorageTier::Backup {
+                BackupMode::Managed
+            } else {
+                BackupMode::None
+            },
+            failure_domain: Some(id.into()),
+            volume_id: None,
+            priority,
+            exclude_paths: vec![],
+        };
+
+        let nvme_main = mk_storage("nvme_main", MediaType::Nvme, StorageTier::Hot, Some(110));
+        let nvme_sub = mk_storage("nvme_sub", MediaType::Nvme, StorageTier::Hot, None); // default 100
+        let sata_warm = mk_storage("sata_warm", MediaType::Ssd, StorageTier::Warm, None); // default 65
+        let hdd_arch = mk_storage("hdd_arch", MediaType::Hdd, StorageTier::Archive, None); // default 30
+        let nas_bak = mk_storage("nas_bak", MediaType::Nas, StorageTier::Backup, None); // default 10
+
+        assert_eq!(nvme_main.effective_priority(), 110);
+        assert_eq!(nvme_sub.effective_priority(), 100);
+        assert_eq!(sata_warm.effective_priority(), 65);
+        assert_eq!(hdd_arch.effective_priority(), 30);
+        assert_eq!(nas_bak.effective_priority(), 10);
+
+        for s in [&nvme_main, &nvme_sub, &sata_warm, &hdd_arch, &nas_bak] {
+            db.upsert_storage(s, "pc", StorageStatus::Online).unwrap();
+        }
+
+        let mk_file = |sid: &str, path: &str, hash: &str| UpsertFileInput {
+            storage_id: sid.into(),
+            rel_path: path.into(),
+            file_name: path.rsplit('/').next().unwrap().into(),
+            file_stem: "IMG".into(),
+            ext: ".jpg".into(),
+            byte_size: 4096,
+            mtime_ns: 1000,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: None,
+        };
+
+        // Photo 1 exists on HDD Archive (shorter path), SATA Warm, NVMe Sub, and NVMe Main (longer path).
+        // Priority must win over path length: nvme_main (110) must be kept & chosen as backup read source!
+        let r_hdd = db.start_scan_run("hdd_arch", "full").unwrap();
+        let r_warm = db.start_scan_run("sata_warm", "full").unwrap();
+        let r_sub = db.start_scan_run("nvme_sub", "full").unwrap();
+        let r_main = db.start_scan_run("nvme_main", "full").unwrap();
+
+        db.upsert_scanned_batch(
+            &[
+                mk_file("hdd_arch", "a.jpg", "hash_photo1"),
+                mk_file("hdd_arch", "b.jpg", "hash_photo2"),
+            ],
+            r_hdd,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[
+                mk_file("sata_warm", "2026/a.jpg", "hash_photo1"),
+                mk_file("sata_warm", "2026/2026_05/b.jpg", "hash_photo2"),
+            ],
+            r_warm,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[mk_file("nvme_sub", "2026/2026_05/sub/a.jpg", "hash_photo1")],
+            r_sub,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[mk_file("nvme_main", "2026/2026_05/main/deep/a.jpg", "hash_photo1")],
+            r_main,
+        )
+        .unwrap();
+
+        // Duplicate keep selection:
+        // - hash_photo1: nvme_main (110) wins over nvme_sub (100), sata_warm (65), hdd_arch (30)
+        // - hash_photo2: sata_warm (65) wins over hdd_arch (30)
+        let dups = db.find_duplicates(&DuplicateFilter::default()).unwrap();
+        assert_eq!(dups.groups.len(), 2);
+        let g1 = dups.groups.iter().find(|g| g.hash_hex == "hash_photo1").unwrap();
+        assert_eq!(g1.files[0].storage_id, "nvme_main");
+        assert_eq!(g1.files[0].recommendation, "keep");
+        let g2 = dups.groups.iter().find(|g| g.hash_hex == "hash_photo2").unwrap();
+        assert_eq!(g2.files[0].storage_id, "sata_warm");
+        assert_eq!(g2.files[0].recommendation, "keep");
+
+        // Sync-backup source selection prefers highest priority online copy!
+        let cands = db
+            .select_sync_backup_candidates("nas_bak", "nas_bak", None, false, None)
+            .unwrap();
+        assert_eq!(cands.len(), 2);
+        let c1 = cands.iter().find(|c| c.hash_hex == "hash_photo1").unwrap();
+        assert_eq!(c1.src_storage_id, "nvme_main");
+        let c2 = cands.iter().find(|c| c.hash_hex == "hash_photo2").unwrap();
+        assert_eq!(c2.src_storage_id, "sata_warm");
     }
 }

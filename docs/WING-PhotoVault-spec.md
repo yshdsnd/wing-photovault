@@ -96,15 +96,17 @@ WING-UI: Windows 11 x64 を先行対象とし、macOS 対応を視野に入れ�
 | 階層 | 用途 |
 |---|---|
 | Inbox | 未整理・未取り込み |
-| Hot | SSD上の直近データ |
-| Archive | HDD上の長期保存 |
-| Backup | NASバックアップ |
+| Hot | NVMe SSD 等の最速作業データ（直近・現像中） |
+| Warm | SATA SSD 等の準高速データ（NVMe より 1 段下、HDD より高速） |
+| Archive | HDD 上の長期保存 |
+| Backup | NAS バックアップ |
 | Quarantine | 重複・不要ファイルの隔離 |
 
-撮影日時等とSSD容量上限を基準にHotからArchiveへ移動する。Hot固定（ファイル・フォルダ単位のPin）に対応し、Asset IDは維持する。同一階層に複数のストレージ（例: 複数台のNVMe SSD）を登録可能とする。
+撮影日時等と SSD 容量上限を基準に Hot → Warm → Archive へ段階的に移動する。Hot 固定（ファイル・フォルダ単位の Pin）に対応し、Asset ID は維持する。同一階層に複数のストレージ（例: 複数台の NVMe SSD、SATA SSD）を登録可能とする。
 
 ストレージの属性は以下の独立した軸で管理する:
-- **役割（tier）**: `inbox` / `hot` / `archive` / `backup` / `quarantine`
+- **役割（tier）**: `inbox` / `hot` / `warm` / `archive` / `backup` / `quarantine`
+- **優先度（priority）**: ストレージ間の相対優先度（整数・大きいほど高優先）。省略時は `(tier, media)` から自動算出（例: `Hot+NVMe=100` > `Hot+SSD=85` > `Warm+NVMe=80` > `Warm+SSD=65` > `Archive+HDD=30` > `Backup=10`）。複数 NVMe 間の優劣も明示設定可能で、重複整理の残存コピー（`keep`）選定やバックアップ同期・エクスポートの読み出し元選定に用いる。
 - **アクセス権限（access_mode）**: `managed`（WINGが書き込み可） / `read_only`（参照・検証・復元元のみ。Coreで変更操作を拒否し重複削除候補から除外）
 - **接続・健全状態（status）**: `online` / `offline` / `failed` / `retired`（ファイルの存在状態 `present` / `missing` / `corrupted` とは別軸で管理し、未接続を消失とみなさない）
 - **障害ドメイン（failure_domain）**: 同一物理ディスクや同一NAS筐体上の複数コピーを独立した冗長性とみなさない（RAIDとバックアップも区別する）

@@ -17,6 +17,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     ),
     (4, "v4_operation_journal", V4_OPERATION_JOURNAL),
     (5, "v5_quarantine_records", V5_QUARANTINE_RECORDS),
+    (6, "v6_storage_priority", V6_STORAGE_PRIORITY),
 ];
 
 const V1_INITIAL_SCHEMA: &str = r#"
@@ -243,6 +244,10 @@ CREATE TABLE IF NOT EXISTS quarantine_records (
 
 CREATE INDEX IF NOT EXISTS idx_quarantine_status ON quarantine_records(status, quarantined_at DESC);
 CREATE INDEX IF NOT EXISTS idx_quarantine_file_id ON quarantine_records(file_id);
+"#;
+
+const V6_STORAGE_PRIORITY: &str = r#"
+ALTER TABLE storages ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
 "#;
 
 pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {

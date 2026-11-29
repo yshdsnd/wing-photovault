@@ -88,6 +88,7 @@ where
         backup_mode: BackupMode::External,
         failure_domain: None,
         volume_id: None,
+        priority: None,
         exclude_paths: opts.exclude_paths.clone(),
     };
 

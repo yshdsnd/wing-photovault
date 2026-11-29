@@ -34,6 +34,7 @@ impl fmt::Display for MediaType {
 pub enum StorageTier {
     Inbox,
     Hot,
+    Warm,
     Archive,
     Backup,
     Quarantine,
@@ -44,6 +45,7 @@ impl StorageTier {
         match self {
             Self::Inbox => "inbox",
             Self::Hot => "hot",
+            Self::Warm => "warm",
             Self::Archive => "archive",
             Self::Backup => "backup",
             Self::Quarantine => "quarantine",
@@ -54,7 +56,7 @@ impl StorageTier {
         match self {
             Self::Backup => FileRole::Backup,
             Self::Quarantine => FileRole::Quarantined,
-            Self::Inbox | Self::Hot | Self::Archive => FileRole::Original,
+            Self::Inbox | Self::Hot | Self::Warm | Self::Archive => FileRole::Original,
         }
     }
 }

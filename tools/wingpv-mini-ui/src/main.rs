@@ -603,6 +603,7 @@ impl MiniUiApp {
                             .show_ui(ui, |ui| {
                                 for t in [
                                     StorageTier::Hot,
+                                    StorageTier::Warm,
                                     StorageTier::Archive,
                                     StorageTier::Backup,
                                     StorageTier::Quarantine,
@@ -666,6 +667,15 @@ impl MiniUiApp {
                                 egui::TextEdit::singleline(&mut st.volume_id)
                                     .desired_width(110.0)
                                     .hint_text("任意(.wing-volume-id)"),
+                            )
+                            .changed();
+
+                        ui.label("priority:");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut st.priority_text)
+                                    .desired_width(48.0)
+                                    .hint_text("auto"),
                             )
                             .changed();
                     });
