@@ -1212,6 +1212,10 @@ impl MiniUiApp {
                     ui.label("オプション:");
                     ui.horizontal(|ui| {
                         ui.checkbox(
+                            &mut self.ingest_params.preserve_camera_dir,
+                            "カメラフォルダ維持 (100EOSR5等 / --preserve-camera-dir)",
+                        );
+                        ui.checkbox(
                             &mut self.ingest_params.include_sidecars,
                             "サイドカー (.xmp/.thm) も取り込む",
                         );

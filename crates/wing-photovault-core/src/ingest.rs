@@ -86,6 +86,39 @@ pub fn resolve_ingest_ymd(captured_at: Option<&str>, mtime_ns: i64) -> (String, 
     ("unknown".to_string(), "00".to_string(), "00".to_string())
 }
 
+/// Extract a safe single-component camera subfolder name (e.g. `100EOSR5`, `100EOSR6`)
+/// from a card file's relative path (e.g. `100EOSR5/076A0001.CR3` or `DCIM/100EOSR5/076A0001.CR3`),
+/// falling back to the source directory's basename when the file is directly inside `<source>`.
+/// Returns `None` if no safe non-generic subfolder name exists (e.g. drive root or `DCIM`).
+pub fn extract_camera_subdir(rel_path: &str, source_root_name: Option<&str>) -> Option<String> {
+    let normalized = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.contains(&"..") {
+        return None;
+    }
+    let candidate = if parts.len() >= 2 {
+        Some(parts[parts.len() - 2])
+    } else {
+        source_root_name
+    }?;
+    let trimmed = candidate.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("dcim")
+        || trimmed.len() > 80
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Build the normalized forward-slash relative path inside the destination storage for an ingested file.
 pub fn build_ingest_rel_path(
     layout: IngestDateLayout,
@@ -94,28 +127,53 @@ pub fn build_ingest_rel_path(
     subdir_suffix: Option<&str>,
     file_name: &str,
 ) -> String {
+    build_ingest_rel_path_with_camera_dir(
+        layout,
+        captured_at,
+        mtime_ns,
+        subdir_suffix,
+        None,
+        file_name,
+    )
+}
+
+/// Build the normalized forward-slash relative path inside the destination storage,
+/// optionally preserving a camera subfolder (e.g. `100EOSR5`, `100EOSR6`) beneath the date folder.
+pub fn build_ingest_rel_path_with_camera_dir(
+    layout: IngestDateLayout,
+    captured_at: Option<&str>,
+    mtime_ns: i64,
+    subdir_suffix: Option<&str>,
+    camera_subdir: Option<&str>,
+    file_name: &str,
+) -> String {
     let (y, m, d) = resolve_ingest_ymd(captured_at, mtime_ns);
     let suffix = subdir_suffix
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| format!("_{s}"))
         .unwrap_or_default();
+    let cam = camera_subdir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s}/"))
+        .unwrap_or_default();
 
     match layout {
         IngestDateLayout::YearYmdUnderscore => {
-            format!("{y}/{y}_{m}_{d}{suffix}/{file_name}")
+            format!("{y}/{y}_{m}_{d}{suffix}/{cam}{file_name}")
         }
         IngestDateLayout::YearMonthYmdUnderscore => {
-            format!("{y}/{m}/{y}_{m}_{d}{suffix}/{file_name}")
+            format!("{y}/{m}/{y}_{m}_{d}{suffix}/{cam}{file_name}")
         }
         IngestDateLayout::YmdHyphen => {
-            format!("{y}-{m}-{d}{suffix}/{file_name}")
+            format!("{y}-{m}-{d}{suffix}/{cam}{file_name}")
         }
         IngestDateLayout::Flat => {
             if let Some(sub) = subdir_suffix.map(str::trim).filter(|s| !s.is_empty()) {
-                format!("{sub}/{file_name}")
+                format!("{sub}/{cam}{file_name}")
             } else {
-                file_name.to_string()
+                format!("{cam}{file_name}")
             }
         }
     }
@@ -166,5 +224,30 @@ mod tests {
         assert!(sanitize_subdir_suffix("../escape").is_err());
         assert!(sanitize_subdir_suffix("a/b").is_err());
         assert_eq!(sanitize_subdir_suffix("haneda").unwrap(), "haneda");
+
+        assert_eq!(
+            extract_camera_subdir("100EOSR5/076A0001.CR3", Some("DCIM")).as_deref(),
+            Some("100EOSR5")
+        );
+        assert_eq!(
+            extract_camera_subdir("DCIM/101EOSR5/076A0001.CR3", None).as_deref(),
+            Some("101EOSR5")
+        );
+        assert_eq!(
+            extract_camera_subdir("076A0001.CR3", Some("100EOSR6")).as_deref(),
+            Some("100EOSR6")
+        );
+        assert_eq!(extract_camera_subdir("076A0001.CR3", Some("DCIM")), None);
+        assert_eq!(extract_camera_subdir("../evil/076A0001.CR3", None), None);
+
+        let p5 = build_ingest_rel_path_with_camera_dir(
+            IngestDateLayout::YearYmdUnderscore,
+            Some("2026-11-29T10:00:00"),
+            0,
+            Some("tsuiki"),
+            Some("100EOSR5"),
+            "076A0001.CR3",
+        );
+        assert_eq!(p5, "2026/2026_11_29_tsuiki/100EOSR5/076A0001.CR3");
     }
 }

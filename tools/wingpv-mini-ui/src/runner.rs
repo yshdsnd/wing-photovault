@@ -68,6 +68,7 @@ pub struct IngestParams {
     pub dst_storage_id: String,
     pub date_layout: String,
     pub subdir: String,
+    pub preserve_camera_dir: bool,
     pub include_sidecars: bool,
 }
 
@@ -78,6 +79,7 @@ impl Default for IngestParams {
             dst_storage_id: String::new(),
             date_layout: "YYYY/YYYY_MM_DD".to_string(),
             subdir: String::new(),
+            preserve_camera_dir: false,
             include_sidecars: false,
         }
     }
@@ -176,6 +178,9 @@ pub fn build_ingest_args(config_path: &Path, params: &IngestParams, dry_run: boo
     if !params.subdir.trim().is_empty() {
         args.push("--subdir".to_string());
         args.push(params.subdir.trim().to_string());
+    }
+    if params.preserve_camera_dir {
+        args.push("--preserve-camera-dir".to_string());
     }
     if params.include_sidecars {
         args.push("--include-sidecars".to_string());
@@ -647,6 +652,7 @@ mod tests {
             dst_storage_id: "ssd_hot_g".into(),
             date_layout: "YYYY/YYYY_MM_DD".into(),
             subdir: "haneda".into(),
+            preserve_camera_dir: true,
             include_sidecars: true,
         };
         let ingest_args = build_ingest_args(cfg, &ingest, true);
@@ -663,6 +669,7 @@ mod tests {
                 "YYYY/YYYY_MM_DD",
                 "--subdir",
                 "haneda",
+                "--preserve-camera-dir",
                 "--include-sidecars",
                 "--dry-run",
             ]

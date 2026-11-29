@@ -22,7 +22,8 @@ use wing_photovault_core::copy::{
 };
 use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::ingest::{
-    build_ingest_rel_path, sanitize_subdir_suffix, IngestDateLayout,
+    build_ingest_rel_path_with_camera_dir, extract_camera_subdir, sanitize_subdir_suffix,
+    IngestDateLayout,
 };
 use wing_photovault_core::manifest_emit::{
     emit_manifest_jsonl, validate_emit_root, EmitManifestOptions,
@@ -286,6 +287,10 @@ enum Commands {
         /// Optional safe folder suffix appended to the date folder (e.g. haneda -> 2026/2026_11_28_haneda/)
         #[arg(long)]
         subdir: Option<String>,
+
+        /// Preserve the camera subfolder name from the card (e.g. 100EOSR5, 100EOSR6) under the date folder to avoid filename collisions across rollovers or multiple bodies
+        #[arg(long)]
+        preserve_camera_dir: bool,
 
         /// Also ingest sidecar files (.xmp, .thm) from the card
         #[arg(long)]
@@ -741,6 +746,7 @@ fn main() -> Result<()> {
             to,
             date_layout,
             subdir,
+            preserve_camera_dir,
             include_sidecars,
             dry_run,
         } => cmd_ingest(
@@ -750,6 +756,7 @@ fn main() -> Result<()> {
                 dst_storage_id: &to,
                 date_layout_raw: &date_layout,
                 subdir: subdir.as_deref(),
+                preserve_camera_dir,
                 include_sidecars,
                 dry_run,
                 quiet: cli.quiet,
@@ -3458,6 +3465,7 @@ struct IngestOpts<'a> {
     dst_storage_id: &'a str,
     date_layout_raw: &'a str,
     subdir: Option<&'a str>,
+    preserve_camera_dir: bool,
     include_sidecars: bool,
     dry_run: bool,
     quiet: bool,
@@ -3636,6 +3644,15 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
     let mut ingested_inputs: Vec<UpsertFileInput> = Vec::new();
     let mut seen_hashes_this_run: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let source_root_name = opts.source.file_name().and_then(|s| s.to_str());
+    let batch_size = cfg.performance.db_batch_size.max(1);
+    let scan_run_id = if !opts.dry_run {
+        Some(db.start_scan_run(&dst_storage.id, "ingest")?)
+    } else {
+        None
+    };
+    let mut added_total = 0u64;
+    let mut updated_total = 0u64;
 
     for f in card_files {
         pb.inc(1);
@@ -3680,11 +3697,17 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
             meta_session.extract(&f.abs_path, &f.ext)
         };
         let captured_at = meta.as_ref().and_then(|m| m.captured_at.as_deref());
-        let dst_rel_path = build_ingest_rel_path(
+        let camera_subdir = if opts.preserve_camera_dir {
+            extract_camera_subdir(&f.rel_path, source_root_name)
+        } else {
+            None
+        };
+        let dst_rel_path = build_ingest_rel_path_with_camera_dir(
             layout,
             captured_at,
             f.mtime_ns,
             subdir_clean.as_deref(),
+            camera_subdir.as_deref(),
             &f.file_name,
         );
         let dst_abs = match safe_join_rel_path(&dst_storage.root, &dst_rel_path, false) {
@@ -3771,6 +3794,14 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
                     partial_hash: hash.partial_hash,
                     metadata: meta,
                 });
+                if let Some(sid) = scan_run_id {
+                    if ingested_inputs.len() >= batch_size {
+                        let (a, u) = db.upsert_scanned_batch(&ingested_inputs, sid)?;
+                        added_total += a;
+                        updated_total += u;
+                        ingested_inputs.clear();
+                    }
+                }
                 report.items.push(IngestItemResult {
                     src_path: src_str,
                     dst_rel_path: Some(dst_rel_path),
@@ -3828,25 +3859,23 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
     }
     pb.finish_and_clear();
 
-    // Immediately index newly ingested files into destination storage (zero double hashing!)
-    if !opts.dry_run && !ingested_inputs.is_empty() {
-        db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
-        let scan_run_id = db.start_scan_run(&dst_storage.id, "ingest")?;
-        let batch_size = cfg.performance.db_batch_size.max(1);
-        let mut added_total = 0u64;
-        let mut updated_total = 0u64;
-        for chunk in ingested_inputs.chunks(batch_size) {
-            let (a, u) = db.upsert_scanned_batch(chunk, scan_run_id)?;
+    // Flush any remaining ingested files into DB, pair RAW+JPEG, and close scan_run
+    if let Some(sid) = scan_run_id {
+        if !ingested_inputs.is_empty() {
+            let (a, u) = db.upsert_scanned_batch(&ingested_inputs, sid)?;
             added_total += a;
             updated_total += u;
+            ingested_inputs.clear();
         }
-        let pr = db.pair_raw_jpeg_assets(&dst_storage.id)?;
-        let sr = db.link_sidecar_files(&dst_storage.id)?;
-        report.raw_jpeg_merged = pr.pairs_merged;
-        report.sidecars_linked = sr.linked;
+        if added_total + updated_total > 0 {
+            let pr = db.pair_raw_jpeg_assets(&dst_storage.id)?;
+            let sr = db.link_sidecar_files(&dst_storage.id)?;
+            report.raw_jpeg_merged = pr.pairs_merged;
+            report.sidecars_linked = sr.linked;
+        }
         db.finish_scan_run(
             &ScanRunSummary {
-                scan_run_id,
+                scan_run_id: sid,
                 storage_id: dst_storage.id.clone(),
                 mode: "ingest".to_string(),
                 status: "completed".to_string(),
@@ -3857,7 +3886,7 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
                 files_missing: 0,
                 bytes_hashed: report.bytes_copied,
                 error_count: report.errors + report.conflicts,
-                raw_jpeg_merged: pr.pairs_merged,
+                raw_jpeg_merged: report.raw_jpeg_merged,
             },
             None,
         )?;
