@@ -271,7 +271,17 @@ wingpv --config wing-photovault.toml stats --export-timeline-svg ./my-camera-his
 
 ---
 
-## 5. よくある質問（FAQ）
+## 5. AI エージェントに運用を任せる（AI-Native 運用）
+
+WING PhotoVault は人間向け GUI だけでなく、**AI エージェント（Antigravity / Claude Code / Codex / Gemini CLI 等）に自然言語で安全に運用を任せる**ことも前提に設計されています（全コマンド `--format json`・`--dry-run`・Fail Closed・`operation_journal` 対応）。
+
+- **リポジトリ共通入口**: [AGENTS.md](../AGENTS.md)
+- **AI オペレータ向け操作プレイブック（日英併記）**: [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)
+- **ユーザー環境配置用テンプレート**: [docs/templates/USER_VAULT_AGENTS.md](templates/USER_VAULT_AGENTS.md)（自分の `wing-photovault.toml` の横に `AGENTS.md` / `GEMINI.md` として配置するだけで、「SD カードから取り込んで eagle に同期しておいて」といった自然言語指示が安全に動きます）
+
+---
+
+## 6. よくある質問（FAQ）
 
 - **Q. 外付け HDD を外した状態で `scan` や `verify` を実行したら、ファイルが消えた扱いになりますか？**
   - A. なりません。ルートディレクトリが存在しないストレージは `offline` としてスキップされ、登録済みファイルの `present` 状態は維持されます。
