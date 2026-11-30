@@ -93,6 +93,7 @@
    - `sync-backup` / `verify` / `quarantine` / `restore` 操作タブの追加、および 3-2-1 バックアップ状況の簡易ダッシュボード表示
 4. **Phase 2 補完・運用ユーティリティ**
    - 中断一時ファイル（`.wingpv-copy-<PID>-<seq>.tmp`）を安全に検出・掃除する `wingpv cleanup`（または `recover`）サブコマンド（`--dry-run`・`read_only` 保護・稼働中 PID / 経過時間ガード付き）
+   - 失敗写真など不要ファイルを 1 コマンドで安全削除する `wingpv delete` サブコマンド（`--asset-id`/`--file-id`/`--storage`+`--path` 指定、`--dry-run`、`read_only`/`external`/`backup` 保護、最後の 1 コピー時は対話プロンプトで指定確認語の完全一致入力を必須とし、`operation_journal` 記録＋DB/孤児 asset・content 掃除を同時実行）
 5. **Phase 3 検討（本格 GUI / マルチ環境パッケージング / 運用自動化）**
    - 定期 `verify` スケジューリング、Windows / FreeBSD / Linux / macOS 間の DB・マニフェスト運用フロー整理
    - 各種バックアップ先（Windows NAS / Linux x86_64・ARM64 NAS / FreeBSD NAS / 32bit ARM NAS / SMB 専用 NAS / USB HDD）向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布

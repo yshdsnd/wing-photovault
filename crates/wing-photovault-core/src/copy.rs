@@ -7,6 +7,7 @@ use serde::Serialize;
 use sha2::Digest;
 
 use crate::hashing::hash_file;
+use crate::metadata::extract_native;
 use crate::model::HashAlgorithm;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -133,10 +134,11 @@ pub fn verified_copy_file(
                     byte_size,
                     status: CopyStatus::ConflictDifferentContent,
                     hash_hex: None,
-                    detail: Some(
-                        "destination exists with different size/content (refusing overwrite)"
-                            .into(),
-                    ),
+                    detail: Some(describe_conflict_diff(
+                        src,
+                        dst,
+                        "destination exists with different size/content (refusing overwrite)",
+                    )),
                 };
             }
         }
@@ -162,7 +164,11 @@ pub fn verified_copy_file(
                 byte_size,
                 status: CopyStatus::ConflictDifferentContent,
                 hash_hex: None,
-                detail: Some("destination exists with different content (refusing overwrite)".into()),
+                detail: Some(describe_conflict_diff(
+                    src,
+                    dst,
+                    "destination exists with different content (refusing overwrite)",
+                )),
             },
             (Err(err), _) | (_, Err(err)) => VerifiedCopyResult {
                 src_path: src_str,
@@ -333,6 +339,121 @@ pub fn verified_copy_file(
         hash_hex: Some(verified_hash),
         detail: None,
     }
+}
+
+fn describe_conflict_diff(src: &Path, dst: &Path, reason: &str) -> String {
+    format!(
+        "{reason} | src={} vs dst={}",
+        describe_file_brief(src),
+        describe_file_brief(dst)
+    )
+}
+
+fn describe_file_brief(path: &Path) -> String {
+    let Ok(meta) = fs::metadata(path) else {
+        return "unreadable".to_string();
+    };
+    let size_str = format_bytes_brief(meta.len());
+    let mut attrs: Vec<String> = Vec::new();
+
+    if let Some((w, h)) = probe_image_dimensions(path) {
+        attrs.push(format!("{w}x{h}"));
+    }
+    if let Ok(mtime) = meta.modified() {
+        let dt: chrono::DateTime<chrono::Local> = mtime.into();
+        attrs.push(format!("mtime={}", dt.format("%Y-%m-%d %H:%M:%S")));
+    }
+
+    if attrs.is_empty() {
+        size_str
+    } else {
+        format!("{size_str} ({})", attrs.join(", "))
+    }
+}
+
+fn format_bytes_brief(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    if let Some(m) = extract_native(path, &ext) {
+        if let (Some(w), Some(h)) = (m.width, m.height) {
+            if w > 0 && h > 0 {
+                return Some((w as u32, h as u32));
+            }
+        }
+    }
+    if matches!(ext.as_str(), ".jpg" | ".jpeg") {
+        return read_jpeg_dimensions(path);
+    }
+    None
+}
+
+/// Bounded JPEG SOF0/SOF1/SOF2 dimension probe (reads at most 64 KiB).
+fn read_jpeg_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = f.read(&mut buf).ok()?;
+    let data = &buf[..n];
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    let mut steps = 0usize;
+    while i + 4 < data.len() && steps < 256 {
+        steps += 1;
+        while i < data.len() && data[i] != 0xFF {
+            i += 1;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD7) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        if matches!(marker, 0xC0..=0xC2) && seg_len >= 7 {
+            let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
+            let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        i += seg_len;
+    }
+    None
 }
 
 #[cfg(test)]

@@ -3146,10 +3146,20 @@ fn cmd_find(
         }
         OutputFormat::Text => {
             for r in &page.items {
-                let metric = if let Some(ms) = r.duration_ms {
-                    format!("{:.1}s", ms as f64 / 1000.0)
+                let is_video = matches!(
+                    r.format.to_ascii_lowercase().as_str(),
+                    "mp4" | "mov" | "m4v" | "avi" | "mts" | "m2ts" | "mkv" | "wmv" | "3gp"
+                );
+                let metric = if is_video {
+                    if let Some(ms) = r.duration_ms {
+                        format!("{:.1}s", ms as f64 / 1000.0)
+                    } else {
+                        "-".to_string()
+                    }
                 } else if let Some(iso) = r.iso {
                     format!("ISO{iso}")
+                } else if let Some(ms) = r.duration_ms {
+                    format!("{:.1}s", ms as f64 / 1000.0)
                 } else {
                     "-".to_string()
                 };
@@ -5718,7 +5728,31 @@ fn cmd_sync_backup(
                 report.errors,
                 human_bytes(report.bytes_copied)
             );
-            for item in report.items.iter().take(30) {
+            let issues: Vec<&SyncBackupItemResult> = report
+                .items
+                .iter()
+                .filter(|i| i.status == "conflict" || i.status == "error")
+                .collect();
+            if !issues.is_empty() {
+                println!("Conflicts / Errors ({}):", issues.len());
+                for item in &issues {
+                    let detail = item
+                        .detail
+                        .as_deref()
+                        .map(|d| format!(" ({d})"))
+                        .unwrap_or_default();
+                    println!(
+                        "  - [{:<17}] {}:{} -> {}{}",
+                        item.status, item.src_storage_id, item.rel_path, report.dst_storage_id, detail
+                    );
+                }
+            }
+            let others: Vec<&SyncBackupItemResult> = report
+                .items
+                .iter()
+                .filter(|i| i.status != "conflict" && i.status != "error")
+                .collect();
+            for item in others.iter().take(30) {
                 let detail = item
                     .detail
                     .as_deref()
@@ -5729,8 +5763,8 @@ fn cmd_sync_backup(
                     item.status, item.src_storage_id, item.rel_path, report.dst_storage_id, detail
                 );
             }
-            if report.items.len() > 30 {
-                println!("  ... and {} more item(s)", report.items.len() - 30);
+            if others.len() > 30 {
+                println!("  ... and {} more item(s)", others.len() - 30);
             }
         }
     }

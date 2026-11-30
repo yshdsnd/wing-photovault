@@ -56,6 +56,7 @@ impl MetadataSession {
         };
 
         if let Some(m) = meta.as_mut() {
+            strip_video_only_fields_for_stills(m, ext);
             apply_lens_aliases(m, &self.cfg.lens_aliases);
         }
         meta
@@ -165,9 +166,24 @@ pub fn extract_metadata(path: &Path, ext: &str, cfg: &ExifConfig) -> Option<Extr
     };
 
     if let Some(m) = meta.as_mut() {
+        strip_video_only_fields_for_stills(m, ext);
         apply_lens_aliases(m, &cfg.lens_aliases);
     }
     meta
+}
+
+/// Prevent ISOBMFF still-image containers (e.g. Canon CR3, HEIF) from inheriting
+/// dummy QuickTime/MP4 track `Duration` (`1.0 s`) or `VideoFrameRate` values from ExifTool.
+fn strip_video_only_fields_for_stills(meta: &mut ExtractedMetadata, ext: &str) {
+    let lower = ext.to_ascii_lowercase();
+    let is_video = matches!(
+        lower.as_str(),
+        ".mp4" | ".mov" | ".m4v" | ".avi" | ".mts" | ".m2ts" | ".mkv" | ".wmv" | ".3gp"
+    );
+    if !is_video {
+        meta.duration_ms = None;
+        meta.fps = None;
+    }
 }
 
 /// Resolve a raw lens string through `[exif.lens_aliases]`.

@@ -210,6 +210,7 @@ flowchart TD
 | verify | 整合性検証 |
 | find | 検索・抽出（`--presence present\|missing\|corrupted\|all` / `copy-to`） |
 | prune-missing | 確認済みの不要な `missing` レコードをDBから安全削除・孤児asset/content掃除（`--dry-run` 対応、実ファイル非操作） |
+| delete | 確認済みの不要写真（失敗写真等）を厳重確認付きで実ファイル＋DB同時削除（`--dry-run`・最後の1コピー対話確認付き、予定） |
 | stats | 統計 |
 | groups | 連写管理 |
 | rate | 評価更新 |
@@ -384,6 +385,10 @@ flowchart TD
 中断時の一時ファイル掃除（`cleanup` / `recover`、将来実装）:
 - `ingest` / `sync-backup` / `quarantine` 等のコピー中に `Ctrl+C` や電源断で残った孤立一時ファイル（`.wingpv-copy-<PID>-<連番>.tmp`）を、書き込み可能な管理対象ストレージ配下から安全に検出・削除する。
 - 安全条件: `--dry-run` プレビュー対応、`read_only` / `external` ストレージおよび管理ルート外は対象外、現在実行中プロセスの PID または一定時間未満の新しい `.tmp` は保護する。
+
+不要写真の厳重確認付き削除（`delete`、将来実装）:
+- 失敗写真などユーザーが明示的に削除したいファイルを、`--asset-id`（RAW+JPEG+サイドカー一括）または `--file-id` / `--storage`＋`--path` で指定し、実ファイル削除（または隔離先移動）と DB・孤児 asset/content 掃除を 1 コマンドで完結させる。
+- 安全条件: `--dry-run` プレビュー対応、`read_only` / `external` / `backup` ストレージは Fail-Closed 拒否。他ストレージに健全コピーが存在しない「最後の 1 コピー」を含む場合は警告を表示し、対話プロンプトで指定確認語（例: `削除` / `DELETE`）の完全一致入力を必須とする（非対話実行時は安全側で拒否）。実行結果は `operation_journal` に記録する。
 
 ### 12.2 Security by Design（信頼境界・入力検証・Core不変条件）
 個人用であっても家庭内LAN・外部ファイル・外部カタログを無条件に信頼しない。
