@@ -29,6 +29,8 @@ pub struct VerifiedCopyResult {
     pub byte_size: u64,
     pub status: CopyStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
@@ -90,6 +92,7 @@ pub fn verified_copy_file(
                 dst_path: dst_str,
                 byte_size: 0,
                 status: CopyStatus::MissingSource,
+                hash_hex: None,
                 detail: Some("source path is not a regular file".into()),
             };
         }
@@ -99,6 +102,7 @@ pub fn verified_copy_file(
                 dst_path: dst_str,
                 byte_size: 0,
                 status: CopyStatus::MissingSource,
+                hash_hex: None,
                 detail: Some(err.to_string()),
             };
         }
@@ -115,7 +119,24 @@ pub fn verified_copy_file(
                     dst_path: dst_str,
                     byte_size,
                     status: CopyStatus::SkippedIdentical,
+                    hash_hex: expected_hash_hex.map(str::to_string),
                     detail: Some("source and destination refer to the same file".into()),
+                };
+            }
+        }
+        // Fast path: if existing destination has a different byte size, it cannot be identical
+        if let Ok(dm) = fs::metadata(dst) {
+            if dm.is_file() && dm.len() != byte_size {
+                return VerifiedCopyResult {
+                    src_path: src_str,
+                    dst_path: dst_str,
+                    byte_size,
+                    status: CopyStatus::ConflictDifferentContent,
+                    hash_hex: None,
+                    detail: Some(
+                        "destination exists with different size/content (refusing overwrite)"
+                            .into(),
+                    ),
                 };
             }
         }
@@ -131,6 +152,7 @@ pub fn verified_copy_file(
                     dst_path: dst_str,
                     byte_size,
                     status: CopyStatus::SkippedIdentical,
+                    hash_hex: Some(actual.hash_hex),
                     detail: None,
                 }
             }
@@ -139,6 +161,7 @@ pub fn verified_copy_file(
                 dst_path: dst_str,
                 byte_size,
                 status: CopyStatus::ConflictDifferentContent,
+                hash_hex: None,
                 detail: Some("destination exists with different content (refusing overwrite)".into()),
             },
             (Err(err), _) | (_, Err(err)) => VerifiedCopyResult {
@@ -146,6 +169,7 @@ pub fn verified_copy_file(
                 dst_path: dst_str,
                 byte_size,
                 status: CopyStatus::Failed,
+                hash_hex: None,
                 detail: Some(format!("failed to hash existing destination: {err}")),
             },
         };
@@ -157,6 +181,7 @@ pub fn verified_copy_file(
             dst_path: dst_str,
             byte_size,
             status: CopyStatus::WouldCopy,
+            hash_hex: expected_hash_hex.map(str::to_string),
             detail: None,
         };
     }
@@ -167,6 +192,7 @@ pub fn verified_copy_file(
             dst_path: dst_str,
             byte_size,
             status: CopyStatus::Failed,
+            hash_hex: None,
             detail: Some("destination path has no parent directory".into()),
         };
     };
@@ -177,6 +203,7 @@ pub fn verified_copy_file(
             dst_path: dst_str,
             byte_size,
             status: CopyStatus::Failed,
+            hash_hex: None,
             detail: Some(format!("failed to create destination directory: {err}")),
         };
     }
@@ -193,7 +220,7 @@ pub fn verified_copy_file(
             .open(&tmp_path)
             .map_err(|e| format!("create temp file failed: {e}"))?;
 
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         let mut written: u64 = 0;
 
         let streamed_hash = match algo {
@@ -258,16 +285,20 @@ pub fn verified_copy_file(
         Ok(verified.hash_hex)
     })();
 
-    if let Err(err) = copy_outcome {
-        let _ = fs::remove_file(&tmp_path);
-        return VerifiedCopyResult {
-            src_path: src_str,
-            dst_path: dst_str,
-            byte_size,
-            status: CopyStatus::Failed,
-            detail: Some(err),
-        };
-    }
+    let verified_hash = match copy_outcome {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return VerifiedCopyResult {
+                src_path: src_str,
+                dst_path: dst_str,
+                byte_size,
+                status: CopyStatus::Failed,
+                hash_hex: None,
+                detail: Some(err),
+            };
+        }
+    };
 
     // Final non-overwrite guard before rename
     if dst.exists() {
@@ -277,6 +308,7 @@ pub fn verified_copy_file(
             dst_path: dst_str,
             byte_size,
             status: CopyStatus::ConflictDifferentContent,
+            hash_hex: None,
             detail: Some("destination appeared concurrently before commit (refusing overwrite)".into()),
         };
     }
@@ -288,6 +320,7 @@ pub fn verified_copy_file(
             dst_path: dst_str,
             byte_size,
             status: CopyStatus::Failed,
+            hash_hex: None,
             detail: Some(format!("commit rename failed: {err}")),
         };
     }
@@ -297,6 +330,7 @@ pub fn verified_copy_file(
         dst_path: dst_str,
         byte_size,
         status: CopyStatus::Copied,
+        hash_hex: Some(verified_hash),
         detail: None,
     }
 }

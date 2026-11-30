@@ -39,10 +39,11 @@ fn main() -> eframe::Result<()> {
 }
 
 fn configure_japanese_fonts(ctx: &egui::Context) {
-    let candidates: &[&str] = if cfg!(windows) {
+    let proportional_candidates: &[&str] = if cfg!(windows) {
         &[
-            r"C:\Windows\Fonts\YuGothR.ttc",
+            r"C:\Windows\Fonts\YuGothM.ttc",
             r"C:\Windows\Fonts\meiryo.ttc",
+            r"C:\Windows\Fonts\YuGothR.ttc",
             r"C:\Windows\Fonts\msgothic.ttc",
         ]
     } else if cfg!(target_os = "macos") {
@@ -58,21 +59,49 @@ fn configure_japanese_fonts(ctx: &egui::Context) {
         ]
     };
 
-    for path in candidates {
+    let monospace_candidates: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\Windows\Fonts\BIZ-UDGothicR.ttc",
+            r"C:\Windows\Fonts\msgothic.ttc",
+            r"C:\Windows\Fonts\meiryo.ttc",
+            r"C:\Windows\Fonts\YuGothM.ttc",
+        ]
+    } else {
+        proportional_candidates
+    };
+
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded_any = false;
+
+    for path in proportional_candidates {
         if let Ok(bytes) = fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
             fonts
                 .font_data
-                .insert("jp_fallback".to_owned(), egui::FontData::from_owned(bytes));
+                .insert("jp_proportional".to_owned(), egui::FontData::from_owned(bytes));
             if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                family.push("jp_fallback".to_owned());
+                // Insert at index 0 so both ASCII and Japanese share the same font metrics & baseline
+                family.insert(0, "jp_proportional".to_owned());
             }
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                family.push("jp_fallback".to_owned());
-            }
-            ctx.set_fonts(fonts);
+            loaded_any = true;
             break;
         }
+    }
+
+    for path in monospace_candidates {
+        if let Ok(bytes) = fs::read(path) {
+            fonts
+                .font_data
+                .insert("jp_monospace".to_owned(), egui::FontData::from_owned(bytes));
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.insert(0, "jp_monospace".to_owned());
+            }
+            loaded_any = true;
+            break;
+        }
+    }
+
+    if loaded_any {
+        ctx.set_fonts(fonts);
     }
 }
 

@@ -725,6 +725,23 @@ impl Database {
     /// Check whether a content hash already exists in the catalog with at least one present file
     /// (O(log N) lookup via `UNIQUE(hash_algo, hash_hex)`), used by `wingpv ingest` to skip
     /// already-imported files from reused SD/CFexpress cards without creating duplicates.
+    /// Fast O(log N) pre-filter via `idx_contents_size`: returns true if any present file
+    /// in the catalog has the exact same `byte_size`. If false, a content-hash match is impossible.
+    pub fn has_present_content_size(&self, byte_size: u64) -> DbResult<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM contents c
+                JOIN files f ON f.content_id = c.id
+                WHERE c.byte_size = ?1
+                  AND f.presence = 'present'
+            )",
+            params![byte_size as i64],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     pub fn has_present_content_hash(
         &self,
         algo: HashAlgorithm,

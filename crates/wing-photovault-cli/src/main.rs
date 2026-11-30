@@ -20,7 +20,7 @@ use wing_photovault_core::config::{Config, ExifBackend, StatsConfig, StorageConf
 use wing_photovault_core::copy::{
     safe_join_rel_path, verified_copy_file, CopyStatus, VerifiedCopyResult,
 };
-use wing_photovault_core::hashing::hash_file;
+use wing_photovault_core::hashing::{hash_file, partial_hash_file};
 use wing_photovault_core::ingest::{
     build_ingest_rel_path_with_camera_dir, extract_camera_subdir, sanitize_subdir_suffix,
     IngestDateLayout,
@@ -3644,6 +3644,13 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
     let mut ingested_inputs: Vec<UpsertFileInput> = Vec::new();
     let mut seen_hashes_this_run: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    // Pre-count file sizes on the card so we only pre-hash when a size collision exists
+    // either in the DB (`idx_contents_size`) or within the card itself.
+    let mut card_size_counts: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::with_capacity(card_files.len());
+    for f in &card_files {
+        *card_size_counts.entry(f.byte_size).or_insert(0) += 1;
+    }
     let source_root_name = opts.source.file_name().and_then(|s| s.to_str());
     let batch_size = cfg.performance.db_batch_size.max(1);
     let scan_run_id = if !opts.dry_run {
@@ -3657,38 +3664,50 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
     for f in card_files {
         pb.inc(1);
         let src_str = f.abs_path.to_string_lossy().into_owned();
-        let hash = match hash_file(
-            &f.abs_path,
-            cfg.hash.algorithm,
-            cfg.hash.partial_hash_enabled,
-        ) {
-            Ok(h) => h,
-            Err(err) => {
-                report.errors += 1;
+
+        // Fast size pre-filter: if no present file in the catalog shares this exact byte_size
+        // and no duplicate size exists on the card, it cannot be in the catalog.
+        // This avoids reading/hashing the entire card during `--dry-run` and cuts real ingest
+        // card reads from 2 passes down to 1 single streaming copy+hash pass.
+        let possible_dup = db.has_present_content_size(f.byte_size)?
+            || card_size_counts.get(&f.byte_size).copied().unwrap_or(0) > 1;
+
+        let pre_hash = if possible_dup {
+            let h = match hash_file(
+                &f.abs_path,
+                cfg.hash.algorithm,
+                cfg.hash.partial_hash_enabled,
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    report.errors += 1;
+                    report.items.push(IngestItemResult {
+                        src_path: src_str,
+                        dst_rel_path: None,
+                        byte_size: f.byte_size,
+                        status: "error".into(),
+                        detail: Some(err.to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            let already_in_db = db.has_present_content_hash(h.algorithm, &h.hash_hex)?;
+            if already_in_db || !seen_hashes_this_run.insert(h.hash_hex.clone()) {
+                report.skipped_in_catalog += 1;
                 report.items.push(IngestItemResult {
                     src_path: src_str,
                     dst_rel_path: None,
                     byte_size: f.byte_size,
-                    status: "error".into(),
-                    detail: Some(err.to_string()),
+                    status: "skipped_in_catalog".into(),
+                    detail: Some("content hash already present in catalog".into()),
                 });
                 continue;
             }
+            Some(h)
+        } else {
+            None
         };
-
-        // Duplicate content skip: if already present anywhere in catalog (or already copied in this run), skip!
-        let already_in_db = db.has_present_content_hash(hash.algorithm, &hash.hash_hex)?;
-        if already_in_db || !seen_hashes_this_run.insert(hash.hash_hex.clone()) {
-            report.skipped_in_catalog += 1;
-            report.items.push(IngestItemResult {
-                src_path: src_str,
-                dst_rel_path: None,
-                byte_size: f.byte_size,
-                status: "skipped_in_catalog".into(),
-                detail: Some("content hash already present in catalog".into()),
-            });
-            continue;
-        }
 
         let is_sidecar = is_sidecar_extension(&f.ext);
         let meta = if is_sidecar {
@@ -3737,8 +3756,8 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
                 src_rel_path: Some(src_str.clone()),
                 dst_storage_id: Some(dst_storage.id.clone()),
                 dst_rel_path: Some(dst_rel_path.clone()),
-                expected_algo: Some(hash.algorithm.as_str().to_string()),
-                expected_hash: Some(hash.hash_hex.clone()),
+                expected_algo: Some(cfg.hash.algorithm.as_str().to_string()),
+                expected_hash: pre_hash.as_ref().map(|h| h.hash_hex.clone()),
                 actual_hash: None,
                 byte_size: Some(f.byte_size as i64),
                 error_message: None,
@@ -3750,8 +3769,8 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
         let copy_res = verified_copy_file(
             &f.abs_path,
             &dst_abs,
-            hash.algorithm,
-            Some(&hash.hash_hex),
+            cfg.hash.algorithm,
+            pre_hash.as_ref().map(|h| h.hash_hex.as_str()),
             opts.dry_run,
         );
 
@@ -3767,10 +3786,29 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
                 });
             }
             CopyStatus::Copied => {
+                let final_hash_hex = match pre_hash
+                    .as_ref()
+                    .map(|h| h.hash_hex.clone())
+                    .or(copy_res.hash_hex)
+                {
+                    Some(h) => h,
+                    None => {
+                        anyhow::bail!(
+                            "internal invariant violation: verified_copy_file returned Copied without hash for {}",
+                            dst_abs.display()
+                        );
+                    }
+                };
+                let final_partial_hash = match pre_hash.and_then(|h| h.partial_hash) {
+                    Some(ph) => Some(ph),
+                    None if cfg.hash.partial_hash_enabled => partial_hash_file(&dst_abs).ok(),
+                    None => None,
+                };
+                seen_hashes_this_run.insert(final_hash_hex.clone());
                 report.copied += 1;
                 report.bytes_copied += copy_res.byte_size;
                 if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "committed", Some(&hash.hash_hex), None)?;
+                    db.update_journal_state(jid, "committed", Some(&final_hash_hex), None)?;
                 }
                 let file_role = if is_sidecar {
                     FileRole::Sidecar
@@ -3789,9 +3827,9 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
                     media_kind: f.media_kind,
                     format: f.format,
                     role: file_role,
-                    hash_algo: hash.algorithm,
-                    hash_hex: hash.hash_hex,
-                    partial_hash: hash.partial_hash,
+                    hash_algo: cfg.hash.algorithm,
+                    hash_hex: final_hash_hex,
+                    partial_hash: final_partial_hash,
                     metadata: meta,
                 });
                 if let Some(sid) = scan_run_id {
@@ -3811,9 +3849,13 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
                 });
             }
             CopyStatus::SkippedIdentical => {
+                let identical_hash = pre_hash
+                    .as_ref()
+                    .map(|h| h.hash_hex.as_str())
+                    .or(copy_res.hash_hex.as_deref());
                 report.skipped_identical += 1;
                 if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "committed", Some(&hash.hash_hex), None)?;
+                    db.update_journal_state(jid, "committed", identical_hash, None)?;
                 }
                 report.items.push(IngestItemResult {
                     src_path: src_str,
@@ -5093,6 +5135,7 @@ fn run_verified_copy_to(
                     dst_path: dest_dir.to_string_lossy().into_owned(),
                     byte_size: c.byte_size.max(0) as u64,
                     status: CopyStatus::Failed,
+                    hash_hex: None,
                     detail: Some(err),
                 });
                 continue;
@@ -5106,6 +5149,7 @@ fn run_verified_copy_to(
                 dst_path: dst.to_string_lossy().into_owned(),
                 byte_size: c.byte_size.max(0) as u64,
                 status: CopyStatus::ConflictDifferentContent,
+                hash_hex: None,
                 detail: Some(
                     "multiple matched files map to the same destination path (refusing overwrite)"
                         .into(),
@@ -5120,6 +5164,7 @@ fn run_verified_copy_to(
                 dst_path: dst.to_string_lossy().into_owned(),
                 byte_size: c.byte_size.max(0) as u64,
                 status: CopyStatus::MissingSource,
+                hash_hex: None,
                 detail: Some(format!(
                     "storage '{}' is not configured with a local/UNC root in config",
                     c.storage_id
@@ -5136,6 +5181,7 @@ fn run_verified_copy_to(
                     dst_path: dst.to_string_lossy().into_owned(),
                     byte_size: c.byte_size.max(0) as u64,
                     status: CopyStatus::Failed,
+                    hash_hex: None,
                     detail: Some(err),
                 });
                 continue;

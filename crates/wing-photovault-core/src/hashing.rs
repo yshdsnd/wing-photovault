@@ -84,6 +84,15 @@ pub fn hash_file(
     })
 }
 
+/// Compute only the fast partial hash (64 KiB head + 64 KiB tail + size) without full-file read.
+pub fn partial_hash_file(path: &Path) -> CoreResult<String> {
+    let mut file = File::open(path).map_err(|source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    compute_partial_hash(&mut file, path)
+}
+
 /// Fast partial hash: BLAKE3 over (file_size_le || first 64 KiB || last 64 KiB).
 fn compute_partial_hash(file: &mut File, path: &Path) -> CoreResult<String> {
     let len = file
