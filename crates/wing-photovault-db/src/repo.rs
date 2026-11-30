@@ -529,7 +529,8 @@ pub struct FindFilter {
 pub struct PruneMissingFilter {
     pub storage_id: Option<String>,
     pub path_contains: Option<String>,
-    pub sample_limit: usize,
+    /// Maximum number of sample paths to include in the report (`None` = unlimited).
+    pub sample_limit: Option<usize>,
 }
 
 fn escape_like_contains(needle: &str) -> String {
@@ -3945,11 +3946,7 @@ impl Database {
              AND NOT EXISTS (SELECT 1 FROM quarantine_records q WHERE q.file_id = f.id)
              ORDER BY f.storage_id ASC, f.rel_path ASC"
         );
-        let sample_cap = if filter.sample_limit == 0 {
-            20
-        } else {
-            filter.sample_limit
-        };
+        let sample_cap = filter.sample_limit.unwrap_or(usize::MAX);
         let mut eligible_ids: Vec<i64> = Vec::new();
         let mut sample_paths: Vec<String> = Vec::new();
         {
@@ -7254,7 +7251,7 @@ mod tests {
                 &PruneMissingFilter {
                     storage_id: Some("nas_bak".into()),
                     path_contains: Some("._".into()),
-                    sample_limit: 10,
+                    sample_limit: Some(10),
                 },
                 true,
             )
@@ -7263,6 +7260,20 @@ mod tests {
         assert_eq!(dry_report.matched_files, 1);
         assert_eq!(dry_report.deleted_files, 0);
         assert_eq!(dry_report.sample_paths, vec!["nas_bak:2026/._IMG_0001.JPG"]);
+
+        // Unlimited sample_limit (None) returns all matching missing paths
+        let all_dry = ro_db
+            .prune_missing(
+                &PruneMissingFilter {
+                    storage_id: Some("nas_bak".into()),
+                    path_contains: None,
+                    sample_limit: None,
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(all_dry.matched_files, 2);
+        assert_eq!(all_dry.sample_paths.len(), 2);
         drop(ro_db);
 
         // Apply prune only to "._" missing files; IMG_0001.JPG (present) and IMG_GONE.JPG (other missing) stay intact
@@ -7271,7 +7282,7 @@ mod tests {
                 &PruneMissingFilter {
                     storage_id: Some("nas_bak".into()),
                     path_contains: Some("._".into()),
-                    sample_limit: 10,
+                    sample_limit: Some(10),
                 },
                 false,
             )

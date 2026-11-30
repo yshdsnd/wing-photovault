@@ -406,6 +406,10 @@ enum Commands {
         #[arg(long)]
         path_contains: Option<String>,
 
+        /// Maximum number of matching paths to display (`0` = show all without truncation)
+        #[arg(long, default_value_t = 50)]
+        show: usize,
+
         /// Preview matching missing records without modifying the database
         #[arg(long)]
         dry_run: bool,
@@ -848,8 +852,9 @@ fn main() -> Result<()> {
         Commands::PruneMissing {
             storage,
             path_contains,
+            show,
             dry_run,
-        } => cmd_prune_missing(&cli.config, storage, path_contains, dry_run, cli.format),
+        } => cmd_prune_missing(&cli.config, storage, path_contains, show, dry_run, cli.format),
     }
 }
 
@@ -3003,6 +3008,7 @@ fn cmd_prune_missing(
     config_path: &Path,
     storage_id: Option<String>,
     path_contains: Option<String>,
+    show: usize,
     dry_run: bool,
     format: OutputFormat,
 ) -> Result<()> {
@@ -3019,7 +3025,7 @@ fn cmd_prune_missing(
         &PruneMissingFilter {
             storage_id,
             path_contains,
-            sample_limit: 20,
+            sample_limit: (show > 0).then_some(show),
         },
         dry_run,
     )?;
