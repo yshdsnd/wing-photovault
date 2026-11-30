@@ -588,9 +588,13 @@ fn main() -> Result<()> {
             max_files,
             cli.format,
         ),
-        Commands::ImportManifest { input, storage } => {
-            cmd_import_manifest(&cli.config, &input, storage.as_deref(), cli.format)
-        }
+        Commands::ImportManifest { input, storage } => cmd_import_manifest(
+            &cli.config,
+            &input,
+            storage.as_deref(),
+            cli.quiet,
+            cli.format,
+        ),
         Commands::NormalizeLenses { dry_run } => {
             cmd_normalize_lenses(&cli.config, dry_run, cli.format)
         }
@@ -1602,6 +1606,7 @@ fn cmd_import_manifest(
     config_path: &Path,
     input_path: &Path,
     storage_override: Option<&str>,
+    quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
     const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -1613,8 +1618,25 @@ fn cmd_import_manifest(
 
     let file = File::open(input_path)
         .with_context(|| format!("failed to open manifest file: {}", input_path.display()))?;
+    let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut reader = BufReader::new(file);
     let batch_size = cfg.performance.db_batch_size.max(1);
+
+    let pb = if quiet || total_bytes == 0 {
+        ProgressBar::hidden()
+    } else {
+        let p = ProgressBar::with_draw_target(Some(total_bytes), ProgressDrawTarget::stderr());
+        p.set_style(
+            ProgressStyle::with_template(
+                "[{elapsed_precise}] [{bar:24.cyan/blue}] {bytes}/{total_bytes} ({percent}%) {msg} ETA {eta}",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar())
+            .progress_chars("=> "),
+        );
+        p
+    };
+    let started = Instant::now();
+    let mut bytes_read: u64 = 0;
 
     let mut line = String::new();
     let mut line_no: u64 = 0;
@@ -1632,6 +1654,7 @@ fn cmd_import_manifest(
         if n == 0 {
             break;
         }
+        bytes_read += n as u64;
         line_no += 1;
         if line.len() > MAX_LINE_BYTES {
             warn!(line_no, "manifest line exceeds size limit; rejecting");
@@ -1716,9 +1739,18 @@ fn cmd_import_manifest(
             let (added, updated) = db.upsert_scanned_batch(&to_flush, run_id)?;
             total_added += added;
             total_updated += updated;
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let rate = (total_read as f64 / elapsed) as u64;
+            pb.set_position(bytes_read.min(total_bytes));
+            pb.set_message(format!(
+                "{total_read} recs (add={total_added} upd={total_updated} {rate}/s)"
+            ));
+        } else if line_no.is_multiple_of(512) {
+            pb.set_position(bytes_read.min(total_bytes));
         }
     }
 
+    pb.set_position(total_bytes);
     let mut total_paired: u64 = 0;
     for (storage_id, items) in batches {
         let run_id = *scan_runs.get(&storage_id).unwrap();
@@ -1727,6 +1759,9 @@ fn cmd_import_manifest(
             total_added += added;
             total_updated += updated;
         }
+        pb.set_message(format!(
+            "pairing RAW+JPEG & sidecars for [{storage_id}] ({total_read} recs)..."
+        ));
         let pair_rep = db.pair_raw_jpeg_assets(&storage_id)?;
         let _ = db.link_sidecar_files(&storage_id)?;
         total_paired += pair_rep.pairs_merged;
@@ -1745,6 +1780,7 @@ fn cmd_import_manifest(
         };
         db.finish_scan_run(&summary, None)?;
     }
+    pb.finish_and_clear();
 
     #[derive(Serialize)]
     struct ImportSummary {
@@ -6121,7 +6157,7 @@ backup_mode = "external"
         );
         std::fs::write(&manifest_path, manifest_body).unwrap();
 
-        cmd_import_manifest(&cfg_path, &manifest_path, None, OutputFormat::Json).unwrap();
+        cmd_import_manifest(&cfg_path, &manifest_path, None, true, OutputFormat::Json).unwrap();
 
         {
             let db = Database::open_read_only(&db_path).unwrap();
