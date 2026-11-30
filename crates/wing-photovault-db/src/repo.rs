@@ -725,6 +725,26 @@ impl Database {
     /// Check whether a content hash already exists in the catalog with at least one present file
     /// (O(log N) lookup via `UNIQUE(hash_algo, hash_hex)`), used by `wingpv ingest` to skip
     /// already-imported files from reused SD/CFexpress cards without creating duplicates.
+    /// Load all distinct `byte_size` values currently present in the catalog for fast in-memory
+    /// pre-filtering during parallel `ingest`.
+    pub fn load_present_content_sizes(&self) -> DbResult<std::collections::HashSet<u64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT c.byte_size
+             FROM contents c
+             JOIN files f ON f.content_id = c.id
+             WHERE f.presence = 'present'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        let mut set = std::collections::HashSet::new();
+        for r in rows {
+            let sz = r?;
+            if sz >= 0 {
+                set.insert(sz as u64);
+            }
+        }
+        Ok(set)
+    }
+
     /// Fast O(log N) pre-filter via `idx_contents_size`: returns true if any present file
     /// in the catalog has the exact same `byte_size`. If false, a content-hash match is impossible.
     pub fn has_present_content_size(&self, byte_size: u64) -> DbResult<bool> {
@@ -1928,6 +1948,46 @@ impl Database {
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn insert_journal_entries_batch(&mut self, inputs: &[JournalEntryInput]) -> DbResult<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO operation_journal (
+                    op_group_id, op_type, state, host_id, asset_id, file_id,
+                    src_storage_id, src_rel_path, dst_storage_id, dst_rel_path,
+                    expected_algo, expected_hash, actual_hash, byte_size, error_message,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+            )?;
+            for input in inputs {
+                stmt.execute(params![
+                    input.op_group_id,
+                    input.op_type,
+                    input.state,
+                    input.host_id,
+                    input.asset_id,
+                    input.file_id,
+                    input.src_storage_id,
+                    input.src_rel_path,
+                    input.dst_storage_id,
+                    input.dst_rel_path,
+                    input.expected_algo,
+                    input.expected_hash,
+                    input.actual_hash,
+                    input.byte_size,
+                    input.error_message,
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn update_journal_state(

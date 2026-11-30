@@ -220,7 +220,7 @@ pub fn verified_copy_file(
             .open(&tmp_path)
             .map_err(|e| format!("create temp file failed: {e}"))?;
 
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = vec![0u8; 1024 * 1024];
         let mut written: u64 = 0;
 
         let streamed_hash = match algo {

@@ -3641,11 +3641,13 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
         items: Vec::new(),
     };
 
-    let mut ingested_inputs: Vec<UpsertFileInput> = Vec::new();
     let mut seen_hashes_this_run: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut seen_partials_this_run: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut planned_dsts: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut db_sizes = db.load_present_content_sizes()?;
+
     // Pre-count file sizes on the card so we only read partial/full hashes when a size
     // collision exists either in the DB (`idx_contents_size`) or within the card itself.
     let mut card_size_counts: std::collections::HashMap<u64, usize> =
@@ -3653,8 +3655,15 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
     for f in &card_files {
         *card_size_counts.entry(f.byte_size).or_insert(0) += 1;
     }
+
     let source_root_name = opts.source.file_name().and_then(|s| s.to_str());
-    let batch_size = cfg.performance.db_batch_size.max(1);
+    let batch_size = cfg.performance.db_batch_size.clamp(1, 256);
+    let workers = cfg.performance.workers_for(dst_storage.media);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .context("failed to build ingest worker pool")?;
+
     let scan_run_id = if !opts.dry_run {
         Some(db.start_scan_run(&dst_storage.id, "ingest")?)
     } else {
@@ -3663,270 +3672,464 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
     let mut added_total = 0u64;
     let mut updated_total = 0u64;
 
-    for f in card_files {
-        pb.inc(1);
-        let src_str = f.abs_path.to_string_lossy().into_owned();
+    let bytes_copied_atomic = AtomicU64::new(0);
+    let copied_count_atomic = AtomicU64::new(0);
+    let skipped_count_atomic = AtomicU64::new(0);
 
-        // Two-stage pre-filter (size -> 128 KiB partial hash -> full hash):
-        // Canon CR3 files are padded to 16 KiB boundaries, so bursts frequently share identical
-        // byte sizes; checking the 128 KiB partial hash eliminates ~99.9% of false size collisions
-        // without reading 60 MB file bodies during `--dry-run` or double-reading during real ingest.
-        let db_size_hit = db.has_present_content_size(f.byte_size)?;
-        let card_size_hit = card_size_counts.get(&f.byte_size).copied().unwrap_or(0) > 1;
+    let update_pb_msg = || {
+        let elapsed_s = started.elapsed().as_secs_f64().max(0.001);
+        let bytes = bytes_copied_atomic.load(Ordering::Relaxed);
+        let mb_per_s = (bytes as f64 / 1_000_000.0) / elapsed_s;
+        pb.set_message(format!(
+            "copied={} skipped={} ({}, {:.1} MB/s)",
+            copied_count_atomic.load(Ordering::Relaxed),
+            skipped_count_atomic.load(Ordering::Relaxed),
+            human_bytes(bytes),
+            mb_per_s,
+        ));
+    };
 
-        let mut pre_partial_hash: Option<String> = None;
-        let need_full_pre_hash = if db_size_hit || card_size_hit {
-            match partial_hash_file(&f.abs_path) {
-                Ok(ph) => {
-                    let db_partial_hit = if db_size_hit {
+    struct PreScanItem {
+        file: DiscoveredFile,
+        is_sidecar: bool,
+        db_size_hit: bool,
+        card_size_hit: bool,
+        partial_hash: Option<Result<String, String>>,
+        meta: Option<wing_photovault_core::model::ExtractedMetadata>,
+    }
+
+    struct CopyJob {
+        file: DiscoveredFile,
+        src_str: String,
+        is_sidecar: bool,
+        dst_rel_path: String,
+        dst_abs: PathBuf,
+        pre_hash: Option<wing_photovault_core::hashing::FileHashResult>,
+        pre_partial_hash: Option<String>,
+        meta: Option<wing_photovault_core::model::ExtractedMetadata>,
+    }
+
+    struct CopyJobDone {
+        job: CopyJob,
+        copy_res: VerifiedCopyResult,
+        final_partial_hash: Option<String>,
+    }
+
+    let mut remaining = card_files.into_iter();
+    loop {
+        let chunk: Vec<DiscoveredFile> = remaining.by_ref().take(batch_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+
+        // Stage 1 (parallel): compute 128 KiB partial hash only for size-collision candidates,
+        // and extract lightweight EXIF headers for destination date-folder layout.
+        let pre_scanned: Vec<PreScanItem> = pool.install(|| {
+            chunk
+                .into_par_iter()
+                .map(|f| {
+                    let is_sidecar = is_sidecar_extension(&f.ext);
+                    let db_size_hit = db_sizes.contains(&f.byte_size);
+                    let card_size_hit =
+                        card_size_counts.get(&f.byte_size).copied().unwrap_or(0) > 1;
+                    let partial_hash = if db_size_hit || card_size_hit {
+                        Some(partial_hash_file(&f.abs_path).map_err(|e| e.to_string()))
+                    } else {
+                        None
+                    };
+                    let meta = if is_sidecar {
+                        None
+                    } else {
+                        meta_session.extract(&f.abs_path, &f.ext)
+                    };
+                    PreScanItem {
+                        file: f,
+                        is_sidecar,
+                        db_size_hit,
+                        card_size_hit,
+                        partial_hash,
+                        meta,
+                    }
+                })
+                .collect()
+        });
+
+        // Stage 2 (main thread): fast DB duplicate filter + destination path conflict guard
+        // before parallel copy dispatch so no two workers race on the same destination path.
+        let mut copy_jobs: Vec<CopyJob> = Vec::with_capacity(pre_scanned.len());
+        for item in pre_scanned {
+            let f = item.file;
+            let src_str = f.abs_path.to_string_lossy().into_owned();
+
+            let mut pre_partial_hash: Option<String> = None;
+            let need_full_pre_hash = match item.partial_hash {
+                Some(Ok(ph)) => {
+                    let db_partial_hit = if item.db_size_hit {
                         db.has_present_content_size_and_partial(f.byte_size, &ph)?
                     } else {
                         false
                     };
-                    let card_partial_hit = card_size_hit && !seen_partials_this_run.insert(ph.clone());
+                    let card_partial_hit =
+                        item.card_size_hit && !seen_partials_this_run.insert(ph.clone());
                     pre_partial_hash = Some(ph);
                     db_partial_hit || card_partial_hit
                 }
-                Err(_) => true, // Fail Closed: fall through to full hash/error handling
-            }
-        } else {
-            false
-        };
+                Some(Err(_)) => true, // Fail Closed: fall through to full hash/error handling
+                None => false,
+            };
 
-        let pre_hash = if need_full_pre_hash {
-            let h = match hash_file(
-                &f.abs_path,
-                cfg.hash.algorithm,
-                cfg.hash.partial_hash_enabled,
-            ) {
-                Ok(h) => h,
-                Err(err) => {
-                    report.errors += 1;
+            let pre_hash = if need_full_pre_hash {
+                let h = match hash_file(
+                    &f.abs_path,
+                    cfg.hash.algorithm,
+                    cfg.hash.partial_hash_enabled,
+                ) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        pb.inc(1);
+                        report.errors += 1;
+                        report.items.push(IngestItemResult {
+                            src_path: src_str,
+                            dst_rel_path: None,
+                            byte_size: f.byte_size,
+                            status: "error".into(),
+                            detail: Some(err.to_string()),
+                        });
+                        continue;
+                    }
+                };
+
+                let already_in_db = db.has_present_content_hash(h.algorithm, &h.hash_hex)?;
+                if already_in_db || !seen_hashes_this_run.insert(h.hash_hex.clone()) {
+                    pb.inc(1);
+                    skipped_count_atomic.fetch_add(1, Ordering::Relaxed);
+                    report.skipped_in_catalog += 1;
                     report.items.push(IngestItemResult {
                         src_path: src_str,
                         dst_rel_path: None,
                         byte_size: f.byte_size,
+                        status: "skipped_in_catalog".into(),
+                        detail: Some("content hash already present in catalog".into()),
+                    });
+                    continue;
+                }
+                Some(h)
+            } else {
+                None
+            };
+
+            let captured_at = item.meta.as_ref().and_then(|m| m.captured_at.as_deref());
+            let camera_subdir = if opts.preserve_camera_dir {
+                extract_camera_subdir(&f.rel_path, source_root_name)
+            } else {
+                None
+            };
+            let dst_rel_path = build_ingest_rel_path_with_camera_dir(
+                layout,
+                captured_at,
+                f.mtime_ns,
+                subdir_clean.as_deref(),
+                camera_subdir.as_deref(),
+                &f.file_name,
+            );
+            let dst_abs = match safe_join_rel_path(&dst_storage.root, &dst_rel_path, false) {
+                Ok(p) => p,
+                Err(err) => {
+                    pb.inc(1);
+                    report.errors += 1;
+                    report.items.push(IngestItemResult {
+                        src_path: src_str,
+                        dst_rel_path: Some(dst_rel_path),
+                        byte_size: f.byte_size,
                         status: "error".into(),
-                        detail: Some(err.to_string()),
+                        detail: Some(err),
                     });
                     continue;
                 }
             };
 
-            let already_in_db = db.has_present_content_hash(h.algorithm, &h.hash_hex)?;
-            if already_in_db || !seen_hashes_this_run.insert(h.hash_hex.clone()) {
-                report.skipped_in_catalog += 1;
-                report.items.push(IngestItemResult {
-                    src_path: src_str,
-                    dst_rel_path: None,
-                    byte_size: f.byte_size,
-                    status: "skipped_in_catalog".into(),
-                    detail: Some("content hash already present in catalog".into()),
-                });
-                continue;
-            }
-            Some(h)
-        } else {
-            None
-        };
-
-        let is_sidecar = is_sidecar_extension(&f.ext);
-        let meta = if is_sidecar {
-            None
-        } else {
-            meta_session.extract(&f.abs_path, &f.ext)
-        };
-        let captured_at = meta.as_ref().and_then(|m| m.captured_at.as_deref());
-        let camera_subdir = if opts.preserve_camera_dir {
-            extract_camera_subdir(&f.rel_path, source_root_name)
-        } else {
-            None
-        };
-        let dst_rel_path = build_ingest_rel_path_with_camera_dir(
-            layout,
-            captured_at,
-            f.mtime_ns,
-            subdir_clean.as_deref(),
-            camera_subdir.as_deref(),
-            &f.file_name,
-        );
-        let dst_abs = match safe_join_rel_path(&dst_storage.root, &dst_rel_path, false) {
-            Ok(p) => p,
-            Err(err) => {
-                report.errors += 1;
-                report.items.push(IngestItemResult {
-                    src_path: src_str,
-                    dst_rel_path: Some(dst_rel_path),
-                    byte_size: f.byte_size,
-                    status: "error".into(),
-                    detail: Some(err),
-                });
-                continue;
-            }
-        };
-
-        let journal_id = if !opts.dry_run {
-            Some(db.insert_journal_entry(&JournalEntryInput {
-                op_group_id: op_group_id.clone(),
-                op_type: "ingest".to_string(),
-                state: "planned".to_string(),
-                host_id: Some(cfg.host.id.clone()),
-                asset_id: None,
-                file_id: None,
-                src_storage_id: None,
-                src_rel_path: Some(src_str.clone()),
-                dst_storage_id: Some(dst_storage.id.clone()),
-                dst_rel_path: Some(dst_rel_path.clone()),
-                expected_algo: Some(cfg.hash.algorithm.as_str().to_string()),
-                expected_hash: pre_hash.as_ref().map(|h| h.hash_hex.clone()),
-                actual_hash: None,
-                byte_size: Some(f.byte_size as i64),
-                error_message: None,
-            })?)
-        } else {
-            None
-        };
-
-        let copy_res = verified_copy_file(
-            &f.abs_path,
-            &dst_abs,
-            cfg.hash.algorithm,
-            pre_hash.as_ref().map(|h| h.hash_hex.as_str()),
-            opts.dry_run,
-        );
-
-        match copy_res.status {
-            CopyStatus::WouldCopy => {
-                report.would_copy += 1;
-                report.items.push(IngestItemResult {
-                    src_path: src_str,
-                    dst_rel_path: Some(dst_rel_path),
-                    byte_size: copy_res.byte_size,
-                    status: "would_copy".into(),
-                    detail: None,
-                });
-            }
-            CopyStatus::Copied => {
-                let final_hash_hex = match pre_hash
-                    .as_ref()
-                    .map(|h| h.hash_hex.clone())
-                    .or(copy_res.hash_hex)
-                {
-                    Some(h) => h,
-                    None => {
-                        anyhow::bail!(
-                            "internal invariant violation: verified_copy_file returned Copied without hash for {}",
-                            dst_abs.display()
-                        );
-                    }
-                };
-                let final_partial_hash = match pre_hash
-                    .and_then(|h| h.partial_hash)
-                    .or(pre_partial_hash)
-                {
-                    Some(ph) => Some(ph),
-                    None if cfg.hash.partial_hash_enabled => partial_hash_file(&dst_abs).ok(),
-                    None => None,
-                };
-                seen_hashes_this_run.insert(final_hash_hex.clone());
-                report.copied += 1;
-                report.bytes_copied += copy_res.byte_size;
-                if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "committed", Some(&final_hash_hex), None)?;
-                }
-                let file_role = if is_sidecar {
-                    FileRole::Sidecar
-                } else {
-                    dst_storage.tier.default_file_role()
-                };
-                ingested_inputs.push(UpsertFileInput {
-                    storage_id: dst_storage.id.clone(),
-                    rel_path: dst_rel_path.clone(),
-                    file_name: f.file_name,
-                    file_stem: f.file_stem,
-                    ext: f.ext,
-                    byte_size: f.byte_size,
-                    mtime_ns: f.mtime_ns,
-                    ctime_ns: f.ctime_ns,
-                    media_kind: f.media_kind,
-                    format: f.format,
-                    role: file_role,
-                    hash_algo: cfg.hash.algorithm,
-                    hash_hex: final_hash_hex,
-                    partial_hash: final_partial_hash,
-                    metadata: meta,
-                });
-                if let Some(sid) = scan_run_id {
-                    if ingested_inputs.len() >= batch_size {
-                        let (a, u) = db.upsert_scanned_batch(&ingested_inputs, sid)?;
-                        added_total += a;
-                        updated_total += u;
-                        ingested_inputs.clear();
-                    }
-                }
-                report.items.push(IngestItemResult {
-                    src_path: src_str,
-                    dst_rel_path: Some(dst_rel_path),
-                    byte_size: copy_res.byte_size,
-                    status: "copied".into(),
-                    detail: None,
-                });
-            }
-            CopyStatus::SkippedIdentical => {
-                let identical_hash = pre_hash
-                    .as_ref()
-                    .map(|h| h.hash_hex.as_str())
-                    .or(copy_res.hash_hex.as_deref());
-                report.skipped_identical += 1;
-                if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "committed", identical_hash, None)?;
-                }
-                report.items.push(IngestItemResult {
-                    src_path: src_str,
-                    dst_rel_path: Some(dst_rel_path),
-                    byte_size: copy_res.byte_size,
-                    status: "skipped_identical".into(),
-                    detail: copy_res.detail,
-                });
-            }
-            CopyStatus::ConflictDifferentContent => {
+            if !planned_dsts.insert(dst_abs.clone()) {
+                pb.inc(1);
                 report.conflicts += 1;
-                if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "failed", None, copy_res.detail.as_deref())?;
-                }
                 report.items.push(IngestItemResult {
                     src_path: src_str,
                     dst_rel_path: Some(dst_rel_path),
-                    byte_size: copy_res.byte_size,
+                    byte_size: f.byte_size,
                     status: "conflict".into(),
-                    detail: copy_res.detail,
+                    detail: Some(
+                        "multiple source files map to the same destination path (refusing overwrite)"
+                            .into(),
+                    ),
                 });
+                continue;
             }
-            CopyStatus::MissingSource | CopyStatus::Failed => {
-                report.errors += 1;
-                if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "failed", None, copy_res.detail.as_deref())?;
+
+            copy_jobs.push(CopyJob {
+                file: f,
+                src_str,
+                is_sidecar: item.is_sidecar,
+                dst_rel_path,
+                dst_abs,
+                pre_hash,
+                pre_partial_hash,
+                meta: item.meta,
+            });
+        }
+        update_pb_msg();
+
+        // Stage 3 (parallel): 1-pass streaming copy + flush + post-write hash verify
+        // across `workers` threads so CFexpress reads overlap with NVMe flush & verification.
+        let done_jobs: Vec<CopyJobDone> = pool.install(|| {
+            copy_jobs
+                .into_par_iter()
+                .map(|job| {
+                    let copy_res = verified_copy_file(
+                        &job.file.abs_path,
+                        &job.dst_abs,
+                        cfg.hash.algorithm,
+                        job.pre_hash.as_ref().map(|h| h.hash_hex.as_str()),
+                        opts.dry_run,
+                    );
+                    let final_partial_hash = if copy_res.status == CopyStatus::Copied {
+                        match job
+                            .pre_hash
+                            .as_ref()
+                            .and_then(|h| h.partial_hash.clone())
+                            .or_else(|| job.pre_partial_hash.clone())
+                        {
+                            Some(ph) => Some(ph),
+                            None if cfg.hash.partial_hash_enabled => {
+                                partial_hash_file(&job.dst_abs).ok()
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    match copy_res.status {
+                        CopyStatus::Copied => {
+                            copied_count_atomic.fetch_add(1, Ordering::Relaxed);
+                            bytes_copied_atomic.fetch_add(copy_res.byte_size, Ordering::Relaxed);
+                        }
+                        CopyStatus::WouldCopy => {
+                            copied_count_atomic.fetch_add(1, Ordering::Relaxed);
+                        }
+                        CopyStatus::SkippedIdentical => {
+                            skipped_count_atomic.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                    pb.inc(1);
+                    update_pb_msg();
+
+                    CopyJobDone {
+                        job,
+                        copy_res,
+                        final_partial_hash,
+                    }
+                })
+                .collect()
+        });
+
+        // Stage 4 (main thread): single batched commit for operation_journal + files/assets/contents
+        let mut journal_entries: Vec<JournalEntryInput> = Vec::with_capacity(done_jobs.len());
+        let mut batch_inputs: Vec<UpsertFileInput> = Vec::with_capacity(done_jobs.len());
+
+        for done in done_jobs {
+            let job = done.job;
+            let copy_res = done.copy_res;
+            let f = job.file;
+
+            match copy_res.status {
+                CopyStatus::WouldCopy => {
+                    report.would_copy += 1;
+                    report.items.push(IngestItemResult {
+                        src_path: job.src_str,
+                        dst_rel_path: Some(job.dst_rel_path),
+                        byte_size: copy_res.byte_size,
+                        status: "would_copy".into(),
+                        detail: None,
+                    });
                 }
-                report.items.push(IngestItemResult {
-                    src_path: src_str,
-                    dst_rel_path: Some(dst_rel_path),
-                    byte_size: copy_res.byte_size,
-                    status: "error".into(),
-                    detail: copy_res.detail,
-                });
+                CopyStatus::Copied => {
+                    let final_hash_hex = match job
+                        .pre_hash
+                        .as_ref()
+                        .map(|h| h.hash_hex.clone())
+                        .or(copy_res.hash_hex)
+                    {
+                        Some(h) => h,
+                        None => {
+                            anyhow::bail!(
+                                "internal invariant violation: verified_copy_file returned Copied without hash for {}",
+                                job.dst_abs.display()
+                            );
+                        }
+                    };
+                    seen_hashes_this_run.insert(final_hash_hex.clone());
+                    db_sizes.insert(f.byte_size);
+                    report.copied += 1;
+                    report.bytes_copied += copy_res.byte_size;
+
+                    journal_entries.push(JournalEntryInput {
+                        op_group_id: op_group_id.clone(),
+                        op_type: "ingest".to_string(),
+                        state: "committed".to_string(),
+                        host_id: Some(cfg.host.id.clone()),
+                        asset_id: None,
+                        file_id: None,
+                        src_storage_id: None,
+                        src_rel_path: Some(job.src_str.clone()),
+                        dst_storage_id: Some(dst_storage.id.clone()),
+                        dst_rel_path: Some(job.dst_rel_path.clone()),
+                        expected_algo: Some(cfg.hash.algorithm.as_str().to_string()),
+                        expected_hash: Some(final_hash_hex.clone()),
+                        actual_hash: Some(final_hash_hex.clone()),
+                        byte_size: Some(f.byte_size as i64),
+                        error_message: None,
+                    });
+
+                    let file_role = if job.is_sidecar {
+                        FileRole::Sidecar
+                    } else {
+                        dst_storage.tier.default_file_role()
+                    };
+                    batch_inputs.push(UpsertFileInput {
+                        storage_id: dst_storage.id.clone(),
+                        rel_path: job.dst_rel_path.clone(),
+                        file_name: f.file_name,
+                        file_stem: f.file_stem,
+                        ext: f.ext,
+                        byte_size: f.byte_size,
+                        mtime_ns: f.mtime_ns,
+                        ctime_ns: f.ctime_ns,
+                        media_kind: f.media_kind,
+                        format: f.format,
+                        role: file_role,
+                        hash_algo: cfg.hash.algorithm,
+                        hash_hex: final_hash_hex,
+                        partial_hash: done.final_partial_hash,
+                        metadata: job.meta,
+                    });
+                    report.items.push(IngestItemResult {
+                        src_path: job.src_str,
+                        dst_rel_path: Some(job.dst_rel_path),
+                        byte_size: copy_res.byte_size,
+                        status: "copied".into(),
+                        detail: None,
+                    });
+                }
+                CopyStatus::SkippedIdentical => {
+                    let identical_hash = job
+                        .pre_hash
+                        .as_ref()
+                        .map(|h| h.hash_hex.clone())
+                        .or(copy_res.hash_hex);
+                    report.skipped_identical += 1;
+                    if !opts.dry_run {
+                        journal_entries.push(JournalEntryInput {
+                            op_group_id: op_group_id.clone(),
+                            op_type: "ingest".to_string(),
+                            state: "committed".to_string(),
+                            host_id: Some(cfg.host.id.clone()),
+                            asset_id: None,
+                            file_id: None,
+                            src_storage_id: None,
+                            src_rel_path: Some(job.src_str.clone()),
+                            dst_storage_id: Some(dst_storage.id.clone()),
+                            dst_rel_path: Some(job.dst_rel_path.clone()),
+                            expected_algo: Some(cfg.hash.algorithm.as_str().to_string()),
+                            expected_hash: identical_hash.clone(),
+                            actual_hash: identical_hash,
+                            byte_size: Some(f.byte_size as i64),
+                            error_message: None,
+                        });
+                    }
+                    report.items.push(IngestItemResult {
+                        src_path: job.src_str,
+                        dst_rel_path: Some(job.dst_rel_path),
+                        byte_size: copy_res.byte_size,
+                        status: "skipped_identical".into(),
+                        detail: copy_res.detail,
+                    });
+                }
+                CopyStatus::ConflictDifferentContent => {
+                    report.conflicts += 1;
+                    if !opts.dry_run {
+                        journal_entries.push(JournalEntryInput {
+                            op_group_id: op_group_id.clone(),
+                            op_type: "ingest".to_string(),
+                            state: "failed".to_string(),
+                            host_id: Some(cfg.host.id.clone()),
+                            asset_id: None,
+                            file_id: None,
+                            src_storage_id: None,
+                            src_rel_path: Some(job.src_str.clone()),
+                            dst_storage_id: Some(dst_storage.id.clone()),
+                            dst_rel_path: Some(job.dst_rel_path.clone()),
+                            expected_algo: Some(cfg.hash.algorithm.as_str().to_string()),
+                            expected_hash: job.pre_hash.as_ref().map(|h| h.hash_hex.clone()),
+                            actual_hash: None,
+                            byte_size: Some(f.byte_size as i64),
+                            error_message: copy_res.detail.clone(),
+                        });
+                    }
+                    report.items.push(IngestItemResult {
+                        src_path: job.src_str,
+                        dst_rel_path: Some(job.dst_rel_path),
+                        byte_size: copy_res.byte_size,
+                        status: "conflict".into(),
+                        detail: copy_res.detail,
+                    });
+                }
+                CopyStatus::MissingSource | CopyStatus::Failed => {
+                    report.errors += 1;
+                    if !opts.dry_run {
+                        journal_entries.push(JournalEntryInput {
+                            op_group_id: op_group_id.clone(),
+                            op_type: "ingest".to_string(),
+                            state: "failed".to_string(),
+                            host_id: Some(cfg.host.id.clone()),
+                            asset_id: None,
+                            file_id: None,
+                            src_storage_id: None,
+                            src_rel_path: Some(job.src_str.clone()),
+                            dst_storage_id: Some(dst_storage.id.clone()),
+                            dst_rel_path: Some(job.dst_rel_path.clone()),
+                            expected_algo: Some(cfg.hash.algorithm.as_str().to_string()),
+                            expected_hash: job.pre_hash.as_ref().map(|h| h.hash_hex.clone()),
+                            actual_hash: None,
+                            byte_size: Some(f.byte_size as i64),
+                            error_message: copy_res.detail.clone(),
+                        });
+                    }
+                    report.items.push(IngestItemResult {
+                        src_path: job.src_str,
+                        dst_rel_path: Some(job.dst_rel_path),
+                        byte_size: copy_res.byte_size,
+                        status: "error".into(),
+                        detail: copy_res.detail,
+                    });
+                }
             }
         }
-        let elapsed_s = started.elapsed().as_secs_f64().max(0.001);
-        let mb_per_s = (report.bytes_copied as f64 / 1_000_000.0) / elapsed_s;
-        pb.set_message(format!(
-            "copied={} skipped={} ({}, {:.1} MB/s)",
-            report.copied + report.would_copy,
-            report.skipped_in_catalog + report.skipped_identical,
-            human_bytes(report.bytes_copied),
-            mb_per_s,
-        ));
+
+        if !opts.dry_run {
+            db.insert_journal_entries_batch(&journal_entries)?;
+            if let Some(sid) = scan_run_id {
+                if !batch_inputs.is_empty() {
+                    let (a, u) = db.upsert_scanned_batch(&batch_inputs, sid)?;
+                    added_total += a;
+                    updated_total += u;
+                }
+            }
+        }
     }
     pb.finish_and_clear();
+
+    // All batches were flushed per chunk; run final RAW+JPEG & sidecar pairing sweeps.
+    let mut ingested_inputs: Vec<UpsertFileInput> = Vec::new();
 
     // Flush any remaining ingested files into DB, pair RAW+JPEG, and close scan_run
     if let Some(sid) = scan_run_id {
