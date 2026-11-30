@@ -1,11 +1,11 @@
 # WING PhotoVault — 開発ステータス・引き継ぎメモ
 
-- Last Updated: 2026-11-29
-- Current Phase: **Phase 2（操作ジャーナル・整合性検証・リムーバブル取り込み・安全隔離／復元）＋ 3-2-1 バックアップ同期＆軽量 ARM エージェント完了**
-- Branch: `main`（全 43 テスト合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0 / `eagle.local` FreeBSD 検証済み）
+- Last Updated: 2026-11-30
+- Current Phase: **Phase 2（操作ジャーナル・整合性検証・リムーバブル取り込み・安全隔離／復元）＋ 3-2-1 バックアップ同期＆軽量 ARM エージェント＋`warm`/`priority` (Schema v6) 完了**
+- Branch: `main`（ワークスペース 43 テスト＋Mini UI 3 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0 / `eagle.local` FreeBSD 検証済み）
 
-> 別マシン（FreeBSD NAS や別 PC 等）で作業を引き継ぐ際は、`git pull` のあと [GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
-> ユーザー目線の全体構成・導入手順は [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md) を参照してください。
+> 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
+> ユーザー目線の段階的導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)、AI 運用プレイブックは [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) を参照してください。
 
 ---
 
@@ -44,16 +44,21 @@
 - `normalize-lenses`（再スキャン不要で既存 DB の `lens_model_raw` から `[exif.lens_aliases]` を再適用、`--dry-run` 対応）
 - `link-derivatives`（Lightroom Classic 等のレタッチ済み／リサイズ書き出し JPEG を撮影日時 `captured_at`＋`subsec`/ファイル名/カメラ・シリアル互換ガードで元の論理 Asset に関連付け、`role = 'exported'` 付与・元 Asset ID 維持・曖昧時 Fail Closed・`--dry-run` 対応）
 - `verify` / `journal`（Phase 2-1: 実体ファイルのハッシュ再計算によるサイレントビットロット・欠損・外部変更検知、他ストレージ上の健全コピー有無の即時表示、`--older-than-days` / `--limit` / `--cooldown-*` / `--dry-run` 対応、異常の `operation_journal` 記録と `journal [--incomplete]` 閲覧）
-- `ingest` & `volume_id` 本人確認（Phase 2-2: SD/CFexpress 等の使い捨て一時メディアからの安全取り込み — カードは読み取り専用＆`storages` 非登録、既出ハッシュ自動スキップ、`YYYY/YYYY_MM_DD/` 日付整理＋ハッシュ検証付きコピー＋即時 DB 登録＆RAW+JPEG 統合＋`operation_journal` 記録、`--dry-run` 対応。外付け HDD 等には `<root>/.wing-volume-id` によるボリューム取り違え Fail Closed 保護を `scan`/`verify`/`ingest` 全般に適用）
+- `ingest` & `volume_id` 本人確認（Phase 2-2: SD/CFexpress 等の使い捨て一時メディアからの安全取り込み — カードは読み取り専用＆`storages` 非登録、既出ハッシュ自動スキップ、`YYYY/YYYY_MM_DD/` 日付整理＋`--subdir`＋`--preserve-camera-dir`（`100EOSR5`/`101EOSR5`/`100EOSR6` 等のカメラフォルダ構造維持で連番ラップ・複数ボディ衝突を回避）＋ハッシュ検証付きコピー＋`db_batch_size` 件ごとの逐次バッチ DB 登録＆RAW+JPEG 統合＋`operation_journal` 記録、`--dry-run` 対応。外付け HDD 等には `<root>/.wing-volume-id` によるボリューム取り違え Fail Closed 保護を `scan`/`verify`/`ingest` 全般に適用）
 - `quarantine` / `restore`（Phase 2-3: 管理対象ストレージの重複ファイルを「keep コピー実体検証 → 隔離先へハッシュ検証付きコピー → `operation_journal` / `quarantine_records` 記録 → 元ファイル削除」の順序で安全隔離、`read_only`/`backup`/`external` および最後の1コピーは完全保護、`restore <ID>|--all` で元パス＆元 Asset ID をそのまま復元、いずれも `--dry-run` 対応）
 - `sync-backup`（未バックアップファイルを `Managed Backup` へハッシュ検証付き安全同期＋`operation_journal` 記録＋即時 DB 登録、`External Backup` や `read_only` への書き込みは Fail Closed 拒否、`--dry-run`・完全冪等）
 - `status` / `stats`（`--percent`, `--by-year`, `--gear-history`, `--cost-per-shot`, `--split-extenders`, `--focal-dist` / `--focal-35mm`＋`[stats.camera_crop_factors]`, `--year`/`--camera`/`--lens` 絞り込み、`--export-timeline-svg`、3-2-1 複数障害ドメイン集計）/ `duplicates` / `find`（キーセットページング、`--role`, `--asset-id`, `--unbacked`, `--copy-to`＋`--with-companions`）/ `benchmark`
 
 ### テスト用ミニ UI (`tools/wingpv-mini-ui` / バイナリ名 `wingpv-mini-ui`)
 - Rust (`egui` / `eframe` + `rfd`) による単体実行 `.exe` ツール（ヘッドレス FreeBSD ビルドに影響しないようワークスペース `exclude` で分離しつつ、`wing-photovault-core` の型・Fail Closed 検証を共有）
-- Tab 1: `.toml` 設定エディタ（`external` → `read_only` 自動強制、`volume_id` / `quarantine` tier、`[exif.lens_aliases]`、ラウンドトリップ検証）
+- Tab 1: `.toml` 設定エディタ（`external` → `read_only` 自動強制、`warm` / `quarantine` tier、`priority` / `volume_id`、`[exif.lens_aliases]`、ラウンドトリップ検証）
 - Tab 2–3: `wingpv` CLI 実行＆リアルタイム出力
-- Tab 4: **カード取り込み (Ingest)**（SD/CFexpress フォルダ選択、書込可能ストレージ自動ドロップダウン、`--date-layout`/`--subdir`、`--dry-run` → `ingest` 実行、未バックアップ確認・取り込み履歴ワンクリック確認）
+- Tab 4: **カード取り込み (Ingest)**（SD/CFexpress フォルダ選択、書込可能ストレージ自動ドロップダウン、`--date-layout`/`--subdir`/`--preserve-camera-dir` チェックボックス、`--dry-run` → `ingest` 実行、未バックアップ確認・取り込み履歴ワンクリック確認）
+
+### ユーザー・AI 向けドキュメント
+- [AGENTS.md](../AGENTS.md): リポジトリ共通入口（本体開発 vs 写真ライブラリ運用のルーティング）
+- [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md): 3 段階導入ガイド（ライト導入 → Hot/Warm/Archive HDD → マルチ NAS 3-2-1）＋ OS/NAS 環境パターン別マトリクス
+- [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) & [docs/templates/USER_VAULT_AGENTS.md](templates/USER_VAULT_AGENTS.md): 日英併記 AI オペレータ規約＆ユーザー環境配置用テンプレート
 
 ---
 
@@ -76,12 +81,17 @@
 
 ## 3. 進行中・次のタスク候補
 
-1. **実運用 3 層トポロジの本格稼働**
-   - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン（`tmux`＋`--cooldown-every`、目安 26〜30 時間）→ `eagle-scan.db` へ `import-manifest` し、全写真の 3-2-1 バックアップ達成率を実測
+1. **メイン PC `Ikaros` での実戦取り込み（築城基地航空祭 5,663 枚）**
+   - `Ikaros` で `git pull` → `cargo build --release -p wing-photovault-cli`（および必要なら `wingpv-mini-ui` ビルド）
+   - 本番 `wing-photovault.toml` 作成（複数 NVMe `hot`・SATA SSD `warm`・HDD `archive`・`eagle` Managed Backup・`saturn` External Backup、`priority` / `volume_id` 設定）
+   - `wingpv ingest <CARD> --to <hot_nvme> --subdir tsuiki --preserve-camera-dir --dry-run` → 本取り込み → `sync-backup` で `eagle` へ同期
+   - `eagle.local` も最新 `main`（Schema v6 / `warm` / `priority` / `--preserve-camera-dir`）へ `git pull` & release ビルド更新（現在 `eagle` は `49772a8` / Schema v5）
+2. **実運用 3 層トポロジの本格稼働**
+   - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン（`tmux`＋`--cooldown-every`、目安 26〜30 時間）→ `eagle-scan.db` / `Ikaros` DB へ `import-manifest` し、全写真の 3-2-1 バックアップ達成率を実測
    - `eagle` を `Managed Backup`（`access_mode = "managed"`, `backup_mode = "managed"`）として運用する設定切り替え＆実運用テスト
-2. **ミニ UI (`wingpv-mini-ui`) の実用拡充**
+3. **ミニ UI (`wingpv-mini-ui`) の実用拡充**
    - `sync-backup` / `verify` / `quarantine` / `restore` 操作タブの追加、および 3-2-1 バックアップ状況の簡易ダッシュボード表示
-3. **Phase 3 検討（本格 GUI / マルチ環境パッケージング / 運用自動化）**
+4. **Phase 3 検討（本格 GUI / マルチ環境パッケージング / 運用自動化）**
    - 定期 `verify` スケジューリング、Windows / FreeBSD / Linux / macOS 間の DB・マニフェスト運用フロー整理
    - 各種バックアップ先（Windows NAS / Linux x86_64・ARM64 NAS / FreeBSD NAS / 32bit ARM NAS / SMB 専用 NAS / USB HDD）向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布
    - 本格的なデスクトップ GUI 設計
