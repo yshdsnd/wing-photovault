@@ -20,6 +20,10 @@ use wing_photovault_core::config::{Config, ExifBackend, StatsConfig, StorageConf
 use wing_photovault_core::copy::{
     safe_join_rel_path, verified_copy_file, CopyStatus, VerifiedCopyResult,
 };
+use wing_photovault_core::coverage_svg::{
+    render_coverage_svg, CoverageSvgInput, CoverageSvgMetric, CoverageSvgSegment,
+    CoverageSvgStorage,
+};
 use wing_photovault_core::hashing::{hash_file, partial_hash_file};
 use wing_photovault_core::ingest::{
     build_ingest_rel_path_with_camera_dir, extract_camera_subdir, sanitize_subdir_suffix,
@@ -43,7 +47,7 @@ use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
     Database, DerivativeLinkOptions, DuplicateFilter, FindCursor, FindFilter,
     FocalDistributionReport, JournalEntryInput, JournalFilter, PruneMissingFilter,
-    QuarantineRecordInput, ScanRunSummary, StatsFilter, UpsertFileInput,
+    QuarantineRecordInput, ScanRunSummary, StatsFilter, StorageCoverageReport, UpsertFileInput,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -469,6 +473,18 @@ struct StatsArgs {
     /// Exclude camera models matching this substring from `--export-timeline-svg` (repeatable)
     #[arg(long)]
     exclude_camera: Vec<String>,
+
+    /// Show cross-storage content coverage, local overlaps, and unbacked breakdown
+    #[arg(long)]
+    coverage: bool,
+
+    /// Export a standalone SVG storage coverage & overlap ribbon diagram to this path
+    #[arg(long)]
+    export_coverage_svg: Option<PathBuf>,
+
+    /// Scale horizontal ribbon widths in `--export-coverage-svg` by byte size instead of file count
+    #[arg(long)]
+    coverage_by_bytes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -629,6 +645,9 @@ fn main() -> Result<()> {
                 export_timeline_svg,
                 min_shots,
                 exclude_camera,
+                coverage,
+                export_coverage_svg,
+                coverage_by_bytes,
             } = *args;
             cmd_stats(
                 &cli.config,
@@ -646,6 +665,9 @@ fn main() -> Result<()> {
                     export_timeline_svg,
                     min_shots,
                     exclude_camera,
+                    show_coverage: coverage,
+                    export_coverage_svg,
+                    coverage_by_bytes,
                 },
                 cli.format,
             )
@@ -2008,6 +2030,9 @@ struct StatsOpts {
     export_timeline_svg: Option<PathBuf>,
     min_shots: i64,
     exclude_camera: Vec<String>,
+    show_coverage: bool,
+    export_coverage_svg: Option<PathBuf>,
+    coverage_by_bytes: bool,
 }
 
 fn calc_percent(part: i64, total: i64) -> f64 {
@@ -2498,6 +2523,76 @@ fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Resul
     } else {
         None
     };
+    let coverage = if opts.show_coverage || opts.export_coverage_svg.is_some() {
+        Some(db.storage_coverage_matrix()?)
+    } else {
+        None
+    };
+
+    let mut coverage_svg_written_path: Option<String> = None;
+    if let (Some(cov_svg_path), Some(cov)) = (&opts.export_coverage_svg, &coverage) {
+        let metric = if opts.coverage_by_bytes {
+            CoverageSvgMetric::Bytes
+        } else {
+            CoverageSvgMetric::Count
+        };
+        let svg_input = CoverageSvgInput {
+            title: "WING PhotoVault — Storage Coverage & Overlap Map".to_string(),
+            subtitle: String::new(),
+            metric,
+            total_contents: cov.total_contents,
+            total_bytes: cov.total_bytes,
+            backed_up_contents: cov.backed_up_contents,
+            backed_up_bytes: cov.backed_up_bytes,
+            backed_up_2plus_contents: cov.backed_up_2plus_contents,
+            unbacked_contents: cov.unbacked_contents,
+            unbacked_bytes: cov.unbacked_bytes,
+            local_overlap_contents: cov.local_overlap_contents,
+            local_overlap_bytes: cov.local_overlap_bytes,
+            storages: cov
+                .storages
+                .iter()
+                .map(|s| CoverageSvgStorage {
+                    storage_id: s.storage_id.clone(),
+                    tier: s.tier.clone(),
+                    media_type: s.media_type.clone(),
+                    priority: s.priority,
+                    is_backup: s.is_backup,
+                    present_contents: s.present_contents,
+                    total_bytes: s.total_bytes,
+                })
+                .collect(),
+            segments: cov
+                .segments
+                .iter()
+                .map(|seg| CoverageSvgSegment {
+                    storage_ids: seg.storage_ids.clone(),
+                    content_count: seg.content_count,
+                    total_bytes: seg.total_bytes,
+                    has_backup: seg.has_backup,
+                    backup_domains: seg.backup_domains,
+                    local_copy_count: seg.local_copy_count,
+                })
+                .collect(),
+        };
+        let svg_content = render_coverage_svg(&svg_input);
+        if let Some(parent) = cov_svg_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(cov_svg_path, svg_content)
+            .with_context(|| format!("failed to write coverage SVG: {}", cov_svg_path.display()))?;
+        let path_str = cov_svg_path.to_string_lossy().into_owned();
+        eprintln!(
+            "Exported storage coverage SVG ({}): {} ({} storages, {} segments)",
+            metric.label_ja(),
+            path_str,
+            cov.storages.len(),
+            cov.segments.len()
+        );
+        coverage_svg_written_path = Some(path_str);
+    }
 
     let mut svg_written_path: Option<String> = None;
     if let Some(svg_path) = &opts.export_timeline_svg {
@@ -2622,6 +2717,8 @@ fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Resul
                 && gear_history_out.is_none()
                 && focal_dist.is_none()
                 && svg_written_path.is_none()
+                && coverage.is_none()
+                && coverage_svg_written_path.is_none()
             {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -2703,6 +2800,10 @@ fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Resul
                     focal_distribution: Option<&'a FocalDistributionReport>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     timeline_svg_path: Option<&'a str>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    storage_coverage: Option<&'a StorageCoverageReport>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    coverage_svg_path: Option<&'a str>,
                 }
 
                 let enriched = StatsReportExtended {
@@ -2837,6 +2938,8 @@ fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Resul
                     }),
                     focal_distribution: focal_dist.as_ref(),
                     timeline_svg_path: svg_written_path.as_deref(),
+                    storage_coverage: coverage.as_ref(),
+                    coverage_svg_path: coverage_svg_written_path.as_deref(),
                 };
                 println!("{}", serde_json::to_string_pretty(&enriched)?);
             }
@@ -2853,6 +2956,49 @@ fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Resul
                     &opts
                 )
             );
+            if opts.show_coverage {
+                if let Some(cov) = &coverage {
+                    println!("\nStorage Coverage & Overlap Matrix:");
+                    println!(
+                        "  Total: {} contents ({}) | Backed-up: {} ({}) | 2+ Domains: {} | Local Overlap: {} ({}) | Unbacked: {} ({})",
+                        cov.total_contents,
+                        human_bytes(cov.total_bytes),
+                        cov.backed_up_contents,
+                        human_bytes(cov.backed_up_bytes),
+                        cov.backed_up_2plus_contents,
+                        cov.local_overlap_contents,
+                        human_bytes(cov.local_overlap_bytes),
+                        cov.unbacked_contents,
+                        human_bytes(cov.unbacked_bytes),
+                    );
+                    for seg in &cov.segments {
+                        let tag = if !seg.has_backup {
+                            "UNBACKED"
+                        } else if seg.backup_domains >= 2 && seg.local_copy_count >= 2 {
+                            "3-2-1+OVERLAP"
+                        } else if seg.backup_domains >= 2 {
+                            "3-2-1"
+                        } else if seg.local_copy_count >= 2 {
+                            "OVERLAP"
+                        } else {
+                            "BACKED"
+                        };
+                        let pct_val = if cov.total_contents > 0 {
+                            (seg.content_count as f64 / cov.total_contents as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        println!(
+                            "  - [{:<13}] {:>8} contents ({:>5.1}%, {:>10})  {}",
+                            tag,
+                            seg.content_count,
+                            pct_val,
+                            human_bytes(seg.total_bytes),
+                            seg.storage_ids.join(" + "),
+                        );
+                    }
+                }
+            }
         }
     }
     Ok(())

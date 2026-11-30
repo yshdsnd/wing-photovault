@@ -15,5 +15,6 @@ pub use repo::{
     LensAliasChange, NormalizeLensesReport, PairReport, PruneMissingFilter, PruneMissingReport,
     QuarantineRecordInput, QuarantineRecordRow,
     ScanRunSummary, SeedBenchmarkReport, SidecarLinkReport, StatsFilter, StatsReport, StatusReport,
-    StorageStatsRow, SyncBackupCandidateRow, UpsertFileInput, VerifyCandidateRow, YearStatsRow,
+    StorageCoverageReport, StorageCoverageSegment, StorageCoverageStorage, StorageStatsRow,
+    SyncBackupCandidateRow, UpsertFileInput, VerifyCandidateRow, YearStatsRow,
 };

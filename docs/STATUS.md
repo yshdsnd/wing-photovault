@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-11-30
 - Current Phase: **Phase 2（操作ジャーナル・整合性検証・リムーバブル取り込み・安全隔離／復元）＋ 3-2-1 バックアップ同期＆軽量 ARM エージェント＋`warm`/`priority` (Schema v6) 完了**
-- Branch: `main`（ワークスペース 43 テスト＋Mini UI 3 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0 / `eagle.local` FreeBSD 検証済み）
+- Branch: `main`（ワークスペース 45 テスト＋Mini UI 3 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0 / `eagle.local` FreeBSD 検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 > ユーザー目線の段階的導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)、AI 運用プレイブックは [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) を参照してください。
@@ -47,7 +47,7 @@
 - `ingest` & `volume_id` 本人確認（Phase 2-2: SD/CFexpress 等の使い捨て一時メディアからの安全取り込み — カードは読み取り専用＆`storages` 非登録、既出ハッシュ自動スキップ、`YYYY/YYYY_MM_DD/` 日付整理＋`--subdir`＋`--preserve-camera-dir`（`100EOSR5`/`101EOSR5`/`100EOSR6` 等のカメラフォルダ構造維持で連番ラップ・複数ボディ衝突を回避）＋ハッシュ検証付きコピー＋`db_batch_size` 件ごとの逐次バッチ DB 登録＆RAW+JPEG 統合＋`operation_journal` 記録、`--dry-run` 対応。外付け HDD 等には `<root>/.wing-volume-id` によるボリューム取り違え Fail Closed 保護を `scan`/`verify`/`ingest` 全般に適用）
 - `quarantine` / `restore`（Phase 2-3: 管理対象ストレージの重複ファイルを「keep コピー実体検証 → 隔離先へハッシュ検証付きコピー → `operation_journal` / `quarantine_records` 記録 → 元ファイル削除」の順序で安全隔離、`read_only`/`backup`/`external` および最後の1コピーは完全保護、`restore <ID>|--all` で元パス＆元 Asset ID をそのまま復元、いずれも `--dry-run` 対応）
 - `sync-backup`（未バックアップファイルを `Managed Backup` へハッシュ検証付き安全同期＋`operation_journal` 記録＋即時 DB 登録、`External Backup` や `read_only` への書き込みは Fail Closed 拒否、`--dry-run`・完全冪等）
-- `status` / `stats`（`--percent`, `--by-year`, `--gear-history`, `--cost-per-shot`, `--split-extenders`, `--focal-dist` / `--focal-35mm`＋`[stats.camera_crop_factors]`, `--year`/`--camera`/`--lens` 絞り込み、`--export-timeline-svg`、3-2-1 複数障害ドメイン集計）/ `duplicates` / `find`（キーセットページング、`--role`, `--asset-id`, `--unbacked`, `--copy-to`＋`--with-companions`）/ `benchmark`
+- `status` / `stats`（`--percent`, `--by-year`, `--gear-history`, `--cost-per-shot`, `--split-extenders`, `--focal-dist` / `--focal-35mm`＋`[stats.camera_crop_factors]`, `--year`/`--camera`/`--lens` 絞り込み、`--export-timeline-svg`、3-2-1 複数障害ドメイン集計、**`--coverage` / `--export-coverage-svg` / `--coverage-by-bytes`** ストレージ横断分布・重複・未バックアップ帯グラフ可視化）/ `duplicates` / `find`（キーセットページング、`--role`, `--asset-id`, `--unbacked`, `--copy-to`＋`--with-companions`）/ `benchmark`
 
 ### テスト用ミニ UI (`tools/wingpv-mini-ui` / バイナリ名 `wingpv-mini-ui`)
 - Rust (`egui` / `eframe` + `rfd`) による単体実行 `.exe` ツール（ヘッドレス FreeBSD ビルドに影響しないようワークスペース `exclude` で分離しつつ、`wing-photovault-core` の型・Fail Closed 検証を共有）

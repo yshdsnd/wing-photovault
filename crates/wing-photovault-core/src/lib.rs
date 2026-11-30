@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod copy;
+pub mod coverage_svg;
 pub mod error;
 pub mod hashing;
 pub mod ingest;

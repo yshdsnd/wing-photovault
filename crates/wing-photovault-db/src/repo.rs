@@ -315,6 +315,43 @@ pub struct StatsReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct StorageCoverageStorage {
+    pub storage_id: String,
+    pub tier: String,
+    pub media_type: String,
+    pub priority: i32,
+    pub is_backup: bool,
+    pub failure_domain: String,
+    pub present_contents: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageCoverageSegment {
+    pub storage_ids: Vec<String>,
+    pub content_count: u64,
+    pub total_bytes: u64,
+    pub has_backup: bool,
+    pub backup_domains: u64,
+    pub local_copy_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageCoverageReport {
+    pub total_contents: u64,
+    pub total_bytes: u64,
+    pub backed_up_contents: u64,
+    pub backed_up_bytes: u64,
+    pub backed_up_2plus_contents: u64,
+    pub unbacked_contents: u64,
+    pub unbacked_bytes: u64,
+    pub local_overlap_contents: u64,
+    pub local_overlap_bytes: u64,
+    pub storages: Vec<StorageCoverageStorage>,
+    pub segments: Vec<StorageCoverageSegment>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct YearStatsRow {
     pub year: String,
     pub assets: i64,
@@ -2614,6 +2651,183 @@ impl Database {
             total_missing_files,
             total_present_bytes,
             storages,
+        })
+    }
+
+    /// Build a cross-storage content coverage & overlap matrix across all non-quarantine storages.
+    ///
+    /// Groups every unique present content by the exact set of storages holding it, so callers
+    /// (CLI text/JSON, SVG ribbon diagram, or future GUI) can immediately visualize:
+    /// - backup coverage & 2+ failure-domain (3-2-1) coverage
+    /// - local overlaps across Hot / Warm / Archive drives
+    /// - unbacked contents protruding beyond backup coverage
+    pub fn storage_coverage_matrix(&self) -> DbResult<StorageCoverageReport> {
+        // 1. Load non-quarantine storages ordered: backup rows first, then priority DESC, id ASC.
+        let mut st_stmt = self.conn.prepare(
+            "SELECT s.id, s.tier, s.media_type, s.priority,
+                    COALESCE(NULLIF(TRIM(s.failure_domain), ''), s.id)
+             FROM storages s
+             WHERE s.tier != 'quarantine'
+             ORDER BY CASE WHEN s.tier = 'backup' THEN 0 ELSE 1 END ASC,
+                      s.priority DESC,
+                      s.id ASC",
+        )?;
+        let st_rows = st_stmt.query_map([], |r| {
+            let tier: String = r.get(1)?;
+            Ok(StorageCoverageStorage {
+                storage_id: r.get(0)?,
+                is_backup: tier == "backup",
+                tier,
+                media_type: r.get(2)?,
+                priority: r.get(3)?,
+                failure_domain: r.get(4)?,
+                present_contents: 0,
+                total_bytes: 0,
+            })
+        })?;
+        let mut storages: Vec<StorageCoverageStorage> = Vec::new();
+        for row in st_rows {
+            storages.push(row?);
+        }
+
+        let storage_idx_map: HashMap<String, usize> = storages
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.storage_id.clone(), i))
+            .collect();
+
+        // 2. Single-pass query: for each present non-quarantined content, collect its distinct storage IDs.
+        // We sort storage indices in Rust so the storage-set key is 100% canonical.
+        let mut stmt = self.conn.prepare(
+            "SELECT f.content_id, c.byte_size, GROUP_CONCAT(DISTINCT f.storage_id)
+             FROM files f
+             JOIN contents c ON c.id = f.content_id
+             JOIN storages s ON s.id = f.storage_id
+             WHERE f.presence = 'present'
+               AND f.content_id IS NOT NULL
+               AND f.role != 'quarantined'
+               AND s.tier != 'quarantine'
+             GROUP BY f.content_id",
+        )?;
+
+        let mut combo_map: HashMap<Vec<usize>, (u64, u64)> = HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            let byte_size: i64 = r.get(1)?;
+            let raw_sids: String = r.get(2)?;
+            Ok((byte_size.max(0) as u64, raw_sids))
+        })?;
+
+        for row in rows {
+            let (byte_size, raw_sids) = row?;
+            let mut idxs: Vec<usize> = raw_sids
+                .split(',')
+                .filter_map(|sid| storage_idx_map.get(sid).copied())
+                .collect();
+            if idxs.is_empty() {
+                continue;
+            }
+            idxs.sort_unstable();
+            idxs.dedup();
+            for &i in &idxs {
+                storages[i].present_contents += 1;
+                storages[i].total_bytes += byte_size;
+            }
+            let entry = combo_map.entry(idxs).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += byte_size;
+        }
+
+        let mut total_contents = 0u64;
+        let mut total_bytes = 0u64;
+        let mut backed_up_contents = 0u64;
+        let mut backed_up_bytes = 0u64;
+        let mut backed_up_2plus_contents = 0u64;
+        let mut unbacked_contents = 0u64;
+        let mut unbacked_bytes = 0u64;
+        let mut local_overlap_contents = 0u64;
+        let mut local_overlap_bytes = 0u64;
+
+        let mut raw_segments: Vec<(usize, StorageCoverageSegment)> =
+            Vec::with_capacity(combo_map.len());
+        for (idxs, (cnt, bytes)) in combo_map {
+            let mut backup_domain_set: HashSet<&str> = HashSet::new();
+            let mut local_copy_count = 0u64;
+            let mut first_local_idx = usize::MAX;
+            let mut storage_ids = Vec::with_capacity(idxs.len());
+
+            for &i in &idxs {
+                let st = &storages[i];
+                storage_ids.push(st.storage_id.clone());
+                if st.is_backup {
+                    backup_domain_set.insert(st.failure_domain.as_str());
+                } else {
+                    local_copy_count += 1;
+                    if first_local_idx == usize::MAX {
+                        first_local_idx = i;
+                    }
+                }
+            }
+            let backup_domains = backup_domain_set.len() as u64;
+            let has_backup = backup_domains > 0;
+
+            total_contents += cnt;
+            total_bytes += bytes;
+            if has_backup {
+                backed_up_contents += cnt;
+                backed_up_bytes += bytes;
+                if backup_domains >= 2 {
+                    backed_up_2plus_contents += cnt;
+                }
+            } else {
+                unbacked_contents += cnt;
+                unbacked_bytes += bytes;
+            }
+            if local_copy_count >= 2 {
+                local_overlap_contents += cnt;
+                local_overlap_bytes += bytes;
+            }
+
+            raw_segments.push((
+                first_local_idx,
+                StorageCoverageSegment {
+                    storage_ids,
+                    content_count: cnt,
+                    total_bytes: bytes,
+                    has_backup,
+                    backup_domains,
+                    local_copy_count,
+                },
+            ));
+        }
+
+        // Order segments cleanly:
+        // 1. Backed-up left, unbacked right
+        // 2. Primary local storage row index (keeps Hot -> Warm -> Archive -> Backup-only tidy)
+        // 3. Local copy count ASC (single-drive block next to overlapping multi-drive block)
+        // 4. Larger content_count first
+        raw_segments.sort_by(|(idx_a, a), (idx_b, b)| {
+            b.has_backup
+                .cmp(&a.has_backup)
+                .then_with(|| idx_a.cmp(idx_b))
+                .then_with(|| a.local_copy_count.cmp(&b.local_copy_count))
+                .then_with(|| b.content_count.cmp(&a.content_count))
+                .then_with(|| a.storage_ids.cmp(&b.storage_ids))
+        });
+
+        let segments = raw_segments.into_iter().map(|(_, s)| s).collect();
+
+        Ok(StorageCoverageReport {
+            total_contents,
+            total_bytes,
+            backed_up_contents,
+            backed_up_bytes,
+            backed_up_2plus_contents,
+            unbacked_contents,
+            unbacked_bytes,
+            local_overlap_contents,
+            local_overlap_bytes,
+            storages,
+            segments,
         })
     }
 
@@ -7298,5 +7512,105 @@ mod tests {
         assert_eq!(st.total_missing_files, 1);
         assert_eq!(st.total_assets, 2);
         assert_eq!(st.total_contents, 2);
+    }
+
+    #[test]
+    fn storage_coverage_matrix_detects_overlaps_and_unbacked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("coverage.db")).unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+
+        let mk_st = |id: &str, media: MediaType, tier: StorageTier, domain: &str| StorageConfig {
+            id: id.into(),
+            root: dir.path().join(id),
+            media,
+            tier,
+            access_mode: AccessMode::Managed,
+            backup_mode: if tier == StorageTier::Backup {
+                BackupMode::Managed
+            } else {
+                BackupMode::None
+            },
+            failure_domain: Some(domain.into()),
+            volume_id: None,
+            priority: None,
+            exclude_paths: vec![],
+        };
+
+        let eagle = mk_st("nas_backup_eagle", MediaType::Hdd, StorageTier::Backup, "nas-eagle");
+        let hot_g = mk_st("ssd_hot_g", MediaType::Nvme, StorageTier::Hot, "pc-g");
+        let warm_i = mk_st("ssd_warm_i", MediaType::Ssd, StorageTier::Warm, "pc-i");
+        let arch_f = mk_st("hdd_archive_f", MediaType::Hdd, StorageTier::Archive, "pc-f");
+        for s in [&eagle, &hot_g, &warm_i, &arch_f] {
+            db.upsert_storage(s, "pc", StorageStatus::Online).unwrap();
+        }
+
+        let mk_f = |sid: &str, name: &str, hash: &str, role: FileRole| UpsertFileInput {
+            storage_id: sid.into(),
+            rel_path: format!("2026/{name}"),
+            file_name: name.into(),
+            file_stem: name.into(),
+            ext: ".jpg".into(),
+            byte_size: 1000,
+            mtime_ns: 1000,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: None,
+        };
+
+        let r_e = db.start_scan_run("nas_backup_eagle", "full").unwrap();
+        let r_g = db.start_scan_run("ssd_hot_g", "full").unwrap();
+        let r_i = db.start_scan_run("ssd_warm_i", "full").unwrap();
+        let r_f = db.start_scan_run("hdd_archive_f", "full").unwrap();
+
+        // h1: eagle + hot_g (backed up, no local overlap)
+        // h2: eagle + warm_i + arch_f (backed up, local overlap!)
+        // h3: eagle only (backup only)
+        // h4: hot_g only (UNBACKED!)
+        db.upsert_scanned_batch(
+            &[
+                mk_f("nas_backup_eagle", "1.jpg", "h1", FileRole::Backup),
+                mk_f("nas_backup_eagle", "2.jpg", "h2", FileRole::Backup),
+                mk_f("nas_backup_eagle", "3.jpg", "h3", FileRole::Backup),
+            ],
+            r_e,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[
+                mk_f("ssd_hot_g", "1.jpg", "h1", FileRole::Original),
+                mk_f("ssd_hot_g", "4.jpg", "h4", FileRole::Original),
+            ],
+            r_g,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[mk_f("ssd_warm_i", "2.jpg", "h2", FileRole::Original)],
+            r_i,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[mk_f("hdd_archive_f", "2.jpg", "h2", FileRole::Original)],
+            r_f,
+        )
+        .unwrap();
+
+        let cov = db.storage_coverage_matrix().unwrap();
+        assert_eq!(cov.total_contents, 4);
+        assert_eq!(cov.backed_up_contents, 3);
+        assert_eq!(cov.unbacked_contents, 1);
+        assert_eq!(cov.local_overlap_contents, 1);
+        assert_eq!(cov.storages[0].storage_id, "nas_backup_eagle"); // backup on top
+        assert_eq!(cov.storages[1].storage_id, "ssd_hot_g"); // hot next
+        assert_eq!(cov.storages[2].storage_id, "ssd_warm_i"); // warm next
+        assert_eq!(cov.storages[3].storage_id, "hdd_archive_f"); // archive last
+        // Unbacked segment is placed last (rightmost)
+        assert!(!cov.segments.last().unwrap().has_backup);
+        assert_eq!(cov.segments.last().unwrap().storage_ids, vec!["ssd_hot_g"]);
     }
 }
