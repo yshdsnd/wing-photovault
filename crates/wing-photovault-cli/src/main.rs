@@ -3614,7 +3614,7 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
         let p = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr());
         p.set_style(
             ProgressStyle::with_template(
-                "[{elapsed_precise}] ingest {pos}/{len} ({percent}%) {msg}",
+                "[{elapsed_precise}] ingest {pos}/{len} ({percent}%) {msg} ETA {eta}",
             )
             .unwrap_or_else(|_| ProgressStyle::default_bar()),
         );
@@ -3916,11 +3916,14 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
                 });
             }
         }
+        let elapsed_s = started.elapsed().as_secs_f64().max(0.001);
+        let mb_per_s = (report.bytes_copied as f64 / 1_000_000.0) / elapsed_s;
         pb.set_message(format!(
-            "copied={} skipped={} ({})",
+            "copied={} skipped={} ({}, {:.1} MB/s)",
             report.copied + report.would_copy,
             report.skipped_in_catalog + report.skipped_identical,
-            human_bytes(report.bytes_copied)
+            human_bytes(report.bytes_copied),
+            mb_per_s,
         ));
     }
     pb.finish_and_clear();
