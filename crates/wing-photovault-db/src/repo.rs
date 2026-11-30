@@ -742,6 +742,29 @@ impl Database {
         Ok(exists != 0)
     }
 
+    /// Fast O(log N) two-stage pre-filter via `idx_contents_size`:
+    /// returns true if any present catalog entry with `byte_size` either matches `partial_hash`
+    /// or has `partial_hash IS NULL` (Fail Closed fallback to full hash).
+    pub fn has_present_content_size_and_partial(
+        &self,
+        byte_size: u64,
+        partial_hash: &str,
+    ) -> DbResult<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM contents c
+                JOIN files f ON f.content_id = c.id
+                WHERE c.byte_size = ?1
+                  AND (c.partial_hash = ?2 OR c.partial_hash IS NULL)
+                  AND f.presence = 'present'
+            )",
+            params![byte_size as i64, partial_hash],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     pub fn has_present_content_hash(
         &self,
         algo: HashAlgorithm,
