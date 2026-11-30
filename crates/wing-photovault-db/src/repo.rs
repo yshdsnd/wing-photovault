@@ -517,9 +517,46 @@ pub struct FindFilter {
     pub path_contains: Option<String>,
     pub asset_id: Option<i64>,
     pub role: Option<String>,
+    /// File presence filter: `None` or `Some("present")` (default), `Some("missing")`,
+    /// `Some("corrupted")`, or `Some("all")`.
+    pub presence: Option<String>,
     pub unbacked_only: bool,
     pub limit: Option<i64>,
     pub cursor: Option<FindCursor>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PruneMissingFilter {
+    pub storage_id: Option<String>,
+    pub path_contains: Option<String>,
+    pub sample_limit: usize,
+}
+
+fn escape_like_contains(needle: &str) -> String {
+    let mut out = String::with_capacity(needle.len() + 2);
+    out.push('%');
+    for ch in needle.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('%');
+    out
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PruneMissingReport {
+    pub dry_run: bool,
+    pub matched_files: u64,
+    pub skipped_quarantined: u64,
+    pub deleted_files: u64,
+    pub deleted_orphan_assets: u64,
+    pub deleted_orphan_contents: u64,
+    pub sample_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -552,6 +589,7 @@ pub struct FindRow {
     pub storage_id: String,
     pub rel_path: String,
     pub role: String,
+    pub presence: String,
     pub format: String,
     pub byte_size: i64,
     pub captured_at: Option<String>,
@@ -3683,8 +3721,10 @@ impl Database {
         Ok(self.find_page(filter)?.items)
     }
 
-    /// Keyset-paginated search over present files ordered by
+    /// Keyset-paginated search over files ordered by
     /// `COALESCE(a.captured_at, '') DESC, f.id ASC`.
+    /// Defaults to `f.presence = 'present'` unless `filter.presence` specifies
+    /// `missing`, `corrupted`, or `all`.
     /// Uses `LIMIT + 1` probing to determine `has_more` and `next_cursor` without `OFFSET`.
     pub fn find_page(&self, filter: &FindFilter) -> DbResult<FindPage> {
         let mut sql = String::from(
@@ -3692,13 +3732,31 @@ impl Database {
                     COALESCE(c.format, f.ext), f.byte_size,
                     a.captured_at, a.camera_model, a.lens_model,
                     a.focal_length_mm, a.focal_length_35mm, a.f_number, a.shutter_speed_str, a.iso,
-                    a.duration_ms, a.fps
+                    a.duration_ms, a.fps, f.presence
              FROM files f
              LEFT JOIN contents c ON c.id = f.content_id
              LEFT JOIN assets a ON a.id = f.asset_id
-             WHERE f.presence = 'present'",
+             WHERE 1 = 1",
         );
         let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+        match filter.presence.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+            None | Some("present") => {
+                sql.push_str(" AND f.presence = 'present'");
+            }
+            Some("missing") => {
+                sql.push_str(" AND f.presence = 'missing'");
+            }
+            Some("corrupted") => {
+                sql.push_str(" AND f.presence = 'corrupted'");
+            }
+            Some("all") => {}
+            Some(other) => {
+                return Err(crate::error::DbError::InvalidInput(format!(
+                    "invalid presence filter '{other}'; expected one of: present, missing, corrupted, all"
+                )));
+            }
+        }
 
         if let Some(s) = &filter.storage_id {
             sql.push_str(" AND f.storage_id = ?");
@@ -3749,8 +3807,8 @@ impl Database {
             bind_values.push(max_f.into());
         }
         if let Some(path_sub) = &filter.path_contains {
-            sql.push_str(" AND LOWER(f.rel_path) LIKE LOWER(?)");
-            bind_values.push(format!("%{path_sub}%").into());
+            sql.push_str(" AND LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\'");
+            bind_values.push(escape_like_contains(path_sub).into());
         }
         if let Some(aid) = filter.asset_id {
             sql.push_str(" AND f.asset_id = ?");
@@ -3798,6 +3856,7 @@ impl Database {
                 storage_id: r.get(3)?,
                 rel_path: r.get(4)?,
                 role: r.get(5)?,
+                presence: r.get(18)?,
                 format: r.get(6)?,
                 byte_size: r.get(7)?,
                 captured_at: r.get(8)?,
@@ -3842,6 +3901,132 @@ impl Database {
             items,
             has_more,
             next_cursor,
+        })
+    }
+
+    /// Safely prune DB records for files whose `presence = 'missing'` and remove any resulting
+    /// orphaned `assets` / `contents` rows.
+    ///
+    /// Safety invariants:
+    /// - Never touches physical files on disk.
+    /// - Never deletes `present` or `corrupted` file rows.
+    /// - Skips any row referenced by `quarantine_records` so quarantine restore stays lossless.
+    /// - When `dry_run` is `true`, performs read-only `SELECT`s only (safe on read-only DB handles).
+    pub fn prune_missing(
+        &mut self,
+        filter: &PruneMissingFilter,
+        dry_run: bool,
+    ) -> DbResult<PruneMissingReport> {
+        let mut where_clause = String::from("WHERE f.presence = 'missing'");
+        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(s) = &filter.storage_id {
+            where_clause.push_str(" AND f.storage_id = ?");
+            bind_values.push(s.clone().into());
+        }
+        if let Some(p) = &filter.path_contains {
+            where_clause.push_str(" AND LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\'");
+            bind_values.push(escape_like_contains(p).into());
+        }
+
+        let skipped_sql = format!(
+            "SELECT COUNT(*) FROM files f {where_clause}
+             AND EXISTS (SELECT 1 FROM quarantine_records q WHERE q.file_id = f.id)"
+        );
+        let skipped_quarantined: i64 = self.conn.query_row(
+            &skipped_sql,
+            rusqlite::params_from_iter(bind_values.clone()),
+            |r| r.get(0),
+        )?;
+
+        let select_sql = format!(
+            "SELECT f.id, f.storage_id, f.rel_path
+             FROM files f {where_clause}
+             AND NOT EXISTS (SELECT 1 FROM quarantine_records q WHERE q.file_id = f.id)
+             ORDER BY f.storage_id ASC, f.rel_path ASC"
+        );
+        let sample_cap = if filter.sample_limit == 0 {
+            20
+        } else {
+            filter.sample_limit
+        };
+        let mut eligible_ids: Vec<i64> = Vec::new();
+        let mut sample_paths: Vec<String> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(&select_sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?;
+            for row in rows {
+                let (file_id, storage_id, rel_path) = row?;
+                eligible_ids.push(file_id);
+                if sample_paths.len() < sample_cap {
+                    sample_paths.push(format!("{storage_id}:{rel_path}"));
+                }
+            }
+        }
+
+        let matched_files = eligible_ids.len() as u64;
+        if dry_run || eligible_ids.is_empty() {
+            return Ok(PruneMissingReport {
+                dry_run,
+                matched_files,
+                skipped_quarantined: skipped_quarantined.max(0) as u64,
+                deleted_files: 0,
+                deleted_orphan_assets: 0,
+                deleted_orphan_contents: 0,
+                sample_paths,
+            });
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut deleted_files: u64 = 0;
+        {
+            let mut detach_journal_file =
+                tx.prepare("UPDATE operation_journal SET file_id = NULL WHERE file_id = ?1")?;
+            let mut delete_file =
+                tx.prepare("DELETE FROM files WHERE id = ?1 AND presence = 'missing'")?;
+            for file_id in &eligible_ids {
+                detach_journal_file.execute(params![file_id])?;
+                let changed = delete_file.execute(params![file_id])?;
+                deleted_files += changed as u64;
+            }
+        }
+
+        // Preserve audit history in operation_journal before deleting orphaned assets.
+        tx.execute(
+            "UPDATE operation_journal
+             SET asset_id = NULL
+             WHERE asset_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM files WHERE files.asset_id = operation_journal.asset_id)
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = operation_journal.asset_id)",
+            [],
+        )?;
+
+        let deleted_orphan_assets = tx.execute(
+            "DELETE FROM assets
+             WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.asset_id = assets.id)
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = assets.id)",
+            [],
+        )? as u64;
+
+        let deleted_orphan_contents = tx.execute(
+            "DELETE FROM contents
+             WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.content_id = contents.id)
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.content_id = contents.id)",
+            [],
+        )? as u64;
+
+        tx.commit()?;
+
+        Ok(PruneMissingReport {
+            dry_run: false,
+            matched_files,
+            skipped_quarantined: skipped_quarantined.max(0) as u64,
+            deleted_files,
+            deleted_orphan_assets,
+            deleted_orphan_contents,
+            sample_paths,
         })
     }
 
@@ -6965,5 +7150,142 @@ mod tests {
         assert_eq!(c1.src_storage_id, "nvme_main");
         let c2 = cands.iter().find(|c| c.hash_hex == "hash_photo2").unwrap();
         assert_eq!(c2.src_storage_id, "sata_warm");
+    }
+
+    #[test]
+    fn find_presence_filter_and_prune_missing_clean_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("prune_test.db");
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_host("nas", "NAS", "freebsd").unwrap();
+        let nas_bak = StorageConfig {
+            id: "nas_bak".into(),
+            root: dir.path().join("nas_bak"),
+            media: MediaType::Hdd,
+            tier: StorageTier::Backup,
+            access_mode: AccessMode::ReadOnly,
+            backup_mode: BackupMode::External,
+            failure_domain: Some("nas".into()),
+            volume_id: None,
+            priority: Some(0),
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&nas_bak, "nas", StorageStatus::Online)
+            .unwrap();
+
+        let mk_file = |rel: &str, hash: &str| UpsertFileInput {
+            storage_id: "nas_bak".into(),
+            rel_path: rel.into(),
+            file_name: rel.rsplit('/').next().unwrap_or(rel).into(),
+            file_stem: "stem".into(),
+            ext: ".jpg".into(),
+            byte_size: 4096,
+            mtime_ns: 1,
+            ctime_ns: None,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role: FileRole::Original,
+            metadata: None,
+        };
+
+        let r1 = db.start_scan_run("nas_bak", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[
+                mk_file("2026/IMG_0001.JPG", "h_keep"),
+                mk_file("2026/._IMG_0001.JPG", "h_dot_apple"),
+                mk_file("2026/IMG_GONE.JPG", "h_other_missing"),
+            ],
+            r1,
+        )
+        .unwrap();
+
+        // Mark ._IMG_0001.JPG and IMG_GONE.JPG as missing (simulate scan_run r2 only seeing IMG_0001.JPG)
+        let r2 = db.start_scan_run("nas_bak", "incremental").unwrap();
+        let keep_id = db
+            .find(&FindFilter::default())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.rel_path == "2026/IMG_0001.JPG")
+            .unwrap()
+            .file_id;
+        db.touch_unchanged_files(&[keep_id], r2).unwrap();
+        let missing = db.mark_unseen_as_missing("nas_bak", r2).unwrap();
+        assert_eq!(missing, 2);
+
+        // Default find returns only present
+        let present = db.find(&FindFilter::default()).unwrap();
+        assert_eq!(present.len(), 1);
+        assert_eq!(present[0].rel_path, "2026/IMG_0001.JPG");
+        assert_eq!(present[0].presence, "present");
+
+        // find --presence missing returns the 2 missing files
+        let missing_rows = db
+            .find(&FindFilter {
+                presence: Some("missing".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(missing_rows.len(), 2);
+        assert!(missing_rows.iter().all(|r| r.presence == "missing"));
+
+        // find --presence all returns all 3
+        let all_rows = db
+            .find(&FindFilter {
+                presence: Some("all".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all_rows.len(), 3);
+
+        // Invalid presence filter fails closed
+        let err = db.find(&FindFilter {
+            presence: Some("bogus".into()),
+            ..Default::default()
+        });
+        assert!(err.is_err());
+
+        // Dry-run prune on "._" via read-only handle mutates nothing
+        let mut ro_db = Database::open_read_only(&db_path).unwrap();
+        let dry_report = ro_db
+            .prune_missing(
+                &PruneMissingFilter {
+                    storage_id: Some("nas_bak".into()),
+                    path_contains: Some("._".into()),
+                    sample_limit: 10,
+                },
+                true,
+            )
+            .unwrap();
+        assert!(dry_report.dry_run);
+        assert_eq!(dry_report.matched_files, 1);
+        assert_eq!(dry_report.deleted_files, 0);
+        assert_eq!(dry_report.sample_paths, vec!["nas_bak:2026/._IMG_0001.JPG"]);
+        drop(ro_db);
+
+        // Apply prune only to "._" missing files; IMG_0001.JPG (present) and IMG_GONE.JPG (other missing) stay intact
+        let report = db
+            .prune_missing(
+                &PruneMissingFilter {
+                    storage_id: Some("nas_bak".into()),
+                    path_contains: Some("._".into()),
+                    sample_limit: 10,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!report.dry_run);
+        assert_eq!(report.matched_files, 1);
+        assert_eq!(report.deleted_files, 1);
+        assert_eq!(report.deleted_orphan_assets, 1);
+        assert_eq!(report.deleted_orphan_contents, 1);
+
+        let st = db.status().unwrap();
+        assert_eq!(st.total_present_files, 1);
+        assert_eq!(st.total_missing_files, 1);
+        assert_eq!(st.total_assets, 2);
+        assert_eq!(st.total_contents, 2);
     }
 }

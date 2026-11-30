@@ -7,6 +7,9 @@ pub enum DbError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
 }
 
 pub type DbResult<T> = Result<T, DbError>;

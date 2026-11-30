@@ -42,8 +42,8 @@ use wing_photovault_core::timeline_svg::{
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
     Database, DerivativeLinkOptions, DuplicateFilter, FindCursor, FindFilter,
-    FocalDistributionReport, JournalEntryInput, JournalFilter, QuarantineRecordInput,
-    ScanRunSummary, StatsFilter, UpsertFileInput,
+    FocalDistributionReport, JournalEntryInput, JournalFilter, PruneMissingFilter,
+    QuarantineRecordInput, ScanRunSummary, StatsFilter, UpsertFileInput,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -395,6 +395,21 @@ enum Commands {
         #[arg(long)]
         db_scale: Option<usize>,
     },
+
+    /// Remove confirmed-unwanted `presence = 'missing'` rows from the SQLite catalog (never touches disk)
+    PruneMissing {
+        /// Restrict pruning to a single storage ID
+        #[arg(long)]
+        storage: Option<String>,
+
+        /// Case-insensitive substring match against relative path (e.g. `._`)
+        #[arg(long)]
+        path_contains: Option<String>,
+
+        /// Preview matching missing records without modifying the database
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -493,6 +508,9 @@ struct FindArgs {
     /// Filter by file role (original, backup, exported, sidecar)
     #[arg(long)]
     role: Option<String>,
+    /// Filter by file presence (present, missing, corrupted, all; default: present)
+    #[arg(long, default_value = "present")]
+    presence: String,
     /// Only show files whose content is NOT backed up on any backup-tier storage
     #[arg(long)]
     unbacked: bool,
@@ -658,6 +676,7 @@ fn main() -> Result<()> {
                 path,
                 asset_id,
                 role,
+                presence,
                 unbacked,
                 limit,
                 cursor,
@@ -692,6 +711,7 @@ fn main() -> Result<()> {
                     path_contains: path,
                     asset_id,
                     role,
+                    presence: Some(presence),
                     unbacked_only: unbacked,
                     limit: Some(limit),
                     cursor: decoded_cursor,
@@ -825,6 +845,11 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Commands::PruneMissing {
+            storage,
+            path_contains,
+            dry_run,
+        } => cmd_prune_missing(&cli.config, storage, path_contains, dry_run, cli.format),
     }
 }
 
@@ -2878,6 +2903,16 @@ fn cmd_find(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
+    if exec_opts.copy_to.is_some()
+        && !matches!(
+            filter.presence.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
+            None | Some("present")
+        )
+    {
+        anyhow::bail!(
+            "--copy-to requires --presence present (cannot copy missing/corrupted records)"
+        );
+    }
     let db = Database::open_read_only(&cfg.general.db_path)?;
     let mut page = db.find_page(&filter)?;
     for row in &mut page.items {
@@ -2936,21 +2971,97 @@ fn cmd_find(
                     "sidecar" => " [sidecar]",
                     _ => "",
                 };
+                let presence_tag = match r.presence.as_str() {
+                    "present" => "",
+                    "missing" => " [missing]",
+                    "corrupted" => " [corrupted]",
+                    _ => "",
+                };
                 println!(
-                    "{} | {:<16} | {:<6} | {:<19} | {:<18} | {}{}",
+                    "{} | {:<16} | {:<6} | {:<19} | {:<18} | {}{}{}",
                     r.storage_id,
                     r.format,
                     metric,
                     r.captured_at.as_deref().unwrap_or("-"),
                     r.camera_model.as_deref().unwrap_or("-"),
                     r.rel_path,
-                    role_tag
+                    role_tag,
+                    presence_tag
                 );
             }
             if let Some(next) = &page.next_cursor {
                 eprintln!("Found {} file(s). Next page: --cursor {next}", page.items.len());
             } else {
                 eprintln!("Found {} file(s).", page.items.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_prune_missing(
+    config_path: &Path,
+    storage_id: Option<String>,
+    path_contains: Option<String>,
+    dry_run: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let cfg = load_config_or_default(config_path)?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+    let mut db = if dry_run {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        Database::open(&cfg.general.db_path)?
+    };
+    let report = db.prune_missing(
+        &PruneMissingFilter {
+            storage_id,
+            path_contains,
+            sample_limit: 20,
+        },
+        dry_run,
+    )?;
+
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Jsonl => {
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        OutputFormat::Text => {
+            if report.dry_run {
+                println!(
+                    "[dry-run] Matched {} missing file record(s) eligible to prune (skipped_quarantined={}).",
+                    report.matched_files, report.skipped_quarantined
+                );
+            } else {
+                println!(
+                    "Pruned {} missing file record(s) (orphan assets removed={}, orphan contents removed={}, skipped_quarantined={}).",
+                    report.deleted_files,
+                    report.deleted_orphan_assets,
+                    report.deleted_orphan_contents,
+                    report.skipped_quarantined
+                );
+            }
+            if !report.sample_paths.is_empty() {
+                let heading = if report.dry_run {
+                    "Sample matching paths:"
+                } else {
+                    "Sample pruned paths:"
+                };
+                println!("{heading}");
+                for p in &report.sample_paths {
+                    println!("  - {p}");
+                }
+                if (report.sample_paths.len() as u64) < report.matched_files {
+                    println!(
+                        "  ... and {} more",
+                        report.matched_files - report.sample_paths.len() as u64
+                    );
+                }
             }
         }
     }

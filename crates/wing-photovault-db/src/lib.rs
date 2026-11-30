@@ -12,7 +12,8 @@ pub use repo::{
     DuplicateReport, ExistingFileSig, FindCursor, FindFilter, FindPage, FindRow,
     Focal35DistributionReport, FocalBucketRow, FocalDistributionReport, FocalExactRow,
     GearHistoryReport, GearTimelineRow, JournalEntryInput, JournalFilter, JournalRow,
-    LensAliasChange, NormalizeLensesReport, PairReport, QuarantineRecordInput, QuarantineRecordRow,
+    LensAliasChange, NormalizeLensesReport, PairReport, PruneMissingFilter, PruneMissingReport,
+    QuarantineRecordInput, QuarantineRecordRow,
     ScanRunSummary, SeedBenchmarkReport, SidecarLinkReport, StatsFilter, StatsReport, StatusReport,
     StorageStatsRow, SyncBackupCandidateRow, UpsertFileInput, VerifyCandidateRow, YearStatsRow,
 };

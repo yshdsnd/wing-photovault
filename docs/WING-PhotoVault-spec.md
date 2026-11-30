@@ -208,13 +208,15 @@ flowchart TD
 | tier | 階層移動 |
 | backup-nas | NASバックアップ |
 | verify | 整合性検証 |
-| find | 検索・抽出（copy-to/move-to） |
+| find | 検索・抽出（`--presence present\|missing\|corrupted\|all` / `copy-to`） |
+| prune-missing | 確認済みの不要な `missing` レコードをDBから安全削除・孤児asset/content掃除（`--dry-run` 対応、実ファイル非操作） |
 | stats | 統計 |
 | groups | 連写管理 |
 | rate | 評価更新 |
 | upload-gphotos | Googleフォト送信 |
 | status | 状態確認 |
-| recover | 復旧 |
+| recover | 復旧（未完了ジャーナル照合・中断残骸 `.wingpv-copy-*.tmp` の安全掃除） |
+| cleanup | 管理対象ストレージ内の中断一時ファイル（`.wingpv-copy-*.tmp` 等）の検出・削除（`--dry-run` 対応、予定） |
 | benchmark | 性能測定 |
 
 変更系操作のdry-runは対象、予定、移動先、容量を出力し、写真資産・永続管理状態を変更しない。
@@ -378,6 +380,10 @@ flowchart TD
  F --> R[実ファイルとジャーナルを照合]
 ```
 ファイルシステムとDBの完全な原子性は前提としない。復旧時に実状態を照合する。異内容上書き、バックアップ隔離、自動purge、対象外変更を禁止。reparse point、長大パス、大文字小文字、ストレージ取り違え、多重起動、DBバックアップ、認証情報のログ漏洩に対処する。
+
+中断時の一時ファイル掃除（`cleanup` / `recover`、将来実装）:
+- `ingest` / `sync-backup` / `quarantine` 等のコピー中に `Ctrl+C` や電源断で残った孤立一時ファイル（`.wingpv-copy-<PID>-<連番>.tmp`）を、書き込み可能な管理対象ストレージ配下から安全に検出・削除する。
+- 安全条件: `--dry-run` プレビュー対応、`read_only` / `external` ストレージおよび管理ルート外は対象外、現在実行中プロセスの PID または一定時間未満の新しい `.tmp` は保護する。
 
 ### 12.2 Security by Design（信頼境界・入力検証・Core不変条件）
 個人用であっても家庭内LAN・外部ファイル・外部カタログを無条件に信頼しない。
