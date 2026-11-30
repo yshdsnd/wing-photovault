@@ -144,6 +144,15 @@ impl PerformanceConfig {
         };
         n.max(1)
     }
+
+    /// Resolve effective I/O worker concurrency for a specific storage, honoring any
+    /// per-storage `io_workers` override before falling back to the media-type default.
+    pub fn workers_for_storage(&self, storage: &StorageConfig) -> usize {
+        storage
+            .io_workers
+            .map(|n| n.max(1))
+            .unwrap_or_else(|| self.workers_for(storage.media))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -224,6 +233,10 @@ pub struct StorageConfig {
     /// e.g. Hot+NVMe (100) > Hot+SSD (85) > Warm+NVMe (80) > Warm+SSD (65) > Archive+HDD (30).
     #[serde(default)]
     pub priority: Option<i32>,
+    /// Optional per-storage I/O worker count override (e.g. higher for ZFS 10GbE NAS, lower for ARM NAS).
+    /// When omitted, falls back to `[performance]`'s media-type default (`workers_for(media)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_workers: Option<usize>,
     #[serde(default)]
     pub exclude_paths: Vec<PathBuf>,
 }
@@ -296,6 +309,12 @@ impl Config {
             if s.backup_mode == BackupMode::External && s.access_mode != AccessMode::ReadOnly {
                 return Err(CoreError::ConfigInvalid(format!(
                     "storage '{}' has backup_mode = 'external' and must set access_mode = 'read_only'",
+                    s.id
+                )));
+            }
+            if s.io_workers == Some(0) {
+                return Err(CoreError::ConfigInvalid(format!(
+                    "storage '{}' has io_workers = 0; must be >= 1 (or omitted for default)",
                     s.id
                 )));
             }
@@ -434,6 +453,7 @@ mod tests {
                 failure_domain: Some("nas-eagle".into()),
                 volume_id: None,
                 priority: None,
+                io_workers: None,
                 exclude_paths: vec![],
             }],
         };
@@ -452,6 +472,7 @@ mod tests {
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         assert!(!ext.allows_mutation());
@@ -467,6 +488,7 @@ mod tests {
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         assert!(managed_backup.allows_mutation());
@@ -503,6 +525,70 @@ mod tests {
             exif: ExifConfig::default(),
             stats,
             storages: vec![],
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn per_storage_io_workers_override_and_validation_works() {
+        let perf = PerformanceConfig {
+            nas_io_workers: 2,
+            ..Default::default()
+        };
+        let eagle = StorageConfig {
+            id: "nas_eagle".into(),
+            root: PathBuf::from("/mnt/eagle"),
+            media: MediaType::Nas,
+            tier: StorageTier::Backup,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::Managed,
+            failure_domain: Some("nas-eagle".into()),
+            volume_id: None,
+            priority: None,
+            io_workers: Some(6),
+            exclude_paths: vec![],
+        };
+        let saturn = StorageConfig {
+            id: "nas_saturn".into(),
+            root: PathBuf::from("/mnt/saturn"),
+            media: MediaType::Nas,
+            tier: StorageTier::Backup,
+            access_mode: AccessMode::ReadOnly,
+            backup_mode: BackupMode::External,
+            failure_domain: Some("nas-saturn".into()),
+            volume_id: None,
+            priority: None,
+            io_workers: Some(1),
+            exclude_paths: vec![],
+        };
+        let default_nas = StorageConfig {
+            id: "nas_default".into(),
+            root: PathBuf::from("/mnt/other"),
+            media: MediaType::Nas,
+            tier: StorageTier::Backup,
+            access_mode: AccessMode::ReadOnly,
+            backup_mode: BackupMode::External,
+            failure_domain: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        assert_eq!(perf.workers_for_storage(&eagle), 6);
+        assert_eq!(perf.workers_for_storage(&saturn), 1);
+        assert_eq!(perf.workers_for_storage(&default_nas), 2);
+
+        let mut bad = default_nas;
+        bad.io_workers = Some(0);
+        let cfg = Config {
+            host: HostConfig::default(),
+            general: GeneralConfig::default(),
+            scan: ScanConfig::default(),
+            hash: HashConfig::default(),
+            performance: perf,
+            exif: ExifConfig::default(),
+            stats: StatsConfig::default(),
+            storages: vec![bad],
         };
         assert!(cfg.validate().is_err());
     }

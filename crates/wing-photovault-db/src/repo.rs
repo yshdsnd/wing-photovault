@@ -4506,6 +4506,7 @@ impl Database {
             failure_domain: Some("bench-nvme".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -4518,6 +4519,7 @@ impl Database {
             failure_domain: Some("bench-nas".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         self.upsert_storage(&hot, "bench-host", StorageStatus::Online)?;
@@ -5074,6 +5076,7 @@ mod tests {
             failure_domain: Some("pc-nvme-g".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         let nas_win = StorageConfig {
@@ -5086,6 +5089,7 @@ mod tests {
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         let mut nas_bsd = nas_win.clone();
@@ -5170,6 +5174,7 @@ mod tests {
             failure_domain: None,
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "main-pc", StorageStatus::Online)
@@ -5232,6 +5237,7 @@ mod tests {
             failure_domain: None,
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "main-pc", StorageStatus::Online)
@@ -5412,6 +5418,7 @@ mod tests {
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&nas, "eagle", StorageStatus::Online)
@@ -5573,6 +5580,7 @@ mod tests {
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&nas, "eagle", StorageStatus::Online)
@@ -5714,6 +5722,7 @@ mod tests {
             failure_domain: None,
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&st, "pc", StorageStatus::Online).unwrap();
@@ -5806,6 +5815,7 @@ mod tests {
             failure_domain: None,
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&st, "pc", StorageStatus::Online).unwrap();
@@ -6004,6 +6014,7 @@ mod tests {
             failure_domain: None,
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&st, "pc", StorageStatus::Online).unwrap();
@@ -6164,6 +6175,7 @@ mod tests {
             failure_domain: Some("pc-nvme".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -6176,6 +6188,7 @@ mod tests {
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "pc", StorageStatus::Online).unwrap();
@@ -6295,6 +6308,7 @@ mod tests {
             failure_domain: None,
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -6307,6 +6321,7 @@ mod tests {
             failure_domain: None,
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "pc", StorageStatus::Online).unwrap();
@@ -6509,6 +6524,7 @@ mod tests {
             failure_domain: None,
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&st, "h1", StorageStatus::Online).unwrap();
@@ -6600,6 +6616,7 @@ mod tests {
             failure_domain: None,
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -6612,6 +6629,7 @@ mod tests {
             failure_domain: Some("eagle".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "h1", StorageStatus::Online).unwrap();
@@ -6959,6 +6977,7 @@ mod tests {
             failure_domain: None,
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -6971,6 +6990,7 @@ mod tests {
             failure_domain: Some("eagle".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "h1", StorageStatus::Online).unwrap();
@@ -7156,6 +7176,7 @@ mod tests {
             failure_domain: Some("pc-nvme".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         let eagle = StorageConfig {
@@ -7168,6 +7189,7 @@ mod tests {
             failure_domain: Some("nas-eagle".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         let saturn = StorageConfig {
@@ -7180,6 +7202,7 @@ mod tests {
             failure_domain: Some("nas-saturn".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&hot, "pc", StorageStatus::Online).unwrap();
@@ -7269,6 +7292,7 @@ mod tests {
             failure_domain: Some(id.into()),
             volume_id: None,
             priority,
+            io_workers: None,
             exclude_paths: vec![],
         };
 
@@ -7379,6 +7403,7 @@ mod tests {
             failure_domain: Some("nas".into()),
             volume_id: None,
             priority: Some(0),
+            io_workers: None,
             exclude_paths: vec![],
         };
         db.upsert_storage(&nas_bak, "nas", StorageStatus::Online)
@@ -7534,6 +7559,7 @@ mod tests {
             failure_domain: Some(domain.into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![],
         };
 

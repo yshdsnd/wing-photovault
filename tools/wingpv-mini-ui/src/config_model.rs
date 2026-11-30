@@ -19,6 +19,7 @@ pub struct StorageDraft {
     pub failure_domain: String,
     pub volume_id: String,
     pub priority_text: String,
+    pub io_workers_text: String,
     /// One path per line in the UI.
     pub exclude_paths_text: String,
 }
@@ -35,6 +36,7 @@ impl StorageDraft {
             failure_domain: String::new(),
             volume_id: String::new(),
             priority_text: String::new(),
+            io_workers_text: String::new(),
             exclude_paths_text: String::new(),
         }
     }
@@ -50,6 +52,7 @@ impl StorageDraft {
             failure_domain: "nas-eagle".to_string(),
             volume_id: String::new(),
             priority_text: String::new(),
+            io_workers_text: String::new(),
             exclude_paths_text: String::new(),
         }
     }
@@ -78,6 +81,7 @@ impl StorageDraft {
             failure_domain: s.failure_domain.clone().unwrap_or_default(),
             volume_id: s.volume_id.clone().unwrap_or_default(),
             priority_text: s.priority.map(|p| p.to_string()).unwrap_or_default(),
+            io_workers_text: s.io_workers.map(|w| w.to_string()).unwrap_or_default(),
             exclude_paths_text,
         };
         draft.enforce_invariants();
@@ -109,6 +113,7 @@ impl StorageDraft {
             }
         };
         let priority = self.priority_text.trim().parse::<i32>().ok();
+        let io_workers = self.io_workers_text.trim().parse::<usize>().ok();
         let access_mode = if self.backup_mode == BackupMode::External {
             AccessMode::ReadOnly
         } else {
@@ -125,6 +130,7 @@ impl StorageDraft {
             failure_domain,
             volume_id,
             priority,
+            io_workers,
             exclude_paths,
         }
     }

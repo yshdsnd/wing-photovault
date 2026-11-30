@@ -220,6 +220,7 @@ mod tests {
             failure_domain: Some("pc-nvme-test".into()),
             volume_id: None,
             priority: None,
+            io_workers: None,
             exclude_paths: vec![skip_dir],
         };
         let exts: HashSet<String> = [".jpg", ".cr3"].into_iter().map(String::from).collect();

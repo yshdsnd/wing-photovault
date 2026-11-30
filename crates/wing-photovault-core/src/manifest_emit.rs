@@ -89,6 +89,7 @@ where
         failure_domain: None,
         volume_id: None,
         priority: None,
+        io_workers: None,
         exclude_paths: opts.exclude_paths.clone(),
     };
 

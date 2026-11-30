@@ -1119,7 +1119,7 @@ fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             ..Default::default()
         };
 
-        let workers = cfg.performance.workers_for(storage.media);
+        let workers = cfg.performance.workers_for_storage(storage);
         let cooldown_enabled = cooldown_every > 0 && cooldown_secs > 0;
         let base_batch = cfg.performance.db_batch_size.max(1);
         let batch_size = if cooldown_enabled {
@@ -3423,7 +3423,7 @@ fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: OutputFormat) ->
         let candidates =
             db.select_verify_candidates(&storage.id, cutoff_iso.as_deref(), opts.limit)?;
         let total = candidates.len() as u64;
-        let workers = cfg.performance.workers_for(storage.media).max(1);
+        let workers = cfg.performance.workers_for_storage(storage).max(1);
 
         let pb = if opts.quiet || total == 0 {
             ProgressBar::hidden()
@@ -3896,6 +3896,7 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
         failure_domain: None,
         volume_id: None,
         priority: None,
+        io_workers: None,
         exclude_paths: Vec::new(),
     };
     let allowed_exts = cfg.normalized_extensions();
@@ -3957,7 +3958,7 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
 
     let source_root_name = opts.source.file_name().and_then(|s| s.to_str());
     let batch_size = cfg.performance.db_batch_size.clamp(1, 256);
-    let workers = cfg.performance.workers_for(dst_storage.media);
+    let workers = cfg.performance.workers_for_storage(dst_storage);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build()
@@ -5333,7 +5334,7 @@ fn cmd_sync_backup(
         let p = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr());
         p.set_style(
             ProgressStyle::with_template(
-                "[{elapsed_precise}] sync-backup {pos}/{len} ({percent}%) {msg}",
+                "[{elapsed_precise}] sync-backup {pos}/{len} ({percent}%) {msg} ETA {eta}",
             )
             .unwrap_or_else(|_| ProgressStyle::default_bar()),
         );
@@ -5357,17 +5358,22 @@ fn cmd_sync_backup(
         items: Vec::new(),
     };
 
-    let mut synced_inputs: Vec<UpsertFileInput> = Vec::new();
-    let mut since_cooldown = 0usize;
+    struct SyncTask {
+        cand: wing_photovault_db::SyncBackupCandidateRow,
+        src_abs: PathBuf,
+        dst_abs: PathBuf,
+    }
 
+    let mut tasks: Vec<SyncTask> = Vec::with_capacity(candidates.len());
     for cand in candidates {
-        pb.inc(1);
         let Some(src_st) = storage_map.get(cand.src_storage_id.as_str()) else {
             report.skipped_source_offline += 1;
+            pb.inc(1);
             continue;
         };
         if !src_st.root.is_dir() {
             report.skipped_source_offline += 1;
+            pb.inc(1);
             continue;
         }
         let src_abs = match safe_join_rel_path(&src_st.root, &cand.rel_path, false) {
@@ -5381,6 +5387,7 @@ fn cmd_sync_backup(
                     status: "error".into(),
                     detail: Some(err),
                 });
+                pb.inc(1);
                 continue;
             }
         };
@@ -5395,169 +5402,292 @@ fn cmd_sync_backup(
                     status: "error".into(),
                     detail: Some(err),
                 });
+                pb.inc(1);
                 continue;
             }
         };
-
-        let journal_id = if !opts.dry_run {
-            Some(db.insert_journal_entry(&JournalEntryInput {
-                op_group_id: op_group_id.clone(),
-                op_type: "backup".to_string(),
-                state: "planned".to_string(),
-                host_id: Some(cfg.host.id.clone()),
-                asset_id: cand.asset_id,
-                file_id: Some(cand.file_id),
-                src_storage_id: Some(cand.src_storage_id.clone()),
-                src_rel_path: Some(cand.rel_path.clone()),
-                dst_storage_id: Some(dst_storage.id.clone()),
-                dst_rel_path: Some(cand.rel_path.clone()),
-                expected_algo: Some(cand.hash_algo.as_str().to_string()),
-                expected_hash: Some(cand.hash_hex.clone()),
-                actual_hash: None,
-                byte_size: Some(cand.byte_size as i64),
-                error_message: None,
-            })?)
-        } else {
-            None
-        };
-
-        let copy_res = verified_copy_file(
-            &src_abs,
-            &dst_abs,
-            cand.hash_algo,
-            Some(&cand.hash_hex),
-            opts.dry_run,
-        );
-
-        match copy_res.status {
-            CopyStatus::WouldCopy => {
-                report.would_copy += 1;
-                report.items.push(SyncBackupItemResult {
-                    src_storage_id: cand.src_storage_id,
-                    rel_path: cand.rel_path,
-                    byte_size: cand.byte_size,
-                    status: "would_copy".into(),
-                    detail: None,
-                });
-            }
-            CopyStatus::Copied | CopyStatus::SkippedIdentical => {
-                let is_copied = copy_res.status == CopyStatus::Copied;
-                if is_copied {
-                    report.copied += 1;
-                    report.bytes_copied += copy_res.byte_size;
-                } else {
-                    report.skipped_identical += 1;
-                }
-                if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "committed", Some(&cand.hash_hex), None)?;
-                }
-                let dst_role = if cand.role == "sidecar" {
-                    FileRole::Sidecar
-                } else {
-                    FileRole::Backup
-                };
-                synced_inputs.push(UpsertFileInput {
-                    storage_id: dst_storage.id.clone(),
-                    rel_path: cand.rel_path.clone(),
-                    file_name: cand.file_name,
-                    file_stem: cand.file_stem,
-                    ext: cand.ext,
-                    byte_size: cand.byte_size,
-                    mtime_ns: cand.mtime_ns,
-                    ctime_ns: cand.ctime_ns,
-                    media_kind: cand.media_kind,
-                    format: cand.format,
-                    role: dst_role,
-                    hash_algo: cand.hash_algo,
-                    hash_hex: cand.hash_hex,
-                    partial_hash: cand.partial_hash,
-                    metadata: None,
-                });
-                report.items.push(SyncBackupItemResult {
-                    src_storage_id: cand.src_storage_id,
-                    rel_path: cand.rel_path,
-                    byte_size: cand.byte_size,
-                    status: if is_copied {
-                        "copied".into()
-                    } else {
-                        "skipped_identical".into()
-                    },
-                    detail: copy_res.detail,
-                });
-            }
-            CopyStatus::ConflictDifferentContent => {
-                report.conflicts += 1;
-                if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "failed", None, copy_res.detail.as_deref())?;
-                }
-                report.items.push(SyncBackupItemResult {
-                    src_storage_id: cand.src_storage_id,
-                    rel_path: cand.rel_path,
-                    byte_size: cand.byte_size,
-                    status: "conflict".into(),
-                    detail: copy_res.detail,
-                });
-            }
-            CopyStatus::MissingSource | CopyStatus::Failed => {
-                report.errors += 1;
-                if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "failed", None, copy_res.detail.as_deref())?;
-                }
-                report.items.push(SyncBackupItemResult {
-                    src_storage_id: cand.src_storage_id,
-                    rel_path: cand.rel_path,
-                    byte_size: cand.byte_size,
-                    status: "error".into(),
-                    detail: copy_res.detail,
-                });
-            }
-        }
-
-        since_cooldown += 1;
-        pb.set_message(format!(
-            "copied={} ({})",
-            report.copied + report.would_copy,
-            human_bytes(report.bytes_copied)
-        ));
-        if opts.cooldown_every > 0
-            && opts.cooldown_secs > 0
-            && since_cooldown >= opts.cooldown_every
-        {
-            thread::sleep(Duration::from_secs(opts.cooldown_secs));
-            since_cooldown = 0;
-        }
+        tasks.push(SyncTask {
+            cand,
+            src_abs,
+            dst_abs,
+        });
     }
-    pb.finish_and_clear();
 
-    if !opts.dry_run && !synced_inputs.is_empty() {
-        let scan_run_id = db.start_scan_run(&dst_storage.id, "sync-backup")?;
-        let batch_size = cfg.performance.db_batch_size.max(1);
-        let mut added = 0u64;
-        let mut updated = 0u64;
-        for chunk in synced_inputs.chunks(batch_size) {
-            let (a, u) = db.upsert_scanned_batch(chunk, scan_run_id)?;
-            added += a;
-            updated += u;
+    let workers = if opts.dry_run || (opts.cooldown_every > 0 && opts.cooldown_secs > 0) {
+        1
+    } else {
+        cfg.performance.workers_for_storage(dst_storage).max(1)
+    };
+    let flush_batch_size = cfg.performance.db_batch_size.clamp(1, 100);
+    let scan_run_id = if !opts.dry_run && !tasks.is_empty() {
+        Some(db.start_scan_run(&dst_storage.id, "sync-backup")?)
+    } else {
+        None
+    };
+
+    let mut pending_db_inputs: Vec<UpsertFileInput> = Vec::with_capacity(flush_batch_size);
+    let mut pending_journals: Vec<JournalEntryInput> = Vec::with_capacity(flush_batch_size);
+    let mut total_db_added: u64 = 0;
+    let mut total_db_updated: u64 = 0;
+    let mut since_cooldown = 0usize;
+    let copy_started = Instant::now();
+
+    let flush_batches = |db: &mut Database,
+                         scan_run_id: Option<i64>,
+                         pending_journals: &mut Vec<JournalEntryInput>,
+                         pending_db_inputs: &mut Vec<UpsertFileInput>,
+                         total_db_added: &mut u64,
+                         total_db_updated: &mut u64|
+     -> Result<()> {
+        if !pending_journals.is_empty() {
+            db.insert_journal_entries_batch(pending_journals)?;
+            pending_journals.clear();
         }
-        let sr = db.link_sidecar_files(&dst_storage.id)?;
-        let _ = sr;
-        db.finish_scan_run(
-            &ScanRunSummary {
-                scan_run_id,
-                storage_id: dst_storage.id.clone(),
-                mode: "sync-backup".to_string(),
-                status: "completed".to_string(),
-                files_scanned: report.candidates,
-                files_added: added,
-                files_updated: updated,
-                files_skipped: report.skipped_identical + report.skipped_source_offline,
-                files_missing: 0,
-                bytes_hashed: report.bytes_copied,
-                error_count: report.errors + report.conflicts,
-                raw_jpeg_merged: 0,
-            },
-            None,
+        if let Some(rid) = scan_run_id {
+            if !pending_db_inputs.is_empty() {
+                let (a, u) = db.upsert_scanned_batch(pending_db_inputs, rid)?;
+                *total_db_added += a;
+                *total_db_updated += u;
+                pending_db_inputs.clear();
+            }
+        }
+        Ok(())
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<(SyncTask, VerifiedCopyResult)>(workers * 4);
+    let task_queue = Mutex::new(std::collections::VecDeque::from(tasks));
+    let dry_run_flag = opts.dry_run;
+
+    let scope_res: Result<()> = thread::scope(|s| {
+        for _ in 0..workers {
+            let tx_w = tx.clone();
+            let q_ref = &task_queue;
+            s.spawn(move || loop {
+                let next_task = {
+                    let mut guard = q_ref.lock().unwrap();
+                    guard.pop_front()
+                };
+                let Some(task) = next_task else {
+                    break;
+                };
+                let copy_res = verified_copy_file(
+                    &task.src_abs,
+                    &task.dst_abs,
+                    task.cand.hash_algo,
+                    Some(&task.cand.hash_hex),
+                    dry_run_flag,
+                );
+                if tx_w.send((task, copy_res)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+
+        for (task, copy_res) in rx {
+            let cand = task.cand;
+            pb.inc(1);
+            match copy_res.status {
+                CopyStatus::WouldCopy => {
+                    report.would_copy += 1;
+                    report.items.push(SyncBackupItemResult {
+                        src_storage_id: cand.src_storage_id,
+                        rel_path: cand.rel_path,
+                        byte_size: cand.byte_size,
+                        status: "would_copy".into(),
+                        detail: None,
+                    });
+                }
+                CopyStatus::Copied | CopyStatus::SkippedIdentical => {
+                    let is_copied = copy_res.status == CopyStatus::Copied;
+                    if is_copied {
+                        report.copied += 1;
+                        report.bytes_copied += copy_res.byte_size;
+                    } else {
+                        report.skipped_identical += 1;
+                    }
+                    if !opts.dry_run {
+                        pending_journals.push(JournalEntryInput {
+                            op_group_id: op_group_id.clone(),
+                            op_type: "backup".to_string(),
+                            state: "committed".to_string(),
+                            host_id: Some(cfg.host.id.clone()),
+                            asset_id: cand.asset_id,
+                            file_id: Some(cand.file_id),
+                            src_storage_id: Some(cand.src_storage_id.clone()),
+                            src_rel_path: Some(cand.rel_path.clone()),
+                            dst_storage_id: Some(dst_storage.id.clone()),
+                            dst_rel_path: Some(cand.rel_path.clone()),
+                            expected_algo: Some(cand.hash_algo.as_str().to_string()),
+                            expected_hash: Some(cand.hash_hex.clone()),
+                            actual_hash: Some(cand.hash_hex.clone()),
+                            byte_size: Some(cand.byte_size as i64),
+                            error_message: None,
+                        });
+                        let dst_role = if cand.role == "sidecar" {
+                            FileRole::Sidecar
+                        } else {
+                            FileRole::Backup
+                        };
+                        pending_db_inputs.push(UpsertFileInput {
+                            storage_id: dst_storage.id.clone(),
+                            rel_path: cand.rel_path.clone(),
+                            file_name: cand.file_name,
+                            file_stem: cand.file_stem,
+                            ext: cand.ext,
+                            byte_size: cand.byte_size,
+                            mtime_ns: cand.mtime_ns,
+                            ctime_ns: cand.ctime_ns,
+                            media_kind: cand.media_kind,
+                            format: cand.format,
+                            role: dst_role,
+                            hash_algo: cand.hash_algo,
+                            hash_hex: cand.hash_hex,
+                            partial_hash: cand.partial_hash,
+                            metadata: None,
+                        });
+                    }
+                    report.items.push(SyncBackupItemResult {
+                        src_storage_id: cand.src_storage_id,
+                        rel_path: cand.rel_path,
+                        byte_size: cand.byte_size,
+                        status: if is_copied {
+                            "copied".into()
+                        } else {
+                            "skipped_identical".into()
+                        },
+                        detail: copy_res.detail,
+                    });
+                }
+                CopyStatus::ConflictDifferentContent => {
+                    report.conflicts += 1;
+                    if !opts.dry_run {
+                        pending_journals.push(JournalEntryInput {
+                            op_group_id: op_group_id.clone(),
+                            op_type: "backup".to_string(),
+                            state: "failed".to_string(),
+                            host_id: Some(cfg.host.id.clone()),
+                            asset_id: cand.asset_id,
+                            file_id: Some(cand.file_id),
+                            src_storage_id: Some(cand.src_storage_id.clone()),
+                            src_rel_path: Some(cand.rel_path.clone()),
+                            dst_storage_id: Some(dst_storage.id.clone()),
+                            dst_rel_path: Some(cand.rel_path.clone()),
+                            expected_algo: Some(cand.hash_algo.as_str().to_string()),
+                            expected_hash: Some(cand.hash_hex.clone()),
+                            actual_hash: None,
+                            byte_size: Some(cand.byte_size as i64),
+                            error_message: copy_res.detail.clone(),
+                        });
+                    }
+                    report.items.push(SyncBackupItemResult {
+                        src_storage_id: cand.src_storage_id,
+                        rel_path: cand.rel_path,
+                        byte_size: cand.byte_size,
+                        status: "conflict".into(),
+                        detail: copy_res.detail,
+                    });
+                }
+                CopyStatus::MissingSource | CopyStatus::Failed => {
+                    report.errors += 1;
+                    if !opts.dry_run {
+                        pending_journals.push(JournalEntryInput {
+                            op_group_id: op_group_id.clone(),
+                            op_type: "backup".to_string(),
+                            state: "failed".to_string(),
+                            host_id: Some(cfg.host.id.clone()),
+                            asset_id: cand.asset_id,
+                            file_id: Some(cand.file_id),
+                            src_storage_id: Some(cand.src_storage_id.clone()),
+                            src_rel_path: Some(cand.rel_path.clone()),
+                            dst_storage_id: Some(dst_storage.id.clone()),
+                            dst_rel_path: Some(cand.rel_path.clone()),
+                            expected_algo: Some(cand.hash_algo.as_str().to_string()),
+                            expected_hash: Some(cand.hash_hex.clone()),
+                            actual_hash: None,
+                            byte_size: Some(cand.byte_size as i64),
+                            error_message: copy_res.detail.clone(),
+                        });
+                    }
+                    report.items.push(SyncBackupItemResult {
+                        src_storage_id: cand.src_storage_id,
+                        rel_path: cand.rel_path,
+                        byte_size: cand.byte_size,
+                        status: "error".into(),
+                        detail: copy_res.detail,
+                    });
+                }
+            }
+
+            if pending_db_inputs.len() >= flush_batch_size
+                || pending_journals.len() >= flush_batch_size
+            {
+                flush_batches(
+                    &mut db,
+                    scan_run_id,
+                    &mut pending_journals,
+                    &mut pending_db_inputs,
+                    &mut total_db_added,
+                    &mut total_db_updated,
+                )?;
+            }
+
+            let elapsed_s = copy_started.elapsed().as_secs_f64();
+            let mbps = if elapsed_s > 0.05 && report.bytes_copied > 0 {
+                (report.bytes_copied as f64 / (1024.0 * 1024.0)) / elapsed_s
+            } else {
+                0.0
+            };
+            pb.set_message(format!(
+                "copied={} ({}, {:.1} MB/s)",
+                report.copied + report.would_copy,
+                human_bytes(report.bytes_copied),
+                mbps
+            ));
+
+            since_cooldown += 1;
+            if opts.cooldown_every > 0
+                && opts.cooldown_secs > 0
+                && since_cooldown >= opts.cooldown_every
+            {
+                thread::sleep(Duration::from_secs(opts.cooldown_secs));
+                since_cooldown = 0;
+            }
+        }
+        Ok(())
+    });
+    pb.finish_and_clear();
+    scope_res?;
+
+    if !opts.dry_run {
+        flush_batches(
+            &mut db,
+            scan_run_id,
+            &mut pending_journals,
+            &mut pending_db_inputs,
+            &mut total_db_added,
+            &mut total_db_updated,
         )?;
+        if let Some(rid) = scan_run_id {
+            let _ = db.link_sidecar_files(&dst_storage.id)?;
+            db.finish_scan_run(
+                &ScanRunSummary {
+                    scan_run_id: rid,
+                    storage_id: dst_storage.id.clone(),
+                    mode: "sync-backup".to_string(),
+                    status: "completed".to_string(),
+                    files_scanned: report.candidates,
+                    files_added: total_db_added,
+                    files_updated: total_db_updated,
+                    files_skipped: report.skipped_identical + report.skipped_source_offline,
+                    files_missing: 0,
+                    bytes_hashed: report.bytes_copied,
+                    error_count: report.errors + report.conflicts,
+                    raw_jpeg_merged: 0,
+                },
+                None,
+            )?;
+        }
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
@@ -5571,11 +5701,14 @@ fn cmd_sync_backup(
         }
         OutputFormat::Text => {
             let prefix = if report.dry_run { "[dry-run] " } else { "" };
+            let secs = (report.elapsed_ms as f64 / 1000.0).max(0.001);
+            let avg_mbps = (report.bytes_copied as f64 / (1024.0 * 1024.0)) / secs;
             println!(
-                "{prefix}Sync-Backup -> [{}] (domain={}, {:.2}s): candidates={} copied={} would_copy={} skipped_identical={} src_offline={} conflicts={} errors={} bytes={}",
+                "{prefix}Sync-Backup -> [{}] (domain={}, {:.2}s, {:.1} MB/s): candidates={} copied={} would_copy={} skipped_identical={} src_offline={} conflicts={} errors={} bytes={}",
                 report.dst_storage_id,
                 report.dst_failure_domain,
                 report.elapsed_ms as f64 / 1000.0,
+                avg_mbps,
                 report.candidates,
                 report.copied,
                 report.would_copy,
@@ -5855,6 +5988,7 @@ fn cmd_benchmark(
         failure_domain: None,
         volume_id: None,
         priority: None,
+        io_workers: None,
         exclude_paths: Vec::new(),
     };
 
