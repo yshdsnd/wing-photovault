@@ -1,8 +1,8 @@
 # WING PhotoVault — 開発ステータス・引き継ぎメモ
 
-- Last Updated: 2026-11-30
-- Current Phase: **Phase 2（操作ジャーナル・整合性検証・リムーバブル取り込み・安全隔離／復元）＋ 3-2-1 バックアップ同期＆軽量 ARM エージェント＋`warm`/`priority` (Schema v6) 完了**
-- Branch: `main`（ワークスペース 45 テスト＋Mini UI 3 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0 / `eagle.local` FreeBSD 検証済み）
+- Last Updated: 2026-12-01
+- Current Phase: **Phase 2 完了 ＋ UX 改善 Phase A（CLI タスク型コマンド・対話式 `setup` ウィザード・日英ヘルプ統一・`--help-expert`）完了 → 次は Phase B（egui UI 作り直し）**
+- Branch: `main`（ワークスペース 52 テスト＋Mini UI 3 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 > ユーザー目線の段階的導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)、AI 運用プレイブックは [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) を参照してください。
@@ -12,12 +12,13 @@
 ## 1. 実装済み機能（Phase 1 + Phase 2 + マルチ NAS 運用）
 
 ### Core (`crates/wing-photovault-core`)
-- 複数ストレージ定義（`[[storages]]`）：`media`（`nvme`/`ssd`/`hdd`/`nas`/`removable`）、`tier`（`inbox`/`hot`/`warm`/`archive`/`backup`/`quarantine`）、`priority`（省略時は `tier`×`media` から自動算出、`Hot+NVMe=100` > `Warm+SSD=65` > `Archive+HDD=30`）、`access_mode`（`managed`/`read_only`）、`backup_mode`（`none`/`managed`/`external`）、`failure_domain`、`volume_id`、`exclude_paths`、`nvme_io_workers` 分離対応
-- Fail Closed 設定検証（`backup_mode = "external"` は `access_mode = "read_only"` を必須強制）
-- ストリーミング BLAKE3 / SHA-256 ハッシュ＋部分ハッシュ（32-bit 安全 `u64`）
+- 複数ストレージ定義（`[[storages]]`）：`media`（`nvme`/`ssd`/`hdd`/`nas`/`removable`）、`tier`（`inbox`/`hot`/`warm`/`archive`/`backup`/`quarantine`）、`priority`（省略時は `tier`×`media` から自動算出、`Hot+NVMe=100` > `Warm+SSD=65` > `Archive+HDD=30`）、`io_workers`（ストレージ個別の I/O 並列度オーバーライド）、`access_mode`（`managed`/`read_only`）、`backup_mode`（`none`/`managed`/`external`）、`failure_domain`、`volume_id`、`exclude_paths`、`nvme_io_workers` 分離対応、`[general].lang`（`auto`/`en`/`ja`・`jp`）
+- Fail Closed 設定検証（`backup_mode = "external"` は `access_mode = "read_only"` を必須強制、`io_workers = 0` や不正な `lang` を拒否）
+- `platform.rs` / `config_edit.rs`（OS 別ドライブ／マウント候補検出、`toml_edit` による既存コメント・`[exif.lens_aliases]` 保持の差分編集、`.bak` 退避＋検証失敗時自動ロールバック）
+- ストリーミング BLAKE3 / SHA-256 ハッシュ＋部分ハッシュ（32-bit 安全 `u64`）＋conflict 時の `src`/`dst` サイズ・解像度（EXIF＋JPEG SOF）・mtime 自動比較
 - ハイブリッド EXIF 解析（`MetadataSession`）:
   - **高速 Rust ネイティブ**: JPEG / CR2 / Canon CR3（ISOBMFF `moov -> uuid -> CMT1/CMT2` 直接走査、画像本体スキップ）＋ CRW 同伴 `.THM` ネイティブ読み取り
-  - **常駐 ExifTool（`-stay_open True`）**: `backend = "auto"` 時、CRW・動画（MP4/MOV）・HEIF、旧型 CR2、および `LensModel` 欠落の Canon EOS CR3/JPEG のみ自動フォールバック（コンデジ・スマホ JPEG は除外）。`[exif.lens_aliases]` による表記正規化対応
+  - **常駐 ExifTool（`-stay_open True`）**: `backend = "auto"` 時、CRW・動画（MP4/MOV）・HEIF、旧型 CR2、および `LensModel` 欠落の Canon EOS CR3/JPEG のみ自動フォールバック（コンデジ・スマホ JPEG は除外、静止画 ISOBMFF のダミー `Duration` は自動除外）。`[exif.lens_aliases]` による表記正規化対応
 - DB レス軽量マニフェスト出力エンジン（`manifest_emit.rs`）＋マニフェスト入力検証（`ScanManifestRecord::validate`: `..` パストラバーサル・不正ハッシュ拒否）
 - スキャナで macOS AppleDouble リソースフォーク（`._*`）を自動除外
 
@@ -39,20 +40,24 @@
 - 3-2-1 複数障害ドメイン集計（`backed_up_2plus_domains` / `by_backup_domain`）および Managed Backup 未同期候補抽出（`select_sync_backup_candidates`）
 
 ### CLI (`crates/wing-photovault-cli` / バイナリ名 `wingpv`)
-- **基本タスクコマンド（ユーザーフレンドリー層）**:
+- **基本タスクコマンド（ユーザーフレンドリー層・`--help` 既定表示）**:
   - `setup`（対話式設定ウィザード: ドライブ検出＋用途選択から `[[storages]]` 自動生成、`toml_edit` による既存コメント・`lens_aliases` 保持の差分編集、`.bak` 退避＋検証失敗時自動ロールバック）
   - `check`（1 画面ヘルスチェック: ストレージ状態・バックアップ達成率・ストレージ別未バックアップ内訳・`missing` / `failed` / 未完了ジャーナル・おすすめの次の操作、`--format json` で UI ダッシュボード連携対応）
   - `import <CARD>`（`ingest` 簡略版: オンライン最優先 `hot` ストレージ自動選択＋`--preserve-camera-dir` 既定＋dry-run 確認付き）
   - `backup`（`sync-backup` 簡略版: 全オンライン Managed Backup へ dry-run 確認付き一括同期、`--yes` / `--to` / `--from` 対応）
-- `init` / `scan`（3 ステージ有界キュー・ストリーミングパイプライン、`PauseGate` クールダウン、`--storage`, `--full`, `--export-jsonl`, `--cooldown-every`, `--cooldown-secs`, `--max-files`）
-- `export-manifest` / `emit-manifest` / `import-manifest`（FreeBSD NAS ローカルスキャンおよび `wingpv-agent` からの JSONL 取り込み、`[exif.lens_aliases]` 自動適用）
-- `normalize-lenses`（再スキャン不要で既存 DB の `lens_model_raw` から `[exif.lens_aliases]` を再適用、`--dry-run` 対応）
-- `link-derivatives`（Lightroom Classic 等のレタッチ済み／リサイズ書き出し JPEG を撮影日時 `captured_at`＋`subsec`/ファイル名/カメラ・シリアル互換ガードで元の論理 Asset に関連付け、`role = 'exported'` 付与・元 Asset ID 維持・曖昧時 Fail Closed・`--dry-run` 対応）
-- `verify` / `journal`（Phase 2-1: 実体ファイルのハッシュ再計算によるサイレントビットロット・欠損・外部変更検知、他ストレージ上の健全コピー有無の即時表示、`--older-than-days` / `--limit` / `--cooldown-*` / `--dry-run` 対応、異常の `operation_journal` 記録と `journal [--incomplete]` 閲覧）
-- `ingest` & `volume_id` 本人確認（Phase 2-2: SD/CFexpress 等の使い捨て一時メディアからの安全取り込み — カードは読み取り専用＆`storages` 非登録、既出ハッシュ自動スキップ、`YYYY/YYYY_MM_DD/` 日付整理＋`--subdir`＋`--preserve-camera-dir`（`100EOSR5`/`101EOSR5`/`100EOSR6` 等のカメラフォルダ構造維持で連番ラップ・複数ボディ衝突を回避）＋ハッシュ検証付きコピー＋`db_batch_size` 件ごとの逐次バッチ DB 登録＆RAW+JPEG 統合＋`operation_journal` 記録、`--dry-run` 対応。外付け HDD 等には `<root>/.wing-volume-id` によるボリューム取り違え Fail Closed 保護を `scan`/`verify`/`ingest` 全般に適用）
-- `quarantine` / `restore`（Phase 2-3: 管理対象ストレージの重複ファイルを「keep コピー実体検証 → 隔離先へハッシュ検証付きコピー → `operation_journal` / `quarantine_records` 記録 → 元ファイル削除」の順序で安全隔離、`read_only`/`backup`/`external` および最後の1コピーは完全保護、`restore <ID>|--all` で元パス＆元 Asset ID をそのまま復元、いずれも `--dry-run` 対応）
-- `sync-backup`（未バックアップファイルを `Managed Backup` へハッシュ検証付き安全同期＋`operation_journal` 記録＋即時 DB 登録、`External Backup` や `read_only` への書き込みは Fail Closed 拒否、`--dry-run`・完全冪等）
-- `status` / `stats`（`--percent`, `--by-year`, `--gear-history`, `--cost-per-shot`, `--split-extenders`, `--focal-dist` / `--focal-35mm`＋`[stats.camera_crop_factors]`, `--year`/`--camera`/`--lens` 絞り込み、`--export-timeline-svg`、3-2-1 複数障害ドメイン集計、**`--coverage` / `--export-coverage-svg` / `--coverage-by-bytes`** ストレージ横断分布・重複・未バックアップ帯グラフ可視化）/ `duplicates` / `find`（キーセットページング、`--role`, `--asset-id`, `--unbacked`, `--copy-to`＋`--with-companions`）/ `benchmark`
+  - `find`（キーセットページング、`--presence present|missing|corrupted|all`, `--role`, `--asset-id`, `--unbacked`, `--copy-to`＋`--with-companions`）
+  - **日英ヘルプ統一 ＆ `--help-expert`**: `--lang <auto|en|ja>` / `[general].lang` で全 23 サブコマンド・全オプションの説明を日英統一（翻訳漏れ自動検出テスト付き）。通常 `--help` は基本 5 コマンドのみ表示し、`--help-expert` で上級者・スクリプト向け全コマンドを表示。
+- **上級者・運用コマンド（`--help-expert` で表示、直接実行は従来どおり互換）**:
+  - `init` / `scan`（3 ステージ有界キュー・ストリーミングパイプライン、`PauseGate` クールダウン、`--storage`, `--full`, `--export-jsonl`, `--cooldown-every`, `--cooldown-secs`, `--max-files`）
+  - `export-manifest` / `emit-manifest` / `import-manifest`（FreeBSD NAS ローカルスキャンおよび `wingpv-agent` からの JSONL 取り込み、プログレスバー付き、`[exif.lens_aliases]` 自動適用）
+  - `normalize-lenses`（再スキャン不要で既存 DB の `lens_model_raw` から `[exif.lens_aliases]` を再適用、`--dry-run` 対応）
+  - `link-derivatives`（レタッチ／縮小 JPEG を元 Asset へ安全紐付け、`role = 'exported'` 付与、`--storage` / `--path-contains` / `--raw-only` / `--dry-run` 対応）
+  - `prune-missing`（確認済みの不要な `presence = 'missing'` レコードを DB から安全削除＋孤児 asset/content 掃除、`--storage` / `--path-contains` / `--show <N>` / `--dry-run` 対応、実ファイル非操作）
+  - `verify` / `journal`（Phase 2-1: 実体ファイルのハッシュ再計算によるサイレントビットロット・欠損・外部変更検知、異常の `operation_journal` 記録と `journal [--state failed] [--incomplete]` 閲覧）
+  - `ingest` & `volume_id` 本人確認（Phase 2-2: 2 段階 `partial_hash` プリフィルタ＋`io_workers` 並列 1 パス検証コピー＋`MB/s`/`ETA` 表示＋逐次バッチ DB 登録、`--subdir` / `--preserve-camera-dir` / `--dry-run` 対応）
+  - `quarantine` / `restore`（Phase 2-3: 管理対象ストレージの重複ファイルを安全隔離・元パス＆元 Asset ID 維持復元、`--dry-run` 対応）
+  - `sync-backup`（`io_workers` 並列化＋100 件逐次バッチ DB/ジャーナル登録＋`MB/s`/`ETA` 表示＋conflict 時の `src`/`dst` 縦揃え詳細表示、`External Backup`・`read_only` は Fail Closed 拒否、`--dry-run`・完全冪等）
+  - `status` / `stats`（`--percent`, `--by-year`, `--gear-history`, `--cost-per-shot`, `--split-extenders`, `--focal-dist` / `--focal-35mm`, `--year`/`--camera`/`--lens`, `--export-timeline-svg`, 3-2-1 複数障害ドメイン集計, `--coverage` / `--export-coverage-svg` / `--coverage-by-bytes`）/ `duplicates` / `benchmark`
 
 ### テスト用ミニ UI (`tools/wingpv-mini-ui` / バイナリ名 `wingpv-mini-ui`)
 - Rust (`egui` / `eframe` + `rfd`) による単体実行 `.exe` ツール（ヘッドレス FreeBSD ビルドに影響しないようワークスペース `exclude` で分離しつつ、`wing-photovault-core` の型・Fail Closed 検証を共有）
@@ -86,23 +91,21 @@
 
 ## 3. 進行中・次のタスク候補
 
-1. **メイン PC `Ikaros` での実戦取り込み（築城基地航空祭 5,663 枚）**
-   - `Ikaros` で `git pull` → `cargo build --release -p wing-photovault-cli`（および必要なら `wingpv-mini-ui` ビルド）
-   - 本番 `wing-photovault.toml` 作成（複数 NVMe `hot`・SATA SSD `warm`・HDD `archive`・`eagle` Managed Backup・`saturn` External Backup、`priority` / `volume_id` 設定）
-   - `wingpv ingest <CARD> --to <hot_nvme> --subdir tsuiki --preserve-camera-dir --dry-run` → 本取り込み → `sync-backup` で `eagle` へ同期
-   - `eagle.local` も最新 `main`（Schema v6 / `warm` / `priority` / `--preserve-camera-dir`）へ `git pull` & release ビルド更新（現在 `eagle` は `49772a8` / Schema v5）
-2. **実運用 3 層トポロジの本格稼働**
-   - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン（`tmux`＋`--cooldown-every`、目安 26〜30 時間）→ `eagle-scan.db` / `Ikaros` DB へ `import-manifest` し、全写真の 3-2-1 バックアップ達成率を実測
-   - `eagle` を `Managed Backup`（`access_mode = "managed"`, `backup_mode = "managed"`）として運用する設定切り替え＆実運用テスト
-3. **ミニ UI (`wingpv-mini-ui`) の実用拡充**
-   - `sync-backup` / `verify` / `quarantine` / `restore` 操作タブの追加、および 3-2-1 バックアップ状況の簡易ダッシュボード表示
-4. **Phase 2 補完・運用ユーティリティ**
+1. **UX 改善 Phase B: `wingpv-mini-ui`（egui / eframe 継続）のユーザーフレンドリー化作り直し（最優先）**
+   - **ホーム（ダッシュボード）**: `wingpv check --format json` を読み込んでバックアップ達成率・ストレージ一覧・注意項目・おすすめアクションをワンクリック表示（UI は DB を直接触らない原則を維持）。
+   - **初回起動・設定ウィザード画面**: `config_edit.rs` / `platform.rs` を共有し、ドライブ検出＋用途選択からコメント保持で `wing-photovault.toml` を作成・差分編集。
+   - **タスク画面**: 「カード取り込み（`import`）」「バックアップ（`backup`）」「検索・書き出し（`find`）」「整理（重複・派生物・`prune-missing`）」をすべて「プレビュー（dry-run）→ 確認 → 実行」の 2 段階に統一。
+   - 従来の生 CLI 実行タブは「上級者向け」へ格下げ。
+2. **実運用 3 層トポロジの継続運用**
+   - `Ikaros`（NVMe `ssd_hot_j/g/i` + SATA `ssd_warm_d/e` + HDD `hdd_archive_f` + `eagle` Managed Backup）で **220,451 アセット / 420,019 コンテンツ / 9.32 TB** の実データ管理稼働済み（CFexpress 286.11 GB を ~550 MB/s で実取り込み、`eagle` への `sync-backup` 実稼働・`io_workers = 4`）。
+   - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン完了後、`import-manifest` で取り込み、全写真の 3-2-1 バックアップ達成率を実測。
+3. **Phase 2 補完・運用ユーティリティ**
    - 中断一時ファイル（`.wingpv-copy-<PID>-<seq>.tmp`）を安全に検出・掃除する `wingpv cleanup`（または `recover`）サブコマンド（`--dry-run`・`read_only` 保護・稼働中 PID / 経過時間ガード付き）
    - 失敗写真など不要ファイルを 1 コマンドで安全削除する `wingpv delete` サブコマンド（`--asset-id`/`--file-id`/`--storage`+`--path` 指定、`--dry-run`、`read_only`/`external`/`backup` 保護、最後の 1 コピー時は対話プロンプトで指定確認語の完全一致入力を必須とし、`operation_journal` 記録＋DB/孤児 asset・content 掃除を同時実行）
-5. **Phase 3 検討（本格 GUI / マルチ環境パッケージング / 運用自動化）**
+   - `sync-backup --skip-exported`（`link-derivatives` で `role = 'exported'` かつ親 Asset のオリジナルがバックアップ済みの場合に除外するオプション）
+4. **Phase 3 検討（マルチ環境パッケージング / 運用自動化）**
    - 定期 `verify` スケジューリング、Windows / FreeBSD / Linux / macOS 間の DB・マニフェスト運用フロー整理
-   - 各種バックアップ先（Windows NAS / Linux x86_64・ARM64 NAS / FreeBSD NAS / 32bit ARM NAS / SMB 専用 NAS / USB HDD）向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布
-   - 本格的なデスクトップ GUI 設計
+   - 各種バックアップ先向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布
 
 ---
 
