@@ -193,8 +193,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("import", "source", UiLang::En) => Some("Source card or folder to import from (e.g. L:\\DCIM)"),
         ("import", "to", UiLang::Ja) => Some("取り込み先ストレージ ID（省略時は最優先のオンライン hot を自動選択）"),
         ("import", "to", UiLang::En) => Some("Destination storage ID (defaults to highest-priority online hot storage)"),
-        ("import", "subdir", UiLang::Ja) => Some("日付フォルダ末尾に付けるイベント名（例: tsuiki -> 2026_11_29_tsuiki）"),
-        ("import", "subdir", UiLang::En) => Some("Optional event suffix appended to date folder (e.g. tsuiki)"),
+        ("import", "subdir", UiLang::Ja) => Some("日付フォルダ末尾に付けるイベント名（例: vacation -> 2026_08_15_vacation）"),
+        ("import", "subdir", UiLang::En) => Some("Optional event suffix appended to date folder (e.g. vacation)"),
         ("import", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行"),
         ("import", "yes", UiLang::En) => Some("Skip confirmation prompt and execute immediately"),
         ("import", "dry_run", UiLang::Ja) => Some("プレビューのみ表示して終了（ファイル・DB 非変更）"),
@@ -260,7 +260,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
 
         // emit-manifest
         ("emit-manifest", "source", UiLang::Ja) => Some("スキャン対象ディレクトリ（読み取り専用）"),
-        ("emit-manifest", "storage", UiLang::Ja) => Some("JSONL に書き込むストレージ ID（例: nas_backup_saturn）"),
+        ("emit-manifest", "storage", UiLang::Ja) => Some("JSONL に書き込むストレージ ID（例: nas_backup_1）"),
         ("emit-manifest", "output", UiLang::Ja) => Some("出力 JSONL ファイルパス（省略時は stdout）"),
         ("emit-manifest", "native_exif", UiLang::Ja) => Some("純 Rust ネイティブ EXIF 抽出（JPEG/CR2/CR3/CRW-THM）も行う"),
         ("emit-manifest", "cooldown_every", UiLang::Ja) => Some("N 件処理ごとに `--cooldown-secs` 秒休止"),
@@ -324,7 +324,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("ingest", "source", UiLang::Ja) => Some("メモリーカード上の取り込み元フォルダ（読み取り専用・削除や変更は一切しない）"),
         ("ingest", "to", UiLang::Ja) => Some("取り込み先の管理対象ストレージ ID（例: ssd_hot_j）"),
         ("ingest", "date_layout", UiLang::Ja) => Some("取り込み先のフォルダ構成（YYYY/YYYY_MM_DD / YYYY/MM/YYYY_MM_DD / YYYY-MM-DD / flat）"),
-        ("ingest", "subdir", UiLang::Ja) => Some("日付フォルダ末尾に付けるイベント名（例: tsuiki -> 2026/2026_11_29_tsuiki/）"),
+        ("ingest", "subdir", UiLang::Ja) => Some("日付フォルダ末尾に付けるイベント名（例: vacation -> 2026/2026_08_15_vacation/）"),
         ("ingest", "preserve_camera_dir", UiLang::Ja) => Some("カメラ側サブフォルダ名（100EOSR5 等）を維持して連番衝突を防止"),
         ("ingest", "include_sidecars", UiLang::Ja) => Some("カード内のサイドカー（.xmp, .thm）も取り込む"),
         ("ingest", "dry_run", UiLang::Ja) => Some("フォルダ作成・コピー・DB 更新を行わず取り込み予定のみプレビュー"),
@@ -717,7 +717,7 @@ fn prompt_storage_root(current: Option<&Path>) -> Result<PathBuf> {
         for (i, d) in drives.iter().enumerate() {
             println!("  {:>2}. {}", i + 1, d.label);
         }
-        println!("  ※ 番号を選ぶか、フォルダパス（例: J:\\Users\\yshd\\Pictures や \\\\eagle.local\\yoshi\\Pictures）を直接入力してください。");
+        println!("  ※ 番号を選ぶか、フォルダパス（例: D:\\Photos や \\\\nas\\photos）を直接入力してください。");
     }
 
     let cur_str = current.map(|p| p.to_string_lossy().into_owned());

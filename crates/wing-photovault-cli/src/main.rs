@@ -162,7 +162,7 @@ enum Commands {
         /// Source directory to scan (read-only)
         source: PathBuf,
 
-        /// Storage ID written into each JSONL manifest record (e.g. nas_backup_saturn)
+        /// Storage ID written into each JSONL manifest record (e.g. nas_backup_1)
         #[arg(long)]
         storage: String,
 
@@ -318,7 +318,7 @@ enum Commands {
         #[arg(long, default_value = "YYYY/YYYY_MM_DD")]
         date_layout: String,
 
-        /// Optional safe folder suffix appended to the date folder (e.g. haneda -> 2026/2026_11_28_haneda/)
+        /// Optional safe folder suffix appended to the date folder (e.g. vacation -> 2026/2026_08_15_vacation/)
         #[arg(long)]
         subdir: Option<String>,
 
@@ -459,7 +459,7 @@ struct ImportArgs {
     #[arg(long)]
     to: Option<String>,
 
-    /// 日付フォルダ末尾に付けるイベント名（例: tsuiki -> 2026_11_29_tsuiki）
+    /// 日付フォルダ末尾に付けるイベント名（例: vacation -> 2026_08_15_vacation）
     #[arg(long)]
     subdir: Option<String>,
 
