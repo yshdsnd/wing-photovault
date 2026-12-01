@@ -70,6 +70,9 @@ pub struct DerivativeLinkOptions {
     /// Optional filter restricting candidate derivative JPEGs to a single storage ID
     /// (original RAW/JPEG targets are still searched across all storages).
     pub storage_id: Option<String>,
+    /// Optional case-insensitive substring filter against candidate derivative `rel_path`
+    /// (original RAW/JPEG targets are still searched across all paths).
+    pub path_contains: Option<String>,
     /// Also link retouched/resized JPEG derivatives to original JPEG-only assets (when no RAW exists).
     pub include_jpeg_to_jpeg: bool,
 }
@@ -79,6 +82,7 @@ impl Default for DerivativeLinkOptions {
         Self {
             dry_run: false,
             storage_id: None,
+            path_contains: None,
             include_jpeg_to_jpeg: true,
         }
     }
@@ -1733,11 +1737,22 @@ impl Database {
                 && opt_subsec_eq_if_both(&j.captured_subsec, &r.captured_subsec)
         };
 
+        let path_needle = opts
+            .path_contains
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase());
         let in_storage_scope = |j: &AssetBrief| -> bool {
-            match &opts.storage_id {
-                Some(sid) => j.files.iter().any(|f| f.storage_id == *sid),
-                None => true,
-            }
+            j.files.iter().any(|f| {
+                let storage_ok = match &opts.storage_id {
+                    Some(sid) => f.storage_id == *sid,
+                    None => true,
+                };
+                let path_ok = match &path_needle {
+                    Some(sub) => f.rel_path.to_ascii_lowercase().contains(sub.as_str()),
+                    None => true,
+                };
+                storage_ok && path_ok
+            })
         };
 
         let primary_path = |a: &AssetBrief| -> String {
@@ -6918,6 +6933,18 @@ mod tests {
         assert_eq!(dry.linked_assets, 4); // A, B, C, G
         assert_eq!(dry.ambiguous_skipped, 1); // F
         assert_eq!(db.status().unwrap().total_assets, assets_before);
+
+        // path_contains narrows candidate derivatives while still finding targets across all paths
+        let first_path = dry.matches[0].derivative_path.clone();
+        let filtered = db
+            .link_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: true,
+                path_contains: Some(first_path.to_ascii_uppercase()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(filtered.linked_assets, 1);
+        assert_eq!(filtered.matches[0].derivative_path, first_path);
 
         // Apply
         let applied = db

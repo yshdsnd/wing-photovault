@@ -188,6 +188,10 @@ enum Commands {
         #[arg(long)]
         storage: Option<String>,
 
+        /// Case-insensitive substring filter against candidate derivative relative paths (targets still searched across all paths)
+        #[arg(long)]
+        path_contains: Option<String>,
+
         /// Only link to RAW-backed original Assets (skip JPEG-only -> JPEG-only derivatives)
         #[arg(long)]
         raw_only: bool,
@@ -617,6 +621,7 @@ fn main() -> Result<()> {
         Commands::LinkDerivatives {
             dry_run,
             storage,
+            path_contains,
             raw_only,
             limit,
         } => cmd_link_derivatives(
@@ -624,6 +629,7 @@ fn main() -> Result<()> {
             DerivativeLinkOptions {
                 dry_run,
                 storage_id: storage,
+                path_contains,
                 include_jpeg_to_jpeg: !raw_only,
             },
             limit,
@@ -5736,15 +5742,23 @@ fn cmd_sync_backup(
             if !issues.is_empty() {
                 println!("Conflicts / Errors ({}):", issues.len());
                 for item in &issues {
-                    let detail = item
-                        .detail
-                        .as_deref()
-                        .map(|d| format!(" ({d})"))
-                        .unwrap_or_default();
                     println!(
-                        "  - [{:<17}] {}:{} -> {}{}",
-                        item.status, item.src_storage_id, item.rel_path, report.dst_storage_id, detail
+                        "  - [{}] {}:{} -> {}",
+                        item.status, item.src_storage_id, item.rel_path, report.dst_storage_id
                     );
+                    if let Some(d) = item.detail.as_deref() {
+                        if let Some((reason, diff)) = d.split_once(" | ") {
+                            println!("      reason: {reason}");
+                            if let Some((src_info, dst_info)) = diff.split_once(" vs ") {
+                                println!("      src   : {}", src_info.trim_start_matches("src="));
+                                println!("      dst   : {}", dst_info.trim_start_matches("dst="));
+                            } else {
+                                println!("      detail: {diff}");
+                            }
+                        } else {
+                            println!("      detail: {d}");
+                        }
+                    }
                 }
             }
             let others: Vec<&SyncBackupItemResult> = report
