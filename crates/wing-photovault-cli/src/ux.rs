@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use wing_photovault_core::config::{Config, StorageConfig};
+use wing_photovault_core::config::{Config, StorageConfig, UiLang};
 use wing_photovault_core::config_edit::{
     save_config_safely, suggest_failure_domain, suggest_storage_id, StoragePurpose,
 };
@@ -16,6 +16,154 @@ use wing_photovault_core::platform::{detect_candidate_drives, looks_like_network
 use wing_photovault_db::{Database, JournalFilter};
 
 use crate::{human_bytes, load_config_or_default, OutputFormat};
+
+// ============================================================================
+// Localized CLI help & --help-expert support
+// ============================================================================
+
+const BASIC_SUBCOMMANDS: &[&str] = &["setup", "check", "import", "backup", "find"];
+
+/// Pre-scan `std::env::args_os()` to detect `--config`, `--lang`, and `--help-expert`
+/// before clap parses arguments, so `--help` and `--help-expert` can be localized cleanly.
+pub struct CliBootstrap {
+    pub lang: UiLang,
+    pub help_expert: bool,
+}
+
+pub fn bootstrap_cli_help() -> CliBootstrap {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+    let mut config_path = PathBuf::from("wing-photovault.toml");
+    let mut cli_lang: Option<String> = None;
+    let mut help_expert = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--help-expert" {
+            help_expert = true;
+        } else if a == "--config" {
+            if let Some(next) = args.get(i + 1) {
+                config_path = PathBuf::from(next);
+                i += 1;
+            }
+        } else if let Some(val) = a.strip_prefix("--config=") {
+            config_path = PathBuf::from(val);
+        } else if a == "--lang" {
+            if let Some(next) = args.get(i + 1) {
+                cli_lang = Some(next.clone());
+                i += 1;
+            }
+        } else if let Some(val) = a.strip_prefix("--lang=") {
+            cli_lang = Some(val.to_string());
+        }
+        i += 1;
+    }
+
+    let config_lang = Config::load(&config_path).ok().map(|c| c.general.lang);
+    let lang = UiLang::resolve(cli_lang.as_deref(), config_lang.as_deref());
+    CliBootstrap { lang, help_expert }
+}
+
+/// Apply consistent English or Japanese descriptions to the clap `Command` tree,
+/// hiding expert subcommands unless `show_expert` is `true`.
+pub fn localize_cli_command(
+    mut cmd: clap::Command,
+    lang: UiLang,
+    show_expert: bool,
+) -> clap::Command {
+    cmd = match lang {
+        UiLang::Ja => cmd
+            .about("WING PhotoVault CLI — 高速・安全な写真アセット管理ツール")
+            .after_help(if show_expert {
+                "言語切り替え: --lang <auto|en|ja> または設定ファイル [general].lang\n基本コマンドのみ表示: wingpv --help"
+            } else {
+                "上級者・スクリプト向けコマンドもすべて表示: wingpv --help-expert\n言語切り替え: --lang <auto|en|ja> または設定ファイル [general].lang"
+            }),
+        UiLang::En => cmd
+            .about("WING PhotoVault CLI — fast, safe photo asset indexing and management")
+            .after_help(if show_expert {
+                "Language: --lang <auto|en|ja> or [general].lang in wing-photovault.toml\nShow basic commands only: wingpv --help"
+            } else {
+                "Show all expert & scripting commands: wingpv --help-expert\nLanguage: --lang <auto|en|ja> or [general].lang in wing-photovault.toml"
+            }),
+    };
+
+    cmd = cmd.mut_subcommands(|sub| {
+        let name = sub.get_name().to_string();
+        let is_basic = BASIC_SUBCOMMANDS.contains(&name.as_str());
+        let about = localized_subcommand_about(&name, lang);
+        let mut s = if let Some(text) = about {
+            sub.about(text)
+        } else {
+            sub
+        };
+        if !is_basic && !show_expert {
+            s = s.hide(true);
+        }
+        s
+    });
+
+    cmd
+}
+
+fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> {
+    match (name, lang) {
+        // Basic 5 commands
+        ("setup", UiLang::Ja) => Some("対話式の設定ウィザード（初回作成・既存 toml のコメント保持差分編集）"),
+        ("setup", UiLang::En) => Some("Interactive setup wizard (create config or diff-edit preserving comments)"),
+        ("check", UiLang::Ja) => Some("全体の状態・バックアップ達成率・注意項目を 1 画面で確認（読み取り専用）"),
+        ("check", UiLang::En) => Some("One-screen health check of storages, backup coverage, and recommended actions"),
+        ("import", UiLang::Ja) => Some("SD/CFexpress カードからおすすめ設定で安全に取り込む"),
+        ("import", UiLang::En) => Some("Safely import photos from SD/CFexpress card with recommended defaults"),
+        ("backup", UiLang::Ja) => Some("設定済みの Managed Backup 先へ未バックアップ分をまとめて同期"),
+        ("backup", UiLang::En) => Some("Sync unbacked photos to all online Managed Backup storages"),
+        ("find", UiLang::Ja) => Some("カメラ・レンズ・日時・未バックアップ・missing 等の条件で写真を検索・抽出"),
+        ("find", UiLang::En) => Some("Search and filter cataloged photos (camera, lens, dates, unbacked, presence)"),
+
+        // Expert / scripting commands
+        ("init", UiLang::Ja) => Some("[上級] SQLite DB を初期化し設定済みストレージを登録"),
+        ("init", UiLang::En) => Some("[expert] Initialize SQLite database and register configured storages"),
+        ("scan", UiLang::Ja) => Some("[上級] ストレージを非破壊スキャンしてインデックス DB を更新"),
+        ("scan", UiLang::En) => Some("[expert] Non-destructively scan storages and update the index database"),
+        ("export-manifest", UiLang::Ja) => Some("[上級] 既存 DB から指定ストレージの JSONL マニフェストを書き出す"),
+        ("export-manifest", UiLang::En) => Some("[expert] Export cataloged records of a storage as JSONL manifest"),
+        ("emit-manifest", UiLang::Ja) => Some("[上級] DB を使わずディレクトリを直接スキャンして JSONL マニフェスト出力"),
+        ("emit-manifest", UiLang::En) => Some("[expert] Emit JSONL manifest directly from a directory without SQLite"),
+        ("import-manifest", UiLang::Ja) => Some("[上級] リモート NAS / wingpv-agent 由来の JSONL マニフェストを取り込む"),
+        ("import-manifest", UiLang::En) => Some("[expert] Import JSONL manifest from remote NAS scan or wingpv-agent"),
+        ("normalize-lenses", UiLang::Ja) => Some("[上級] 既存 DB のレンズ表記へ [exif.lens_aliases] を再適用"),
+        ("normalize-lenses", UiLang::En) => Some("[expert] Re-apply [exif.lens_aliases] to existing database records"),
+        ("link-derivatives", UiLang::Ja) => Some("[上級] レタッチ・縮小 JPEG を元 RAW/JPEG の論理 Asset へ紐付け"),
+        ("link-derivatives", UiLang::En) => Some("[expert] Link retouched/resized JPEGs to original logical Assets"),
+        ("status", UiLang::Ja) => Some("[上級] DB スキーマ・件数・ストレージ一覧を表示"),
+        ("status", UiLang::En) => Some("[expert] Show database schema, counts, and storage status"),
+        ("stats", UiLang::Ja) => Some("[上級] 詳細統計・機材年表・焦点距離分布・SVG グラフ出力"),
+        ("stats", UiLang::En) => Some("[expert] Detailed statistics, gear timeline, coverage matrix, and SVG export"),
+        ("duplicates", UiLang::Ja) => Some("[上級] 同一ハッシュの重複ファイルグループを検出"),
+        ("duplicates", UiLang::En) => Some("[expert] Detect duplicate files sharing identical content hash"),
+        ("verify", UiLang::Ja) => Some("[上級] ディスク実体のハッシュ再計算によるビットロット・欠損検証"),
+        ("verify", UiLang::En) => Some("[expert] Verify file integrity on disk by recomputing content hashes"),
+        ("journal", UiLang::Ja) => Some("[上級] 操作ジャーナル（監査履歴・failed・未完了ジョブ）を表示"),
+        ("journal", UiLang::En) => Some("[expert] Inspect operation journal history, failures, and incomplete jobs"),
+        ("ingest", UiLang::Ja) => Some("[上級] 詳細オプション指定でのカード取り込み（import の低レベル版）"),
+        ("ingest", UiLang::En) => Some("[expert] Low-level media ingest with full layout and option control"),
+        ("quarantine", UiLang::Ja) => Some("[上級] 管理対象ストレージの重複ファイルを安全に隔離"),
+        ("quarantine", UiLang::En) => Some("[expert] Safely quarantine duplicate copies on managed storages"),
+        ("restore", UiLang::Ja) => Some("[上級] 隔離済みファイルを元パス・元 Asset ID のまま復元"),
+        ("restore", UiLang::En) => Some("[expert] Restore quarantined file(s) preserving original path and Asset ID"),
+        ("sync-backup", UiLang::Ja) => Some("[上級] 単一 Managed Backup 宛ての詳細オプション指定バックアップ同期"),
+        ("sync-backup", UiLang::En) => Some("[expert] Low-level backup sync to a single Managed Backup storage"),
+        ("prune-missing", UiLang::Ja) => Some("[上級] 確認済みの不要な missing レコードを DB から安全削除（実ファイル非操作）"),
+        ("prune-missing", UiLang::En) => Some("[expert] Safely prune confirmed-unwanted missing rows from DB (never touches disk)"),
+        ("benchmark", UiLang::Ja) => Some("[上級] ハッシュ・EXIF・大規模 DB クエリの性能測定"),
+        ("benchmark", UiLang::En) => Some("[expert] Benchmark hashing, EXIF extraction, or large-scale DB queries"),
+        _ => None,
+    }
+}
 
 // ============================================================================
 // Interactive prompt helpers
@@ -214,14 +362,23 @@ fn print_storage_summary(cfg: &Config) {
 }
 
 fn wizard_edit_host_and_db(cfg: &mut Config) -> Result<()> {
-    println!("--- ホスト・DB 設定 ---");
+    println!("--- ホスト・DB・言語設定 ---");
     let host_id = prompt_line("ホスト ID（英数字・ハイフン推奨）", Some(&cfg.host.id))?;
     let host_name = prompt_line("ホスト表示名", Some(&cfg.host.name))?;
     let db_str = cfg.general.db_path.to_string_lossy().into_owned();
     let db_path = prompt_line("SQLite DB パス", Some(&db_str))?;
+    let lang = loop {
+        let raw = prompt_line("表示言語 (auto / en / ja)", Some(&cfg.general.lang))?;
+        let norm = raw.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "auto" | "en" | "ja" | "jp") {
+            break if norm == "jp" { "ja".to_string() } else { norm };
+        }
+        println!("  auto, en, ja のいずれかを入力してください。");
+    };
     cfg.host.id = host_id;
     cfg.host.name = host_name;
     cfg.general.db_path = PathBuf::from(db_path);
+    cfg.general.lang = lang;
     println!();
     Ok(())
 }
@@ -659,13 +816,25 @@ pub fn build_check_report(cfg: &Config, db: &Database) -> Result<CheckReport> {
     })
 }
 
-pub fn cmd_check(config_path: &Path, details: bool, format: OutputFormat) -> Result<()> {
+pub fn cmd_check(
+    config_path: &Path,
+    details: bool,
+    lang: UiLang,
+    format: OutputFormat,
+) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
     if !cfg.general.db_path.exists() {
-        anyhow::bail!(
-            "データベースが見つかりません: {}（まず `wingpv setup` または `wingpv init` を実行してください）",
-            cfg.general.db_path.display()
-        );
+        if lang == UiLang::Ja {
+            anyhow::bail!(
+                "データベースが見つかりません: {}（まず `wingpv setup` または `wingpv init` を実行してください）",
+                cfg.general.db_path.display()
+            );
+        } else {
+            anyhow::bail!(
+                "Database does not exist: {} (run `wingpv setup` or `wingpv init` first)",
+                cfg.general.db_path.display()
+            );
+        }
     }
     let db = Database::open_read_only(&cfg.general.db_path)?;
     let report = build_check_report(&cfg, &db)?;
@@ -674,15 +843,25 @@ pub fn cmd_check(config_path: &Path, details: bool, format: OutputFormat) -> Res
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&report)?),
         OutputFormat::Text => {
-            println!("WING PhotoVault ヘルスチェック  (DB: {})", report.db_path);
-            println!(
-                "総アセット: {} / ユニークコンテンツ: {} ({})\n",
-                report.total_assets,
-                report.total_contents,
-                human_bytes(report.total_bytes)
-            );
-
-            println!("ストレージ");
+            if lang == UiLang::Ja {
+                println!("WING PhotoVault ヘルスチェック  (DB: {})", report.db_path);
+                println!(
+                    "総アセット: {} / ユニークコンテンツ: {} ({})\n",
+                    report.total_assets,
+                    report.total_contents,
+                    human_bytes(report.total_bytes)
+                );
+                println!("ストレージ");
+            } else {
+                println!("WING PhotoVault Health Check  (DB: {})", report.db_path);
+                println!(
+                    "Assets: {} / Unique contents: {} ({})\n",
+                    report.total_assets,
+                    report.total_contents,
+                    human_bytes(report.total_bytes)
+                );
+                println!("Storages");
+            }
             for s in &report.storages {
                 let mark = if s.online { "OK" } else { "--" };
                 let state = if s.online { "online " } else { "offline" };
@@ -710,58 +889,109 @@ pub fn cmd_check(config_path: &Path, details: bool, format: OutputFormat) -> Res
                 }
             }
 
-            println!("\nバックアップ状況");
-            println!(
-                "  バックアップ済み   : {:>5.1}%  (2 つ以上の障害ドメイン: {:.1}%)",
-                report.backed_up_percent, report.backed_up_2plus_percent
-            );
-            if report.unbacked_contents == 0 {
-                println!("  未バックアップ     : 0 件（すべてバックアップ済み）");
-            } else {
-                let breakdown: Vec<String> = report
-                    .unbacked_by_storage
-                    .iter()
-                    .take(if details { 20 } else { 4 })
-                    .map(|u| format!("{} {}", u.storage_id, u.contents))
-                    .collect();
+            let breakdown: Vec<String> = report
+                .unbacked_by_storage
+                .iter()
+                .take(if details { 20 } else { 4 })
+                .map(|u| format!("{} {}", u.storage_id, u.contents))
+                .collect();
+
+            if lang == UiLang::Ja {
+                println!("\nバックアップ状況");
                 println!(
-                    "  未バックアップ     : {} 件 / {}  ({})",
-                    report.unbacked_contents,
-                    human_bytes(report.unbacked_bytes),
-                    breakdown.join(", ")
+                    "  バックアップ済み   : {:>5.1}%  (2 つ以上の障害ドメイン: {:.1}%)",
+                    report.backed_up_percent, report.backed_up_2plus_percent
                 );
+                if report.unbacked_contents == 0 {
+                    println!("  未バックアップ     : 0 件（すべてバックアップ済み）");
+                } else {
+                    println!(
+                        "  未バックアップ     : {} 件 / {}  ({})",
+                        report.unbacked_contents,
+                        human_bytes(report.unbacked_bytes),
+                        breakdown.join(", ")
+                    );
+                }
+
+                println!("\n注意が必要な項目");
+                println!(
+                    "  missing            : {} 件{}",
+                    report.missing_files,
+                    if report.missing_files > 0 {
+                        "  -> wingpv find --presence missing"
+                    } else {
+                        ""
+                    }
+                );
+                println!(
+                    "  直近 failed/conflict: {} 件{}",
+                    report.recent_failed_journal,
+                    if report.recent_failed_journal > 0 {
+                        "  -> wingpv journal --state failed"
+                    } else {
+                        ""
+                    }
+                );
+                println!(
+                    "  未完了ジャーナル   : {} 件{}",
+                    report.incomplete_journal,
+                    if report.incomplete_journal > 0 {
+                        "  -> wingpv journal --incomplete"
+                    } else {
+                        ""
+                    }
+                );
+
+                println!("\nおすすめの次の操作");
+            } else {
+                println!("\nBackup Coverage");
+                println!(
+                    "  Backed up          : {:>5.1}%  (2+ failure domains: {:.1}%)",
+                    report.backed_up_percent, report.backed_up_2plus_percent
+                );
+                if report.unbacked_contents == 0 {
+                    println!("  Unbacked           : 0 (all backed up)");
+                } else {
+                    println!(
+                        "  Unbacked           : {} files / {}  ({})",
+                        report.unbacked_contents,
+                        human_bytes(report.unbacked_bytes),
+                        breakdown.join(", ")
+                    );
+                }
+
+                println!("\nAttention Items");
+                println!(
+                    "  missing            : {}{}",
+                    report.missing_files,
+                    if report.missing_files > 0 {
+                        "  -> wingpv find --presence missing"
+                    } else {
+                        ""
+                    }
+                );
+                println!(
+                    "  recent failed      : {}{}",
+                    report.recent_failed_journal,
+                    if report.recent_failed_journal > 0 {
+                        "  -> wingpv journal --state failed"
+                    } else {
+                        ""
+                    }
+                );
+                println!(
+                    "  incomplete journal : {}{}",
+                    report.incomplete_journal,
+                    if report.incomplete_journal > 0 {
+                        "  -> wingpv journal --incomplete"
+                    } else {
+                        ""
+                    }
+                );
+
+                println!("\nRecommended Next Actions");
             }
 
-            println!("\n注意が必要な項目");
-            println!(
-                "  missing            : {} 件{}",
-                report.missing_files,
-                if report.missing_files > 0 {
-                    "  -> wingpv find --presence missing"
-                } else {
-                    ""
-                }
-            );
-            println!(
-                "  直近 failed/conflict: {} 件{}",
-                report.recent_failed_journal,
-                if report.recent_failed_journal > 0 {
-                    "  -> wingpv journal --state failed"
-                } else {
-                    ""
-                }
-            );
-            println!(
-                "  未完了ジャーナル   : {} 件{}",
-                report.incomplete_journal,
-                if report.incomplete_journal > 0 {
-                    "  -> wingpv journal --incomplete"
-                } else {
-                    ""
-                }
-            );
-
-            println!("\nおすすめの次の操作");
             for (i, rec) in report.recommendations.iter().enumerate() {
                 println!("  {}. {:<32} {}", i + 1, rec.command, rec.reason);
             }

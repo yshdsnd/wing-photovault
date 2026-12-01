@@ -261,6 +261,7 @@ impl ConfigDraft {
                 image_exts: parse_csv(&self.image_exts_csv),
                 video_exts: parse_csv(&self.video_exts_csv),
                 sidecar_exts: parse_csv(&self.sidecar_exts_csv),
+                ..GeneralConfig::default()
             },
             scan: ScanConfig {
                 incremental: self.incremental,

@@ -50,6 +50,9 @@ pub struct GeneralConfig {
     pub db_path: PathBuf,
     #[serde(default = "default_log_dir")]
     pub log_dir: PathBuf,
+    /// Display language for CLI help & summaries: `"auto"` (default), `"en"`, or `"ja"` (`"jp"` alias).
+    #[serde(default = "default_lang")]
+    pub lang: String,
     #[serde(default = "default_image_exts")]
     pub image_exts: Vec<String>,
     #[serde(default = "default_video_exts")]
@@ -63,10 +66,63 @@ impl Default for GeneralConfig {
         Self {
             db_path: default_db_path(),
             log_dir: default_log_dir(),
+            lang: default_lang(),
             image_exts: default_image_exts(),
             video_exts: default_video_exts(),
             sidecar_exts: default_sidecar_exts(),
         }
+    }
+}
+
+/// Resolved UI / CLI display language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiLang {
+    En,
+    Ja,
+}
+
+impl UiLang {
+    pub fn parse_explicit(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "ja" || lower == "jp" || lower.starts_with("ja_") || lower.starts_with("ja-") {
+            Some(Self::Ja)
+        } else if lower == "en" || lower.starts_with("en_") || lower.starts_with("en-") {
+            Some(Self::En)
+        } else {
+            None
+        }
+    }
+
+    /// Resolve effective language:
+    /// 1. Explicit CLI `--lang` override (when not `"auto"`)
+    /// 2. `WINGPV_LANG` environment variable (when not `"auto"`)
+    /// 3. `[general].lang` from config (when not `"auto"`)
+    /// 4. System locale environment variables (`LC_ALL`, `LC_MESSAGES`, `LANG`)
+    /// 5. Fallback to English (`UiLang::En`)
+    pub fn resolve(cli_override: Option<&str>, config_lang: Option<&str>) -> Self {
+        if let Some(raw) = cli_override {
+            if let Some(l) = Self::parse_explicit(raw) {
+                return l;
+            }
+        }
+        if let Ok(env_lang) = std::env::var("WINGPV_LANG") {
+            if let Some(l) = Self::parse_explicit(&env_lang) {
+                return l;
+            }
+        }
+        if let Some(raw) = config_lang {
+            if let Some(l) = Self::parse_explicit(raw) {
+                return l;
+            }
+        }
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(key) {
+                if let Some(l) = Self::parse_explicit(&val) {
+                    return l;
+                }
+            }
+        }
+        Self::En
     }
 }
 
@@ -292,6 +348,13 @@ impl Config {
         if self.host.id.trim().is_empty() {
             return Err(CoreError::ConfigInvalid("host.id must not be empty".into()));
         }
+        let lang_norm = self.general.lang.trim().to_ascii_lowercase();
+        if !matches!(lang_norm.as_str(), "" | "auto" | "en" | "ja" | "jp") {
+            return Err(CoreError::ConfigInvalid(format!(
+                "general.lang '{}' is invalid; expected one of: auto, en, ja, jp",
+                self.general.lang
+            )));
+        }
         let mut ids = HashSet::new();
         for s in &self.storages {
             if s.id.trim().is_empty() {
@@ -380,6 +443,10 @@ fn default_db_path() -> PathBuf {
 
 fn default_log_dir() -> PathBuf {
     PathBuf::from("./logs")
+}
+
+fn default_lang() -> String {
+    "auto".to_string()
 }
 
 fn default_image_exts() -> Vec<String> {

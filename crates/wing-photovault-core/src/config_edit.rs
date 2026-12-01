@@ -149,9 +149,12 @@ pub fn render_config_preserving_comments(
     host_tbl["id"] = toml_edit::value(new_cfg.host.id.clone());
     host_tbl["name"] = toml_edit::value(new_cfg.host.name.clone());
 
-    // Update [general].db_path
+    // Update [general].db_path & lang
     let gen_tbl = ensure_table(&mut doc, "general");
     gen_tbl["db_path"] = toml_edit::value(new_cfg.general.db_path.to_string_lossy().into_owned());
+    if gen_tbl.contains_key("lang") || new_cfg.general.lang != "auto" {
+        gen_tbl["lang"] = toml_edit::value(new_cfg.general.lang.clone());
+    }
 
     // Reconcile [[storages]] in-place where IDs match so comments on untouched storages stay intact.
     let mut existing_tables: Vec<(Option<String>, Table)> = Vec::new();
@@ -320,6 +323,7 @@ name = "{}"
 [general]
 db_path = "{}"
 log_dir = "./logs"
+lang = "{}"
 image_exts = [".jpg", ".jpeg", ".cr3", ".cr2", ".crw", ".hif", ".heif", ".heic"]
 video_exts = [".mp4", ".mov", ".m4v", ".avi"]
 sidecar_exts = [".xmp", ".thm"]
@@ -353,6 +357,7 @@ currency = "JPY"
         cfg.host.id.replace('"', ""),
         cfg.host.name.replace('"', ""),
         cfg.general.db_path.to_string_lossy().replace('\\', "/"),
+        cfg.general.lang.replace('"', ""),
     )
 }
 

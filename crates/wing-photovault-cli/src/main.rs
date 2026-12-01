@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -63,8 +63,7 @@ pub(crate) enum OutputFormat {
 #[command(
     name = "wingpv",
     version,
-    about = "WING PhotoVault CLI — fast, safe photo asset indexing and management",
-    after_help = "よく使うコマンド:\n  wingpv setup               対話式の設定ウィザード（初回作成・差分編集）\n  wingpv check               全体の状況とおすすめの次の操作を 1 画面で確認\n  wingpv import <CARD>       SD/CFexpress からおすすめ設定で安全取り込み\n  wingpv backup              Managed Backup へ未バックアップ分を一括同期\n  wingpv find [条件]         写真の検索・抽出\n\n※ その他のサブコマンド（scan, sync-backup, ingest, stats, verify, quarantine 等）は上級者・スクリプト向けとしてそのまま利用できます。"
+    about = "WING PhotoVault CLI — fast, safe photo asset indexing and management"
 )]
 struct Cli {
     /// Path to TOML configuration file
@@ -74,6 +73,14 @@ struct Cli {
     /// Output format
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
+
+    /// Display language override (auto, en, ja / jp)
+    #[arg(long, global = true)]
+    lang: Option<String>,
+
+    /// Show help including all expert & scripting subcommands
+    #[arg(long = "help-expert", global = true)]
+    help_expert: bool,
 
     /// Enable verbose logging on stderr
     #[arg(short, long, global = true)]
@@ -621,12 +628,19 @@ struct FindArgs {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let boot = ux::bootstrap_cli_help();
+    let mut cmd = ux::localize_cli_command(Cli::command(), boot.lang, boot.help_expert);
+    if boot.help_expert {
+        print!("{}", cmd.render_long_help());
+        return Ok(());
+    }
+    let matches = cmd.get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
     init_logging(cli.verbose, cli.quiet);
 
     match cli.command {
         Commands::Setup => ux::cmd_setup(&cli.config),
-        Commands::Check { details } => ux::cmd_check(&cli.config, details, cli.format),
+        Commands::Check { details } => ux::cmd_check(&cli.config, details, boot.lang, cli.format),
         Commands::Import(args) => cmd_import(
             &cli.config,
             &args.source,
