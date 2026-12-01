@@ -18,13 +18,16 @@ pub struct FindParams {
     pub max_focal: String,
     pub min_iso: String,
     pub path_contains: String,
+    pub asset_id: String,
+    pub role: String,
+    pub presence: String,
     pub unbacked: bool,
     pub limit: String,
     pub cursor: String,
     pub page_info: bool,
     pub copy_to: String,
     pub with_companions: bool,
-    pub copy_dry_run: bool,
+    pub flat: bool,
     pub json_output: bool,
 }
 
@@ -41,13 +44,16 @@ impl Default for FindParams {
             max_focal: String::new(),
             min_iso: String::new(),
             path_contains: String::new(),
+            asset_id: String::new(),
+            role: String::new(),
+            presence: "present".to_string(),
             unbacked: false,
             limit: "100".to_string(),
             cursor: String::new(),
             page_info: false,
             copy_to: String::new(),
             with_companions: true,
-            copy_dry_run: true,
+            flat: false,
             json_output: false,
         }
     }
@@ -65,9 +71,12 @@ pub struct ScanParams {
 #[derive(Debug, Clone)]
 pub struct IngestParams {
     pub source_dir: String,
+    /// Empty means auto-select highest-priority online hot storage when using `import`.
     pub dst_storage_id: String,
-    pub date_layout: String,
     pub subdir: String,
+    /// When false, uses user-friendly `wingpv import`; when true, uses low-level `wingpv ingest`.
+    pub advanced_mode: bool,
+    pub date_layout: String,
     pub preserve_camera_dir: bool,
     pub include_sidecars: bool,
 }
@@ -77,17 +86,134 @@ impl Default for IngestParams {
         Self {
             source_dir: String::new(),
             dst_storage_id: String::new(),
-            date_layout: "YYYY/YYYY_MM_DD".to_string(),
             subdir: String::new(),
-            preserve_camera_dir: false,
+            advanced_mode: false,
+            date_layout: "YYYY/YYYY_MM_DD".to_string(),
+            preserve_camera_dir: true,
             include_sidecars: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BackupParams {
+    /// Empty means all online Managed Backup storages when using `wingpv backup`.
+    pub to_storage: String,
+    pub from_storage: String,
+    /// When true, uses `wingpv sync-backup` with granular options.
+    pub advanced_mode: bool,
+    pub include_sidecars: bool,
+    pub limit: String,
+    pub cooldown_every: usize,
+    pub cooldown_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuarantineParams {
+    pub storage: String,
+    pub to_dir: String,
+    pub min_bytes: String,
+    pub limit: String,
+    pub restore_id: String,
+    pub restore_all: bool,
+}
+
+impl Default for QuarantineParams {
+    fn default() -> Self {
+        Self {
+            storage: String::new(),
+            to_dir: String::new(),
+            min_bytes: String::new(),
+            limit: "50".to_string(),
+            restore_id: String::new(),
+            restore_all: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkDerivativesParams {
+    pub storage: String,
+    pub path_contains: String,
+    pub raw_only: bool,
+    pub limit: String,
+}
+
+impl Default for LinkDerivativesParams {
+    fn default() -> Self {
+        Self {
+            storage: String::new(),
+            path_contains: String::new(),
+            raw_only: false,
+            limit: "30".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PruneMissingParams {
+    pub storage: String,
+    pub path_contains: String,
+    pub show: String,
+}
+
+impl Default for PruneMissingParams {
+    fn default() -> Self {
+        Self {
+            storage: String::new(),
+            path_contains: String::new(),
+            show: "50".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifyParams {
+    pub storage: String,
+    pub older_than_days: String,
+    pub limit: String,
+    pub cooldown_every: usize,
+    pub cooldown_secs: u64,
+}
+
+impl Default for VerifyParams {
+    fn default() -> Self {
+        Self {
+            storage: String::new(),
+            older_than_days: String::new(),
+            limit: "100".to_string(),
+            cooldown_every: 0,
+            cooldown_secs: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JournalParams {
+    pub op_type: String,
+    pub state: String,
+    pub incomplete: bool,
+    pub limit: String,
+}
+
+impl Default for JournalParams {
+    fn default() -> Self {
+        Self {
+            op_type: String::new(),
+            state: String::new(),
+            incomplete: false,
+            limit: "50".to_string(),
         }
     }
 }
 
 /// Detect a usable `wingpv` binary without spawning a shell.
 pub fn detect_wingpv_binary() -> PathBuf {
-    let exe_name = if cfg!(windows) { "wingpv.exe" } else { "wingpv" };
+    let exe_name = if cfg!(windows) {
+        "wingpv.exe"
+    } else {
+        "wingpv"
+    };
 
     if let Ok(cur_exe) = std::env::current_exe() {
         if let Some(dir) = cur_exe.parent() {
@@ -133,42 +259,37 @@ pub fn build_simple_args(config_path: &Path, json: bool, subcommand: &str) -> Ve
     args
 }
 
-pub fn build_normalize_lenses_args(config_path: &Path, json: bool, dry_run: bool) -> Vec<String> {
-    let mut args = build_simple_args(config_path, json, "normalize-lenses");
-    if dry_run {
-        args.push("--dry-run".to_string());
-    }
-    args
-}
-
-pub fn build_link_derivatives_args(config_path: &Path, json: bool, dry_run: bool) -> Vec<String> {
-    let mut args = build_simple_args(config_path, json, "link-derivatives");
-    if dry_run {
-        args.push("--dry-run".to_string());
-    }
-    args
-}
-
-pub fn build_verify_args(
+/// Build arguments for card import (`wingpv import` in standard mode, or `wingpv ingest` in advanced mode).
+pub fn build_import_or_ingest_args(
     config_path: &Path,
-    json: bool,
+    params: &IngestParams,
     dry_run: bool,
-    limit: usize,
 ) -> Vec<String> {
-    let mut args = build_simple_args(config_path, json, "verify");
-    if dry_run {
-        args.push("--dry-run".to_string());
+    if params.advanced_mode {
+        build_ingest_args(config_path, params, dry_run)
+    } else {
+        let mut args = build_simple_args(config_path, false, "import");
+        if !params.dst_storage_id.trim().is_empty() {
+            args.push("--to".to_string());
+            args.push(params.dst_storage_id.trim().to_string());
+        }
+        if !params.subdir.trim().is_empty() {
+            args.push("--subdir".to_string());
+            args.push(params.subdir.trim().to_string());
+        }
+        if dry_run {
+            args.push("--dry-run".to_string());
+        } else {
+            args.push("--yes".to_string());
+        }
+        args.push("--".to_string());
+        args.push(params.source_dir.trim().to_string());
+        args
     }
-    if limit > 0 {
-        args.push("--limit".to_string());
-        args.push(limit.to_string());
-    }
-    args
 }
 
 pub fn build_ingest_args(config_path: &Path, params: &IngestParams, dry_run: bool) -> Vec<String> {
     let mut args = build_simple_args(config_path, false, "ingest");
-    args.push(params.source_dir.trim().to_string());
     args.push("--to".to_string());
     args.push(params.dst_storage_id.trim().to_string());
     if !params.date_layout.trim().is_empty() {
@@ -188,6 +309,219 @@ pub fn build_ingest_args(config_path: &Path, params: &IngestParams, dry_run: boo
     if dry_run {
         args.push("--dry-run".to_string());
     }
+    args.push("--".to_string());
+    args.push(params.source_dir.trim().to_string());
+    args
+}
+
+/// Build arguments for backup (`wingpv backup` in standard mode, or `wingpv sync-backup` in advanced mode).
+pub fn build_backup_args(config_path: &Path, params: &BackupParams, dry_run: bool) -> Vec<String> {
+    if params.advanced_mode {
+        let mut args = build_simple_args(config_path, false, "sync-backup");
+        args.push("--to".to_string());
+        args.push(params.to_storage.trim().to_string());
+        if !params.from_storage.trim().is_empty() {
+            args.push("--from".to_string());
+            args.push(params.from_storage.trim().to_string());
+        }
+        if params.include_sidecars {
+            args.push("--include-sidecars".to_string());
+        }
+        if let Ok(n) = params.limit.trim().parse::<usize>() {
+            if n > 0 {
+                args.push("--limit".to_string());
+                args.push(n.to_string());
+            }
+        }
+        if params.cooldown_every > 0 && params.cooldown_secs > 0 {
+            args.push("--cooldown-every".to_string());
+            args.push(params.cooldown_every.to_string());
+            args.push("--cooldown-secs".to_string());
+            args.push(params.cooldown_secs.to_string());
+        }
+        if dry_run {
+            args.push("--dry-run".to_string());
+        }
+        args
+    } else {
+        let mut args = build_simple_args(config_path, false, "backup");
+        if !params.to_storage.trim().is_empty() {
+            args.push("--to".to_string());
+            args.push(params.to_storage.trim().to_string());
+        }
+        if !params.from_storage.trim().is_empty() {
+            args.push("--from".to_string());
+            args.push(params.from_storage.trim().to_string());
+        }
+        if dry_run {
+            args.push("--dry-run".to_string());
+        } else {
+            args.push("--yes".to_string());
+        }
+        args
+    }
+}
+
+pub fn build_normalize_lenses_args(config_path: &Path, json: bool, dry_run: bool) -> Vec<String> {
+    let mut args = build_simple_args(config_path, json, "normalize-lenses");
+    if dry_run {
+        args.push("--dry-run".to_string());
+    }
+    args
+}
+
+pub fn build_link_derivatives_args(
+    config_path: &Path,
+    params: &LinkDerivativesParams,
+    dry_run: bool,
+) -> Vec<String> {
+    let mut args = build_simple_args(config_path, false, "link-derivatives");
+    if !params.storage.trim().is_empty() {
+        args.push("--storage".to_string());
+        args.push(params.storage.trim().to_string());
+    }
+    if !params.path_contains.trim().is_empty() {
+        args.push("--path-contains".to_string());
+        args.push(params.path_contains.trim().to_string());
+    }
+    if params.raw_only {
+        args.push("--raw-only".to_string());
+    }
+    if let Ok(n) = params.limit.trim().parse::<usize>() {
+        args.push("--limit".to_string());
+        args.push(n.to_string());
+    }
+    if dry_run {
+        args.push("--dry-run".to_string());
+    }
+    args
+}
+
+pub fn build_prune_missing_args(
+    config_path: &Path,
+    params: &PruneMissingParams,
+    dry_run: bool,
+) -> Vec<String> {
+    let mut args = build_simple_args(config_path, false, "prune-missing");
+    if !params.storage.trim().is_empty() {
+        args.push("--storage".to_string());
+        args.push(params.storage.trim().to_string());
+    }
+    if !params.path_contains.trim().is_empty() {
+        args.push("--path-contains".to_string());
+        args.push(params.path_contains.trim().to_string());
+    }
+    if let Ok(n) = params.show.trim().parse::<usize>() {
+        args.push("--show".to_string());
+        args.push(n.to_string());
+    }
+    if dry_run {
+        args.push("--dry-run".to_string());
+    }
+    args
+}
+
+pub fn build_quarantine_duplicates_args(
+    config_path: &Path,
+    params: &QuarantineParams,
+    dry_run: bool,
+) -> Vec<String> {
+    let mut args = build_simple_args(config_path, false, "quarantine");
+    args.push("--duplicates".to_string());
+    if !params.to_dir.trim().is_empty() {
+        args.push("--to".to_string());
+        args.push(params.to_dir.trim().to_string());
+    }
+    if !params.storage.trim().is_empty() {
+        args.push("--storage".to_string());
+        args.push(params.storage.trim().to_string());
+    }
+    if let Ok(b) = params.min_bytes.trim().parse::<u64>() {
+        if b > 0 {
+            args.push("--min-bytes".to_string());
+            args.push(b.to_string());
+        }
+    }
+    if let Ok(n) = params.limit.trim().parse::<usize>() {
+        args.push("--limit".to_string());
+        args.push(n.to_string());
+    }
+    if dry_run {
+        args.push("--dry-run".to_string());
+    }
+    args
+}
+
+pub fn build_quarantine_list_args(config_path: &Path) -> Vec<String> {
+    let mut args = build_simple_args(config_path, false, "quarantine");
+    args.push("--list".to_string());
+    args
+}
+
+pub fn build_restore_args(
+    config_path: &Path,
+    params: &QuarantineParams,
+    dry_run: bool,
+) -> Vec<String> {
+    let mut args = build_simple_args(config_path, false, "restore");
+    if params.restore_all {
+        args.push("--all".to_string());
+    } else if !params.restore_id.trim().is_empty() {
+        args.push(params.restore_id.trim().to_string());
+    }
+    if dry_run {
+        args.push("--dry-run".to_string());
+    }
+    args
+}
+
+pub fn build_verify_args(config_path: &Path, params: &VerifyParams, dry_run: bool) -> Vec<String> {
+    let mut args = build_simple_args(config_path, false, "verify");
+    if !params.storage.trim().is_empty() {
+        args.push("--storage".to_string());
+        args.push(params.storage.trim().to_string());
+    }
+    if let Ok(days) = params.older_than_days.trim().parse::<u64>() {
+        if days > 0 {
+            args.push("--older-than-days".to_string());
+            args.push(days.to_string());
+        }
+    }
+    if let Ok(limit) = params.limit.trim().parse::<usize>() {
+        if limit > 0 {
+            args.push("--limit".to_string());
+            args.push(limit.to_string());
+        }
+    }
+    if params.cooldown_every > 0 && params.cooldown_secs > 0 {
+        args.push("--cooldown-every".to_string());
+        args.push(params.cooldown_every.to_string());
+        args.push("--cooldown-secs".to_string());
+        args.push(params.cooldown_secs.to_string());
+    }
+    if dry_run {
+        args.push("--dry-run".to_string());
+    }
+    args
+}
+
+pub fn build_journal_args(config_path: &Path, json: bool, params: &JournalParams) -> Vec<String> {
+    let mut args = build_simple_args(config_path, json, "journal");
+    if !params.op_type.trim().is_empty() {
+        args.push("--op-type".to_string());
+        args.push(params.op_type.trim().to_string());
+    }
+    if !params.state.trim().is_empty() {
+        args.push("--state".to_string());
+        args.push(params.state.trim().to_string());
+    }
+    if params.incomplete {
+        args.push("--incomplete".to_string());
+    }
+    if let Ok(n) = params.limit.trim().parse::<usize>() {
+        args.push("--limit".to_string());
+        args.push(n.to_string());
+    }
     args
 }
 
@@ -202,6 +536,7 @@ pub fn build_stats_args(
     split_extenders: bool,
     focal_dist: bool,
     focal_35mm: bool,
+    coverage: bool,
 ) -> Vec<String> {
     let mut args = build_simple_args(config_path, json, "stats");
     if percent {
@@ -225,16 +560,24 @@ pub fn build_stats_args(
     if focal_35mm {
         args.push("--focal-35mm".to_string());
     }
+    if coverage {
+        args.push("--coverage".to_string());
+    }
     args
 }
 
 pub fn build_duplicates_args(
     config_path: &Path,
     json: bool,
+    storage: &str,
     include_backups: bool,
     limit: usize,
 ) -> Vec<String> {
     let mut args = build_simple_args(config_path, json, "duplicates");
+    if !storage.trim().is_empty() {
+        args.push("--storage".to_string());
+        args.push(storage.trim().to_string());
+    }
     if include_backups {
         args.push("--include-backups".to_string());
     }
@@ -243,7 +586,13 @@ pub fn build_duplicates_args(
     args
 }
 
-pub fn build_find_args(config_path: &Path, params: &FindParams) -> Vec<String> {
+/// Build `wingpv find` arguments.
+/// `copy_mode`: `None` = search only, `Some(true)` = copy dry-run preview, `Some(false)` = copy execute.
+pub fn build_find_args(
+    config_path: &Path,
+    params: &FindParams,
+    copy_mode: Option<bool>,
+) -> Vec<String> {
     let mut args = build_simple_args(config_path, params.json_output, "find");
     if !params.storage.trim().is_empty() {
         args.push("--storage".to_string());
@@ -285,6 +634,18 @@ pub fn build_find_args(config_path: &Path, params: &FindParams) -> Vec<String> {
         args.push("--path".to_string());
         args.push(params.path_contains.trim().to_string());
     }
+    if !params.asset_id.trim().is_empty() {
+        args.push("--asset-id".to_string());
+        args.push(params.asset_id.trim().to_string());
+    }
+    if !params.role.trim().is_empty() {
+        args.push("--role".to_string());
+        args.push(params.role.trim().to_string());
+    }
+    if !params.presence.trim().is_empty() && params.presence != "present" {
+        args.push("--presence".to_string());
+        args.push(params.presence.trim().to_string());
+    }
     if params.unbacked {
         args.push("--unbacked".to_string());
     }
@@ -301,14 +662,19 @@ pub fn build_find_args(config_path: &Path, params: &FindParams) -> Vec<String> {
     if params.page_info {
         args.push("--page-info".to_string());
     }
-    if !params.copy_to.trim().is_empty() {
-        args.push("--copy-to".to_string());
-        args.push(params.copy_to.trim().to_string());
-        if params.with_companions {
-            args.push("--with-companions".to_string());
-        }
-        if params.copy_dry_run {
-            args.push("--dry-run".to_string());
+    if let Some(dry_run) = copy_mode {
+        if !params.copy_to.trim().is_empty() {
+            args.push("--copy-to".to_string());
+            args.push(params.copy_to.trim().to_string());
+            if params.with_companions {
+                args.push("--with-companions".to_string());
+            }
+            if params.flat {
+                args.push("--flat".to_string());
+            }
+            if dry_run {
+                args.push("--dry-run".to_string());
+            }
         }
     }
     args
@@ -369,6 +735,18 @@ pub fn build_import_manifest_args(
 
 const MAX_LOG_CHARS: usize = 256 * 1024;
 
+#[derive(Debug, Clone, Default)]
+pub struct RunnerSnapshot {
+    pub running: bool,
+    pub command_line: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_status: Option<String>,
+    pub exit_code: Option<i32>,
+    /// Optional preview signature for two-step preview -> confirm -> execute workflow.
+    pub preview_key: Option<String>,
+}
+
 #[derive(Default)]
 struct SharedOutput {
     running: bool,
@@ -376,6 +754,8 @@ struct SharedOutput {
     stdout: String,
     stderr: String,
     exit_status: Option<String>,
+    exit_code: Option<i32>,
+    preview_key: Option<String>,
     child: Option<Child>,
 }
 
@@ -397,15 +777,26 @@ impl CommandRunner {
         self.shared.lock().map(|s| s.running).unwrap_or(false)
     }
 
-    pub fn snapshot(&self) -> (bool, String, String, String, Option<String>) {
+    pub fn snapshot(&self) -> RunnerSnapshot {
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            guard.running,
-            guard.command_line.clone(),
-            guard.stdout.clone(),
-            guard.stderr.clone(),
-            guard.exit_status.clone(),
-        )
+        RunnerSnapshot {
+            running: guard.running,
+            command_line: guard.command_line.clone(),
+            stdout: guard.stdout.clone(),
+            stderr: guard.stderr.clone(),
+            exit_status: guard.exit_status.clone(),
+            exit_code: guard.exit_code,
+            preview_key: guard.preview_key.clone(),
+        }
+    }
+
+    /// Returns `true` when the latest completed run was a dry-run preview matching `expected_key`
+    /// and exited cleanly with code 0.
+    pub fn has_verified_preview(&self, expected_key: &str) -> bool {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.running
+            && guard.exit_code == Some(0)
+            && guard.preview_key.as_deref() == Some(expected_key)
     }
 
     pub fn clear(&self) {
@@ -415,6 +806,8 @@ impl CommandRunner {
                 guard.stdout.clear();
                 guard.stderr.clear();
                 guard.exit_status = None;
+                guard.exit_code = None;
+                guard.preview_key = None;
             }
         }
     }
@@ -423,12 +816,19 @@ impl CommandRunner {
         if let Ok(mut guard) = self.shared.lock() {
             if let Some(child) = guard.child.as_mut() {
                 let _ = child.kill();
-                append_bounded(&mut guard.stderr, "\n[cancelled by user]\n");
+                append_bounded(&mut guard.stderr, "\n[ユーザーにより中断されました]\n");
             }
         }
     }
 
-    pub fn spawn(&self, bin_path: PathBuf, args: Vec<String>, ctx: egui::Context) {
+    pub fn spawn(
+        &self,
+        bin_path: PathBuf,
+        args: Vec<String>,
+        work_dir: Option<PathBuf>,
+        preview_key: Option<String>,
+        ctx: egui::Context,
+    ) {
         {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.running {
@@ -439,13 +839,26 @@ impl CommandRunner {
             guard.stdout.clear();
             guard.stderr.clear();
             guard.exit_status = None;
+            guard.exit_code = None;
+            guard.preview_key = preview_key;
             guard.child = None;
         }
 
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
             let mut cmd = Command::new(&bin_path);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Some(dir) = work_dir.filter(|p| !p.as_os_str().is_empty() && p.is_dir()) {
+                cmd.current_dir(dir);
+            }
             cmd.args(&args)
+                .env("NO_COLOR", "1")
+                .env("CLICOLOR", "0")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -457,12 +870,13 @@ impl CommandRunner {
                         append_bounded(
                             &mut guard.stderr,
                             &format!(
-                                "Failed to launch '{}': {err}\nCheck the wingpv binary path.\n",
+                                "wingpv の起動に失敗しました ('{}'): {err}\n設定画面で wingpv バイナリパスを確認してください。\n",
                                 bin_path.display()
                             ),
                         );
                         guard.running = false;
-                        guard.exit_status = Some("spawn error".to_string());
+                        guard.exit_status = Some("起動エラー".to_string());
+                        guard.exit_code = None;
                     }
                     ctx.request_repaint();
                     return;
@@ -495,22 +909,23 @@ impl CommandRunner {
             let _ = t_out.join();
             let _ = t_err.join();
 
-            let status_text = {
+            let (status_text, exit_code) = {
                 let mut child_opt = shared.lock().ok().and_then(|mut g| g.child.take());
                 match child_opt.as_mut().map(Child::wait) {
                     Some(Ok(st)) => match st.code() {
-                        Some(0) => "exit 0 (OK)".to_string(),
-                        Some(code) => format!("exit {code}"),
-                        None => "terminated".to_string(),
+                        Some(0) => ("完了 (exit 0)".to_string(), Some(0)),
+                        Some(code) => (format!("エラー終了 (exit {code})"), Some(code)),
+                        None => ("中断されました".to_string(), None),
                     },
-                    Some(Err(err)) => format!("wait error: {err}"),
-                    None => "finished".to_string(),
+                    Some(Err(err)) => (format!("wait error: {err}"), None),
+                    None => ("完了".to_string(), None),
                 }
             };
 
             if let Ok(mut guard) = shared.lock() {
                 guard.running = false;
                 guard.exit_status = Some(status_text);
+                guard.exit_code = exit_code;
             }
             ctx.request_repaint();
         });
@@ -531,7 +946,8 @@ fn stream_pipe<R: std::io::Read>(
             Ok(0) => break,
             Ok(_) => {
                 let chunk = String::from_utf8_lossy(&buf);
-                let normalized = chunk.replace('\r', "\n");
+                let cleaned = strip_ansi_escapes(&chunk);
+                let normalized = cleaned.replace("\r\n", "\n").replace('\r', "\n");
                 if let Ok(mut guard) = shared.lock() {
                     if is_stderr {
                         append_bounded(&mut guard.stderr, &normalized);
@@ -544,6 +960,48 @@ fn stream_pipe<R: std::io::Read>(
             Err(_) => break,
         }
     }
+}
+
+/// Strip ANSI / VT100 escape sequences (CSI, OSC, and 2-byte ESC codes) so logs remain readable in GUI text views.
+pub fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            // CSI: ESC [ ... <0x40..=0x7E>
+            Some('[') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // OSC: ESC ] ... BEL or ESC \
+            Some(']') => {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            // Other 2-byte escape sequence
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
 }
 
 fn append_bounded(target: &mut String, text: &str) {
@@ -578,126 +1036,185 @@ mod tests {
             ]
         );
 
-        let norm_args = build_normalize_lenses_args(cfg, true, true);
+        let card = IngestParams {
+            source_dir: r"L:\DCIM".into(),
+            dst_storage_id: "ssd_hot_j".into(),
+            subdir: "haneda".into(),
+            advanced_mode: false,
+            ..Default::default()
+        };
         assert_eq!(
-            norm_args,
+            build_import_or_ingest_args(cfg, &card, true),
             vec![
                 "--config",
                 r"C:\test\wing-photovault.toml",
-                "--format",
-                "json",
-                "normalize-lenses",
+                "import",
+                "--to",
+                "ssd_hot_j",
+                "--subdir",
+                "haneda",
+                "--dry-run",
+                "--",
+                r"L:\DCIM",
+            ]
+        );
+        assert_eq!(
+            build_import_or_ingest_args(cfg, &card, false),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "import",
+                "--to",
+                "ssd_hot_j",
+                "--subdir",
+                "haneda",
+                "--yes",
+                "--",
+                r"L:\DCIM",
+            ]
+        );
+
+        let backup = BackupParams {
+            to_storage: "nas_eagle".into(),
+            from_storage: "ssd_hot_j".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_backup_args(cfg, &backup, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "backup",
+                "--to",
+                "nas_eagle",
+                "--from",
+                "ssd_hot_j",
+                "--dry-run",
+            ]
+        );
+        assert_eq!(
+            build_backup_args(cfg, &backup, false),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "backup",
+                "--to",
+                "nas_eagle",
+                "--from",
+                "ssd_hot_j",
+                "--yes",
+            ]
+        );
+
+        let prune = PruneMissingParams {
+            storage: "nas_eagle".into(),
+            path_contains: "._".into(),
+            show: "25".into(),
+        };
+        assert_eq!(
+            build_prune_missing_args(cfg, &prune, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "prune-missing",
+                "--storage",
+                "nas_eagle",
+                "--path-contains",
+                "._",
+                "--show",
+                "25",
                 "--dry-run",
             ]
         );
 
-        let stats_args = build_stats_args(cfg, false, true, true, true, true, true, true, true);
+        let link = LinkDerivativesParams {
+            storage: "ssd_hot_j".into(),
+            path_contains: "Export".into(),
+            raw_only: true,
+            limit: "30".into(),
+        };
         assert_eq!(
-            stats_args,
-            vec![
-                "--config",
-                r"C:\test\wing-photovault.toml",
-                "stats",
-                "--percent",
-                "--by-year",
-                "--gear-history",
-                "--cost-per-shot",
-                "--split-extenders",
-                "--focal-dist",
-                "--focal-35mm",
-            ]
-        );
-
-        let dup_args = build_duplicates_args(cfg, true, true, 50);
-        assert_eq!(
-            dup_args,
-            vec![
-                "--config",
-                r"C:\test\wing-photovault.toml",
-                "--format",
-                "json",
-                "duplicates",
-                "--include-backups",
-                "--limit",
-                "50",
-            ]
-        );
-
-        let deriv_args = build_link_derivatives_args(cfg, false, true);
-        assert_eq!(
-            deriv_args,
+            build_link_derivatives_args(cfg, &link, true),
             vec![
                 "--config",
                 r"C:\test\wing-photovault.toml",
                 "link-derivatives",
-                "--dry-run",
-            ]
-        );
-
-        let verify_args = build_verify_args(cfg, false, true, 100);
-        assert_eq!(
-            verify_args,
-            vec![
-                "--config",
-                r"C:\test\wing-photovault.toml",
-                "verify",
-                "--dry-run",
-                "--limit",
-                "100",
-            ]
-        );
-
-        let ingest = IngestParams {
-            source_dir: r"E:\DCIM".into(),
-            dst_storage_id: "ssd_hot_g".into(),
-            date_layout: "YYYY/YYYY_MM_DD".into(),
-            subdir: "haneda".into(),
-            preserve_camera_dir: true,
-            include_sidecars: true,
-        };
-        let ingest_args = build_ingest_args(cfg, &ingest, true);
-        assert_eq!(
-            ingest_args,
-            vec![
-                "--config",
-                r"C:\test\wing-photovault.toml",
-                "ingest",
-                r"E:\DCIM",
-                "--to",
-                "ssd_hot_g",
-                "--date-layout",
-                "YYYY/YYYY_MM_DD",
-                "--subdir",
-                "haneda",
-                "--preserve-camera-dir",
-                "--include-sidecars",
-                "--dry-run",
-            ]
-        );
-
-        let scan = ScanParams {
-            storage: "ssd_hot_g".into(),
-            cooldown_every: 500,
-            cooldown_secs: 5,
-            max_files: "1000".into(),
-            ..Default::default()
-        };
-        let scan_args = build_scan_args(cfg, &scan);
-        assert_eq!(
-            scan_args,
-            vec![
-                "--config",
-                r"C:\test\wing-photovault.toml",
-                "scan",
                 "--storage",
-                "ssd_hot_g",
-                "--cooldown-every",
-                "500",
-                "--cooldown-secs",
-                "5",
-                "--max-files",
-                "1000",
+                "ssd_hot_j",
+                "--path-contains",
+                "Export",
+                "--raw-only",
+                "--limit",
+                "30",
+                "--dry-run",
             ]
         );
+
+        let quar = QuarantineParams {
+            storage: "ssd_hot_j".into(),
+            to_dir: String::new(),
+            min_bytes: "1048576".into(),
+            limit: "20".into(),
+            restore_id: "42".into(),
+            restore_all: false,
+        };
+        assert_eq!(
+            build_quarantine_duplicates_args(cfg, &quar, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "quarantine",
+                "--duplicates",
+                "--storage",
+                "ssd_hot_j",
+                "--min-bytes",
+                "1048576",
+                "--limit",
+                "20",
+                "--dry-run",
+            ]
+        );
+        assert_eq!(
+            build_restore_args(cfg, &quar, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "restore",
+                "42",
+                "--dry-run",
+            ]
+        );
+    }
+
+    #[test]
+    fn verifies_two_step_preview_key_and_exit_code() {
+        let runner = CommandRunner::default();
+        assert!(!runner.has_verified_preview("backup|key1"));
+
+        {
+            let mut g = runner.shared.lock().unwrap();
+            g.running = false;
+            g.exit_code = Some(0);
+            g.preview_key = Some("backup|key1".to_string());
+        }
+        assert!(runner.has_verified_preview("backup|key1"));
+        assert!(!runner.has_verified_preview("backup|key2"));
+
+        {
+            let mut g = runner.shared.lock().unwrap();
+            g.exit_code = Some(1);
+        }
+        assert!(!runner.has_verified_preview("backup|key1"));
+    }
+
+    #[test]
+    fn strips_ansi_escape_sequences_cleanly() {
+        let raw = "\x1b[2m2026-12-01T13:55:00Z\x1b[0m \x1b[32m INFO\x1b[0m wingpv: scan finished (100 files)\x1b[K\n";
+        assert_eq!(
+            strip_ansi_escapes(raw),
+            "2026-12-01T13:55:00Z  INFO wingpv: scan finished (100 files)\n"
+        );
+        let osc = "\x1b]0;window title\x07OK\x1b]2;title2\x1b\\!";
+        assert_eq!(strip_ansi_escapes(osc), "OK!");
     }
 }

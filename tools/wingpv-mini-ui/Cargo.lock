@@ -3215,6 +3215,8 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "rfd",
+ "serde",
+ "serde_json",
  "toml",
  "wing-photovault-core",
 ]

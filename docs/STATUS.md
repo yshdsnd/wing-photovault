@@ -1,8 +1,8 @@
 # WING PhotoVault — 開発ステータス・引き継ぎメモ
 
 - Last Updated: 2026-12-01
-- Current Phase: **Phase 2 完了 ＋ UX 改善 Phase A（CLI タスク型コマンド・対話式 `setup` ウィザード・日英ヘルプ統一・`--help-expert`）完了 → 次は Phase B（egui UI 作り直し）**
-- Branch: `main`（ワークスペース 52 テスト＋Mini UI 3 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
+- Current Phase: **Phase 2 完了 ＋ UX 改善 Phase A（CLI タスク型コマンド・`setup` ウィザード・日英ヘルプ統一）＆ Phase B（egui UI 作り直し）完了**
+- Branch: `main`（ワークスペース 52 テスト＋UI 6 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 > ユーザー目線の段階的導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)、AI 運用プレイブックは [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) を参照してください。
@@ -59,11 +59,16 @@
   - `sync-backup`（`io_workers` 並列化＋100 件逐次バッチ DB/ジャーナル登録＋`MB/s`/`ETA` 表示＋conflict 時の `src`/`dst` 縦揃え詳細表示、`External Backup`・`read_only` は Fail Closed 拒否、`--dry-run`・完全冪等）
   - `status` / `stats`（`--percent`, `--by-year`, `--gear-history`, `--cost-per-shot`, `--split-extenders`, `--focal-dist` / `--focal-35mm`, `--year`/`--camera`/`--lens`, `--export-timeline-svg`, 3-2-1 複数障害ドメイン集計, `--coverage` / `--export-coverage-svg` / `--coverage-by-bytes`）/ `duplicates` / `benchmark`
 
-### テスト用ミニ UI (`tools/wingpv-mini-ui` / バイナリ名 `wingpv-mini-ui`)
-- Rust (`egui` / `eframe` + `rfd`) による単体実行 `.exe` ツール（ヘッドレス FreeBSD ビルドに影響しないようワークスペース `exclude` で分離しつつ、`wing-photovault-core` の型・Fail Closed 検証を共有）
-- Tab 1: `.toml` 設定エディタ（`external` → `read_only` 自動強制、`warm` / `quarantine` tier、`priority` / `volume_id`、`[exif.lens_aliases]`、ラウンドトリップ検証）
-- Tab 2–3: `wingpv` CLI 実行＆リアルタイム出力
-- Tab 4: **カード取り込み (Ingest)**（SD/CFexpress フォルダ選択、書込可能ストレージ自動ドロップダウン、`--date-layout`/`--subdir`/`--preserve-camera-dir` チェックボックス、`--dry-run` → `ingest` 実行、未バックアップ確認・取り込み履歴ワンクリック確認）
+### デスクトップ UI (`tools/wingpv-mini-ui` / バイナリ名 `wingpv-mini-ui`)
+- Rust (`egui` / `eframe` + `rfd` + `serde_json`) による単体実行 `.exe` ツール（ヘッドレス FreeBSD ビルドに影響しないようワークスペース `exclude` で分離しつつ、`wing-photovault-core` の型・`config_edit.rs`・`platform.rs`・Fail Closed 検証を共有。SQLite DB は直接開かず全操作を `wingpv` CLI 経由で実行）
+- **ホーム（ダッシュボード）**: `wingpv check --format json` をバックグラウンド取得し、総アセット／容量・バックアップ達成率（プログレスバー＋2+ 障害ドメイン率）・未バックアップ内訳・注意項目・ストレージ一覧・おすすめの次の操作をワンクリック表示
+- **初回起動・設定ウィザード（＋詳細エディタ）**: `platform::detect_candidate_drives` によるドライブ検出＋`StoragePurpose` 5 択から `config_edit::save_config_safely` でコメント保持・`.bak` 自動退避・再検証ロールバック付きで `wing-photovault.toml` を作成・差分編集（詳細エディタで全項目・`[exif.lens_aliases]` も編集可能）
+- **タスク画面（すべて「プレビュー（`--dry-run`）→ 確認 → 実行」の 2 段階安全ガード統一）**:
+  - **カード取り込み**（`import` / 詳細 `ingest`）
+  - **バックアップ**（`backup` / 詳細 `sync-backup`、`external` 読取専用保護明示）
+  - **検索・書き出し**（`find` ＋ `--copy-to`）
+  - **整理・保守**（重複検出・`quarantine`・`restore` / `link-derivatives` / `prune-missing` / `normalize-lenses` / `verify`）
+- **上級者向け**: 従来の `init` / `scan` / `status` / `stats` / `journal` / `export-manifest` / `import-manifest` 実行とリアルタイム出力・中断を格下げ集約
 
 ### ユーザー・AI 向けドキュメント
 - [AGENTS.md](../AGENTS.md): リポジトリ共通入口（本体開発 vs 写真ライブラリ運用のルーティング）
@@ -91,20 +96,18 @@
 
 ## 3. 進行中・次のタスク候補
 
-1. **UX 改善 Phase B: `wingpv-mini-ui`（egui / eframe 継続）のユーザーフレンドリー化作り直し（最優先）**
-   - **ホーム（ダッシュボード）**: `wingpv check --format json` を読み込んでバックアップ達成率・ストレージ一覧・注意項目・おすすめアクションをワンクリック表示（UI は DB を直接触らない原則を維持）。
-   - **初回起動・設定ウィザード画面**: `config_edit.rs` / `platform.rs` を共有し、ドライブ検出＋用途選択からコメント保持で `wing-photovault.toml` を作成・差分編集。
-   - **タスク画面**: 「カード取り込み（`import`）」「バックアップ（`backup`）」「検索・書き出し（`find`）」「整理（重複・派生物・`prune-missing`）」をすべて「プレビュー（dry-run）→ 確認 → 実行」の 2 段階に統一。
-   - 従来の生 CLI 実行タブは「上級者向け」へ格下げ。
-2. **実運用 3 層トポロジの継続運用**
+1. **実運用 3 層トポロジの継続運用**
    - `Ikaros`（NVMe `ssd_hot_j/g/i` + SATA `ssd_warm_d/e` + HDD `hdd_archive_f` + `eagle` Managed Backup）で **220,451 アセット / 420,019 コンテンツ / 9.32 TB** の実データ管理稼働済み（CFexpress 286.11 GB を ~550 MB/s で実取り込み、`eagle` への `sync-backup` 実稼働・`io_workers = 4`）。
    - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン完了後、`import-manifest` で取り込み、全写真の 3-2-1 バックアップ達成率を実測。
-3. **Phase 2 補完・運用ユーティリティ**
+2. **Phase 2 補完・運用ユーティリティ**
    - 中断一時ファイル（`.wingpv-copy-<PID>-<seq>.tmp`）を安全に検出・掃除する `wingpv cleanup`（または `recover`）サブコマンド（`--dry-run`・`read_only` 保護・稼働中 PID / 経過時間ガード付き）
    - 失敗写真など不要ファイルを 1 コマンドで安全削除する `wingpv delete` サブコマンド（`--asset-id`/`--file-id`/`--storage`+`--path` 指定、`--dry-run`、`read_only`/`external`/`backup` 保護、最後の 1 コピー時は対話プロンプトで指定確認語の完全一致入力を必須とし、`operation_journal` 記録＋DB/孤児 asset・content 掃除を同時実行）
    - `sync-backup --skip-exported`（`link-derivatives` で `role = 'exported'` かつ親 Asset のオリジナルがバックアップ済みの場合に除外するオプション）
-4. **Phase 3 検討（マルチ環境パッケージング / 運用自動化）**
-   - 定期 `verify` スケジューリング、Windows / FreeBSD / Linux / macOS 間の DB・マニフェスト運用フロー整理
+3. **Phase 3 検討（マルチ環境パッケージング / 常駐運用・自動化 / Proposed）**
+   - **スキャン中の安全な割り込み中断＆自動再開**: 長時間 `scan` / `verify` 実行中でも `import` / `backup` 等を割り込み実行でき、完了後に自動でスキャン再開する協調的ジョブ制御
+   - **タスクトレイ常駐の監視・運用コンソール UI**: 長時間スキャン・定期自動バックアップ・整合性チェック（scrub / `verify`）をバックグラウンド実行＆いつでもモニター（CLI の構造化進捗イベントから **プログレスバー＋対象ストレージ・件数・速度・ETA の補足表示** を描画）
+   - **NAS ローカルスキャンの SSH リモート投入＆進捗モニター**（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）
+   - **一般向けインストーラー＆標準配置＋DB 簡単バックアップ**: `USERPROFILE` 配下（`%LOCALAPPDATA%` 等）へのスクリプト導入、設定・DB のデフォルト隠蔽配置（上級者用上書きオプションは維持）、再スキャン回避のための安全な SQLite DB スナップショットバックアップ／復元
    - 各種バックアップ先向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布
 
 ---

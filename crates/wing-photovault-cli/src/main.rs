@@ -3,7 +3,7 @@
 mod ux;
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1159,9 +1159,25 @@ fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
     } else {
         "incremental"
     };
+    let total_targets = targets.len();
+    let stderr_is_tty = io::stderr().is_terminal();
 
-    for storage in targets {
+    for (target_idx, storage) in targets.into_iter().enumerate() {
+        let storage_pos = target_idx + 1;
+        if !quiet {
+            eprintln!(
+                "[scan {storage_pos}/{total_targets}] {} ({}) 接続確認中...",
+                storage.id,
+                storage.root.display()
+            );
+        }
         if !storage.root.exists() {
+            if !quiet {
+                eprintln!(
+                    "[scan {storage_pos}/{total_targets}] {} 未接続のためスキップ (offline)",
+                    storage.id
+                );
+            }
             warn!(
                 storage_id = %storage.id,
                 root = %storage.root.display(),
@@ -1211,6 +1227,13 @@ fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         let started = Instant::now();
 
         let existing = db.load_storage_file_index(&storage.id)?;
+        if !quiet {
+            eprintln!(
+                "[scan {storage_pos}/{total_targets}] {} 走査開始 (既登録: {} 件, mode={mode})",
+                storage.id,
+                existing.len()
+            );
+        }
 
         let mut summary = ScanRunSummary {
             scan_run_id,
@@ -1420,6 +1443,8 @@ fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             let mut batch_inputs: Vec<UpsertFileInput> = Vec::with_capacity(batch_size);
             let mut processed_since_cooldown: usize = 0;
             let mut processed_total: u64 = 0;
+            let mut last_progress_emit = Instant::now();
+            let emit_plain_progress = !quiet && !stderr_is_tty;
 
             let drain_res: Result<()> = (|| {
                 for msg in done_rx {
@@ -1476,6 +1501,24 @@ fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                                 batch_inputs.clear();
                             }
                         }
+                    }
+
+                    if emit_plain_progress && last_progress_emit.elapsed() >= Duration::from_secs(2)
+                    {
+                        last_progress_emit = Instant::now();
+                        let seen = discovered_counter.load(Ordering::Relaxed);
+                        let done_bytes = bytes_counter.load(Ordering::Relaxed);
+                        let secs = proc_started.elapsed().as_secs_f64().max(0.001);
+                        let mb_s = (done_bytes as f64 / 1_000_000.0) / secs;
+                        eprintln!(
+                            "[scan {storage_pos}/{total_targets}] {}: 走査 {} 件 (未変更スキップ: {} / 新規・更新処理: {} / ハッシュ済: {}, {:.1} MB/s)",
+                            storage.id,
+                            seen,
+                            summary.files_skipped,
+                            processed_total,
+                            human_bytes(done_bytes),
+                            mb_s
+                        );
                     }
 
                     if cooldown_enabled && processed_since_cooldown >= cooldown_every {
@@ -1548,6 +1591,19 @@ fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         };
         summary.raw_jpeg_merged = pair_report.pairs_merged;
         db.finish_scan_run(&summary, None)?;
+
+        if !quiet {
+            eprintln!(
+                "[scan {storage_pos}/{total_targets}] {} 完了 ({:.1}s): 走査 {} / 追加 {} / 更新 {} / スキップ {} / missing {}",
+                storage.id,
+                started.elapsed().as_secs_f64(),
+                summary.files_scanned,
+                summary.files_added,
+                summary.files_updated,
+                summary.files_skipped,
+                summary.files_missing
+            );
+        }
 
         info!(
             storage_id = %storage.id,

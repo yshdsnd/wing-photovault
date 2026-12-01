@@ -1,39 +1,45 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod check_model;
 mod config_model;
 mod runner;
+mod setup_view;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use wing_photovault_core::config::ExifBackend;
-use wing_photovault_core::model::{AccessMode, BackupMode, HashAlgorithm, MediaType, StorageTier};
+use wing_photovault_core::model::{AccessMode, BackupMode, StorageTier};
 
-use crate::config_model::{ConfigDraft, LensAliasRow, StorageDraft};
+use crate::check_model::{human_bytes, CheckFetcher, CheckReport, StorageProbe};
+use crate::config_model::ConfigDraft;
 use crate::runner::{
-    build_duplicates_args, build_export_manifest_args, build_find_args, build_import_manifest_args,
-    build_ingest_args, build_link_derivatives_args, build_normalize_lenses_args, build_scan_args,
-    build_simple_args, build_stats_args, build_verify_args, detect_wingpv_binary, CommandRunner,
-    FindParams, IngestParams, ScanParams,
+    build_backup_args, build_duplicates_args, build_export_manifest_args, build_find_args,
+    build_import_manifest_args, build_import_or_ingest_args, build_journal_args,
+    build_link_derivatives_args, build_normalize_lenses_args, build_prune_missing_args,
+    build_quarantine_duplicates_args, build_quarantine_list_args, build_restore_args,
+    build_scan_args, build_simple_args, build_stats_args, build_verify_args, detect_wingpv_binary,
+    BackupParams, CommandRunner, FindParams, IngestParams, JournalParams, LinkDerivativesParams,
+    PruneMissingParams, QuarantineParams, ScanParams, VerifyParams,
 };
+use crate::setup_view::{render_setup_screen, SetupAction, SetupViewState};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("WING PhotoVault — Mini UI (Config & CLI Test Tool)")
-            .with_inner_size([1120.0, 780.0])
-            .with_min_inner_size([860.0, 560.0]),
+            .with_title("WING PhotoVault")
+            .with_inner_size([1200.0, 820.0])
+            .with_min_inner_size([920.0, 600.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "WING PhotoVault Mini UI",
+        "WING PhotoVault",
         options,
         Box::new(|cc| {
             configure_japanese_fonts(&cc.egui_ctx);
-            Ok(Box::new(MiniUiApp::new()))
+            Ok(Box::new(WingUiApp::new()))
         }),
     )
 }
@@ -75,11 +81,11 @@ fn configure_japanese_fonts(ctx: &egui::Context) {
 
     for path in proportional_candidates {
         if let Ok(bytes) = fs::read(path) {
-            fonts
-                .font_data
-                .insert("jp_proportional".to_owned(), egui::FontData::from_owned(bytes));
+            fonts.font_data.insert(
+                "jp_proportional".to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
             if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                // Insert at index 0 so both ASCII and Japanese share the same font metrics & baseline
                 family.insert(0, "jp_proportional".to_owned());
             }
             loaded_any = true;
@@ -89,9 +95,10 @@ fn configure_japanese_fonts(ctx: &egui::Context) {
 
     for path in monospace_candidates {
         if let Ok(bytes) = fs::read(path) {
-            fonts
-                .font_data
-                .insert("jp_monospace".to_owned(), egui::FontData::from_owned(bytes));
+            fonts.font_data.insert(
+                "jp_monospace".to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
             if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
                 family.insert(0, "jp_monospace".to_owned());
             }
@@ -106,23 +113,71 @@ fn configure_japanese_fonts(ctx: &egui::Context) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveTab {
-    ConfigEditor,
-    InspectQuery,
-    ScanManifest,
-    CardIngest,
+enum ActiveView {
+    Home,
+    CardImport,
+    Backup,
+    FindExport,
+    Organize,
+    Setup,
+    Expert,
 }
 
-struct MiniUiApp {
-    tab: ActiveTab,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrganizeSection {
+    DuplicatesQuarantine,
+    LinkDerivatives,
+    PruneMissing,
+    NormalizeLenses,
+    VerifyIntegrity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepClick {
+    None,
+    Preview,
+    Execute,
+}
+
+struct WingUiApp {
+    view: ActiveView,
     config_path: PathBuf,
     wingpv_bin: PathBuf,
     draft: ConfigDraft,
     dirty: bool,
     status_banner: Option<(bool, String)>,
-    show_toml_preview: bool,
+    show_paths_bar: bool,
 
-    // Inspect / Query tab state
+    // Home dashboard (`wingpv check --format json`) & async storage reachability probe
+    check_fetcher: CheckFetcher,
+    storage_probe: StorageProbe,
+    initial_check_triggered: bool,
+
+    // Two-step confirmation tracking (resets automatically whenever preview_key changes)
+    confirmed_preview_key: Option<String>,
+
+    // Setup wizard & advanced config
+    setup_state: SetupViewState,
+
+    // Task: Card Import
+    ingest_params: IngestParams,
+
+    // Task: Backup
+    backup_params: BackupParams,
+
+    // Task: Find & Export
+    find_params: FindParams,
+
+    // Task: Organize / Maintenance
+    organize_section: OrganizeSection,
+    duplicates_storage: String,
+    duplicates_include_backups: bool,
+    quarantine_params: QuarantineParams,
+    link_params: LinkDerivativesParams,
+    prune_params: PruneMissingParams,
+    verify_params: VerifyParams,
+
+    // Expert tab (legacy raw CLI tools)
     query_json: bool,
     stats_percent: bool,
     stats_by_year: bool,
@@ -131,38 +186,52 @@ struct MiniUiApp {
     stats_split_extenders: bool,
     stats_focal_dist: bool,
     stats_focal_35mm: bool,
-    duplicates_include_backups: bool,
-    confirm_normalize_apply: bool,
-    find_params: FindParams,
-
-    // Scan / Manifest tab state
+    stats_coverage: bool,
     scan_params: ScanParams,
+    journal_params: JournalParams,
     export_storage_id: String,
     export_output_path: String,
     import_manifest_path: String,
     import_storage_override: String,
 
-    // Card Ingest tab state
-    ingest_params: IngestParams,
-
     runner: CommandRunner,
 }
 
-impl MiniUiApp {
+fn detect_default_config_path() -> PathBuf {
+    let local = PathBuf::from("wing-photovault.toml");
+    if local.is_file() {
+        return local;
+    }
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            for ancestor in dir.ancestors().take(6) {
+                let cand = ancestor.join("wing-photovault.toml");
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+    }
+    local
+}
+
+impl WingUiApp {
     fn new() -> Self {
-        let default_cfg_path = PathBuf::from("wing-photovault.toml");
-        let (draft, banner) = if default_cfg_path.is_file() {
+        let default_cfg_path = detect_default_config_path();
+        let (draft, banner, initial_view) = if default_cfg_path.is_file() {
             match fs::read_to_string(&default_cfg_path)
                 .map_err(|e| e.to_string())
                 .and_then(|s| ConfigDraft::from_toml_str(&s))
             {
                 Ok(d) => (
                     d,
-                    Some((true, format!("読み込み完了: {}", default_cfg_path.display()))),
+                    Some((true, format!("設定読み込み完了: {}", default_cfg_path.display()))),
+                    ActiveView::Home,
                 ),
                 Err(err) => (
                     ConfigDraft::default(),
                     Some((false, format!("既存設定の読み込み失敗: {err}"))),
+                    ActiveView::Setup,
                 ),
             }
         } else {
@@ -170,20 +239,36 @@ impl MiniUiApp {
                 ConfigDraft::default(),
                 Some((
                     true,
-                    "新規ドラフト状態です。ストレージを追加して .toml を保存してください。"
+                    "設定ファイルが見つかりません。ウィザードから初回設定を作成してください。"
                         .to_string(),
                 )),
+                ActiveView::Setup,
             )
         };
 
         Self {
-            tab: ActiveTab::ConfigEditor,
+            view: initial_view,
             config_path: default_cfg_path,
             wingpv_bin: detect_wingpv_binary(),
             draft,
             dirty: false,
             status_banner: banner,
-            show_toml_preview: false,
+            show_paths_bar: false,
+            check_fetcher: CheckFetcher::default(),
+            storage_probe: StorageProbe::default(),
+            initial_check_triggered: false,
+            confirmed_preview_key: None,
+            setup_state: SetupViewState::default(),
+            ingest_params: IngestParams::default(),
+            backup_params: BackupParams::default(),
+            find_params: FindParams::default(),
+            organize_section: OrganizeSection::DuplicatesQuarantine,
+            duplicates_storage: String::new(),
+            duplicates_include_backups: false,
+            quarantine_params: QuarantineParams::default(),
+            link_params: LinkDerivativesParams::default(),
+            prune_params: PruneMissingParams::default(),
+            verify_params: VerifyParams::default(),
             query_json: false,
             stats_percent: true,
             stats_by_year: false,
@@ -192,20 +277,24 @@ impl MiniUiApp {
             stats_split_extenders: false,
             stats_focal_dist: false,
             stats_focal_35mm: false,
-            duplicates_include_backups: false,
-            confirm_normalize_apply: false,
-            find_params: FindParams::default(),
+            stats_coverage: false,
             scan_params: ScanParams::default(),
+            journal_params: JournalParams::default(),
             export_storage_id: String::new(),
             export_output_path: "nas-manifest.jsonl".to_string(),
             import_manifest_path: String::new(),
             import_storage_override: String::new(),
-            ingest_params: IngestParams::default(),
             runner: CommandRunner::default(),
         }
     }
 
-    fn load_from_path(&mut self, path: PathBuf) {
+    fn probe_configured_storages(&self, ctx: &egui::Context, force_recheck: bool) {
+        let roots: Vec<String> = self.draft.storages.iter().map(|s| s.root.clone()).collect();
+        self.storage_probe
+            .probe_roots(roots, force_recheck, ctx.clone());
+    }
+
+    fn load_from_path(&mut self, path: PathBuf, ctx: &egui::Context) {
         match fs::read_to_string(&path)
             .map_err(|e| format!("ファイル読み込みエラー: {e}"))
             .and_then(|s| ConfigDraft::from_toml_str(&s))
@@ -214,7 +303,10 @@ impl MiniUiApp {
                 self.config_path = path.clone();
                 self.draft = d;
                 self.dirty = false;
+                self.confirmed_preview_key = None;
                 self.status_banner = Some((true, format!("読み込みました: {}", path.display())));
+                self.probe_configured_storages(ctx, true);
+                self.refresh_dashboard(ctx);
             }
             Err(err) => {
                 self.status_banner = Some((false, err));
@@ -223,37 +315,30 @@ impl MiniUiApp {
     }
 
     fn save_to_path(&mut self, path: PathBuf) -> bool {
-        match self.draft.to_toml_string() {
-            Ok(toml_text) => {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        if let Err(err) = fs::create_dir_all(parent) {
-                            self.status_banner = Some((
-                                false,
-                                format!("ディレクトリ作成失敗: {err}"),
-                            ));
-                            return false;
-                        }
-                    }
-                }
-                match fs::write(&path, toml_text) {
-                    Ok(()) => {
-                        self.config_path = path.clone();
-                        self.dirty = false;
-                        self.status_banner =
-                            Some((true, format!("保存しました: {}", path.display())));
-                        true
-                    }
-                    Err(err) => {
-                        self.status_banner = Some((false, format!("保存エラー: {err}")));
-                        false
-                    }
-                }
+        match self.draft.save_safely(&path) {
+            Ok(bak) => {
+                self.config_path = path.clone();
+                self.dirty = false;
+                let msg = match bak {
+                    Some(b) => format!("保存しました: {}（退避: {}）", path.display(), b.display()),
+                    None => format!("新規作成しました: {}", path.display()),
+                };
+                self.status_banner = Some((true, msg));
+                true
             }
             Err(err) => {
-                self.status_banner = Some((false, format!("検証エラー（保存中止）: {err}")));
+                self.status_banner = Some((false, format!("保存中止: {err}")));
                 false
             }
+        }
+    }
+
+    fn refresh_dashboard(&mut self, ctx: &egui::Context) {
+        if self.config_path.is_file() {
+            self.check_fetcher
+                .refresh(self.wingpv_bin.clone(), self.config_path.clone(), ctx.clone());
+        } else {
+            self.check_fetcher.clear();
         }
     }
 
@@ -261,7 +346,7 @@ impl MiniUiApp {
         if self.dirty || !self.config_path.is_file() {
             self.status_banner = Some((
                 false,
-                "設定ファイルが未保存または存在しません。先に上部バーから「保存」してください。"
+                "設定ファイルが未保存または存在しません。先に「設定・ウィザード」で保存してください。"
                     .to_string(),
             ));
             return false;
@@ -269,785 +354,1073 @@ impl MiniUiApp {
         true
     }
 
-    fn run_cli(&mut self, ctx: &egui::Context, args: Vec<String>) {
+    fn run_cli(&mut self, ctx: &egui::Context, args: Vec<String>, preview_key: Option<String>) {
         if !self.ensure_config_ready() {
             return;
         }
-        self.runner.spawn(self.wingpv_bin.clone(), args, ctx.clone());
+        if preview_key.is_none() {
+            // Clear confirmation after launching an actual mutating run
+            self.confirmed_preview_key = None;
+        }
+        let work_dir = self
+            .config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        self.runner
+            .spawn(self.wingpv_bin.clone(), args, work_dir, preview_key, ctx.clone());
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading("WING PhotoVault Mini UI");
-                ui.separator();
-                ui.selectable_value(
-                    &mut self.tab,
-                    ActiveTab::ConfigEditor,
-                    "1. 設定エディタ (.toml)",
-                );
-                ui.selectable_value(
-                    &mut self.tab,
-                    ActiveTab::InspectQuery,
-                    "2. 状態・統計・検索",
-                );
-                ui.selectable_value(
-                    &mut self.tab,
-                    ActiveTab::ScanManifest,
-                    "3. スキャン・マニフェスト",
-                );
-                ui.selectable_value(
-                    &mut self.tab,
-                    ActiveTab::CardIngest,
-                    "4. カード取り込み (Ingest)",
-                );
+    /// Reusable 2-step "Preview (dry-run) -> Confirm -> Execute" safety panel.
+    fn render_two_step_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        preview_key: &str,
+        can_preview: bool,
+        preview_label: &str,
+        execute_label: &str,
+        confirm_label: &str,
+    ) -> StepClick {
+        let running = self.runner.is_running();
+        let preview_ok = self.runner.has_verified_preview(preview_key);
+        let mut clicked = StepClick::None;
+
+        // If preview is no longer valid for current parameters, reset checkbox automatically
+        if !preview_ok && self.confirmed_preview_key.as_deref() == Some(preview_key) {
+            self.confirmed_preview_key = None;
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!running && can_preview, |ui| {
+                if ui.button(preview_label).clicked() {
+                    self.confirmed_preview_key = None;
+                    clicked = StepClick::Preview;
+                }
             });
 
             ui.separator();
 
-            // Config file path & actions
-            ui.horizontal(|ui| {
-                ui.label("設定ファイル:");
-                let mut cfg_str = self.config_path.to_string_lossy().into_owned();
-                if ui
-                    .add(egui::TextEdit::singleline(&mut cfg_str).desired_width(340.0))
-                    .changed()
-                {
-                    self.config_path = PathBuf::from(cfg_str);
+            if preview_ok {
+                let mut checked = self.confirmed_preview_key.as_deref() == Some(preview_key);
+                if ui.checkbox(&mut checked, confirm_label).changed() {
+                    self.confirmed_preview_key = if checked {
+                        Some(preview_key.to_string())
+                    } else {
+                        None
+                    };
                 }
-                if ui.button("開く...").clicked() {
+                ui.add_enabled_ui(!running && checked, |ui| {
+                    let btn = egui::Button::new(
+                        egui::RichText::new(execute_label).strong(),
+                    )
+                    .fill(if checked {
+                        egui::Color32::from_rgb(35, 125, 75)
+                    } else {
+                        ui.visuals().widgets.inactive.weak_bg_fill
+                    });
+                    if ui.add(btn).clicked() {
+                        clicked = StepClick::Execute;
+                    }
+                });
+            } else {
+                ui.colored_label(
+                    egui::Color32::from_rgb(160, 140, 80),
+                    "→ 先に「1. プレビュー」を実行して内容を確認すると、本番実行が有効になります。",
+                );
+            }
+        });
+
+        clicked
+    }
+
+    fn all_storage_ids(&self) -> Vec<String> {
+        self.draft
+            .storages
+            .iter()
+            .filter(|s| !s.id.trim().is_empty())
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    fn render_top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label("設定:");
+                ui.strong(self.config_path.display().to_string());
+                if self.dirty {
+                    ui.colored_label(egui::Color32::from_rgb(220, 140, 40), "（未保存）");
+                }
+
+                if ui.small_button("開く...").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("TOML Config", &["toml"])
                         .pick_file()
                     {
-                        self.load_from_path(p);
+                        self.load_from_path(p, ctx);
                     }
                 }
-                let save_label = if self.dirty { "保存 *" } else { "保存" };
-                if ui.button(save_label).clicked() {
+                if self.dirty && ui.small_button("保存").clicked() {
                     let target = self.config_path.clone();
-                    self.save_to_path(target);
+                    if self.save_to_path(target) {
+                        self.refresh_dashboard(ctx);
+                    }
                 }
-                if ui.button("別名保存...").clicked() {
+                if ui.small_button("別名保存...").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("TOML Config", &["toml"])
                         .set_file_name("wing-photovault.toml")
                         .save_file()
                     {
-                        self.save_to_path(p);
+                        if self.save_to_path(p) {
+                            self.refresh_dashboard(ctx);
+                        }
                     }
-                }
-                if ui.button("新規リセット").clicked() {
-                    self.draft = ConfigDraft::default();
-                    self.dirty = true;
-                    self.status_banner =
-                        Some((true, "ドラフトを初期化しました（未保存）".to_string()));
-                }
-            });
-
-            // wingpv binary path
-            ui.horizontal(|ui| {
-                ui.label("wingpv バイナリ:");
-                let mut bin_str = self.wingpv_bin.to_string_lossy().into_owned();
-                if ui
-                    .add(egui::TextEdit::singleline(&mut bin_str).desired_width(340.0))
-                    .changed()
-                {
-                    self.wingpv_bin = PathBuf::from(bin_str);
-                }
-                if ui.button("選択...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_file() {
-                        self.wingpv_bin = p;
-                    }
-                }
-                if ui.button("自動検出").clicked() {
-                    self.wingpv_bin = detect_wingpv_binary();
                 }
 
                 ui.separator();
-                match self.draft.validate() {
-                    Ok(()) => {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(40, 160, 80),
-                            "設定検証: OK (Fail Closed 適合)",
-                        );
-                    }
-                    Err(err) => {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(210, 60, 60),
-                            format!("検証エラー: {err}"),
-                        );
-                    }
+                let paths_btn = if self.show_paths_bar {
+                    "パス設定を隠す"
+                } else {
+                    "パス / バイナリ設定"
+                };
+                if ui.small_button(paths_btn).clicked() {
+                    self.show_paths_bar = !self.show_paths_bar;
+                }
+
+                if let Some((ok, msg)) = &self.status_banner {
+                    ui.separator();
+                    let color = if *ok {
+                        egui::Color32::from_rgb(70, 150, 220)
+                    } else {
+                        egui::Color32::from_rgb(215, 70, 70)
+                    };
+                    ui.colored_label(color, msg);
                 }
             });
 
-            if let Some((ok, msg)) = &self.status_banner {
-                let color = if *ok {
-                    egui::Color32::from_rgb(70, 140, 210)
-                } else {
-                    egui::Color32::from_rgb(210, 60, 60)
-                };
-                ui.colored_label(color, msg);
+            if self.show_paths_bar {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("設定ファイル:");
+                    let mut cfg_str = self.config_path.to_string_lossy().into_owned();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut cfg_str).desired_width(280.0))
+                        .changed()
+                    {
+                        self.config_path = PathBuf::from(cfg_str);
+                    }
+                    ui.label("wingpv バイナリ:");
+                    let mut bin_str = self.wingpv_bin.to_string_lossy().into_owned();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut bin_str).desired_width(280.0))
+                        .changed()
+                    {
+                        self.wingpv_bin = PathBuf::from(bin_str);
+                    }
+                    if ui.small_button("選択...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_file() {
+                            self.wingpv_bin = p;
+                        }
+                    }
+                    if ui.small_button("自動検出").clicked() {
+                        self.wingpv_bin = detect_wingpv_binary();
+                    }
+                });
             }
             ui.add_space(2.0);
         });
     }
 
-    fn render_config_editor_tab(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
+    fn render_sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("nav_sidebar")
+            .resizable(false)
+            .exact_width(196.0)
+            .show(ctx, |ui| {
+                ui.add_space(8.0);
+                ui.heading("WING PhotoVault");
+                ui.small("安全な写真アセット管理");
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            // 1. Host & General
-            ui.collapsing("基本設定 ([host] / [general] / [hash] / [performance] / [exif])", |ui| {
-                egui::Grid::new("general_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("host.id（ホスト固定ID）:");
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(&mut self.draft.host_id).desired_width(280.0))
-                            .changed();
-                        ui.end_row();
+                let nav_items: &[(ActiveView, &str, &str)] = &[
+                    (ActiveView::Home, "ホーム", "状態・バックアップ率"),
+                    (ActiveView::CardImport, "カード取り込み", "SD / CFexpress 取り込み"),
+                    (ActiveView::Backup, "バックアップ", "NAS 等へ安全同期"),
+                    (ActiveView::FindExport, "検索・書き出し", "条件検索とコピー"),
+                    (ActiveView::Organize, "整理・保守", "重複・派生物・missing"),
+                ];
 
-                        ui.label("host.name（表示名）:");
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(&mut self.draft.host_name).desired_width(280.0))
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("general.db_path（ローカル SSD 上の SQLite DB）:");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(egui::TextEdit::singleline(&mut self.draft.db_path).desired_width(360.0))
-                                .changed();
-                            if ui.button("保存先...").clicked() {
-                                if let Some(p) = rfd::FileDialog::new()
-                                    .add_filter("SQLite DB", &["db"])
-                                    .set_file_name("wing-photovault.db")
-                                    .save_file()
-                                {
-                                    self.draft.db_path = p.to_string_lossy().into_owned();
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("general.log_dir:");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(egui::TextEdit::singleline(&mut self.draft.log_dir).desired_width(360.0))
-                                .changed();
-                            if ui.button("フォルダ...").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                    self.draft.log_dir = p.to_string_lossy().into_owned();
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("image_exts（カンマ区切り）:");
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(&mut self.draft.image_exts_csv).desired_width(420.0))
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("video_exts（カンマ区切り）:");
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(&mut self.draft.video_exts_csv).desired_width(420.0))
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("sidecar_exts（カンマ区切り）:");
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(&mut self.draft.sidecar_exts_csv).desired_width(420.0))
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("スキャン設定:");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .checkbox(&mut self.draft.incremental, "差分スキャン (incremental)")
-                                .changed();
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.draft.follow_symlinks,
-                                    "シンボリックリンク追従 (非推奨)",
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("ハッシュ方式:");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.draft.hash_algorithm,
-                                    HashAlgorithm::Blake3,
-                                    "blake3 (高速・推奨)",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.draft.hash_algorithm,
-                                    HashAlgorithm::Sha256,
-                                    "sha256",
-                                )
-                                .changed();
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.draft.partial_hash_enabled,
-                                    "部分ハッシュ有効",
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("並列 I/O ワーカー数:");
-                        ui.horizontal(|ui| {
-                            ui.label("SSD:");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut self.draft.ssd_io_workers).range(1..=32))
-                                .changed();
-                            ui.label("HDD (1推奨):");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut self.draft.hdd_io_workers).range(1..=8))
-                                .changed();
-                            ui.label("NAS:");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut self.draft.nas_io_workers).range(1..=16))
-                                .changed();
-                            ui.label("DB Batch:");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut self.draft.db_batch_size).range(10..=10000))
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("EXIF バックエンド:");
-                        ui.horizontal(|ui| {
-                            for (val, lbl) in [
-                                (ExifBackend::Auto, "auto (推奨)"),
-                                (ExifBackend::Native, "native"),
-                                (ExifBackend::ExifTool, "exiftool"),
-                                (ExifBackend::None, "none"),
-                            ] {
-                                changed |= ui
-                                    .selectable_value(&mut self.draft.exif_backend, val, lbl)
-                                    .changed();
-                            }
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.draft.persistent_exiftool,
-                                    "常駐 ExifTool (-stay_open)",
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("exiftool_path（空なら PATH 探索）:");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(egui::TextEdit::singleline(&mut self.draft.exiftool_path).desired_width(360.0))
-                                .changed();
-                            if ui.button("選択...").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().pick_file() {
-                                    self.draft.exiftool_path = p.to_string_lossy().into_owned();
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.end_row();
-                    });
-            });
-
-            ui.add_space(8.0);
-
-            // 2. Storages
-            ui.horizontal(|ui| {
-                ui.heading(format!("ストレージ定義 ([[storages]]: {} 件)", self.draft.storages.len()));
-                if ui.button("＋ ローカル SSD/HDD 追加").clicked() {
-                    let idx = self.draft.storages.len() + 1;
-                    self.draft.storages.push(StorageDraft::new_managed(idx));
-                    changed = true;
-                }
-                if ui.button("＋ 外部 NAS バックアップ追加 (ReadOnly)").clicked() {
-                    let idx = self.draft.storages.len() + 1;
-                    self.draft.storages.push(StorageDraft::new_external_nas(idx));
-                    changed = true;
-                }
-            });
-
-            let mut remove_storage_idx: Option<usize> = None;
-            for (idx, st) in self.draft.storages.iter_mut().enumerate() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(format!("#{}", idx + 1));
-                        ui.label("ID:");
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(&mut st.id).desired_width(170.0))
-                            .changed();
-
-                        ui.label("ルートパス:");
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(&mut st.root).desired_width(260.0))
-                            .changed();
-                        if ui.button("フォルダ...").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                st.root = p.to_string_lossy().into_owned();
-                                changed = true;
-                            }
-                        }
-
-                        if ui.button("削除").clicked() {
-                            remove_storage_idx = Some(idx);
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("media:");
-                        egui::ComboBox::from_id_salt(format!("media_{idx}"))
-                            .selected_text(st.media.as_str())
-                            .width(95.0)
-                            .show_ui(ui, |ui| {
-                                for m in [
-                                    MediaType::Nvme,
-                                    MediaType::Ssd,
-                                    MediaType::Hdd,
-                                    MediaType::Nas,
-                                    MediaType::Removable,
-                                ] {
-                                    changed |= ui
-                                        .selectable_value(&mut st.media, m, m.as_str())
-                                        .changed();
-                                }
-                            });
-
-                        ui.label("tier:");
-                        egui::ComboBox::from_id_salt(format!("tier_{idx}"))
-                            .selected_text(st.tier.as_str())
-                            .width(85.0)
-                            .show_ui(ui, |ui| {
-                                for t in [
-                                    StorageTier::Hot,
-                                    StorageTier::Warm,
-                                    StorageTier::Archive,
-                                    StorageTier::Backup,
-                                    StorageTier::Quarantine,
-                                ] {
-                                    changed |= ui
-                                        .selectable_value(&mut st.tier, t, t.as_str())
-                                        .changed();
-                                }
-                            });
-
-                        ui.label("backup_mode:");
-                        egui::ComboBox::from_id_salt(format!("backup_{idx}"))
-                            .selected_text(st.backup_mode.as_str())
-                            .width(90.0)
-                            .show_ui(ui, |ui| {
-                                for b in [
-                                    BackupMode::None,
-                                    BackupMode::Managed,
-                                    BackupMode::External,
-                                ] {
-                                    if ui
-                                        .selectable_value(&mut st.backup_mode, b, b.as_str())
-                                        .changed()
-                                    {
-                                        st.enforce_invariants();
-                                        changed = true;
-                                    }
-                                }
-                            });
-
-                        ui.label("access_mode:");
-                        let locked_ro = st.backup_mode == BackupMode::External;
-                        ui.add_enabled_ui(!locked_ro, |ui| {
-                            egui::ComboBox::from_id_salt(format!("access_{idx}"))
-                                .selected_text(st.access_mode.as_str())
-                                .width(95.0)
-                                .show_ui(ui, |ui| {
-                                    for a in [AccessMode::Managed, AccessMode::ReadOnly] {
-                                        changed |= ui
-                                            .selectable_value(&mut st.access_mode, a, a.as_str())
-                                            .changed();
-                                    }
-                                });
-                        });
-                        if locked_ro {
-                            ui.small("(external は read_only 固定)");
-                        }
-
-                        ui.label("failure_domain:");
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut st.failure_domain)
-                                    .desired_width(110.0)
-                                    .hint_text("例: pc-nvme-g"),
-                            )
-                            .changed();
-
-                        ui.label("volume_id:");
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut st.volume_id)
-                                    .desired_width(110.0)
-                                    .hint_text("任意(.wing-volume-id)"),
-                            )
-                            .changed();
-
-                        ui.label("priority:");
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut st.priority_text)
-                                    .desired_width(48.0)
-                                    .hint_text("auto"),
-                            )
-                            .changed();
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("exclude_paths (1行1パス):");
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::multiline(&mut st.exclude_paths_text)
-                                    .desired_rows(1)
-                                    .desired_width(480.0),
-                            )
-                            .changed();
-                    });
-                });
-            }
-            if let Some(idx) = remove_storage_idx {
-                self.draft.storages.remove(idx);
-                changed = true;
-            }
-
-            ui.add_space(8.0);
-
-            // 3. Lens aliases
-            ui.horizontal(|ui| {
-                ui.heading(format!(
-                    "レンズエイリアス ([exif.lens_aliases]: {} 件)",
-                    self.draft.lens_aliases.len()
-                ));
-                if ui.button("＋ 行を追加").clicked() {
-                    self.draft.lens_aliases.push(LensAliasRow {
-                        raw: String::new(),
-                        normalized: String::new(),
-                    });
-                    changed = true;
-                }
-                if ui.button("旧機種レンズ例を挿入").clicked() {
-                    self.draft.add_sample_lens_aliases();
-                    changed = true;
-                }
-            });
-
-            let mut remove_alias_idx: Option<usize> = None;
-            egui::Grid::new("lens_aliases_grid")
-                .num_columns(3)
-                .spacing([8.0, 4.0])
-                .show(ui, |ui| {
-                    if !self.draft.lens_aliases.is_empty() {
-                        ui.strong("元のレンズ名 (lens_model_raw)");
-                        ui.strong("正規化後 (lens_model)");
-                        ui.label("");
-                        ui.end_row();
+                for &(target, title, desc) in nav_items {
+                    let selected = self.view == target;
+                    let resp = ui.add_sized(
+                        [180.0, 42.0],
+                        egui::SelectableLabel::new(
+                            selected,
+                            format!("{title}\n  {desc}"),
+                        ),
+                    );
+                    if resp.clicked() {
+                        self.view = target;
                     }
-                    for (idx, row) in self.draft.lens_aliases.iter_mut().enumerate() {
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut row.raw)
-                                    .desired_width(240.0)
-                                    .hint_text("例: Unknown 100-400mm"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut row.normalized)
-                                    .desired_width(360.0)
-                                    .hint_text("例: EF100-400mm f/4.5-5.6L IS USM"),
-                            )
-                            .changed();
-                        if ui.button("削除").clicked() {
-                            remove_alias_idx = Some(idx);
+                    ui.add_space(2.0);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                for &(target, title, desc) in &[
+                    (ActiveView::Setup, "設定・ウィザード", "ドライブ追加・.toml"),
+                    (ActiveView::Expert, "上級者向け", "scan / stats / manifest"),
+                ] {
+                    let selected = self.view == target;
+                    let resp = ui.add_sized(
+                        [180.0, 40.0],
+                        egui::SelectableLabel::new(selected, format!("{title}\n  {desc}")),
+                    );
+                    if resp.clicked() {
+                        self.view = target;
+                    }
+                    ui.add_space(2.0);
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(6.0);
+                    match self.draft.validate() {
+                        Ok(()) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(40, 160, 80),
+                                format!("● 設定 OK ({} ストレージ)", self.draft.storages.len()),
+                            );
                         }
-                        ui.end_row();
+                        Err(_) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(210, 70, 70),
+                                "● 設定にエラーあり",
+                            );
+                        }
+                    }
+                    if self.runner.is_running() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.small("タスク実行中...");
+                        });
                     }
                 });
-            if let Some(idx) = remove_alias_idx {
-                self.draft.lens_aliases.remove(idx);
-                changed = true;
-            }
+            });
+    }
 
-            ui.add_space(8.0);
+    fn render_home_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let running = self.runner.is_running();
+        let snap = self.check_fetcher.snapshot();
 
-            // 4. Live TOML preview
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.show_toml_preview, "生成される TOML プレビューを表示");
-                if ui.button("TOML をクリップボードにコピー").clicked() {
-                    match self.draft.to_toml_string() {
-                        Ok(txt) => {
-                            ui.ctx().copy_text(txt);
-                            self.status_banner =
-                                Some((true, "生成 TOML をクリップボードにコピーしました".into()));
-                        }
-                        Err(err) => {
-                            self.status_banner = Some((false, err));
-                        }
-                    }
+        ui.horizontal(|ui| {
+            ui.heading("ホーム（ライブラリ状況）");
+            ui.separator();
+            ui.add_enabled_ui(!snap.loading && self.config_path.is_file(), |ui| {
+                if ui.button("最新の状態に更新 (check)").clicked() {
+                    self.refresh_dashboard(ctx);
                 }
             });
-            if self.show_toml_preview {
-                let mut preview = match self.draft.to_toml_string() {
-                    Ok(txt) => txt,
-                    Err(err) => format!("# 検証エラーのため生成できません:\n# {err}"),
-                };
-                ui.add(
-                    egui::TextEdit::multiline(&mut preview)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(16)
-                        .desired_width(f32::INFINITY)
-                        .interactive(false),
-                );
+            ui.add_enabled_ui(!running && self.config_path.is_file(), |ui| {
+                if ui.button("差分スキャン実行 (scan)").clicked() {
+                    let args = build_simple_args(&self.config_path, false, "scan");
+                    self.view = ActiveView::Expert;
+                    self.run_cli(ctx, args, None);
+                }
+            });
+            if snap.loading {
+                ui.spinner();
+                ui.small("チェック中...");
             }
         });
+        ui.add_space(6.0);
 
-        if changed {
-            self.dirty = true;
+        if !self.config_path.is_file() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.heading("はじめに: 写真フォルダを登録しましょう");
+                ui.label("設定ファイル（wing-photovault.toml）がまだ作成されていません。設定ウィザードで写真フォルダとバックアップ先を登録してください。");
+                ui.add_space(6.0);
+                if ui.button("設定ウィザードを開く →").clicked() {
+                    self.view = ActiveView::Setup;
+                }
+            });
+            return;
+        }
+
+        if let Some(err) = &snap.error {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(215, 80, 80),
+                    "ライブラリ状態の取得に失敗しました",
+                );
+                ui.monospace(err);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("設定ウィザードで DB を初期化 (init)").clicked() {
+                        self.view = ActiveView::Setup;
+                    }
+                    if ui.button("再試行").clicked() {
+                        self.refresh_dashboard(ctx);
+                    }
+                });
+            });
+            return;
+        }
+
+        let Some(report) = snap.report else {
+            ui.label("「最新の状態に更新 (check)」を押すと、バックアップ達成率やストレージ一覧を表示します。");
+            return;
+        };
+
+        let mut pending_rec: Option<String> = None;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            self.render_dashboard_cards(ui, &report);
+            ui.add_space(10.0);
+
+            // Recommendations
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.strong("おすすめの次の操作");
+                ui.add_space(4.0);
+                for rec in &report.recommendations {
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("実行 / 開く: {}", rec.command)).clicked() {
+                            pending_rec = Some(rec.command.clone());
+                        }
+                        ui.label(&rec.reason);
+                    });
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // Storages table
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.strong(format!("ストレージ一覧 ({} 件)", report.storages.len()));
+                ui.add_space(4.0);
+                egui::Grid::new("home_storages_grid")
+                    .striped(true)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("状態");
+                        ui.strong("ストレージ ID");
+                        ui.strong("種別");
+                        ui.strong("権限 / 役割");
+                        ui.strong("ファイル数");
+                        ui.strong("容量");
+                        ui.strong("missing");
+                        ui.strong("ルートパス");
+                        ui.end_row();
+
+                        for st in &report.storages {
+                            if st.online {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(40, 165, 85),
+                                    "● 接続中",
+                                );
+                            } else {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(180, 140, 50),
+                                    "○ 未接続",
+                                );
+                            }
+                            ui.strong(&st.storage_id);
+                            ui.label(format!("{} / {}", st.tier, st.media_type));
+                            let role_label = if st.backup_mode == "external" {
+                                "外部バックアップ (読取専用)"
+                            } else if st.backup_mode == "managed" {
+                                "管理バックアップ"
+                            } else if st.access_mode == "read_only" {
+                                "読取専用"
+                            } else {
+                                "管理対象"
+                            };
+                            ui.label(role_label);
+                            ui.label(format!("{}", st.present_files));
+                            ui.label(human_bytes(st.present_bytes.max(0) as u64));
+                            if st.missing_files > 0 {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(215, 130, 40),
+                                    format!("{}", st.missing_files),
+                                );
+                            } else {
+                                ui.label("0");
+                            }
+                            ui.small(&st.root_path);
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
+
+        if let Some(cmd) = pending_rec {
+            self.trigger_recommended_action(ctx, &cmd);
         }
     }
 
-    fn render_inspect_query_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let running = self.runner.is_running();
+    fn render_dashboard_cards(&self, ui: &mut egui::Ui, report: &CheckReport) {
+        ui.columns(3, |cols| {
+            // Card 1: Library totals
+            egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
+                ui.small("ライブラリ規模");
+                ui.heading(format!("{} アセット", report.total_assets));
+                ui.label(format!(
+                    "ユニークファイル: {} 件",
+                    report.total_contents
+                ));
+                ui.label(format!("総容量: {}", human_bytes(report.total_bytes)));
+                ui.small(format!("DB: {}", report.db_path));
+            });
 
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.query_json, "JSON (--format json)");
-            ui.checkbox(&mut self.stats_percent, "--percent");
-            ui.checkbox(&mut self.stats_by_year, "--by-year");
-            ui.checkbox(&mut self.stats_gear_history, "--gear-history");
-            ui.checkbox(&mut self.stats_cost_per_shot, "--cost-per-shot");
-            ui.checkbox(&mut self.stats_split_extenders, "--split-extenders");
-            ui.checkbox(&mut self.stats_focal_dist, "--focal-dist");
-            ui.checkbox(&mut self.stats_focal_35mm, "--focal-35mm");
-            ui.separator();
-
-            ui.add_enabled_ui(!running, |ui| {
-                if ui.button("init（DB 初期化）").clicked() {
-                    let args = build_simple_args(&self.config_path, self.query_json, "init");
-                    self.run_cli(ctx, args);
-                }
-                if ui.button("status").clicked() {
-                    let args = build_simple_args(&self.config_path, self.query_json, "status");
-                    self.run_cli(ctx, args);
-                }
-                if ui.button("stats").clicked() {
-                    let args = build_stats_args(
-                        &self.config_path,
-                        self.query_json,
-                        self.stats_percent,
-                        self.stats_by_year,
-                        self.stats_gear_history,
-                        self.stats_cost_per_shot,
-                        self.stats_split_extenders,
-                        self.stats_focal_dist,
-                        self.stats_focal_35mm,
+            // Card 2: Backup coverage
+            egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+                ui.small("バックアップ達成率");
+                let pct = report.backed_up_percent;
+                let color = if report.unbacked_contents == 0 {
+                    egui::Color32::from_rgb(40, 165, 85)
+                } else if pct >= 95.0 {
+                    egui::Color32::from_rgb(70, 150, 220)
+                } else {
+                    egui::Color32::from_rgb(215, 130, 40)
+                };
+                ui.colored_label(
+                    color,
+                    egui::RichText::new(format!("{pct:.1}%")).heading().strong(),
+                );
+                let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
+                ui.add(egui::ProgressBar::new(frac).show_percentage());
+                ui.small(format!(
+                    "保護済み: {} / {} 件  |  2+ 障害ドメイン: {:.1}% ({} 件)",
+                    report.backed_up_contents,
+                    report.total_contents,
+                    report.backed_up_2plus_percent,
+                    report.backed_up_2plus_contents
+                ));
+                if report.unbacked_contents == 0 {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(40, 165, 85),
+                        "未バックアップ: 0 件",
                     );
-                    self.run_cli(ctx, args);
-                }
-                if ui.button("normalize-lenses --dry-run").clicked() {
-                    let args =
-                        build_normalize_lenses_args(&self.config_path, self.query_json, true);
-                    self.run_cli(ctx, args);
-                }
-                if ui.button("link-derivatives --dry-run").clicked() {
-                    let args =
-                        build_link_derivatives_args(&self.config_path, self.query_json, true);
-                    self.run_cli(ctx, args);
-                }
-                if ui.button("duplicates").clicked() {
-                    let args = build_duplicates_args(
-                        &self.config_path,
-                        self.query_json,
-                        self.duplicates_include_backups,
-                        50,
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(215, 130, 40),
+                        format!(
+                            "未バックアップ: {} 件 ({})",
+                            report.unbacked_contents,
+                            human_bytes(report.unbacked_bytes)
+                        ),
                     );
-                    self.run_cli(ctx, args);
-                }
-                if ui.button("verify --dry-run").clicked() {
-                    let args = build_verify_args(&self.config_path, self.query_json, true, 100);
-                    self.run_cli(ctx, args);
-                }
-                if ui.button("journal").clicked() {
-                    let args = build_simple_args(&self.config_path, self.query_json, "journal");
-                    self.run_cli(ctx, args);
+                    let breakdown: Vec<String> = report
+                        .unbacked_by_storage
+                        .iter()
+                        .take(3)
+                        .map(|u| {
+                            format!(
+                                "{}: {} ({})",
+                                u.storage_id,
+                                u.contents,
+                                human_bytes(u.bytes)
+                            )
+                        })
+                        .collect();
+                    if !breakdown.is_empty() {
+                        ui.small(breakdown.join(" / "));
+                    }
                 }
             });
-        });
 
-        ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut self.duplicates_include_backups,
-                "duplicates: --include-backups（read_only/backup 内重複も表示）",
-            );
-            ui.separator();
-            ui.checkbox(
-                &mut self.confirm_normalize_apply,
-                "DB 更新を許可（normalize-lenses 実適用）",
-            );
-            ui.add_enabled_ui(!running && self.confirm_normalize_apply, |ui| {
-                if ui.button("normalize-lenses（実適用）").clicked() {
-                    let args =
-                        build_normalize_lenses_args(&self.config_path, self.query_json, false);
-                    self.run_cli(ctx, args);
+            // Card 3: Attention items
+            egui::Frame::group(cols[2].style()).show(&mut cols[2], |ui| {
+                ui.small("注意が必要な項目");
+                let has_alerts = report.missing_files > 0
+                    || report.recent_failed_journal > 0
+                    || report.incomplete_journal > 0;
+                if !has_alerts {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(40, 165, 85),
+                        egui::RichText::new("異常なし").heading(),
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(215, 130, 40),
+                        egui::RichText::new("確認項目あり").heading(),
+                    );
                 }
+                ui.label(format!("missing ファイル: {} 件", report.missing_files));
+                ui.label(format!(
+                    "直近 failed / conflict: {} 件",
+                    report.recent_failed_journal
+                ));
+                ui.label(format!("未完了ジャーナル: {} 件", report.incomplete_journal));
             });
         });
+    }
 
-        ui.separator();
-        ui.heading("find（検索テスト）");
+    fn trigger_recommended_action(&mut self, ctx: &egui::Context, cmd: &str) {
+        if cmd.starts_with("wingpv backup") {
+            self.view = ActiveView::Backup;
+            let args = build_backup_args(&self.config_path, &self.backup_params, true);
+            let key = format!("backup|{}", args.join("\x1f"));
+            self.run_cli(ctx, args, Some(key));
+        } else if cmd.contains("--unbacked") {
+            self.view = ActiveView::FindExport;
+            self.find_params = FindParams {
+                unbacked: true,
+                limit: "100".to_string(),
+                ..Default::default()
+            };
+            let args = build_find_args(&self.config_path, &self.find_params, None);
+            self.run_cli(ctx, args, None);
+        } else if cmd.contains("--presence missing") {
+            self.view = ActiveView::FindExport;
+            self.find_params = FindParams {
+                presence: "missing".to_string(),
+                limit: "100".to_string(),
+                ..Default::default()
+            };
+            let args = build_find_args(&self.config_path, &self.find_params, None);
+            self.run_cli(ctx, args, None);
+        } else if cmd.contains("journal --state failed") {
+            self.view = ActiveView::Expert;
+            self.journal_params = JournalParams {
+                state: "failed".to_string(),
+                ..Default::default()
+            };
+            let args = build_journal_args(&self.config_path, false, &self.journal_params);
+            self.run_cli(ctx, args, None);
+        } else if cmd.contains("journal --incomplete") {
+            self.view = ActiveView::Expert;
+            self.journal_params = JournalParams {
+                incomplete: true,
+                ..Default::default()
+            };
+            let args = build_journal_args(&self.config_path, false, &self.journal_params);
+            self.run_cli(ctx, args, None);
+        } else if cmd.contains("stats --coverage") {
+            self.view = ActiveView::Expert;
+            self.stats_coverage = true;
+            let args = build_stats_args(
+                &self.config_path,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+            );
+            self.run_cli(ctx, args, None);
+        }
+    }
 
-        egui::Grid::new("find_grid")
-            .num_columns(4)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                ui.label("storage:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.find_params.storage).desired_width(180.0),
-                );
-                ui.label("ext-format (cr3/jpeg等):");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.find_params.ext_format)
-                        .desired_width(140.0),
-                );
-                ui.end_row();
+    fn render_card_import_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.heading("カード取り込み（SD / CFexpress）");
+        ui.colored_label(
+            egui::Color32::from_rgb(70, 145, 215),
+            "※ カードは完全に読み取り専用として扱います（カード内の写真は削除しません）。既に取り込み済みの写真はハッシュ照合で自動スキップされます。",
+        );
+        ui.add_space(6.0);
 
-                ui.label("camera (部分一致):");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.find_params.camera).desired_width(180.0),
-                );
-                ui.label("lens (部分一致):");
-                ui.add(egui::TextEdit::singleline(&mut self.find_params.lens).desired_width(180.0));
-                ui.end_row();
+        let writable_storages: Vec<(String, String)> = self
+            .draft
+            .storages
+            .iter()
+            .filter(|s| {
+                !s.id.trim().is_empty()
+                    && s.access_mode == AccessMode::Managed
+                    && s.backup_mode != BackupMode::External
+                    && s.tier != StorageTier::Backup
+                    && s.tier != StorageTier::Quarantine
+            })
+            .map(|s| (s.id.clone(), format!("{} ({})", s.id, s.root)))
+            .collect();
 
-                ui.label("from (YYYY-MM-DD):");
-                ui.add(egui::TextEdit::singleline(&mut self.find_params.from).desired_width(180.0));
-                ui.label("to (YYYY-MM-DD):");
-                ui.add(egui::TextEdit::singleline(&mut self.find_params.to).desired_width(180.0));
-                ui.end_row();
-
-                ui.label("min/max 焦点距離 (mm):");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.find_params.min_focal)
-                            .desired_width(65.0)
-                            .hint_text("min"),
-                    );
-                    ui.label("〜");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.find_params.max_focal)
-                            .desired_width(65.0)
-                            .hint_text("max"),
-                    );
-                });
-                ui.label("min ISO / path:");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.find_params.min_iso)
-                            .desired_width(65.0)
-                            .hint_text("ISO"),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.find_params.path_contains)
-                            .desired_width(120.0)
-                            .hint_text("パス部分一致"),
-                    );
-                });
-                ui.end_row();
-
-                ui.label("limit / cursor:");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.find_params.limit).desired_width(55.0),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.find_params.cursor)
-                            .desired_width(140.0)
-                            .hint_text("cursor (任意)"),
-                    );
-                });
-                ui.label("オプション:");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.find_params.unbacked, "--unbacked");
-                    ui.checkbox(&mut self.find_params.page_info, "--page-info");
-                });
-                ui.end_row();
-
-                ui.label("copy-to (作業用SSD等):");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.find_params.copy_to)
-                            .desired_width(180.0)
-                            .hint_text("空なら検索のみ"),
-                    );
-                    if ui.button("選択...").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.find_params.copy_to = dir.to_string_lossy().into_owned();
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::Grid::new("import_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("カード元フォルダ (DCIM 等):");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ingest_params.source_dir)
+                                .desired_width(360.0)
+                                .hint_text(r"例: L:\DCIM"),
+                        );
+                        if ui.button("カード選択...").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.ingest_params.source_dir = dir.to_string_lossy().into_owned();
+                            }
                         }
-                    }
+                    });
+                    ui.end_row();
+
+                    ui.label("取り込み先ストレージ:");
+                    let selected_label = if self.ingest_params.dst_storage_id.trim().is_empty() {
+                        if self.ingest_params.advanced_mode {
+                            "(選択してください)"
+                        } else {
+                            "自動選択（最優先のオンライン hot ストレージ）"
+                        }
+                    } else {
+                        writable_storages
+                            .iter()
+                            .find(|(id, _)| *id == self.ingest_params.dst_storage_id)
+                            .map(|(_, lbl)| lbl.as_str())
+                            .unwrap_or(self.ingest_params.dst_storage_id.as_str())
+                    };
+                    egui::ComboBox::from_id_salt("import_dst_storage")
+                        .selected_text(selected_label)
+                        .width(360.0)
+                        .show_ui(ui, |ui| {
+                            if !self.ingest_params.advanced_mode {
+                                ui.selectable_value(
+                                    &mut self.ingest_params.dst_storage_id,
+                                    String::new(),
+                                    "自動選択（最優先のオンライン hot ストレージ）",
+                                );
+                            }
+                            for (id, label) in &writable_storages {
+                                ui.selectable_value(
+                                    &mut self.ingest_params.dst_storage_id,
+                                    id.clone(),
+                                    label,
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("イベント名サフィックス (任意):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ingest_params.subdir)
+                            .desired_width(220.0)
+                            .hint_text("例: haneda → 2026_08_15_haneda"),
+                    );
+                    ui.end_row();
                 });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.find_params.with_companions, "RAW/JPEG+XMP同伴");
-                    ui.checkbox(&mut self.find_params.copy_dry_run, "--dry-run");
+
+            ui.add_space(4.0);
+            ui.collapsing("詳細オプション（ingest モードに切替）", |ui| {
+                ui.checkbox(
+                    &mut self.ingest_params.advanced_mode,
+                    "詳細モード (wingpv ingest) を使用する",
+                );
+                ui.add_enabled_ui(self.ingest_params.advanced_mode, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("日付フォルダ形式:");
+                        egui::ComboBox::from_id_salt("import_date_layout")
+                            .selected_text(&self.ingest_params.date_layout)
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for opt in [
+                                    "YYYY/YYYY_MM_DD",
+                                    "YYYY/MM/YYYY_MM_DD",
+                                    "YYYY-MM-DD",
+                                    "flat",
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.ingest_params.date_layout,
+                                        opt.to_string(),
+                                        opt,
+                                    );
+                                }
+                            });
+                        ui.checkbox(
+                            &mut self.ingest_params.preserve_camera_dir,
+                            "カメラフォルダ維持 (100EOSR5等)",
+                        );
+                        ui.checkbox(
+                            &mut self.ingest_params.include_sidecars,
+                            "サイドカー (.xmp/.thm) も取り込む",
+                        );
+                    });
                 });
-                ui.add_enabled_ui(!running, |ui| {
-                    if ui.button("find 実行").clicked() {
-                        self.find_params.json_output = self.query_json;
-                        let args = build_find_args(&self.config_path, &self.find_params);
-                        self.run_cli(ctx, args);
-                    }
-                });
-                ui.end_row();
             });
+
+            ui.add_space(8.0);
+            let can_preview = !self.ingest_params.source_dir.trim().is_empty()
+                && (!self.ingest_params.advanced_mode
+                    || !self.ingest_params.dst_storage_id.trim().is_empty());
+            let preview_args =
+                build_import_or_ingest_args(&self.config_path, &self.ingest_params, true);
+            let preview_key = format!("import|{}", preview_args.join("\x1f"));
+
+            match self.render_two_step_controls(
+                ui,
+                &preview_key,
+                can_preview,
+                "1. 取り込み予定をプレビュー (--dry-run)",
+                "2. 取り込みを実行",
+                "プレビュー内容を確認しました",
+            ) {
+                StepClick::Preview => self.run_cli(ctx, preview_args, Some(preview_key)),
+                StepClick::Execute => {
+                    let exec_args =
+                        build_import_or_ingest_args(&self.config_path, &self.ingest_params, false);
+                    self.run_cli(ctx, exec_args, None);
+                }
+                StepClick::None => {}
+            }
+        });
 
         ui.separator();
         self.render_runner_output(ui);
     }
 
-    fn render_scan_manifest_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let running = self.runner.is_running();
+    fn render_backup_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.heading("バックアップ同期");
+        ui.colored_label(
+            egui::Color32::from_rgb(70, 145, 215),
+            "※ 書き込み許可済みの Managed Backup 先へ、未バックアップの写真だけを検証コピーします。External（読み取り専用）バックアップには一切書き込みません。",
+        );
+        ui.add_space(6.0);
+
+        let managed_backups: Vec<(String, String, Option<bool>)> = self
+            .draft
+            .storages
+            .iter()
+            .filter(|s| {
+                !s.id.trim().is_empty()
+                    && s.tier == StorageTier::Backup
+                    && s.backup_mode == BackupMode::Managed
+                    && s.access_mode == AccessMode::Managed
+            })
+            .map(|s| {
+                let online = self.storage_probe.status(&s.root);
+                (s.id.clone(), format!("{} ({})", s.id, s.root), online)
+            })
+            .collect();
+
+        let external_backups: Vec<String> = self
+            .draft
+            .storages
+            .iter()
+            .filter(|s| s.backup_mode == BackupMode::External)
+            .map(|s| format!("{} ({})", s.id, s.root))
+            .collect();
+
+        if let Some(report) = self.check_fetcher.snapshot().report {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                if report.unbacked_contents == 0 {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(40, 165, 85),
+                        "現在の状態: 未バックアップは 0 件です（すべてバックアップ済み）",
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(215, 130, 40),
+                        format!(
+                            "未バックアップ: {} 件 / {}（バックアップ達成率 {:.1}%）",
+                            report.unbacked_contents,
+                            human_bytes(report.unbacked_bytes),
+                            report.backed_up_percent
+                        ),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+        }
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.heading("scan（読み取り専用インデックス作成・差分スキャン）");
-            ui.horizontal(|ui| {
-                ui.label("対象 storage ID（空なら全ストレージ）:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.scan_params.storage).desired_width(180.0),
+            if managed_backups.is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(210, 130, 40),
+                    "Managed Backup ストレージが設定されていません。「設定・ウィザード」でバックアップ先（managed）を追加してください。",
                 );
-                ui.checkbox(&mut self.scan_params.full, "--full（全件再ハッシュ）");
-            });
-            ui.horizontal(|ui| {
-                ui.label("クールダウン: 毎");
-                ui.add(
-                    egui::DragValue::new(&mut self.scan_params.cooldown_every).range(0..=100_000),
-                );
-                ui.label("ファイルごとに");
-                ui.add(egui::DragValue::new(&mut self.scan_params.cooldown_secs).range(0..=300));
-                ui.label("秒待機   |   --max-files:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.scan_params.max_files)
-                        .desired_width(90.0)
-                        .hint_text("無制限"),
-                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("設定済み Managed Backup:");
+                    for (id, _, online) in &managed_backups {
+                        let (badge, color) = match online {
+                            Some(true) => (
+                                format!("● {id} (接続中)"),
+                                egui::Color32::from_rgb(40, 165, 85),
+                            ),
+                            Some(false) => (
+                                format!("○ {id} (未接続)"),
+                                egui::Color32::from_rgb(170, 135, 50),
+                            ),
+                            None => (
+                                format!("… {id} (確認中)"),
+                                egui::Color32::from_rgb(130, 145, 165),
+                            ),
+                        };
+                        ui.colored_label(color, badge);
+                    }
+                    if ui.small_button("再確認").clicked() {
+                        self.probe_configured_storages(ctx, true);
+                    }
+                });
+            }
+            if !external_backups.is_empty() {
+                ui.small(format!(
+                    "保護対象（外部管理 / 読取専用）: {}",
+                    external_backups.join(", ")
+                ));
+            }
+            ui.add_space(4.0);
 
+            let all_ids = self.all_storage_ids();
+            egui::Grid::new("backup_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("同期先 (--to):");
+                    let to_label = if self.backup_params.to_storage.trim().is_empty() {
+                        if self.backup_params.advanced_mode {
+                            "(1 つ選択してください)"
+                        } else {
+                            "すべて（オンラインの Managed Backup 全件）"
+                        }
+                    } else {
+                        self.backup_params.to_storage.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("backup_to_combo")
+                        .selected_text(to_label)
+                        .width(340.0)
+                        .show_ui(ui, |ui| {
+                            if !self.backup_params.advanced_mode {
+                                ui.selectable_value(
+                                    &mut self.backup_params.to_storage,
+                                    String::new(),
+                                    "すべて（オンラインの Managed Backup 全件）",
+                                );
+                            }
+                            for (id, lbl, _) in &managed_backups {
+                                ui.selectable_value(
+                                    &mut self.backup_params.to_storage,
+                                    id.clone(),
+                                    lbl,
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("同期元 (--from / 任意):");
+                    let from_label = if self.backup_params.from_storage.trim().is_empty() {
+                        "すべて（オンラインの全ストレージ）"
+                    } else {
+                        self.backup_params.from_storage.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("backup_from_combo")
+                        .selected_text(from_label)
+                        .width(340.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.backup_params.from_storage,
+                                String::new(),
+                                "すべて（オンラインの全ストレージ）",
+                            );
+                            for id in &all_ids {
+                                ui.selectable_value(
+                                    &mut self.backup_params.from_storage,
+                                    id.clone(),
+                                    id,
+                                );
+                            }
+                        });
+                    ui.end_row();
+                });
+
+            ui.add_space(4.0);
+            ui.collapsing("詳細オプション（sync-backup モードに切替）", |ui| {
+                ui.checkbox(
+                    &mut self.backup_params.advanced_mode,
+                    "詳細モード (wingpv sync-backup) を使用する（単一同期先・件数制限・クールダウン）",
+                );
+                ui.add_enabled_ui(self.backup_params.advanced_mode, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut self.backup_params.include_sidecars,
+                            "サイドカー (.xmp/.thm) も同期",
+                        );
+                        ui.label("最大件数:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.backup_params.limit)
+                                .desired_width(70.0)
+                                .hint_text("無制限"),
+                        );
+                        ui.label("クールダウン: 毎");
+                        ui.add(
+                            egui::DragValue::new(&mut self.backup_params.cooldown_every)
+                                .range(0..=50_000),
+                        );
+                        ui.label("件ごとに");
+                        ui.add(
+                            egui::DragValue::new(&mut self.backup_params.cooldown_secs)
+                                .range(0..=300),
+                        );
+                        ui.label("秒");
+                    });
+                });
+            });
+
+            ui.add_space(8.0);
+            let can_preview = !managed_backups.is_empty()
+                && (!self.backup_params.advanced_mode
+                    || !self.backup_params.to_storage.trim().is_empty());
+            let preview_args = build_backup_args(&self.config_path, &self.backup_params, true);
+            let preview_key = format!("backup|{}", preview_args.join("\x1f"));
+
+            match self.render_two_step_controls(
+                ui,
+                &preview_key,
+                can_preview,
+                "1. バックアップ予定をプレビュー (--dry-run)",
+                "2. バックアップを実行",
+                "プレビュー内容を確認しました",
+            ) {
+                StepClick::Preview => self.run_cli(ctx, preview_args, Some(preview_key)),
+                StepClick::Execute => {
+                    let exec_args =
+                        build_backup_args(&self.config_path, &self.backup_params, false);
+                    self.run_cli(ctx, exec_args, None);
+                }
+                StepClick::None => {}
+            }
+        });
+
+        ui.separator();
+        self.render_runner_output(ui);
+    }
+
+    fn render_find_export_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let running = self.runner.is_running();
+        ui.heading("写真の検索・書き出し (find)");
+        ui.add_space(4.0);
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::Grid::new("find_filters_grid")
+                .num_columns(4)
+                .spacing([10.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label("ストレージ:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find_params.storage)
+                            .desired_width(170.0)
+                            .hint_text("空で全体"),
+                    );
+                    ui.label("形式 (cr3/jpeg等):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find_params.ext_format)
+                            .desired_width(140.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("カメラ:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find_params.camera)
+                            .desired_width(170.0)
+                            .hint_text("例: R5"),
+                    );
+                    ui.label("レンズ:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find_params.lens)
+                            .desired_width(170.0)
+                            .hint_text("例: 100-500"),
+                    );
+                    ui.end_row();
+
+                    ui.label("撮影日 (開始〜終了):");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_params.from)
+                                .desired_width(82.0)
+                                .hint_text("YYYY-MM-DD"),
+                        );
+                        ui.label("〜");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_params.to)
+                                .desired_width(82.0)
+                                .hint_text("YYYY-MM-DD"),
+                        );
+                    });
+                    ui.label("パス部分一致:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find_params.path_contains)
+                            .desired_width(170.0)
+                            .hint_text("例: 2025_05"),
+                    );
+                    ui.end_row();
+
+                    ui.label("焦点距離 (mm) / 最小ISO:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_params.min_focal)
+                                .desired_width(48.0)
+                                .hint_text("min"),
+                        );
+                        ui.label("〜");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_params.max_focal)
+                                .desired_width(48.0)
+                                .hint_text("max"),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_params.min_iso)
+                                .desired_width(54.0)
+                                .hint_text("ISO"),
+                        );
+                    });
+                    ui.label("状態 / 役割 / 件数:");
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("find_presence")
+                            .selected_text(&self.find_params.presence)
+                            .width(82.0)
+                            .show_ui(ui, |ui| {
+                                for p in ["present", "missing", "corrupted", "all"] {
+                                    ui.selectable_value(
+                                        &mut self.find_params.presence,
+                                        p.to_string(),
+                                        p,
+                                    );
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("find_role")
+                            .selected_text(if self.find_params.role.is_empty() {
+                                "全役割"
+                            } else {
+                                self.find_params.role.as_str()
+                            })
+                            .width(80.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.find_params.role,
+                                    String::new(),
+                                    "全役割",
+                                );
+                                for r in ["original", "backup", "exported", "sidecar"] {
+                                    ui.selectable_value(
+                                        &mut self.find_params.role,
+                                        r.to_string(),
+                                        r,
+                                    );
+                                }
+                            });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_params.limit)
+                                .desired_width(48.0),
+                        );
+                    });
+                    ui.end_row();
+                });
+
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.find_params.unbacked, "未バックアップのみ (--unbacked)");
+                ui.checkbox(&mut self.find_params.json_output, "JSON 出力");
+                ui.separator();
                 ui.add_enabled_ui(!running, |ui| {
-                    if ui.button("scan 開始").clicked() {
-                        let args = build_scan_args(&self.config_path, &self.scan_params);
-                        self.run_cli(ctx, args);
+                    if ui.button("検索する（読み取り専用）").clicked() {
+                        let args = build_find_args(&self.config_path, &self.find_params, None);
+                        self.run_cli(ctx, args, None);
+                    }
+                    if ui.small_button("条件クリア").clicked() {
+                        self.find_params = FindParams::default();
                     }
                 });
             });
@@ -1055,13 +1428,563 @@ impl MiniUiApp {
 
         ui.add_space(6.0);
 
+        // Two-step export (--copy-to)
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.heading("マニフェスト連携 (export-manifest / import-manifest)");
+            ui.strong("検索結果の安全な書き出し（非破壊ハッシュ検証コピー: --copy-to）");
             ui.horizontal(|ui| {
-                ui.label("import 入力 JSONL:");
+                ui.label("書き出し先フォルダ:");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.import_manifest_path)
-                        .desired_width(300.0),
+                    egui::TextEdit::singleline(&mut self.find_params.copy_to)
+                        .desired_width(300.0)
+                        .hint_text("作業用 SSD 等のコピー先を指定"),
+                );
+                if ui.button("選択...").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.find_params.copy_to = dir.to_string_lossy().into_owned();
+                    }
+                }
+                ui.checkbox(
+                    &mut self.find_params.with_companions,
+                    "ペア RAW/JPEG・XMP を同梱",
+                );
+                ui.checkbox(&mut self.find_params.flat, "フラット配置 (--flat)");
+            });
+
+            ui.add_space(4.0);
+            let can_copy = !self.find_params.copy_to.trim().is_empty();
+            let preview_args = build_find_args(&self.config_path, &self.find_params, Some(true));
+            let preview_key = format!("find_copy|{}", preview_args.join("\x1f"));
+            match self.render_two_step_controls(
+                ui,
+                &preview_key,
+                can_copy,
+                "1. コピー予定をプレビュー (--dry-run)",
+                "2. コピーを実行",
+                "コピー予定を確認しました",
+            ) {
+                StepClick::Preview => self.run_cli(ctx, preview_args, Some(preview_key)),
+                StepClick::Execute => {
+                    let exec_args =
+                        build_find_args(&self.config_path, &self.find_params, Some(false));
+                    self.run_cli(ctx, exec_args, None);
+                }
+                StepClick::None => {}
+            }
+        });
+
+        ui.separator();
+        self.render_runner_output(ui);
+    }
+
+    fn render_organize_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let running = self.runner.is_running();
+        ui.heading("整理・保守（すべて 2 段階プレビュー確認付き）");
+        ui.add_space(4.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(
+                &mut self.organize_section,
+                OrganizeSection::DuplicatesQuarantine,
+                "重複の整理・隔離/復元",
+            );
+            ui.selectable_value(
+                &mut self.organize_section,
+                OrganizeSection::LinkDerivatives,
+                "レタッチ派生物の紐付け",
+            );
+            ui.selectable_value(
+                &mut self.organize_section,
+                OrganizeSection::PruneMissing,
+                "missing レコード掃除",
+            );
+            ui.selectable_value(
+                &mut self.organize_section,
+                OrganizeSection::NormalizeLenses,
+                "レンズ名の正規化",
+            );
+            ui.selectable_value(
+                &mut self.organize_section,
+                OrganizeSection::VerifyIntegrity,
+                "破損検証 (verify)",
+            );
+        });
+        ui.add_space(6.0);
+
+        match self.organize_section {
+            OrganizeSection::DuplicatesQuarantine => {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.strong("1) 重複ファイルの検出（読み取り専用）");
+                    ui.horizontal(|ui| {
+                        ui.label("対象ストレージ (任意):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.duplicates_storage)
+                                .desired_width(150.0)
+                                .hint_text("空で全体"),
+                        );
+                        ui.checkbox(
+                            &mut self.duplicates_include_backups,
+                            "バックアップ内の重複も表示（保護マーク付き）",
+                        );
+                        ui.add_enabled_ui(!running, |ui| {
+                            if ui.button("重複一覧を表示 (duplicates)").clicked() {
+                                let args = build_duplicates_args(
+                                    &self.config_path,
+                                    false,
+                                    &self.duplicates_storage,
+                                    self.duplicates_include_backups,
+                                    50,
+                                );
+                                self.run_cli(ctx, args, None);
+                            }
+                            if ui.button("現在の隔離一覧 (quarantine --list)").clicked() {
+                                let args = build_quarantine_list_args(&self.config_path);
+                                self.run_cli(ctx, args, None);
+                            }
+                        });
+                    });
+
+                    ui.separator();
+                    ui.strong("2) 重複ファイルの安全隔離 (quarantine --duplicates)");
+                    ui.small("※ 健全な keep コピーが確認できた重複のみを隔離します。read_only / external バックアップには一切触れません。");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("対象ストレージ:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.quarantine_params.storage)
+                                .desired_width(130.0)
+                                .hint_text("任意"),
+                        );
+                        ui.label("隔離先フォルダ (--to):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.quarantine_params.to_dir)
+                                .desired_width(180.0)
+                                .hint_text("tier=quarantine設定時は空可"),
+                        );
+                        if ui.small_button("選択...").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.quarantine_params.to_dir = dir.to_string_lossy().into_owned();
+                            }
+                        }
+                        ui.label("最大グループ:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.quarantine_params.limit)
+                                .desired_width(50.0),
+                        );
+                    });
+
+                    let q_preview = build_quarantine_duplicates_args(
+                        &self.config_path,
+                        &self.quarantine_params,
+                        true,
+                    );
+                    let q_key = format!("quarantine|{}", q_preview.join("\x1f"));
+                    match self.render_two_step_controls(
+                        ui,
+                        &q_key,
+                        true,
+                        "1. 隔離予定をプレビュー (--dry-run)",
+                        "2. 重複を隔離実行",
+                        "隔離対象を確認しました",
+                    ) {
+                        StepClick::Preview => self.run_cli(ctx, q_preview, Some(q_key)),
+                        StepClick::Execute => {
+                            let exec_args = build_quarantine_duplicates_args(
+                                &self.config_path,
+                                &self.quarantine_params,
+                                false,
+                            );
+                            self.run_cli(ctx, exec_args, None);
+                        }
+                        StepClick::None => {}
+                    }
+
+                    ui.separator();
+                    ui.strong("3) 隔離済みファイルの復元 (restore)");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.quarantine_params.restore_all, "全件復元 (--all)");
+                        ui.add_enabled_ui(!self.quarantine_params.restore_all, |ui| {
+                            ui.label("隔離 ID:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.quarantine_params.restore_id)
+                                    .desired_width(80.0)
+                                    .hint_text("例: 1"),
+                            );
+                        });
+                    });
+                    let can_restore = self.quarantine_params.restore_all
+                        || self
+                            .quarantine_params
+                            .restore_id
+                            .trim()
+                            .parse::<i64>()
+                            .is_ok();
+                    let r_preview =
+                        build_restore_args(&self.config_path, &self.quarantine_params, true);
+                    let r_key = format!("restore|{}", r_preview.join("\x1f"));
+                    match self.render_two_step_controls(
+                        ui,
+                        &r_key,
+                        can_restore,
+                        "1. 復元予定をプレビュー (--dry-run)",
+                        "2. 復元を実行",
+                        "復元予定を確認しました",
+                    ) {
+                        StepClick::Preview => self.run_cli(ctx, r_preview, Some(r_key)),
+                        StepClick::Execute => {
+                            let exec_args = build_restore_args(
+                                &self.config_path,
+                                &self.quarantine_params,
+                                false,
+                            );
+                            self.run_cli(ctx, exec_args, None);
+                        }
+                        StepClick::None => {}
+                    }
+                });
+            }
+
+            OrganizeSection::LinkDerivatives => {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.strong("レタッチ・縮小 JPEG を元アセットへ安全紐付け (link-derivatives)");
+                    ui.small("※ 撮影日時・ファイル名・EXIF ガードを満たす候補のみを role='exported' として元 Asset へ統合します（実ファイルは変更しません）。");
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("候補ストレージ (任意):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.link_params.storage)
+                                .desired_width(140.0),
+                        );
+                        ui.label("パス部分一致 (任意):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.link_params.path_contains)
+                                .desired_width(160.0),
+                        );
+                        ui.checkbox(&mut self.link_params.raw_only, "RAW 親のみ (--raw-only)");
+                    });
+                    ui.add_space(6.0);
+                    let preview_args =
+                        build_link_derivatives_args(&self.config_path, &self.link_params, true);
+                    let key = format!("link_deriv|{}", preview_args.join("\x1f"));
+                    match self.render_two_step_controls(
+                        ui,
+                        &key,
+                        true,
+                        "1. 紐付け予定をプレビュー (--dry-run)",
+                        "2. 紐付けを実行",
+                        "紐付け対象を確認しました",
+                    ) {
+                        StepClick::Preview => self.run_cli(ctx, preview_args, Some(key)),
+                        StepClick::Execute => {
+                            let exec = build_link_derivatives_args(
+                                &self.config_path,
+                                &self.link_params,
+                                false,
+                            );
+                            self.run_cli(ctx, exec, None);
+                        }
+                        StepClick::None => {}
+                    }
+                });
+            }
+
+            OrganizeSection::PruneMissing => {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.strong("不要な missing レコードの DB 掃除 (prune-missing)");
+                    ui.small("※ 確認済みの presence='missing' 行だけを SQLite カタログから削除します。ディスク上の実ファイルには一切触れません。");
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("対象ストレージ (任意):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.prune_params.storage)
+                                .desired_width(150.0),
+                        );
+                        ui.label("パス部分一致 (例: ._ ):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.prune_params.path_contains)
+                                .desired_width(160.0),
+                        );
+                        ui.label("表示件数:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.prune_params.show)
+                                .desired_width(55.0),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    let preview_args =
+                        build_prune_missing_args(&self.config_path, &self.prune_params, true);
+                    let key = format!("prune_missing|{}", preview_args.join("\x1f"));
+                    match self.render_two_step_controls(
+                        ui,
+                        &key,
+                        true,
+                        "1. 削除予定をプレビュー (--dry-run)",
+                        "2. missing レコードを掃除実行",
+                        "削除対象レコードを確認しました",
+                    ) {
+                        StepClick::Preview => self.run_cli(ctx, preview_args, Some(key)),
+                        StepClick::Execute => {
+                            let exec = build_prune_missing_args(
+                                &self.config_path,
+                                &self.prune_params,
+                                false,
+                            );
+                            self.run_cli(ctx, exec, None);
+                        }
+                        StepClick::None => {}
+                    }
+                });
+            }
+
+            OrganizeSection::NormalizeLenses => {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.strong("レンズ名の正規化 (normalize-lenses)");
+                    ui.small("※ 再スキャン不要で、設定ファイルの [exif.lens_aliases] を既存 DB レコードへ再適用します。");
+                    ui.add_space(6.0);
+                    let preview_args = build_normalize_lenses_args(&self.config_path, false, true);
+                    let key = format!("norm_lenses|{}", preview_args.join("\x1f"));
+                    match self.render_two_step_controls(
+                        ui,
+                        &key,
+                        true,
+                        "1. 変更予定をプレビュー (--dry-run)",
+                        "2. レンズ正規化を実行",
+                        "変更予定を確認しました",
+                    ) {
+                        StepClick::Preview => self.run_cli(ctx, preview_args, Some(key)),
+                        StepClick::Execute => {
+                            let exec = build_normalize_lenses_args(&self.config_path, false, false);
+                            self.run_cli(ctx, exec, None);
+                        }
+                        StepClick::None => {}
+                    }
+                });
+            }
+
+            OrganizeSection::VerifyIntegrity => {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.strong("ディスク実体のハッシュ再計算・破損検証 (verify)");
+                    ui.small("※ サイレントビットロットや欠損を検知します（ディスクは完全読み取り専用。本番実行で last_verified_at とジャーナルを更新します）。");
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("対象ストレージ (任意):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.verify_params.storage)
+                                .desired_width(140.0),
+                        );
+                        ui.label("未検証日数 (--older-than-days):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.verify_params.older_than_days)
+                                .desired_width(60.0)
+                                .hint_text("任意"),
+                        );
+                        ui.label("上限件数:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.verify_params.limit)
+                                .desired_width(65.0)
+                                .hint_text("0=無制限"),
+                        );
+                        ui.label("クールダウン: 毎");
+                        ui.add(
+                            egui::DragValue::new(&mut self.verify_params.cooldown_every)
+                                .range(0..=50_000),
+                        );
+                        ui.label("件/");
+                        ui.add(
+                            egui::DragValue::new(&mut self.verify_params.cooldown_secs)
+                                .range(0..=300),
+                        );
+                        ui.label("秒");
+                    });
+                    ui.add_space(6.0);
+                    let preview_args =
+                        build_verify_args(&self.config_path, &self.verify_params, true);
+                    let key = format!("verify|{}", preview_args.join("\x1f"));
+                    match self.render_two_step_controls(
+                        ui,
+                        &key,
+                        true,
+                        "1. 検証テスト (--dry-run / DB非更新)",
+                        "2. 検証を実行して DB に記録",
+                        "検証結果を確認しました",
+                    ) {
+                        StepClick::Preview => self.run_cli(ctx, preview_args, Some(key)),
+                        StepClick::Execute => {
+                            let exec =
+                                build_verify_args(&self.config_path, &self.verify_params, false);
+                            self.run_cli(ctx, exec, None);
+                        }
+                        StepClick::None => {}
+                    }
+                });
+            }
+        }
+
+        ui.separator();
+        self.render_runner_output(ui);
+    }
+
+    fn render_setup_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let config_exists = self.config_path.is_file();
+        let (changed, action) = render_setup_screen(
+            ctx,
+            ui,
+            &mut self.setup_state,
+            &mut self.draft,
+            &self.storage_probe,
+            config_exists,
+            &mut self.status_banner,
+        );
+        if changed {
+            self.dirty = true;
+            self.probe_configured_storages(ctx, false);
+        }
+        match action {
+            SetupAction::None => {}
+            SetupAction::RecheckStorages => {
+                self.probe_configured_storages(ctx, true);
+            }
+            SetupAction::Save => {
+                let target = self.config_path.clone();
+                if self.save_to_path(target) {
+                    self.probe_configured_storages(ctx, true);
+                    self.refresh_dashboard(ctx);
+                }
+            }
+            SetupAction::SaveAndInit => {
+                let target = self.config_path.clone();
+                if self.save_to_path(target) {
+                    self.probe_configured_storages(ctx, true);
+                    let args = build_simple_args(&self.config_path, false, "init");
+                    self.view = ActiveView::Expert;
+                    self.run_cli(ctx, args, None);
+                }
+            }
+        }
+    }
+
+    fn render_expert_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let running = self.runner.is_running();
+        ui.heading("上級者向けツール（scan / stats / manifest / journal）");
+        ui.add_space(4.0);
+
+        // Quick inspection & stats
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.query_json, "JSON (--format json)");
+                ui.separator();
+                ui.add_enabled_ui(!running, |ui| {
+                    if ui.button("init (DB 初期化)").clicked() {
+                        let args = build_simple_args(&self.config_path, self.query_json, "init");
+                        self.run_cli(ctx, args, None);
+                    }
+                    if ui.button("check").clicked() {
+                        let args = build_simple_args(&self.config_path, self.query_json, "check");
+                        self.run_cli(ctx, args, None);
+                    }
+                    if ui.button("status").clicked() {
+                        let args = build_simple_args(&self.config_path, self.query_json, "status");
+                        self.run_cli(ctx, args, None);
+                    }
+                    if ui.button("stats").clicked() {
+                        let args = build_stats_args(
+                            &self.config_path,
+                            self.query_json,
+                            self.stats_percent,
+                            self.stats_by_year,
+                            self.stats_gear_history,
+                            self.stats_cost_per_shot,
+                            self.stats_split_extenders,
+                            self.stats_focal_dist,
+                            self.stats_focal_35mm,
+                            self.stats_coverage,
+                        );
+                        self.run_cli(ctx, args, None);
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.small("stats オプション:");
+                ui.checkbox(&mut self.stats_percent, "--percent");
+                ui.checkbox(&mut self.stats_by_year, "--by-year");
+                ui.checkbox(&mut self.stats_gear_history, "--gear-history");
+                ui.checkbox(&mut self.stats_cost_per_shot, "--cost-per-shot");
+                ui.checkbox(&mut self.stats_split_extenders, "--split-extenders");
+                ui.checkbox(&mut self.stats_focal_dist, "--focal-dist");
+                ui.checkbox(&mut self.stats_focal_35mm, "--focal-35mm");
+                ui.checkbox(&mut self.stats_coverage, "--coverage");
+            });
+        });
+
+        ui.add_space(4.0);
+
+        // Scan & Journal
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("scan:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.scan_params.storage)
+                        .desired_width(130.0)
+                        .hint_text("storage ID (空=全体)"),
+                );
+                ui.checkbox(&mut self.scan_params.full, "--full");
+                ui.label("クールダウン:");
+                ui.add(
+                    egui::DragValue::new(&mut self.scan_params.cooldown_every).range(0..=100_000),
+                );
+                ui.label("件/");
+                ui.add(egui::DragValue::new(&mut self.scan_params.cooldown_secs).range(0..=300));
+                ui.label("秒  --max-files:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.scan_params.max_files)
+                        .desired_width(65.0)
+                        .hint_text("無制限"),
+                );
+                ui.add_enabled_ui(!running, |ui| {
+                    if ui.button("scan 開始").clicked() {
+                        let args = build_scan_args(&self.config_path, &self.scan_params);
+                        self.run_cli(ctx, args, None);
+                    }
+                });
+            });
+
+            ui.separator();
+
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("journal:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.journal_params.op_type)
+                        .desired_width(95.0)
+                        .hint_text("op-type"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.journal_params.state)
+                        .desired_width(95.0)
+                        .hint_text("state (failed等)"),
+                );
+                ui.checkbox(&mut self.journal_params.incomplete, "--incomplete");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.journal_params.limit).desired_width(45.0),
+                );
+                ui.add_enabled_ui(!running, |ui| {
+                    if ui.button("journal 表示").clicked() {
+                        let args = build_journal_args(
+                            &self.config_path,
+                            self.query_json,
+                            &self.journal_params,
+                        );
+                        self.run_cli(ctx, args, None);
+                    }
+                });
+            });
+        });
+
+        ui.add_space(4.0);
+
+        // Manifest import / export
+        ui.collapsing("マニフェスト連携 (export-manifest / import-manifest)", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("import JSONL:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.import_manifest_path).desired_width(260.0),
                 );
                 if ui.button("選択...").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
@@ -1071,31 +1994,31 @@ impl MiniUiApp {
                         self.import_manifest_path = p.to_string_lossy().into_owned();
                     }
                 }
-                ui.label("--storage (任意):");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.import_storage_override)
-                        .desired_width(140.0),
+                        .desired_width(120.0)
+                        .hint_text("--storage (任意)"),
                 );
                 ui.add_enabled_ui(!running && !self.import_manifest_path.trim().is_empty(), |ui| {
-                    if ui.button("import-manifest 実行").clicked() {
+                    if ui.button("import-manifest").clicked() {
                         let args = build_import_manifest_args(
                             &self.config_path,
                             Path::new(self.import_manifest_path.trim()),
                             &self.import_storage_override,
                         );
-                        self.run_cli(ctx, args);
+                        self.run_cli(ctx, args, None);
                     }
                 });
             });
 
             ui.horizontal(|ui| {
-                ui.label("export storage ID:");
+                ui.label("export storage:");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.export_storage_id).desired_width(160.0),
+                    egui::TextEdit::singleline(&mut self.export_storage_id).desired_width(130.0),
                 );
-                ui.label("出力ファイル:");
+                ui.label("出力先:");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.export_output_path).desired_width(240.0),
+                    egui::TextEdit::singleline(&mut self.export_output_path).desired_width(220.0),
                 );
                 if ui.button("保存先...").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
@@ -1111,13 +2034,13 @@ impl MiniUiApp {
                         && !self.export_storage_id.trim().is_empty()
                         && !self.export_output_path.trim().is_empty(),
                     |ui| {
-                        if ui.button("export-manifest 実行").clicked() {
+                        if ui.button("export-manifest").clicked() {
                             let args = build_export_manifest_args(
                                 &self.config_path,
                                 &self.export_storage_id,
                                 Path::new(self.export_output_path.trim()),
                             );
-                            self.run_cli(ctx, args);
+                            self.run_cli(ctx, args, None);
                         }
                     },
                 );
@@ -1128,227 +2051,82 @@ impl MiniUiApp {
         self.render_runner_output(ui);
     }
 
-    fn render_card_ingest_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let running = self.runner.is_running();
-
-        // Collect writable non-backup storages configured in the loaded TOML draft
-        let writable_storages: Vec<(String, String)> = self
-            .draft
-            .storages
-            .iter()
-            .filter(|s| {
-                !s.id.trim().is_empty()
-                    && s.access_mode == AccessMode::Managed
-                    && s.backup_mode != BackupMode::External
-                    && s.tier != StorageTier::Backup
-                    && s.tier != StorageTier::Quarantine
-            })
-            .map(|s| (s.id.clone(), format!("{} ({})", s.id, s.root)))
-            .collect();
-
-        if self.ingest_params.dst_storage_id.trim().is_empty() {
-            if let Some((first_id, _)) = writable_storages.first() {
-                self.ingest_params.dst_storage_id = first_id.clone();
-            }
-        }
-
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.heading("SD / CFexpress カード取り込み (wingpv ingest)");
-            ui.colored_label(
-                egui::Color32::from_rgb(70, 140, 210),
-                "※ カードは完全読み取り専用・DB 非登録です（WING からカード内ファイルを消しません）。既出ハッシュは自動スキップされます。",
-            );
-            ui.add_space(4.0);
-
-            egui::Grid::new("ingest_grid")
-                .num_columns(2)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("カード元フォルダ (DCIM 等):");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.ingest_params.source_dir)
-                                .desired_width(360.0)
-                                .hint_text(r"例: E:\DCIM"),
-                        );
-                        if ui.button("カード選択...").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                self.ingest_params.source_dir = dir.to_string_lossy().into_owned();
-                            }
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("取り込み先ストレージ (--to):");
-                    ui.horizontal(|ui| {
-                        if writable_storages.is_empty() {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.ingest_params.dst_storage_id)
-                                    .desired_width(220.0)
-                                    .hint_text("例: ssd_hot_g"),
-                            );
-                            ui.small("(設定タブで managed ストレージを登録すると選択可能)");
-                        } else {
-                            let selected_label = writable_storages
-                                .iter()
-                                .find(|(id, _)| *id == self.ingest_params.dst_storage_id)
-                                .map(|(_, lbl)| lbl.as_str())
-                                .unwrap_or(self.ingest_params.dst_storage_id.as_str());
-                            egui::ComboBox::from_id_salt("ingest_dst_storage")
-                                .selected_text(selected_label)
-                                .width(340.0)
-                                .show_ui(ui, |ui| {
-                                    for (id, label) in &writable_storages {
-                                        ui.selectable_value(
-                                            &mut self.ingest_params.dst_storage_id,
-                                            id.clone(),
-                                            label,
-                                        );
-                                    }
-                                });
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("日付フォルダ形式 (--date-layout):");
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("ingest_date_layout")
-                            .selected_text(&self.ingest_params.date_layout)
-                            .width(200.0)
-                            .show_ui(ui, |ui| {
-                                for opt in [
-                                    "YYYY/YYYY_MM_DD",
-                                    "YYYY/MM/YYYY_MM_DD",
-                                    "YYYY-MM-DD",
-                                    "flat",
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.ingest_params.date_layout,
-                                        opt.to_string(),
-                                        opt,
-                                    );
-                                }
-                            });
-                        ui.label("イベント名サフィックス (--subdir):");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.ingest_params.subdir)
-                                .desired_width(150.0)
-                                .hint_text("例: haneda"),
-                        );
-                    });
-                    ui.end_row();
-
-                    ui.label("オプション:");
-                    ui.horizontal(|ui| {
-                        ui.checkbox(
-                            &mut self.ingest_params.preserve_camera_dir,
-                            "カメラフォルダ維持 (100EOSR5等 / --preserve-camera-dir)",
-                        );
-                        ui.checkbox(
-                            &mut self.ingest_params.include_sidecars,
-                            "サイドカー (.xmp/.thm) も取り込む",
-                        );
-                    });
-                    ui.end_row();
-                });
-
-            ui.add_space(6.0);
-            let can_run = !running
-                && !self.ingest_params.source_dir.trim().is_empty()
-                && !self.ingest_params.dst_storage_id.trim().is_empty();
-
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(can_run, |ui| {
-                    if ui.button("1. ドライラン確認 (--dry-run)").clicked() {
-                        let args = build_ingest_args(&self.config_path, &self.ingest_params, true);
-                        self.run_cli(ctx, args);
-                    }
-                    if ui.button("2. 取り込み開始 (ingest 実行)").clicked() {
-                        let args = build_ingest_args(&self.config_path, &self.ingest_params, false);
-                        self.run_cli(ctx, args);
-                    }
-                });
-                ui.separator();
-                ui.add_enabled_ui(!running, |ui| {
-                    if ui.button("未バックアップ確認 (find --unbacked)").clicked() {
-                        let mut args = build_simple_args(&self.config_path, false, "find");
-                        args.push("--unbacked".to_string());
-                        args.push("--limit".to_string());
-                        args.push("50".to_string());
-                        self.run_cli(ctx, args);
-                    }
-                    if ui.button("取り込み履歴 (journal)").clicked() {
-                        let mut args = build_simple_args(&self.config_path, false, "journal");
-                        args.push("--op-type".to_string());
-                        args.push("ingest".to_string());
-                        self.run_cli(ctx, args);
-                    }
-                });
-            });
-        });
-
-        ui.separator();
-        self.render_runner_output(ui);
-    }
-
     fn render_runner_output(&self, ui: &mut egui::Ui) {
-        let (running, cmd_line, mut stdout, mut stderr, exit_status) = self.runner.snapshot();
+        let mut snap = self.runner.snapshot();
 
         ui.horizontal(|ui| {
-            if running {
+            if snap.running {
                 ui.spinner();
                 ui.strong("実行中...");
                 if ui.button("中断 (Cancel)").clicked() {
                     self.runner.cancel();
                 }
-            } else if let Some(st) = &exit_status {
-                ui.strong(format!("結果: {st}"));
-                if ui.button("出力クリア").clicked() {
+                if let Some(latest) = snap.stderr.lines().rev().find(|l| !l.trim().is_empty()) {
+                    ui.separator();
+                    ui.colored_label(
+                        egui::Color32::from_rgb(70, 150, 220),
+                        latest.trim(),
+                    );
+                }
+            } else if let Some(st) = &snap.exit_status {
+                let color = if snap.exit_code == Some(0) {
+                    egui::Color32::from_rgb(40, 165, 85)
+                } else {
+                    egui::Color32::from_rgb(215, 70, 70)
+                };
+                ui.colored_label(color, egui::RichText::new(format!("結果: {st}")).strong());
+                if snap.preview_key.is_some() && snap.exit_code == Some(0) {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(70, 145, 215),
+                        "（プレビュー完了 — 内容を確認して上の実行ボタンを押せます）",
+                    );
+                }
+                if ui.small_button("出力クリア").clicked() {
                     self.runner.clear();
                 }
             } else {
-                ui.label("待機中（上のボタンから wingpv コマンドを実行できます）");
+                ui.label("待機中");
             }
         });
 
-        if !cmd_line.is_empty() {
-            ui.small(format!("$ {cmd_line}"));
+        if !snap.command_line.is_empty() {
+            ui.small(format!("$ {}", snap.command_line));
         }
 
-        let avail_h = ui.available_height().max(180.0);
+        let avail_h = ui.available_height().max(170.0);
         let half_w = (ui.available_width() - 16.0).max(200.0) * 0.62;
         let err_w = (ui.available_width() - 16.0 - half_w).max(160.0);
 
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.strong("stdout（構造化出力・結果）");
+                ui.strong("実行結果 (stdout)");
                 egui::ScrollArea::vertical()
                     .id_salt("stdout_scroll")
                     .max_height(avail_h - 24.0)
-                    .stick_to_bottom(running)
+                    .stick_to_bottom(snap.running)
                     .show(ui, |ui| {
                         ui.add(
-                            egui::TextEdit::multiline(&mut stdout)
+                            egui::TextEdit::multiline(&mut snap.stdout)
                                 .font(egui::TextStyle::Monospace)
                                 .desired_width(half_w)
-                                .desired_rows(18)
+                                .desired_rows(16)
                                 .interactive(false),
                         );
                     });
             });
 
             ui.vertical(|ui| {
-                ui.strong("stderr（進捗・ログ）");
+                ui.strong("進捗・ログ (stderr)");
                 egui::ScrollArea::vertical()
                     .id_salt("stderr_scroll")
                     .max_height(avail_h - 24.0)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         ui.add(
-                            egui::TextEdit::multiline(&mut stderr)
+                            egui::TextEdit::multiline(&mut snap.stderr)
                                 .font(egui::TextStyle::Monospace)
                                 .desired_width(err_w)
-                                .desired_rows(18)
+                                .desired_rows(16)
                                 .interactive(false),
                         );
                     });
@@ -1357,14 +2135,27 @@ impl MiniUiApp {
     }
 }
 
-impl eframe::App for MiniUiApp {
+impl eframe::App for WingUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.initial_check_triggered {
+            self.initial_check_triggered = true;
+            self.probe_configured_storages(ctx, false);
+            if self.config_path.is_file() {
+                self.refresh_dashboard(ctx);
+            }
+        }
+
         self.render_top_bar(ctx);
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            ActiveTab::ConfigEditor => self.render_config_editor_tab(ui),
-            ActiveTab::InspectQuery => self.render_inspect_query_tab(ctx, ui),
-            ActiveTab::ScanManifest => self.render_scan_manifest_tab(ctx, ui),
-            ActiveTab::CardIngest => self.render_card_ingest_tab(ctx, ui),
+        self.render_sidebar(ctx);
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.view {
+            ActiveView::Home => self.render_home_view(ctx, ui),
+            ActiveView::CardImport => self.render_card_import_view(ctx, ui),
+            ActiveView::Backup => self.render_backup_view(ctx, ui),
+            ActiveView::FindExport => self.render_find_export_view(ctx, ui),
+            ActiveView::Organize => self.render_organize_view(ctx, ui),
+            ActiveView::Setup => self.render_setup_view(ctx, ui),
+            ActiveView::Expert => self.render_expert_view(ctx, ui),
         });
     }
 }
