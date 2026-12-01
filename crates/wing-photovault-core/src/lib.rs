@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod config_edit;
 pub mod copy;
 pub mod coverage_svg;
 pub mod error;
@@ -9,6 +10,7 @@ pub mod ingest;
 pub mod manifest_emit;
 pub mod metadata;
 pub mod model;
+pub mod platform;
 pub mod scanner;
 pub mod timeline_svg;
 pub mod volume;

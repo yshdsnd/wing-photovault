@@ -39,6 +39,11 @@
 - 3-2-1 複数障害ドメイン集計（`backed_up_2plus_domains` / `by_backup_domain`）および Managed Backup 未同期候補抽出（`select_sync_backup_candidates`）
 
 ### CLI (`crates/wing-photovault-cli` / バイナリ名 `wingpv`)
+- **基本タスクコマンド（ユーザーフレンドリー層）**:
+  - `setup`（対話式設定ウィザード: ドライブ検出＋用途選択から `[[storages]]` 自動生成、`toml_edit` による既存コメント・`lens_aliases` 保持の差分編集、`.bak` 退避＋検証失敗時自動ロールバック）
+  - `check`（1 画面ヘルスチェック: ストレージ状態・バックアップ達成率・ストレージ別未バックアップ内訳・`missing` / `failed` / 未完了ジャーナル・おすすめの次の操作、`--format json` で UI ダッシュボード連携対応）
+  - `import <CARD>`（`ingest` 簡略版: オンライン最優先 `hot` ストレージ自動選択＋`--preserve-camera-dir` 既定＋dry-run 確認付き）
+  - `backup`（`sync-backup` 簡略版: 全オンライン Managed Backup へ dry-run 確認付き一括同期、`--yes` / `--to` / `--from` 対応）
 - `init` / `scan`（3 ステージ有界キュー・ストリーミングパイプライン、`PauseGate` クールダウン、`--storage`, `--full`, `--export-jsonl`, `--cooldown-every`, `--cooldown-secs`, `--max-files`）
 - `export-manifest` / `emit-manifest` / `import-manifest`（FreeBSD NAS ローカルスキャンおよび `wingpv-agent` からの JSONL 取り込み、`[exif.lens_aliases]` 自動適用）
 - `normalize-lenses`（再スキャン不要で既存 DB の `lens_model_raw` から `[exif.lens_aliases]` を再適用、`--dry-run` 対応）

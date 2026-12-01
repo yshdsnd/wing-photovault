@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod ux;
+
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::ops::ControlFlow;
@@ -51,7 +53,7 @@ use wing_photovault_db::{
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum OutputFormat {
+pub(crate) enum OutputFormat {
     Text,
     Json,
     Jsonl,
@@ -61,7 +63,8 @@ enum OutputFormat {
 #[command(
     name = "wingpv",
     version,
-    about = "WING PhotoVault CLI — fast, safe photo asset indexing and management"
+    about = "WING PhotoVault CLI — fast, safe photo asset indexing and management",
+    after_help = "よく使うコマンド:\n  wingpv setup               対話式の設定ウィザード（初回作成・差分編集）\n  wingpv check               全体の状況とおすすめの次の操作を 1 画面で確認\n  wingpv import <CARD>       SD/CFexpress からおすすめ設定で安全取り込み\n  wingpv backup              Managed Backup へ未バックアップ分を一括同期\n  wingpv find [条件]         写真の検索・抽出\n\n※ その他のサブコマンド（scan, sync-backup, ingest, stats, verify, quarantine 等）は上級者・スクリプト向けとしてそのまま利用できます。"
 )]
 struct Cli {
     /// Path to TOML configuration file
@@ -86,6 +89,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// [基本] 対話式の設定ウィザード（初回設定の作成・既存 toml のコメント保持差分編集）
+    Setup,
+
+    /// [基本] 全体の状態・バックアップ達成率・注意項目を 1 画面で確認（読み取り専用）
+    Check {
+        /// 各ストレージのルートパスや未バックアップ内訳をすべて表示
+        #[arg(long)]
+        details: bool,
+    },
+
+    /// [基本] SD/CFexpress カードからおすすめ設定で安全に取り込む（ingest の簡略版）
+    Import(Box<ImportArgs>),
+
+    /// [基本] 設定済みの Managed Backup 先へ未バックアップ分をまとめて同期（dry-run 確認付き）
+    Backup(Box<BackupArgs>),
+
     /// Initialize SQLite database and register configured storages
     Init {
         /// Create a starter config file if it does not exist
@@ -425,6 +444,47 @@ enum Commands {
 }
 
 #[derive(Debug, Args)]
+struct ImportArgs {
+    /// 取り込み元のカードまたはフォルダ（例: L:\DCIM）
+    source: PathBuf,
+
+    /// 取り込み先ストレージ ID（省略時はオンラインの最も優先度が高い hot ストレージを自動選択）
+    #[arg(long)]
+    to: Option<String>,
+
+    /// 日付フォルダ末尾に付けるイベント名（例: tsuiki -> 2026_11_29_tsuiki）
+    #[arg(long)]
+    subdir: Option<String>,
+
+    /// 確認プロンプトを省略して実行
+    #[arg(short = 'y', long)]
+    yes: bool,
+
+    /// プレビューのみ表示して終了（ファイル・DB 非変更）
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+struct BackupArgs {
+    /// 同期先を特定の Managed Backup ストレージ ID に限定
+    #[arg(long)]
+    to: Option<String>,
+
+    /// 同期元を特定のストレージ ID に限定
+    #[arg(long)]
+    from: Option<String>,
+
+    /// 確認プロンプトを省略して実行（スケジュール実行向け）
+    #[arg(short = 'y', long)]
+    yes: bool,
+
+    /// プレビューのみ表示して終了（ファイル・DB 非変更）
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Args)]
 struct StatsArgs {
     /// Also show percentage share for backup coverage, formats, cameras, and lenses
     #[arg(long)]
@@ -565,6 +625,27 @@ fn main() -> Result<()> {
     init_logging(cli.verbose, cli.quiet);
 
     match cli.command {
+        Commands::Setup => ux::cmd_setup(&cli.config),
+        Commands::Check { details } => ux::cmd_check(&cli.config, details, cli.format),
+        Commands::Import(args) => cmd_import(
+            &cli.config,
+            &args.source,
+            args.to.as_deref(),
+            args.subdir.as_deref(),
+            args.yes,
+            args.dry_run,
+            cli.quiet,
+            cli.format,
+        ),
+        Commands::Backup(args) => cmd_backup(
+            &cli.config,
+            args.to.as_deref(),
+            args.from.as_deref(),
+            args.yes,
+            args.dry_run,
+            cli.quiet,
+            cli.format,
+        ),
         Commands::Init { write_config } => cmd_init(&cli.config, write_config, cli.format),
         Commands::Scan {
             storage,
@@ -905,7 +986,7 @@ fn init_logging(verbose: bool, quiet: bool) {
         .init();
 }
 
-fn load_config_or_default(path: &Path) -> Result<Config> {
+pub(crate) fn load_config_or_default(path: &Path) -> Result<Config> {
     if path.exists() {
         Config::load(path).with_context(|| format!("failed to load config: {}", path.display()))
     } else {
@@ -5786,6 +5867,206 @@ fn cmd_sync_backup(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn cmd_backup(
+    config_path: &Path,
+    to_filter: Option<&str>,
+    from_filter: Option<&str>,
+    yes: bool,
+    dry_run: bool,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let cfg = Config::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+
+    let managed_backups: Vec<&StorageConfig> = cfg
+        .storages
+        .iter()
+        .filter(|s| {
+            s.tier == StorageTier::Backup
+                && s.backup_mode == BackupMode::Managed
+                && s.allows_mutation()
+                && to_filter.map(|t| s.id == t).unwrap_or(true)
+        })
+        .collect();
+
+    if managed_backups.is_empty() {
+        if let Some(t) = to_filter {
+            anyhow::bail!(
+                "指定されたバックアップ先 '{}' は書き込み可能な Managed Backup として設定されていません（wingpv setup で確認してください）",
+                t
+            );
+        }
+        anyhow::bail!(
+            "書き込み可能な Managed Backup ストレージが設定されていません（wingpv setup でバックアップ先を登録してください）"
+        );
+    }
+
+    let mut online_targets: Vec<&StorageConfig> = Vec::new();
+    for st in managed_backups {
+        if st.root.is_dir() {
+            online_targets.push(st);
+        } else {
+            eprintln!(
+                "スキップ: バックアップ先 '{}' はオフラインのためスキップします ({})",
+                st.id,
+                st.root.display()
+            );
+        }
+    }
+    if online_targets.is_empty() {
+        anyhow::bail!("オンラインの Managed Backup ストレージが見つかりません。NAS や外付け HDD の接続を確認してください。");
+    }
+
+    // 1. Preview (dry-run) for each online target
+    for st in &online_targets {
+        if matches!(format, OutputFormat::Text) {
+            println!("=== バックアップ予定プレビュー -> [{}] ===", st.id);
+        }
+        cmd_sync_backup(
+            config_path,
+            SyncBackupOpts {
+                dst_storage_id: &st.id,
+                from_storage_id: from_filter,
+                include_sidecars: true,
+                limit: None,
+                cooldown_every: 0,
+                cooldown_secs: 0,
+                dry_run: true,
+                quiet,
+            },
+            format,
+        )?;
+    }
+
+    if dry_run {
+        return Ok(());
+    }
+
+    if !yes {
+        let names: Vec<&str> = online_targets.iter().map(|s| s.id.as_str()).collect();
+        if !ux::confirm_yes_no(&format!(
+            "上記の内容で [{}] へバックアップ同期を実行しますか？",
+            names.join(", ")
+        ))? {
+            println!("バックアップをキャンセルしました。");
+            return Ok(());
+        }
+    }
+
+    // 2. Execute sync-backup for each online target
+    for st in &online_targets {
+        if matches!(format, OutputFormat::Text) {
+            println!("\n=== バックアップ実行 -> [{}] ===", st.id);
+        }
+        cmd_sync_backup(
+            config_path,
+            SyncBackupOpts {
+                dst_storage_id: &st.id,
+                from_storage_id: from_filter,
+                include_sidecars: true,
+                limit: None,
+                cooldown_every: 0,
+                cooldown_secs: 0,
+                dry_run: false,
+                quiet,
+            },
+            format,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_import(
+    config_path: &Path,
+    source: &Path,
+    to_override: Option<&str>,
+    subdir: Option<&str>,
+    yes: bool,
+    dry_run: bool,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let cfg = Config::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+
+    let dst_id = if let Some(explicit) = to_override {
+        explicit.to_string()
+    } else {
+        let auto = ux::select_default_import_target(&cfg).ok_or_else(|| {
+            anyhow::anyhow!(
+                "オンラインの書き込み可能ストレージが見つかりません（--to で明示するか `wingpv setup` で登録してください）"
+            )
+        })?;
+        if matches!(format, OutputFormat::Text) {
+            println!(
+                "取り込み先を自動選択しました: [{}] ({})",
+                auto.id,
+                auto.root.display()
+            );
+        }
+        auto.id.clone()
+    };
+
+    // 1. Always preview first with recommended defaults
+    if matches!(format, OutputFormat::Text) {
+        println!(
+            "=== 取り込みプレビュー: {} -> [{}] ===",
+            source.display(),
+            dst_id
+        );
+    }
+    cmd_ingest(
+        config_path,
+        IngestOpts {
+            source,
+            dst_storage_id: &dst_id,
+            date_layout_raw: "yyyy_ymd",
+            subdir,
+            preserve_camera_dir: true,
+            include_sidecars: true,
+            dry_run: true,
+            quiet,
+        },
+        format,
+    )?;
+
+    if dry_run {
+        return Ok(());
+    }
+
+    if !yes
+        && !ux::confirm_yes_no(&format!(
+            "上記の内容で [{}] へ取り込みを実行しますか？",
+            dst_id
+        ))?
+    {
+        println!("取り込みをキャンセルしました。");
+        return Ok(());
+    }
+
+    if matches!(format, OutputFormat::Text) {
+        println!("\n=== 取り込み実行: {} -> [{}] ===", source.display(), dst_id);
+    }
+    cmd_ingest(
+        config_path,
+        IngestOpts {
+            source,
+            dst_storage_id: &dst_id,
+            date_layout_raw: "yyyy_ymd",
+            subdir,
+            preserve_camera_dir: true,
+            include_sidecars: true,
+            dry_run: false,
+            quiet,
+        },
+        format,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_verified_copy_to(
     cfg: &Config,
     db: &Database,
@@ -6368,7 +6649,7 @@ fn cmd_benchmark_db_scale(target_files: usize, format: OutputFormat) -> Result<(
     Ok(())
 }
 
-fn human_bytes(bytes: u64) -> String {
+pub(crate) fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut val = bytes as f64;
     let mut idx = 0;
@@ -6716,5 +6997,117 @@ backup_mode = "external"
             },
         );
         assert!(empty_pct.contains("Backed-up Contents: 0 / 0 (0.00%)"));
+    }
+
+    #[test]
+    fn check_report_and_default_import_target_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot_root = dir.path().join("hot_j");
+        let warm_root = dir.path().join("warm_d");
+        let bak_root = dir.path().join("nas_eagle");
+        std::fs::create_dir_all(&hot_root).unwrap();
+        std::fs::create_dir_all(&warm_root).unwrap();
+        std::fs::create_dir_all(&bak_root).unwrap();
+
+        let db_path = dir.path().join("check_test.db");
+        let cfg = Config {
+            host: wing_photovault_core::config::HostConfig {
+                id: "ikaros".into(),
+                name: "Ikaros".into(),
+            },
+            general: wing_photovault_core::config::GeneralConfig {
+                db_path: db_path.clone(),
+                ..Default::default()
+            },
+            scan: Default::default(),
+            hash: Default::default(),
+            performance: Default::default(),
+            exif: Default::default(),
+            stats: Default::default(),
+            storages: vec![
+                StorageConfig {
+                    id: "ssd_warm_d".into(),
+                    root: warm_root.clone(),
+                    media: MediaType::Ssd,
+                    tier: StorageTier::Warm,
+                    access_mode: AccessMode::Managed,
+                    backup_mode: BackupMode::None,
+                    failure_domain: Some("ikaros-sata-d".into()),
+                    volume_id: None,
+                    priority: Some(65),
+                    io_workers: None,
+                    exclude_paths: vec![],
+                },
+                StorageConfig {
+                    id: "ssd_hot_j".into(),
+                    root: hot_root.clone(),
+                    media: MediaType::Nvme,
+                    tier: StorageTier::Hot,
+                    access_mode: AccessMode::Managed,
+                    backup_mode: BackupMode::None,
+                    failure_domain: Some("ikaros-nvme-j".into()),
+                    volume_id: None,
+                    priority: Some(110),
+                    io_workers: None,
+                    exclude_paths: vec![],
+                },
+                StorageConfig {
+                    id: "nas_backup_eagle".into(),
+                    root: bak_root.clone(),
+                    media: MediaType::Nas,
+                    tier: StorageTier::Backup,
+                    access_mode: AccessMode::Managed,
+                    backup_mode: BackupMode::Managed,
+                    failure_domain: Some("nas-eagle".into()),
+                    volume_id: None,
+                    priority: Some(20),
+                    io_workers: Some(4),
+                    exclude_paths: vec![],
+                },
+            ],
+        };
+
+        // Highest-priority online hot storage should be auto-selected for `wingpv import`
+        let chosen = ux::select_default_import_target(&cfg).unwrap();
+        assert_eq!(chosen.id, "ssd_hot_j");
+
+        // Populate 1 unbacked file in DB and verify `build_check_report`
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_host("ikaros", "Ikaros", "windows").unwrap();
+        for s in &cfg.storages {
+            db.upsert_storage(s, "ikaros", StorageStatus::Online).unwrap();
+        }
+        let run_id = db.start_scan_run("ssd_hot_j", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "ssd_hot_j".into(),
+                rel_path: "2026/IMG_0001.JPG".into(),
+                file_name: "IMG_0001.JPG".into(),
+                file_stem: "IMG_0001".into(),
+                ext: ".jpg".into(),
+                byte_size: 8192,
+                mtime_ns: 100,
+                ctime_ns: None,
+                media_kind: wing_photovault_core::model::MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "abc123".into(),
+                partial_hash: None,
+                metadata: None,
+            }],
+            run_id,
+        )
+        .unwrap();
+
+        let report = ux::build_check_report(&cfg, &db).unwrap();
+        assert_eq!(report.unbacked_contents, 1);
+        assert_eq!(report.unbacked_bytes, 8192);
+        assert_eq!(report.unbacked_by_storage.len(), 1);
+        assert_eq!(report.unbacked_by_storage[0].storage_id, "ssd_hot_j");
+        assert!(report
+            .recommendations
+            .iter()
+            .any(|r| r.command == "wingpv backup"));
     }
 }

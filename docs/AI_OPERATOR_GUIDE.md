@@ -36,9 +36,9 @@ Always pass `--config <CONFIG_TOML>` (explicitly from the user's vault config) a
 
 | User Intent (JA / EN) | Step 1: Inspect / Dry-Run | Step 2: Execute (after check/approval) |
 |---|---|---|
-| **全体状況・3-2-1 バックアップ率を見る**<br>Check vault status & 3-2-1 backup coverage | `wingpv --format json status`<br>`wingpv --format json stats --percent` | *(Read-only / 読み取り専用)* |
-| **SD / CFexpress カードから取り込む**<br>Ingest photos from removable media | `wingpv --format json ingest <CARD_DIR> --to <MANAGED_STORAGE> --dry-run` | `wingpv --format json ingest <CARD_DIR> --to <MANAGED_STORAGE>`<br>*(Optional: `--date-layout none` or `--subdir <NAME>`)* |
-| **未バックアップ写真を Managed Backup へ同期**<br>Sync unbacked files to Managed Backup NAS | `wingpv --format json sync-backup --to <MANAGED_BACKUP> --dry-run` | `wingpv --format json sync-backup --to <MANAGED_BACKUP>` |
+| **全体状況・3-2-1 バックアップ率を見る**<br>Check vault status & 3-2-1 backup coverage | `wingpv --format json check`<br>`wingpv --format json status`<br>`wingpv --format json stats --percent` | *(Read-only / 読み取り専用)* |
+| **SD / CFexpress カードから取り込む**<br>Ingest photos from removable media | `wingpv --format json import <CARD_DIR> --dry-run`<br>*(or explicit `ingest --to <STORAGE> --dry-run`)* | `wingpv --format json import <CARD_DIR> --yes`<br>*(or `ingest <CARD_DIR> --to <STORAGE>`)* |
+| **未バックアップ写真を Managed Backup へ同期**<br>Sync unbacked files to Managed Backup NAS | `wingpv --format json backup --dry-run`<br>*(or `sync-backup --to <MANAGED_BACKUP> --dry-run`)* | `wingpv --format json backup --yes`<br>*(or `sync-backup --to <MANAGED_BACKUP>`)* |
 | **未バックアップ写真の一覧を確認**<br>List unbacked photos | `wingpv --format json find --unbacked --limit 50 --page-info` | *(Read-only / 読み取り専用)* |
 | **ローカルストレージを差分スキャン**<br>Incremental scan of a storage | `wingpv --format json scan --storage <ID> --cooldown-every 1000 --cooldown-secs 2` | *(Idempotent indexing / 冪等なインデックス更新)* |
 | **低メモリ ARM NAS からマニフェスト取り込み**<br>Emit & import manifest from 32-bit ARM NAS | On NAS: `wingpv-agent --storage <ID> --native-exif <ROOT> > out.jsonl` | `wingpv --format json import-manifest out.jsonl` |
