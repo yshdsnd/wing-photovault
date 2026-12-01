@@ -7124,4 +7124,44 @@ backup_mode = "external"
             .iter()
             .any(|r| r.command == "wingpv backup"));
     }
+
+    #[test]
+    fn all_subcommands_and_options_have_japanese_translations() {
+        let cmd = ux::localize_cli_command(
+            Cli::command(),
+            wing_photovault_core::config::UiLang::Ja,
+            true,
+        );
+        let has_non_ascii = |s: &str| !s.is_ascii();
+
+        for arg in cmd.get_arguments() {
+            let h = arg.get_help().map(|s| s.to_string()).unwrap_or_default();
+            assert!(
+                has_non_ascii(&h),
+                "root option '{}' is missing Japanese help: {:?}",
+                arg.get_id(),
+                h
+            );
+        }
+
+        for sub in cmd.get_subcommands() {
+            let about = sub.get_about().map(|s| s.to_string()).unwrap_or_default();
+            assert!(
+                has_non_ascii(&about),
+                "subcommand '{}' is missing Japanese about: {:?}",
+                sub.get_name(),
+                about
+            );
+            for arg in sub.get_arguments() {
+                let h = arg.get_help().map(|s| s.to_string()).unwrap_or_default();
+                assert!(
+                    has_non_ascii(&h),
+                    "subcommand '{}' option '{}' is missing Japanese help: {:?}",
+                    sub.get_name(),
+                    arg.get_id(),
+                    h
+                );
+            }
+        }
+    }
 }

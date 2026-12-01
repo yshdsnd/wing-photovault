@@ -184,8 +184,11 @@ fn localized_global_arg_help(arg_id: &str, lang: UiLang) -> Option<&'static str>
 
 fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Option<&'static str> {
     match (sub, arg_id, lang) {
+        // check
         ("check", "details", UiLang::Ja) => Some("各ストレージのルートパスや未バックアップ内訳をすべて表示"),
         ("check", "details", UiLang::En) => Some("Show full storage root paths and complete unbacked breakdown"),
+
+        // import
         ("import", "source", UiLang::Ja) => Some("取り込み元のカードまたはフォルダ（例: L:\\DCIM）"),
         ("import", "source", UiLang::En) => Some("Source card or folder to import from (e.g. L:\\DCIM)"),
         ("import", "to", UiLang::Ja) => Some("取り込み先ストレージ ID（省略時は最優先のオンライン hot を自動選択）"),
@@ -196,6 +199,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("import", "yes", UiLang::En) => Some("Skip confirmation prompt and execute immediately"),
         ("import", "dry_run", UiLang::Ja) => Some("プレビューのみ表示して終了（ファイル・DB 非変更）"),
         ("import", "dry_run", UiLang::En) => Some("Preview only without copying files or modifying the database"),
+
+        // backup
         ("backup", "to", UiLang::Ja) => Some("同期先を特定の Managed Backup ストレージ ID に限定"),
         ("backup", "to", UiLang::En) => Some("Restrict sync to a single Managed Backup storage ID"),
         ("backup", "from", UiLang::Ja) => Some("同期元を特定のストレージ ID に限定"),
@@ -204,6 +209,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("backup", "yes", UiLang::En) => Some("Skip confirmation prompt (for scheduled runs)"),
         ("backup", "dry_run", UiLang::Ja) => Some("プレビューのみ表示して終了（ファイル・DB 非変更）"),
         ("backup", "dry_run", UiLang::En) => Some("Preview only without copying files or modifying the database"),
+
+        // find
         ("find", "storage", UiLang::Ja) => Some("ストレージ ID で絞り込み"),
         ("find", "storage", UiLang::En) => Some("Filter by storage ID"),
         ("find", "ext_format", UiLang::Ja) => Some("フォーマットで絞り込み（例: cr3, jpeg）"),
@@ -235,6 +242,128 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("find", "with_companions", UiLang::Ja) => Some("`--copy-to` 時にペアの RAW/JPEG と .xmp/.thm サイドカーも同梱コピー"),
         ("find", "flat", UiLang::Ja) => Some("`--copy-to` 時にサブフォルダを作らず `<copy-to>/<ファイル名>` に直接配置"),
         ("find", "dry_run", UiLang::Ja) => Some("`--copy-to` のコピー予定のみプレビュー（ファイル非作成）"),
+
+        // init
+        ("init", "write_config", UiLang::Ja) => Some("設定ファイルが存在しない場合にサンプル設定を作成"),
+
+        // scan
+        ("scan", "storage", UiLang::Ja) => Some("特定のストレージ ID のみスキャン"),
+        ("scan", "full", UiLang::Ja) => Some("未変更ファイルも含めて全件再ハッシュ・EXIF 再抽出"),
+        ("scan", "export_jsonl", UiLang::Ja) => Some("スキャン結果を JSONL 形式で stdout に出力（NAS 連携向け）"),
+        ("scan", "cooldown_every", UiLang::Ja) => Some("N 件処理ごとにクールダウン休止（0 で無効、HDD 発熱対策）"),
+        ("scan", "cooldown_secs", UiLang::Ja) => Some("`--cooldown-every` 発火時の休止秒数"),
+        ("scan", "max_files", UiLang::Ja) => Some("今回の実行で処理する新規・変更ファイルの最大件数"),
+
+        // export-manifest
+        ("export-manifest", "storage", UiLang::Ja) => Some("エクスポート対象のストレージ ID"),
+        ("export-manifest", "output", UiLang::Ja) => Some("出力 JSONL ファイルパス（省略時は stdout）"),
+
+        // emit-manifest
+        ("emit-manifest", "source", UiLang::Ja) => Some("スキャン対象ディレクトリ（読み取り専用）"),
+        ("emit-manifest", "storage", UiLang::Ja) => Some("JSONL に書き込むストレージ ID（例: nas_backup_saturn）"),
+        ("emit-manifest", "output", UiLang::Ja) => Some("出力 JSONL ファイルパス（省略時は stdout）"),
+        ("emit-manifest", "native_exif", UiLang::Ja) => Some("純 Rust ネイティブ EXIF 抽出（JPEG/CR2/CR3/CRW-THM）も行う"),
+        ("emit-manifest", "cooldown_every", UiLang::Ja) => Some("N 件処理ごとに `--cooldown-secs` 秒休止"),
+        ("emit-manifest", "cooldown_secs", UiLang::Ja) => Some("クールダウン休止の秒数"),
+        ("emit-manifest", "max_files", UiLang::Ja) => Some("指定件数出力したら停止"),
+
+        // import-manifest
+        ("import-manifest", "input", UiLang::Ja) => Some("取り込む JSONL マニフェストファイルのパス"),
+        ("import-manifest", "storage", UiLang::Ja) => Some("マニフェスト内の storage_id を設定済みストレージ ID で上書き"),
+
+        // normalize-lenses
+        ("normalize-lenses", "dry_run", UiLang::Ja) => Some("DB を変更せずに変更予定のみプレビュー"),
+
+        // link-derivatives
+        ("link-derivatives", "dry_run", UiLang::Ja) => Some("DB を変更せずに紐付け予定のみプレビュー"),
+        ("link-derivatives", "storage", UiLang::Ja) => Some("派生物候補の JPEG を特定ストレージ ID に限定（元写真は全ストレージから検索）"),
+        ("link-derivatives", "path_contains", UiLang::Ja) => Some("派生物候補の相対パス部分一致フィルタ（大文字小文字無視）"),
+        ("link-derivatives", "raw_only", UiLang::Ja) => Some("RAW を持つ元アセットへの紐付けのみ行う（JPEG 同士はスキップ）"),
+        ("link-derivatives", "limit", UiLang::Ja) => Some("テキスト出力に表示する一致サンプル件数（0 で全件）"),
+
+        // stats
+        ("stats", "percent", UiLang::Ja) => Some("バックアップ率・フォーマット・カメラ・レンズの割合（%）を表示"),
+        ("stats", "by_year", UiLang::Ja) => Some("年別の撮影枚数・撮影日数・最多カメラ／レンズを表示"),
+        ("stats", "gear_history", UiLang::Ja) => Some("カメラ・レンズ別の使用期間タイムラインを表示"),
+        ("stats", "cost_per_shot", UiLang::Ja) => Some("`[stats.camera_prices]` / `[stats.lens_prices]` から 1 ショット単価を算出"),
+        ("stats", "split_extenders", UiLang::Ja) => Some("レンズ＋テレコン表記を分離して親レンズ・テレコン双方を集計"),
+        ("stats", "focal_dist", UiLang::Ja) => Some("焦点距離分布ヒストグラムと頻出焦点距離（mm）を表示"),
+        ("stats", "focal_35mm", UiLang::Ja) => Some("35mm 換算焦点距離分布を表示"),
+        ("stats", "year", UiLang::Ja) => Some("4 桁の撮影年で集計を絞り込み（例: 2025）"),
+        ("stats", "camera", UiLang::Ja) => Some("カメラ機種名の部分一致で集計を絞り込み"),
+        ("stats", "lens", UiLang::Ja) => Some("レンズ名の部分一致で集計を絞り込み"),
+        ("stats", "export_timeline_svg", UiLang::Ja) => Some("ダークテーマの機材タイムライン SVG を指定パスへ出力"),
+        ("stats", "min_shots", UiLang::Ja) => Some("`--export-timeline-svg` に含める最小ショット数"),
+        ("stats", "exclude_camera", UiLang::Ja) => Some("`--export-timeline-svg` から除外するカメラ機種名（複数指定可）"),
+        ("stats", "coverage", UiLang::Ja) => Some("ストレージ横断の分布・ローカル重複・未バックアップマトリクスを表示"),
+        ("stats", "export_coverage_svg", UiLang::Ja) => Some("ストレージ横断分布の帯グラフ（リボン図）SVG を指定パスへ出力"),
+        ("stats", "coverage_by_bytes", UiLang::Ja) => Some("`--export-coverage-svg` の帯幅をファイル数ではなく容量（バイト）基準にする"),
+
+        // duplicates
+        ("duplicates", "storage", UiLang::Ja) => Some("重複検索を特定のストレージ ID に限定"),
+        ("duplicates", "include_backups", UiLang::Ja) => Some("読み取り専用／バックアップストレージ内の重複も含める（保護マーク付き）"),
+        ("duplicates", "include_sidecars", UiLang::Ja) => Some("サイドカーファイル（.xmp, .thm）も含める"),
+        ("duplicates", "min_bytes", UiLang::Ja) => Some("対象とする単一ファイルの最小サイズ（バイト、例: 1048576 = 1 MB）"),
+        ("duplicates", "limit", UiLang::Ja) => Some("表示する重複グループの最大数（0 で無制限）"),
+
+        // verify
+        ("verify", "storage", UiLang::Ja) => Some("検証対象を特定のストレージ ID に限定（省略時はオンライン全ストレージ）"),
+        ("verify", "older_than_days", UiLang::Ja) => Some("未検証または最終検証から N 日以上経過したファイルのみ検証"),
+        ("verify", "limit", UiLang::Ja) => Some("ストレージあたりの最大検証ファイル数（0 で無制限）"),
+        ("verify", "cooldown_every", UiLang::Ja) => Some("N 件検証ごとに `--cooldown-secs` 秒休止（HDD 発熱対策）"),
+        ("verify", "cooldown_secs", UiLang::Ja) => Some("クールダウン休止の秒数"),
+        ("verify", "dry_run", UiLang::Ja) => Some("ハッシュ検証のみ行い DB・ジャーナルは更新しない"),
+
+        // journal
+        ("journal", "op_type", UiLang::Ja) => Some("操作種別で絞り込み（copy / ingest / backup / quarantine / restore / verify）"),
+        ("journal", "state", UiLang::Ja) => Some("状態で絞り込み（planned / copied / verified / committed / failed / rolled_back）"),
+        ("journal", "incomplete", UiLang::Ja) => Some("未完了エントリのみ表示（committed / failed / rolled_back 以外）"),
+        ("journal", "limit", UiLang::Ja) => Some("表示する最大エントリ数（0 で無制限）"),
+
+        // ingest
+        ("ingest", "source", UiLang::Ja) => Some("メモリーカード上の取り込み元フォルダ（読み取り専用・削除や変更は一切しない）"),
+        ("ingest", "to", UiLang::Ja) => Some("取り込み先の管理対象ストレージ ID（例: ssd_hot_j）"),
+        ("ingest", "date_layout", UiLang::Ja) => Some("取り込み先のフォルダ構成（YYYY/YYYY_MM_DD / YYYY/MM/YYYY_MM_DD / YYYY-MM-DD / flat）"),
+        ("ingest", "subdir", UiLang::Ja) => Some("日付フォルダ末尾に付けるイベント名（例: tsuiki -> 2026/2026_11_29_tsuiki/）"),
+        ("ingest", "preserve_camera_dir", UiLang::Ja) => Some("カメラ側サブフォルダ名（100EOSR5 等）を維持して連番衝突を防止"),
+        ("ingest", "include_sidecars", UiLang::Ja) => Some("カード内のサイドカー（.xmp, .thm）も取り込む"),
+        ("ingest", "dry_run", UiLang::Ja) => Some("フォルダ作成・コピー・DB 更新を行わず取り込み予定のみプレビュー"),
+
+        // quarantine
+        ("quarantine", "list", UiLang::Ja) => Some("現在隔離中のファイル一覧を表示"),
+        ("quarantine", "duplicates", UiLang::Ja) => Some("隔離可能な重複ファイルを対象にする（健全な keep コピー必須）"),
+        ("quarantine", "to", UiLang::Ja) => Some("隔離先ディレクトリ（tier=\"quarantine\" 設定済みの場合は省略可）"),
+        ("quarantine", "storage", UiLang::Ja) => Some("重複検索を特定の管理対象ストレージ ID に限定"),
+        ("quarantine", "min_bytes", UiLang::Ja) => Some("対象とする最小ファイルサイズ（バイト）"),
+        ("quarantine", "limit", UiLang::Ja) => Some("処理する最大重複グループ／レコード数（0 で無制限）"),
+        ("quarantine", "dry_run", UiLang::Ja) => Some("ファイル移動や DB 更新を行わず隔離予定のみプレビュー"),
+
+        // restore
+        ("restore", "id", UiLang::Ja) => Some("復元する隔離レコード ID（`--all` 指定時は省略）"),
+        ("restore", "all", UiLang::Ja) => Some("現在隔離中の全レコードを復元"),
+        ("restore", "dry_run", UiLang::Ja) => Some("ファイル書き込みや DB 更新を行わず復元予定のみプレビュー"),
+
+        // sync-backup
+        ("sync-backup", "to", UiLang::Ja) => Some("同期先の Managed Backup ストレージ ID（backup + managed 必須）"),
+        ("sync-backup", "from", UiLang::Ja) => Some("同期元を特定のストレージ ID に限定（省略時はオンライン全ストレージ）"),
+        ("sync-backup", "include_sidecars", UiLang::Ja) => Some("サイドカーファイル（.xmp, .thm）も同期する"),
+        ("sync-backup", "limit", UiLang::Ja) => Some("今回の実行で同期するユニークコンテンツの最大件数（0 で無制限）"),
+        ("sync-backup", "cooldown_every", UiLang::Ja) => Some("N 件同期ごとに `--cooldown-secs` 秒休止"),
+        ("sync-backup", "cooldown_secs", UiLang::Ja) => Some("クールダウン休止の秒数"),
+        ("sync-backup", "dry_run", UiLang::Ja) => Some("ファイルコピーや DB 更新を行わず同期予定のみプレビュー"),
+
+        // benchmark
+        ("benchmark", "path", UiLang::Ja) => Some("ベンチマーク対象ディレクトリ（読み取り専用）"),
+        ("benchmark", "limit", UiLang::Ja) => Some("処理する最大ファイル数（ディレクトリ測定モード）"),
+        ("benchmark", "with_exiftool", UiLang::Ja) => Some("比較用に ExifTool CLI も測定する"),
+        ("benchmark", "db_scale", UiLang::Ja) => Some("一時合成 DB（N 件、例: 100000）でクエリ・集計性能を測定"),
+
+        // prune-missing
+        ("prune-missing", "storage", UiLang::Ja) => Some("削除対象を特定のストレージ ID に限定"),
+        ("prune-missing", "path_contains", UiLang::Ja) => Some("相対パスの部分一致フィルタ（大文字小文字無視、例: `._`）"),
+        ("prune-missing", "show", UiLang::Ja) => Some("表示する対象パスの最大件数（`0` で省略なし全件表示）"),
+        ("prune-missing", "dry_run", UiLang::Ja) => Some("DB を変更せず対象レコードのみプレビュー"),
+
         _ => None,
     }
 }
