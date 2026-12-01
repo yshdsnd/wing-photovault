@@ -18,10 +18,11 @@ use crate::runner::{
     build_backup_args, build_duplicates_args, build_export_manifest_args, build_find_args,
     build_import_manifest_args, build_import_or_ingest_args, build_journal_args,
     build_link_derivatives_args, build_normalize_lenses_args, build_prune_missing_args,
-    build_quarantine_duplicates_args, build_quarantine_list_args, build_restore_args,
-    build_scan_args, build_simple_args, build_stats_args, build_verify_args, detect_wingpv_binary,
-    BackupParams, CommandRunner, FindParams, IngestParams, JournalParams, LinkDerivativesParams,
-    PruneMissingParams, QuarantineParams, ScanParams, VerifyParams,
+    build_quarantine_duplicates_args, build_quarantine_list_args, build_recover_args,
+    build_restore_args, build_scan_args, build_simple_args, build_stats_args, build_verify_args,
+    detect_wingpv_binary, BackupParams, CommandRunner, FindParams, IngestParams, JournalParams,
+    LinkDerivativesParams, PruneMissingParams, QuarantineParams, RecoverParams, ScanParams,
+    StatsUiParams, VerifyParams,
 };
 use crate::setup_view::{render_setup_screen, SetupAction, SetupViewState};
 
@@ -130,6 +131,7 @@ enum OrganizeSection {
     PruneMissing,
     NormalizeLenses,
     VerifyIntegrity,
+    RecoverJournal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,17 +178,11 @@ struct WingUiApp {
     link_params: LinkDerivativesParams,
     prune_params: PruneMissingParams,
     verify_params: VerifyParams,
+    recover_params: RecoverParams,
 
     // Expert tab (legacy raw CLI tools)
     query_json: bool,
-    stats_percent: bool,
-    stats_by_year: bool,
-    stats_gear_history: bool,
-    stats_cost_per_shot: bool,
-    stats_split_extenders: bool,
-    stats_focal_dist: bool,
-    stats_focal_35mm: bool,
-    stats_coverage: bool,
+    stats_params: StatsUiParams,
     scan_params: ScanParams,
     journal_params: JournalParams,
     export_storage_id: String,
@@ -269,15 +265,9 @@ impl WingUiApp {
             link_params: LinkDerivativesParams::default(),
             prune_params: PruneMissingParams::default(),
             verify_params: VerifyParams::default(),
+            recover_params: RecoverParams::default(),
             query_json: false,
-            stats_percent: true,
-            stats_by_year: false,
-            stats_gear_history: false,
-            stats_cost_per_shot: false,
-            stats_split_extenders: false,
-            stats_focal_dist: false,
-            stats_focal_35mm: false,
-            stats_coverage: false,
+            stats_params: StatsUiParams::default(),
             scan_params: ScanParams::default(),
             journal_params: JournalParams::default(),
             export_storage_id: String::new(),
@@ -891,6 +881,12 @@ impl WingUiApp {
             };
             let args = build_journal_args(&self.config_path, false, &self.journal_params);
             self.run_cli(ctx, args, None);
+        } else if cmd.starts_with("wingpv recover") {
+            self.view = ActiveView::Organize;
+            self.organize_section = OrganizeSection::RecoverJournal;
+            let args = build_recover_args(&self.config_path, &self.recover_params, true);
+            let key = format!("recover|{}", args.join("\x1f"));
+            self.run_cli(ctx, args, Some(key));
         } else if cmd.contains("journal --incomplete") {
             self.view = ActiveView::Expert;
             self.journal_params = JournalParams {
@@ -901,19 +897,8 @@ impl WingUiApp {
             self.run_cli(ctx, args, None);
         } else if cmd.contains("stats --coverage") {
             self.view = ActiveView::Expert;
-            self.stats_coverage = true;
-            let args = build_stats_args(
-                &self.config_path,
-                false,
-                true,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                true,
-            );
+            self.stats_params.coverage = true;
+            let args = build_stats_args(&self.config_path, false, &self.stats_params);
             self.run_cli(ctx, args, None);
         }
     }
@@ -1507,6 +1492,11 @@ impl WingUiApp {
                 OrganizeSection::VerifyIntegrity,
                 "破損検証 (verify)",
             );
+            ui.selectable_value(
+                &mut self.organize_section,
+                OrganizeSection::RecoverJournal,
+                "ジャーナル解消・一時ファイル掃除 (recover)",
+            );
         });
         ui.add_space(6.0);
 
@@ -1816,6 +1806,70 @@ impl WingUiApp {
                     }
                 });
             }
+
+            OrganizeSection::RecoverJournal => {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("未完了ジャーナル解消・中断一時ファイル掃除 (recover)");
+                        ui.add_enabled_ui(!running, |ui| {
+                            if ui.small_button("未完了ジャーナル一覧 (journal --incomplete)").clicked() {
+                                let jp = JournalParams {
+                                    incomplete: true,
+                                    ..Default::default()
+                                };
+                                let args = build_journal_args(&self.config_path, false, &jp);
+                                self.run_cli(ctx, args, None);
+                            }
+                        });
+                    });
+                    ui.small("※ 途中中断で残った未完了ジャーナル（planned 等）を安全に rolled_back へ解消します。`--cleanup-tmp` を有効にすると、書き込み可能ストレージ上の古い `.wingpv-copy-*.tmp` のみ掃除します（read_only / external バックアップは保護）。");
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            &mut self.recover_params.cleanup_tmp,
+                            "古い中断一時ファイル (.wingpv-copy-*.tmp) も掃除 (--cleanup-tmp)",
+                        );
+                        ui.add_enabled_ui(self.recover_params.cleanup_tmp, |ui| {
+                            ui.label("対象ストレージ (任意):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.recover_params.storage)
+                                    .desired_width(130.0),
+                            );
+                            ui.label("最小経過時間 (分):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.recover_params.min_age_mins)
+                                    .range(0..=1440),
+                            );
+                        });
+                        ui.label("最大ジャーナル件数:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.recover_params.limit)
+                                .desired_width(55.0)
+                                .hint_text("無制限"),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    let preview_args =
+                        build_recover_args(&self.config_path, &self.recover_params, true);
+                    let key = format!("recover|{}", preview_args.join("\x1f"));
+                    match self.render_two_step_controls(
+                        ui,
+                        &key,
+                        true,
+                        "1. 解消・掃除予定をプレビュー (--dry-run)",
+                        "2. recover を実行",
+                        "解消・掃除予定を確認しました",
+                    ) {
+                        StepClick::Preview => self.run_cli(ctx, preview_args, Some(key)),
+                        StepClick::Execute => {
+                            let exec =
+                                build_recover_args(&self.config_path, &self.recover_params, false);
+                            self.run_cli(ctx, exec, None);
+                        }
+                        StepClick::None => {}
+                    }
+                });
+            }
         }
 
         ui.separator();
@@ -1885,32 +1939,30 @@ impl WingUiApp {
                         self.run_cli(ctx, args, None);
                     }
                     if ui.button("stats").clicked() {
-                        let args = build_stats_args(
-                            &self.config_path,
-                            self.query_json,
-                            self.stats_percent,
-                            self.stats_by_year,
-                            self.stats_gear_history,
-                            self.stats_cost_per_shot,
-                            self.stats_split_extenders,
-                            self.stats_focal_dist,
-                            self.stats_focal_35mm,
-                            self.stats_coverage,
-                        );
+                        let args =
+                            build_stats_args(&self.config_path, self.query_json, &self.stats_params);
                         self.run_cli(ctx, args, None);
                     }
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                ui.small("stats オプション:");
-                ui.checkbox(&mut self.stats_percent, "--percent");
-                ui.checkbox(&mut self.stats_by_year, "--by-year");
-                ui.checkbox(&mut self.stats_gear_history, "--gear-history");
-                ui.checkbox(&mut self.stats_cost_per_shot, "--cost-per-shot");
-                ui.checkbox(&mut self.stats_split_extenders, "--split-extenders");
-                ui.checkbox(&mut self.stats_focal_dist, "--focal-dist");
-                ui.checkbox(&mut self.stats_focal_35mm, "--focal-35mm");
-                ui.checkbox(&mut self.stats_coverage, "--coverage");
+                ui.small("stats 内訳:");
+                ui.checkbox(&mut self.stats_params.percent, "--percent");
+                ui.checkbox(&mut self.stats_params.by_domain, "--by-domain");
+                ui.checkbox(&mut self.stats_params.by_format, "--by-format");
+                ui.checkbox(&mut self.stats_params.by_camera, "--by-camera");
+                ui.checkbox(&mut self.stats_params.by_lens, "--by-lens");
+                ui.checkbox(&mut self.stats_params.all, "--all");
+                ui.checkbox(&mut self.stats_params.by_year, "--by-year");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.small("stats 詳細:");
+                ui.checkbox(&mut self.stats_params.gear_history, "--gear-history");
+                ui.checkbox(&mut self.stats_params.cost_per_shot, "--cost-per-shot");
+                ui.checkbox(&mut self.stats_params.split_extenders, "--split-extenders");
+                ui.checkbox(&mut self.stats_params.focal_dist, "--focal-dist");
+                ui.checkbox(&mut self.stats_params.focal_35mm, "--focal-35mm");
+                ui.checkbox(&mut self.stats_params.coverage, "--coverage");
             });
         });
 
@@ -2052,7 +2104,7 @@ impl WingUiApp {
     }
 
     fn render_runner_output(&self, ui: &mut egui::Ui) {
-        let mut snap = self.runner.snapshot();
+        let snap = self.runner.snapshot();
 
         ui.horizontal(|ui| {
             if snap.running {
@@ -2090,7 +2142,12 @@ impl WingUiApp {
         });
 
         if !snap.command_line.is_empty() {
-            ui.small(format!("$ {}", snap.command_line));
+            ui.horizontal(|ui| {
+                ui.small(format!("$ {}", snap.command_line));
+                if ui.small_button("コマンドコピー").clicked() {
+                    ui.ctx().copy_text(snap.command_line.clone());
+                }
+            });
         }
 
         let avail_h = ui.available_height().max(170.0);
@@ -2099,35 +2156,45 @@ impl WingUiApp {
 
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.strong("実行結果 (stdout)");
+                ui.horizontal(|ui| {
+                    ui.strong("実行結果 (stdout)");
+                    if !snap.stdout.is_empty() && ui.small_button("コピー").clicked() {
+                        ui.ctx().copy_text(snap.stdout.clone());
+                    }
+                });
                 egui::ScrollArea::vertical()
                     .id_salt("stdout_scroll")
                     .max_height(avail_h - 24.0)
                     .stick_to_bottom(snap.running)
                     .show(ui, |ui| {
+                        let mut stdout_view: &str = snap.stdout.as_str();
                         ui.add(
-                            egui::TextEdit::multiline(&mut snap.stdout)
+                            egui::TextEdit::multiline(&mut stdout_view)
                                 .font(egui::TextStyle::Monospace)
                                 .desired_width(half_w)
-                                .desired_rows(16)
-                                .interactive(false),
+                                .desired_rows(16),
                         );
                     });
             });
 
             ui.vertical(|ui| {
-                ui.strong("進捗・ログ (stderr)");
+                ui.horizontal(|ui| {
+                    ui.strong("進捗・ログ (stderr)");
+                    if !snap.stderr.is_empty() && ui.small_button("コピー").clicked() {
+                        ui.ctx().copy_text(snap.stderr.clone());
+                    }
+                });
                 egui::ScrollArea::vertical()
                     .id_salt("stderr_scroll")
                     .max_height(avail_h - 24.0)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
+                        let mut stderr_view: &str = snap.stderr.as_str();
                         ui.add(
-                            egui::TextEdit::multiline(&mut snap.stderr)
+                            egui::TextEdit::multiline(&mut stderr_view)
                                 .font(egui::TextStyle::Monospace)
                                 .desired_width(err_w)
-                                .desired_rows(16)
-                                .interactive(false),
+                                .desired_rows(16),
                         );
                     });
             });

@@ -283,6 +283,11 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
 
         // stats
         ("stats", "percent", UiLang::Ja) => Some("バックアップ率・フォーマット・カメラ・レンズの割合（%）を表示"),
+        ("stats", "by_domain", UiLang::Ja) => Some("バックアップ障害ドメイン別の内訳を表示"),
+        ("stats", "by_format", UiLang::Ja) => Some("ファイル形式別（cr3 / jpeg / mp4 等）の内訳を表示"),
+        ("stats", "by_camera", UiLang::Ja) => Some("カメラ機種別の撮影アセット数を表示"),
+        ("stats", "by_lens", UiLang::Ja) => Some("レンズ別の撮影アセット数を表示"),
+        ("stats", "all", UiLang::Ja) => Some("基本内訳をまとめて表示（--by-domain / --by-format / --by-camera / --by-lens）"),
         ("stats", "by_year", UiLang::Ja) => Some("年別の撮影枚数・撮影日数・最多カメラ／レンズを表示"),
         ("stats", "gear_history", UiLang::Ja) => Some("カメラ・レンズ別の使用期間タイムラインを表示"),
         ("stats", "cost_per_shot", UiLang::Ja) => Some("`[stats.camera_prices]` / `[stats.lens_prices]` から 1 ショット単価を算出"),
@@ -364,6 +369,13 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("prune-missing", "show", UiLang::Ja) => Some("表示する対象パスの最大件数（`0` で省略なし全件表示）"),
         ("prune-missing", "dry_run", UiLang::Ja) => Some("DB を変更せず対象レコードのみプレビュー"),
 
+        // recover
+        ("recover", "cleanup_tmp", UiLang::Ja) => Some("オンライン管理ストレージ上の古い中断一時ファイル（.wingpv-copy-*.tmp）も安全に掃除"),
+        ("recover", "storage", UiLang::Ja) => Some("`--cleanup-tmp` の対象を特定の書き込み可能ストレージ ID に限定"),
+        ("recover", "min_age_mins", UiLang::Ja) => Some("中断一時ファイルを削除対象とする最小経過分数（実行中ジョブ保護）"),
+        ("recover", "limit", UiLang::Ja) => Some("解消する未完了ジャーナルの最大件数（0 で無制限）"),
+        ("recover", "dry_run", UiLang::Ja) => Some("DB 更新や一時ファイル削除を行わず解消予定のみプレビュー"),
+
         _ => None,
     }
 }
@@ -417,6 +429,8 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("sync-backup", UiLang::En) => Some("[expert] Low-level backup sync to a single Managed Backup storage"),
         ("prune-missing", UiLang::Ja) => Some("[上級] 確認済みの不要な missing レコードを DB から安全削除（実ファイル非操作）"),
         ("prune-missing", UiLang::En) => Some("[expert] Safely prune confirmed-unwanted missing rows from DB (never touches disk)"),
+        ("recover", UiLang::Ja) => Some("[上級] 未完了ジャーナルを安全に解消し、必要に応じ中断一時ファイル（.tmp）を掃除"),
+        ("recover", UiLang::En) => Some("[expert] Safely reconcile incomplete journal entries and clean stale interrupted .tmp files"),
         ("benchmark", UiLang::Ja) => Some("[上級] ハッシュ・EXIF・大規模 DB クエリの性能測定"),
         ("benchmark", UiLang::En) => Some("[expert] Benchmark hashing, EXIF extraction, or large-scale DB queries"),
         _ => None,
@@ -1043,8 +1057,11 @@ pub fn build_check_report(cfg: &Config, db: &Database) -> Result<CheckReport> {
     }
     if !incomplete_journal.is_empty() {
         recommendations.push(RecommendedAction {
-            command: "wingpv journal --incomplete".to_string(),
-            reason: format!("未完了ジャーナル {} 件を確認", incomplete_journal.len()),
+            command: "wingpv recover --dry-run".to_string(),
+            reason: format!(
+                "未完了ジャーナル {} 件を確認・安全解消（一覧: wingpv journal --incomplete）",
+                incomplete_journal.len()
+            ),
         });
     }
     if recommendations.is_empty() {

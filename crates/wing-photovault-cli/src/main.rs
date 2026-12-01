@@ -20,7 +20,8 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use wing_photovault_core::config::{Config, ExifBackend, StatsConfig, StorageConfig};
 use wing_photovault_core::copy::{
-    safe_join_rel_path, verified_copy_file, CopyStatus, VerifiedCopyResult,
+    find_wingpv_copy_tmp_files, safe_join_rel_path, verified_copy_file, CopyStatus,
+    VerifiedCopyResult,
 };
 use wing_photovault_core::coverage_svg::{
     render_coverage_svg, CoverageSvgInput, CoverageSvgMetric, CoverageSvgSegment,
@@ -448,6 +449,32 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Safely reconcile incomplete operation journal entries and optionally clean stale interrupted `.wingpv-copy-*.tmp` files
+    Recover(Box<RecoverArgs>),
+}
+
+#[derive(Debug, Args)]
+struct RecoverArgs {
+    /// Also scan online writable managed storages and remove stale `.wingpv-copy-<pid>-<seq>.tmp` files (never touches read_only/external backups)
+    #[arg(long)]
+    cleanup_tmp: bool,
+
+    /// Restrict `--cleanup-tmp` scan to a single writable storage ID
+    #[arg(long)]
+    storage: Option<String>,
+
+    /// Minimum age in minutes before a `.wingpv-copy-*.tmp` file is eligible for cleanup (active-process guard)
+    #[arg(long, default_value_t = 30)]
+    min_age_mins: u64,
+
+    /// Maximum number of incomplete journal entries to reconcile (0 = unlimited)
+    #[arg(long, default_value_t = 0)]
+    limit: usize,
+
+    /// Preview recovery plan without modifying the database or removing any temporary files
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -496,6 +523,26 @@ struct StatsArgs {
     /// Also show percentage share for backup coverage, formats, cameras, and lenses
     #[arg(long)]
     percent: bool,
+
+    /// Include breakdown by backup failure domain
+    #[arg(long)]
+    by_domain: bool,
+
+    /// Include breakdown by file format (cr3, jpeg, mp4, etc.)
+    #[arg(long)]
+    by_format: bool,
+
+    /// Include asset counts by camera model
+    #[arg(long)]
+    by_camera: bool,
+
+    /// Include asset counts by lens model
+    #[arg(long)]
+    by_lens: bool,
+
+    /// Include all standard breakdowns (--by-domain, --by-format, --by-camera, --by-lens)
+    #[arg(long)]
+    all: bool,
 
     /// Include yearly asset counts, active shooting days, and top camera/lens per year
     #[arg(long)]
@@ -734,6 +781,11 @@ fn main() -> Result<()> {
         Commands::Stats(args) => {
             let StatsArgs {
                 percent,
+                by_domain,
+                by_format,
+                by_camera,
+                by_lens,
+                all,
                 by_year,
                 gear_history,
                 cost_per_shot,
@@ -754,6 +806,11 @@ fn main() -> Result<()> {
                 &cli.config,
                 StatsOpts {
                     show_percent: percent,
+                    show_by_domain: by_domain,
+                    show_by_format: by_format,
+                    show_by_camera: by_camera,
+                    show_by_lens: by_lens,
+                    show_all: all,
                     show_by_year: by_year,
                     show_gear_history: gear_history,
                     show_cost_per_shot: cost_per_shot,
@@ -982,6 +1039,17 @@ fn main() -> Result<()> {
             show,
             dry_run,
         } => cmd_prune_missing(&cli.config, storage, path_contains, show, dry_run, cli.format),
+        Commands::Recover(args) => cmd_recover(
+            &cli.config,
+            RecoverOpts {
+                cleanup_tmp: args.cleanup_tmp,
+                storage_filter: args.storage.as_deref(),
+                min_age_mins: args.min_age_mins,
+                limit: (args.limit > 0).then_some(args.limit),
+                dry_run: args.dry_run,
+            },
+            cli.format,
+        ),
     }
 }
 
@@ -2175,6 +2243,11 @@ fn cmd_status(config_path: &Path, format: OutputFormat) -> Result<()> {
 #[derive(Debug, Clone, Default)]
 struct StatsOpts {
     show_percent: bool,
+    show_by_domain: bool,
+    show_by_format: bool,
+    show_by_camera: bool,
+    show_by_lens: bool,
+    show_all: bool,
     show_by_year: bool,
     show_gear_history: bool,
     show_cost_per_shot: bool,
@@ -2243,6 +2316,14 @@ fn format_stats_text(
 
     let show_percent = opts.show_percent;
     let show_cost = opts.show_cost_per_shot;
+    let show_domain = opts.show_by_domain || opts.show_all;
+    let show_format = opts.show_by_format || opts.show_all;
+    let show_camera =
+        opts.show_by_camera || opts.show_all || (opts.show_cost_per_shot && !opts.show_gear_history);
+    let show_lens = opts.show_by_lens
+        || opts.show_all
+        || (opts.show_cost_per_shot && !opts.show_gear_history)
+        || (opts.split_extenders && !opts.show_gear_history);
     let currency = if stats_cfg.currency.trim().is_empty() {
         "JPY"
     } else {
@@ -2315,88 +2396,96 @@ fn format_stats_text(
                 report.backed_up_2plus_domains, report.total_contents
             );
         }
-        let _ = writeln!(out, "\nBy Backup Domain (Unique Contents):");
-        for d in &report.by_backup_domain {
+        if show_domain {
+            let _ = writeln!(out, "\nBy Backup Domain (Unique Contents):");
+            for d in &report.by_backup_domain {
+                let pct_col = if show_percent {
+                    format!(
+                        " ({:>6.2}%)",
+                        calc_backup_percent(d.count, report.total_contents)
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    out,
+                    "  - {:<20} {:>8} contents{}  ({})",
+                    d.label,
+                    d.count,
+                    pct_col,
+                    human_bytes(d.total_bytes.max(0) as u64)
+                );
+            }
+        }
+    }
+
+    if show_format {
+        let _ = writeln!(out, "\nBy Format:");
+        for b in &report.by_format {
+            if show_percent {
+                let cnt_p = calc_percent(b.count, report.total_present_files);
+                let bytes_p = calc_percent(b.total_bytes, report.total_present_bytes);
+                let _ = writeln!(
+                    out,
+                    "  - {:<10} {:>8} files ({:>6.2}%)  ({}, {:>6.2}%)",
+                    b.label,
+                    b.count,
+                    cnt_p,
+                    human_bytes(b.total_bytes.max(0) as u64),
+                    bytes_p
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  - {:<10} {:>8} files  ({})",
+                    b.label,
+                    b.count,
+                    human_bytes(b.total_bytes.max(0) as u64)
+                );
+            }
+        }
+    }
+
+    if show_camera {
+        let _ = writeln!(out, "\nBy Camera (Assets):");
+        for b in &report.by_camera {
             let pct_col = if show_percent {
-                format!(
-                    " ({:>6.2}%)",
-                    calc_backup_percent(d.count, report.total_contents)
-                )
+                format!("  ({:>6.2}%)", calc_percent(b.count, report.total_assets))
             } else {
                 String::new()
             };
-            let _ = writeln!(
-                out,
-                "  - {:<20} {:>8} contents{}  ({})",
-                d.label,
-                d.count,
-                pct_col,
-                human_bytes(d.total_bytes.max(0) as u64)
-            );
+            let cost_col = if show_cost {
+                calc_cost_per_shot(stats_cfg.camera_prices.get(&b.label).copied(), b.count)
+                    .map(|c| format!("  [{}]", format_cost_per_shot(c, currency)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "  - {:<32} {:>8}{}{}", b.label, b.count, pct_col, cost_col);
         }
     }
 
-    let _ = writeln!(out, "\nBy Format:");
-    for b in &report.by_format {
-        if show_percent {
-            let cnt_p = calc_percent(b.count, report.total_present_files);
-            let bytes_p = calc_percent(b.total_bytes, report.total_present_bytes);
-            let _ = writeln!(
-                out,
-                "  - {:<10} {:>8} files ({:>6.2}%)  ({}, {:>6.2}%)",
-                b.label,
-                b.count,
-                cnt_p,
-                human_bytes(b.total_bytes.max(0) as u64),
-                bytes_p
-            );
+    if show_lens {
+        if opts.split_extenders {
+            let _ = writeln!(out, "\nBy Lens (Assets, split extenders):");
         } else {
-            let _ = writeln!(
-                out,
-                "  - {:<10} {:>8} files  ({})",
-                b.label,
-                b.count,
-                human_bytes(b.total_bytes.max(0) as u64)
-            );
+            let _ = writeln!(out, "\nBy Lens (Assets):");
         }
-    }
-
-    let _ = writeln!(out, "\nBy Camera (Assets):");
-    for b in &report.by_camera {
-        let pct_col = if show_percent {
-            format!("  ({:>6.2}%)", calc_percent(b.count, report.total_assets))
-        } else {
-            String::new()
-        };
-        let cost_col = if show_cost {
-            calc_cost_per_shot(stats_cfg.camera_prices.get(&b.label).copied(), b.count)
-                .map(|c| format!("  [{}]", format_cost_per_shot(c, currency)))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let _ = writeln!(out, "  - {:<32} {:>8}{}{}", b.label, b.count, pct_col, cost_col);
-    }
-
-    if opts.split_extenders {
-        let _ = writeln!(out, "\nBy Lens (Assets, split extenders):");
-    } else {
-        let _ = writeln!(out, "\nBy Lens (Assets):");
-    }
-    for b in &report.by_lens {
-        let pct_col = if show_percent {
-            format!("  ({:>6.2}%)", calc_percent(b.count, report.total_assets))
-        } else {
-            String::new()
-        };
-        let cost_col = if show_cost {
-            calc_cost_per_shot(stats_cfg.lens_prices.get(&b.label).copied(), b.count)
-                .map(|c| format!("  [{}]", format_cost_per_shot(c, currency)))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let _ = writeln!(out, "  - {:<32} {:>8}{}{}", b.label, b.count, pct_col, cost_col);
+        for b in &report.by_lens {
+            let pct_col = if show_percent {
+                format!("  ({:>6.2}%)", calc_percent(b.count, report.total_assets))
+            } else {
+                String::new()
+            };
+            let cost_col = if show_cost {
+                calc_cost_per_shot(stats_cfg.lens_prices.get(&b.label).copied(), b.count)
+                    .map(|c| format!("  [{}]", format_cost_per_shot(c, currency)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "  - {:<32} {:>8}{}{}", b.label, b.count, pct_col, cost_col);
+        }
     }
 
     if let Some(years) = by_year {
@@ -3923,6 +4012,246 @@ fn cmd_journal(config_path: &Path, filter: JournalFilter, format: OutputFormat) 
             }
         }
     }
+    Ok(())
+}
+
+struct RecoverOpts<'a> {
+    cleanup_tmp: bool,
+    storage_filter: Option<&'a str>,
+    min_age_mins: u64,
+    limit: Option<usize>,
+    dry_run: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct RecoverJournalAction {
+    id: i64,
+    op_type: String,
+    previous_state: String,
+    new_state: String,
+    disposition: String,
+    destination: Option<String>,
+    reason: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RecoverTmpAction {
+    storage_id: String,
+    path: String,
+    byte_size: u64,
+    pid: u32,
+    age_mins: u64,
+    status: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RecoverSummary {
+    dry_run: bool,
+    incomplete_found: usize,
+    journal_reconciled: usize,
+    journal_superseded: usize,
+    journal_interrupted: usize,
+    tmp_scanned_storages: usize,
+    tmp_removed: usize,
+    tmp_removed_bytes: u64,
+    tmp_skipped_recent: usize,
+    journal_actions: Vec<RecoverJournalAction>,
+    tmp_actions: Vec<RecoverTmpAction>,
+}
+
+fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) -> Result<()> {
+    let cfg = load_config_or_default(config_path)?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+    let db = if opts.dry_run {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        Database::open(&cfg.general.db_path)?
+    };
+
+    let incomplete = db.list_journal_entries(&JournalFilter {
+        op_type: None,
+        state: None,
+        incomplete_only: true,
+        limit: opts.limit,
+    })?;
+
+    let mut summary = RecoverSummary {
+        dry_run: opts.dry_run,
+        incomplete_found: incomplete.len(),
+        journal_reconciled: 0,
+        journal_superseded: 0,
+        journal_interrupted: 0,
+        tmp_scanned_storages: 0,
+        tmp_removed: 0,
+        tmp_removed_bytes: 0,
+        tmp_skipped_recent: 0,
+        journal_actions: Vec::new(),
+        tmp_actions: Vec::new(),
+    };
+
+    for row in &incomplete {
+        let already_present = match (&row.dst_storage_id, &row.dst_rel_path) {
+            (Some(dst_st), Some(dst_rel)) => {
+                db.has_present_file_at(dst_st, dst_rel, row.expected_hash.as_deref())?
+            }
+            _ => false,
+        };
+
+        let (disposition, reason) = if already_present {
+            summary.journal_superseded += 1;
+            (
+                "superseded".to_string(),
+                "recovered: destination already present in catalog (completed by a subsequent run)"
+                    .to_string(),
+            )
+        } else if row.state.eq_ignore_ascii_case("planned") {
+            summary.journal_interrupted += 1;
+            (
+                "interrupted_planned".to_string(),
+                "recovered: interrupted while planned (no catalog mutation committed)".to_string(),
+            )
+        } else {
+            summary.journal_interrupted += 1;
+            (
+                "interrupted_uncommitted".to_string(),
+                format!(
+                    "recovered: interrupted in state '{}' before DB commit (re-run scan/backup/ingest if needed)",
+                    row.state
+                ),
+            )
+        };
+
+        if !opts.dry_run {
+            db.update_journal_state(row.id, "rolled_back", None, Some(&reason))?;
+            summary.journal_reconciled += 1;
+        }
+
+        let destination = match (&row.dst_storage_id, &row.dst_rel_path) {
+            (Some(s), Some(p)) => Some(format!("{s}:{p}")),
+            (None, Some(p)) => Some(p.clone()),
+            _ => None,
+        };
+
+        summary.journal_actions.push(RecoverJournalAction {
+            id: row.id,
+            op_type: row.op_type.clone(),
+            previous_state: row.state.clone(),
+            new_state: "rolled_back".to_string(),
+            disposition,
+            destination,
+            reason,
+        });
+    }
+
+    if opts.cleanup_tmp {
+        let current_pid = std::process::id();
+        let min_age_secs = opts.min_age_mins.saturating_mul(60);
+
+        for st in &cfg.storages {
+            if let Some(filter) = opts.storage_filter {
+                if st.id != filter {
+                    continue;
+                }
+            }
+            // Fail Closed: never touch read_only / external backup storages or offline roots.
+            if !st.allows_mutation() || !st.root.is_dir() {
+                continue;
+            }
+            summary.tmp_scanned_storages += 1;
+
+            for cand in find_wingpv_copy_tmp_files(&st.root) {
+                let age_mins = cand.age_secs / 60;
+
+                if cand.pid == current_pid || cand.age_secs < min_age_secs {
+                    summary.tmp_skipped_recent += 1;
+                    summary.tmp_actions.push(RecoverTmpAction {
+                        storage_id: st.id.clone(),
+                        path: cand.path.to_string_lossy().into_owned(),
+                        byte_size: cand.byte_size,
+                        pid: cand.pid,
+                        age_mins,
+                        status: "skipped_recent_or_active".to_string(),
+                    });
+                    continue;
+                }
+
+                let status = if opts.dry_run {
+                    "would_remove".to_string()
+                } else {
+                    match std::fs::remove_file(&cand.path) {
+                        Ok(()) => {
+                            summary.tmp_removed += 1;
+                            summary.tmp_removed_bytes =
+                                summary.tmp_removed_bytes.saturating_add(cand.byte_size);
+                            "removed".to_string()
+                        }
+                        Err(err) => format!("failed: {err}"),
+                    }
+                };
+
+                summary.tmp_actions.push(RecoverTmpAction {
+                    storage_id: st.id.clone(),
+                    path: cand.path.to_string_lossy().into_owned(),
+                    byte_size: cand.byte_size,
+                    pid: cand.pid,
+                    age_mins,
+                    status,
+                });
+            }
+        }
+    }
+
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&summary)?),
+        OutputFormat::Jsonl => println!("{}", serde_json::to_string(&summary)?),
+        OutputFormat::Text => {
+            if summary.dry_run {
+                println!("=== Recover Dry-Run (no DB or disk changes made) ===");
+            } else {
+                println!("=== Recover Summary ===");
+            }
+            println!(
+                "Incomplete journal entries : {} (superseded: {}, interrupted: {}, reconciled: {})",
+                summary.incomplete_found,
+                summary.journal_superseded,
+                summary.journal_interrupted,
+                summary.journal_reconciled
+            );
+            for act in &summary.journal_actions {
+                let dst = act.destination.as_deref().unwrap_or("-");
+                println!(
+                    "  - #{} [{} | {} -> {}] ({})  {}",
+                    act.id, act.op_type, act.previous_state, act.new_state, act.disposition, dst
+                );
+            }
+            if opts.cleanup_tmp {
+                println!(
+                    "\nTemp file cleanup (.wingpv-copy-*.tmp): scanned {} writable storage(s), removed {} ({}), skipped recent/active {}",
+                    summary.tmp_scanned_storages,
+                    summary.tmp_removed,
+                    human_bytes(summary.tmp_removed_bytes),
+                    summary.tmp_skipped_recent
+                );
+                for t in &summary.tmp_actions {
+                    println!(
+                        "  - [{}] {} ({}, age={}m, pid={}) {}",
+                        t.status,
+                        t.storage_id,
+                        human_bytes(t.byte_size),
+                        t.age_mins,
+                        t.pid,
+                        t.path
+                    );
+                }
+            }
+            if summary.dry_run && (summary.incomplete_found > 0 || !summary.tmp_actions.is_empty()) {
+                println!("\nRun without `--dry-run` to apply recovery.");
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -7001,6 +7330,15 @@ backup_mode = "external"
             }),
         };
 
+        // Default (no breakdown flags) prints only the concise summary
+        let concise = format_stats_text(&report, None, None, None, &stats_cfg, &StatsOpts::default());
+        assert!(concise.contains("Logical Assets    : 100"));
+        assert!(concise.contains("Unique Contents   : 200"));
+        assert!(!concise.contains("By Format:"));
+        assert!(!concise.contains("By Camera (Assets):"));
+        assert!(!concise.contains("By Lens (Assets)"));
+        assert!(!concise.contains("By Backup Domain"));
+
         let with_pct = format_stats_text(
             &report,
             Some(&yearly),
@@ -7009,6 +7347,7 @@ backup_mode = "external"
             &stats_cfg,
             &StatsOpts {
                 show_percent: true,
+                show_all: true,
                 show_by_year: true,
                 show_gear_history: true,
                 show_cost_per_shot: true,
@@ -7219,5 +7558,197 @@ backup_mode = "external"
                 );
             }
         }
+    }
+
+    #[test]
+    fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let ro_root = dir.path().join("ro_nas");
+        std::fs::create_dir_all(&hot_root).unwrap();
+        std::fs::create_dir_all(&ro_root).unwrap();
+
+        let db_path = dir.path().join("test.db");
+        let cfg_path = dir.path().join("wing-photovault.toml");
+        let cfg = Config {
+            host: wing_photovault_core::config::HostConfig {
+                id: "test-host".into(),
+                name: "Test Host".into(),
+            },
+            general: wing_photovault_core::config::GeneralConfig {
+                db_path: db_path.clone(),
+                ..Default::default()
+            },
+            storages: vec![
+                StorageConfig {
+                    id: "ssd_hot".into(),
+                    root: hot_root.clone(),
+                    media: wing_photovault_core::model::MediaType::Nvme,
+                    tier: StorageTier::Hot,
+                    access_mode: AccessMode::Managed,
+                    backup_mode: BackupMode::None,
+                    failure_domain: Some("dom-hot".into()),
+                    volume_id: None,
+                    priority: None,
+                    io_workers: None,
+                    exclude_paths: vec![],
+                },
+                StorageConfig {
+                    id: "nas_ro".into(),
+                    root: ro_root.clone(),
+                    media: wing_photovault_core::model::MediaType::Nas,
+                    tier: StorageTier::Backup,
+                    access_mode: AccessMode::ReadOnly,
+                    backup_mode: BackupMode::External,
+                    failure_domain: Some("dom-nas".into()),
+                    volume_id: None,
+                    priority: None,
+                    io_workers: None,
+                    exclude_paths: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        wing_photovault_core::config_edit::save_config_safely(&cfg_path, None, &cfg).unwrap();
+
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_host("test-host", "Test Host", "windows").unwrap();
+        for s in &cfg.storages {
+            db.upsert_storage(s, "test-host", StorageStatus::Online)
+                .unwrap();
+        }
+        let run_id = db.start_scan_run("ssd_hot", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "2026/IMG_0001.JPG".into(),
+                file_name: "IMG_0001.JPG".into(),
+                file_stem: "IMG_0001".into(),
+                ext: ".jpg".into(),
+                byte_size: 1024,
+                mtime_ns: 100,
+                ctime_ns: None,
+                media_kind: wing_photovault_core::model::MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "hash001".into(),
+                partial_hash: None,
+                metadata: None,
+            }],
+            run_id,
+        )
+        .unwrap();
+
+        // Insert 2 incomplete journal rows: one superseded (dst present), one interrupted
+        db.insert_journal_entry(&JournalEntryInput {
+            op_group_id: "g1".into(),
+            op_type: "ingest".into(),
+            state: "planned".into(),
+            host_id: Some("test-host".into()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: None,
+            src_rel_path: Some("L:\\DCIM\\IMG_0001.JPG".into()),
+            dst_storage_id: Some("ssd_hot".into()),
+            dst_rel_path: Some("2026/IMG_0001.JPG".into()),
+            expected_algo: Some("blake3".into()),
+            expected_hash: Some("hash001".into()),
+            actual_hash: None,
+            byte_size: Some(1024),
+            error_message: None,
+        })
+        .unwrap();
+        db.insert_journal_entry(&JournalEntryInput {
+            op_group_id: "g2".into(),
+            op_type: "backup".into(),
+            state: "planned".into(),
+            host_id: Some("test-host".into()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("ssd_hot".into()),
+            src_rel_path: Some("2026/IMG_0002.JPG".into()),
+            dst_storage_id: Some("nas_ro".into()),
+            dst_rel_path: Some("2026/IMG_0002.JPG".into()),
+            expected_algo: None,
+            expected_hash: None,
+            actual_hash: None,
+            byte_size: Some(2048),
+            error_message: None,
+        })
+        .unwrap();
+        drop(db);
+
+        let hot_photo = hot_root.join("IMG_0001.JPG");
+        let hot_tmp = hot_root.join(".wingpv-copy-999999-1.tmp");
+        let ro_tmp = ro_root.join(".wingpv-copy-999999-2.tmp");
+        std::fs::write(&hot_photo, b"real-photo").unwrap();
+        std::fs::write(&hot_tmp, b"partial-tmp").unwrap();
+        std::fs::write(&ro_tmp, b"ro-tmp").unwrap();
+
+        // 1. Dry-run must leave DB and files completely untouched
+        cmd_recover(
+            &cfg_path,
+            RecoverOpts {
+                cleanup_tmp: true,
+                storage_filter: None,
+                min_age_mins: 0,
+                limit: None,
+                dry_run: true,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let db = Database::open_read_only(&db_path).unwrap();
+        assert_eq!(
+            db.list_journal_entries(&JournalFilter {
+                op_type: None,
+                state: None,
+                incomplete_only: true,
+                limit: None,
+            })
+            .unwrap()
+            .len(),
+            2
+        );
+        drop(db);
+        assert!(hot_tmp.exists());
+        assert!(ro_tmp.exists());
+
+        // 2. Apply recovery: reconciles both journal entries, removes managed tmp, preserves real photo & read_only tmp
+        cmd_recover(
+            &cfg_path,
+            RecoverOpts {
+                cleanup_tmp: true,
+                storage_filter: None,
+                min_age_mins: 0,
+                limit: None,
+                dry_run: false,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let db = Database::open_read_only(&db_path).unwrap();
+        assert!(db
+            .list_journal_entries(&JournalFilter {
+                op_type: None,
+                state: None,
+                incomplete_only: true,
+                limit: None,
+            })
+            .unwrap()
+            .is_empty());
+        let rolled = db
+            .list_journal_entries(&JournalFilter {
+                op_type: None,
+                state: Some("rolled_back".into()),
+                incomplete_only: false,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(rolled.len(), 2);
+        assert!(hot_photo.exists());
+        assert!(!hot_tmp.exists());
+        assert!(ro_tmp.exists()); // read_only / external backup MUST stay untouched
     }
 }

@@ -207,6 +207,62 @@ impl Default for JournalParams {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RecoverParams {
+    pub cleanup_tmp: bool,
+    pub storage: String,
+    pub min_age_mins: u64,
+    pub limit: String,
+}
+
+impl Default for RecoverParams {
+    fn default() -> Self {
+        Self {
+            cleanup_tmp: false,
+            storage: String::new(),
+            min_age_mins: 30,
+            limit: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsUiParams {
+    pub percent: bool,
+    pub by_domain: bool,
+    pub by_format: bool,
+    pub by_camera: bool,
+    pub by_lens: bool,
+    pub all: bool,
+    pub by_year: bool,
+    pub gear_history: bool,
+    pub cost_per_shot: bool,
+    pub split_extenders: bool,
+    pub focal_dist: bool,
+    pub focal_35mm: bool,
+    pub coverage: bool,
+}
+
+impl Default for StatsUiParams {
+    fn default() -> Self {
+        Self {
+            percent: true,
+            by_domain: false,
+            by_format: false,
+            by_camera: false,
+            by_lens: false,
+            all: false,
+            by_year: false,
+            gear_history: false,
+            cost_per_shot: false,
+            split_extenders: false,
+            focal_dist: false,
+            focal_35mm: false,
+            coverage: false,
+        }
+    }
+}
+
 /// Detect a usable `wingpv` binary without spawning a shell.
 pub fn detect_wingpv_binary() -> PathBuf {
     let exe_name = if cfg!(windows) {
@@ -525,42 +581,72 @@ pub fn build_journal_args(config_path: &Path, json: bool, params: &JournalParams
     args
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_stats_args(
+pub fn build_recover_args(
     config_path: &Path,
-    json: bool,
-    percent: bool,
-    by_year: bool,
-    gear_history: bool,
-    cost_per_shot: bool,
-    split_extenders: bool,
-    focal_dist: bool,
-    focal_35mm: bool,
-    coverage: bool,
+    params: &RecoverParams,
+    dry_run: bool,
 ) -> Vec<String> {
+    let mut args = build_simple_args(config_path, false, "recover");
+    if params.cleanup_tmp {
+        args.push("--cleanup-tmp".to_string());
+        if !params.storage.trim().is_empty() {
+            args.push("--storage".to_string());
+            args.push(params.storage.trim().to_string());
+        }
+        args.push("--min-age-mins".to_string());
+        args.push(params.min_age_mins.to_string());
+    }
+    if let Ok(n) = params.limit.trim().parse::<usize>() {
+        if n > 0 {
+            args.push("--limit".to_string());
+            args.push(n.to_string());
+        }
+    }
+    if dry_run {
+        args.push("--dry-run".to_string());
+    }
+    args
+}
+
+pub fn build_stats_args(config_path: &Path, json: bool, params: &StatsUiParams) -> Vec<String> {
     let mut args = build_simple_args(config_path, json, "stats");
-    if percent {
+    if params.percent {
         args.push("--percent".to_string());
     }
-    if by_year {
+    if params.by_domain {
+        args.push("--by-domain".to_string());
+    }
+    if params.by_format {
+        args.push("--by-format".to_string());
+    }
+    if params.by_camera {
+        args.push("--by-camera".to_string());
+    }
+    if params.by_lens {
+        args.push("--by-lens".to_string());
+    }
+    if params.all {
+        args.push("--all".to_string());
+    }
+    if params.by_year {
         args.push("--by-year".to_string());
     }
-    if gear_history {
+    if params.gear_history {
         args.push("--gear-history".to_string());
     }
-    if cost_per_shot {
+    if params.cost_per_shot {
         args.push("--cost-per-shot".to_string());
     }
-    if split_extenders {
+    if params.split_extenders {
         args.push("--split-extenders".to_string());
     }
-    if focal_dist {
+    if params.focal_dist {
         args.push("--focal-dist".to_string());
     }
-    if focal_35mm {
+    if params.focal_35mm {
         args.push("--focal-35mm".to_string());
     }
-    if coverage {
+    if params.coverage {
         args.push("--coverage".to_string());
     }
     args
@@ -1182,6 +1268,54 @@ mod tests {
                 "restore",
                 "42",
                 "--dry-run",
+            ]
+        );
+
+        let rec = RecoverParams {
+            cleanup_tmp: true,
+            storage: "ssd_hot_j".into(),
+            min_age_mins: 45,
+            limit: "10".into(),
+        };
+        assert_eq!(
+            build_recover_args(cfg, &rec, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "recover",
+                "--cleanup-tmp",
+                "--storage",
+                "ssd_hot_j",
+                "--min-age-mins",
+                "45",
+                "--limit",
+                "10",
+                "--dry-run",
+            ]
+        );
+
+        let st = StatsUiParams {
+            percent: true,
+            by_domain: true,
+            by_format: true,
+            by_camera: true,
+            by_lens: true,
+            all: false,
+            coverage: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_stats_args(cfg, false, &st),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "stats",
+                "--percent",
+                "--by-domain",
+                "--by-format",
+                "--by-camera",
+                "--by-lens",
+                "--coverage",
             ]
         );
     }

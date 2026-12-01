@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-12-01
 - Current Phase: **Phase 2 完了 ＋ UX 改善 Phase A（CLI タスク型コマンド・`setup` ウィザード・日英ヘルプ統一）＆ Phase B（egui UI 作り直し）完了**
-- Branch: `main`（ワークスペース 52 テスト＋UI 6 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
+- Branch: `main`（ワークスペース 54 テスト＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 > ユーザー目線の段階的導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)、AI 運用プレイブックは [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) を参照してください。
@@ -51,13 +51,13 @@
   - `init` / `scan`（3 ステージ有界キュー・ストリーミングパイプライン、`PauseGate` クールダウン、`--storage`, `--full`, `--export-jsonl`, `--cooldown-every`, `--cooldown-secs`, `--max-files`）
   - `export-manifest` / `emit-manifest` / `import-manifest`（FreeBSD NAS ローカルスキャンおよび `wingpv-agent` からの JSONL 取り込み、プログレスバー付き、`[exif.lens_aliases]` 自動適用）
   - `normalize-lenses`（再スキャン不要で既存 DB の `lens_model_raw` から `[exif.lens_aliases]` を再適用、`--dry-run` 対応）
-  - `link-derivatives`（レタッチ／縮小 JPEG を元 Asset へ安全紐付け、`role = 'exported'` 付与、`--storage` / `--path-contains` / `--raw-only` / `--dry-run` 対応）
+  - `link-derivatives`（レタッチ／縮小 JPEG を元 Asset へ安全紐付け、`role = 'exported'` 付与、`--storage` / `--path-contains` / `--raw-only` / `--dry-run` 対応、DCF カメラ連番不一致ガード＆`operation_journal`/`quarantine_records` FK 自動付け替え対応）
   - `prune-missing`（確認済みの不要な `presence = 'missing'` レコードを DB から安全削除＋孤児 asset/content 掃除、`--storage` / `--path-contains` / `--show <N>` / `--dry-run` 対応、実ファイル非操作）
-  - `verify` / `journal`（Phase 2-1: 実体ファイルのハッシュ再計算によるサイレントビットロット・欠損・外部変更検知、異常の `operation_journal` 記録と `journal [--state failed] [--incomplete]` 閲覧）
+  - `verify` / `journal` / `recover`（Phase 2-1: 実体ファイルのハッシュ再計算によるサイレントビットロット・欠損・外部変更検知、異常の `operation_journal` 記録と `journal [--state failed] [--incomplete]` 閲覧、`recover [--cleanup-tmp] [--dry-run]` による未完了ジャーナル安全解消＆中断一時ファイル `.wingpv-copy-*.tmp` の `read_only`・経過時間ガード付き掃除）
   - `ingest` & `volume_id` 本人確認（Phase 2-2: 2 段階 `partial_hash` プリフィルタ＋`io_workers` 並列 1 パス検証コピー＋`MB/s`/`ETA` 表示＋逐次バッチ DB 登録、`--subdir` / `--preserve-camera-dir` / `--dry-run` 対応）
   - `quarantine` / `restore`（Phase 2-3: 管理対象ストレージの重複ファイルを安全隔離・元パス＆元 Asset ID 維持復元、`--dry-run` 対応）
   - `sync-backup`（`io_workers` 並列化＋100 件逐次バッチ DB/ジャーナル登録＋`MB/s`/`ETA` 表示＋conflict 時の `src`/`dst` 縦揃え詳細表示、`External Backup`・`read_only` は Fail Closed 拒否、`--dry-run`・完全冪等）
-  - `status` / `stats`（`--percent`, `--by-year`, `--gear-history`, `--cost-per-shot`, `--split-extenders`, `--focal-dist` / `--focal-35mm`, `--year`/`--camera`/`--lens`, `--export-timeline-svg`, 3-2-1 複数障害ドメイン集計, `--coverage` / `--export-coverage-svg` / `--coverage-by-bytes`）/ `duplicates` / `benchmark`
+  - `status` / `stats`（デフォルトはコアサマリーのみ、`--by-domain` / `--by-format` / `--by-camera` / `--by-lens` / `--all` / `--percent` / `--by-year` / `--gear-history` / `--cost-per-shot` / `--split-extenders` / `--focal-dist` / `--focal-35mm` / `--year`/`--camera`/`--lens` / `--export-timeline-svg` / 3-2-1 複数障害ドメイン集計 / `--coverage` / `--export-coverage-svg` / `--coverage-by-bytes`）/ `duplicates` / `benchmark`
 
 ### デスクトップ UI (`tools/wingpv-mini-ui` / バイナリ名 `wingpv-mini-ui`)
 - Rust (`egui` / `eframe` + `rfd` + `serde_json`) による単体実行 `.exe` ツール（ヘッドレス FreeBSD ビルドに影響しないようワークスペース `exclude` で分離しつつ、`wing-photovault-core` の型・`config_edit.rs`・`platform.rs`・Fail Closed 検証を共有。SQLite DB は直接開かず全操作を `wingpv` CLI 経由で実行）
@@ -100,7 +100,6 @@
    - `Ikaros`（NVMe `ssd_hot_j/g/i` + SATA `ssd_warm_d/e` + HDD `hdd_archive_f` + `eagle` Managed Backup）で **220,451 アセット / 420,019 コンテンツ / 9.32 TB** の実データ管理稼働済み（CFexpress 286.11 GB を ~550 MB/s で実取り込み、`eagle` への `sync-backup` 実稼働・`io_workers = 4`）。
    - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン完了後、`import-manifest` で取り込み、全写真の 3-2-1 バックアップ達成率を実測。
 2. **Phase 2 補完・運用ユーティリティ**
-   - 中断一時ファイル（`.wingpv-copy-<PID>-<seq>.tmp`）を安全に検出・掃除する `wingpv cleanup`（または `recover`）サブコマンド（`--dry-run`・`read_only` 保護・稼働中 PID / 経過時間ガード付き）
    - 失敗写真など不要ファイルを 1 コマンドで安全削除する `wingpv delete` サブコマンド（`--asset-id`/`--file-id`/`--storage`+`--path` 指定、`--dry-run`、`read_only`/`external`/`backup` 保護、最後の 1 コピー時は対話プロンプトで指定確認語の完全一致入力を必須とし、`operation_journal` 記録＋DB/孤児 asset・content 掃除を同時実行）
    - `sync-backup --skip-exported`（`link-derivatives` で `role = 'exported'` かつ親 Asset のオリジナルがバックアップ済みの場合に除外するオプション）
 3. **Phase 3 検討（マルチ環境パッケージング / 常駐運用・自動化 / Proposed）**
@@ -108,6 +107,7 @@
    - **タスクトレイ常駐の監視・運用コンソール UI**: 長時間スキャン・定期自動バックアップ・整合性チェック（scrub / `verify`）をバックグラウンド実行＆いつでもモニター（CLI の構造化進捗イベントから **プログレスバー＋対象ストレージ・件数・速度・ETA の補足表示** を描画）
    - **NAS ローカルスキャンの SSH リモート投入＆進捗モニター**（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）
    - **一般向けインストーラー＆標準配置＋DB 簡単バックアップ**: `USERPROFILE` 配下（`%LOCALAPPDATA%` 等）へのスクリプト導入、設定・DB のデフォルト隠蔽配置（上級者用上書きオプションは維持）、再スキャン回避のための安全な SQLite DB スナップショットバックアップ／復元
+   - **`link-derivatives` の画像比較プレビュー・確信度フィルタ・別物マーク（除外／復活）＆ 誤紐付け解除（`unlink-derivative`）**: 確信度別フィルタとフォルダ単位グループレビューで大量候補を絞り込み、要確認分だけサムネイル比較して別物マーク／復活・誤統合時の独立 Asset への安全再分離を行える仕組み
    - 各種バックアップ先向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布
 
 ---

@@ -1451,9 +1451,23 @@ impl Database {
                 params![keep, absorb, now],
             )?;
 
-            // Delete the absorbed asset only if no files still reference it
+            // Re-point audit journal & quarantine records so FK constraints and Asset identity stay intact
             tx.execute(
-                "DELETE FROM assets WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM files WHERE asset_id = ?1)",
+                "UPDATE operation_journal SET asset_id = ?1 WHERE asset_id = ?2",
+                params![keep, absorb],
+            )?;
+            tx.execute(
+                "UPDATE quarantine_records SET asset_id = ?1 WHERE asset_id = ?2",
+                params![keep, absorb],
+            )?;
+
+            // Delete the absorbed asset only if nothing still references it
+            tx.execute(
+                "DELETE FROM assets
+                 WHERE id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM files WHERE asset_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM operation_journal WHERE asset_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE asset_id = ?1)",
                 params![absorb],
             )?;
 
@@ -1735,6 +1749,10 @@ impl Database {
             opt_eq_ci_if_both(&j.camera_model, &r.camera_model)
                 && opt_serial_eq_if_both(&j.camera_serial, &r.camera_serial)
                 && opt_subsec_eq_if_both(&j.captured_subsec, &r.captured_subsec)
+                && !has_conflicting_camera_frame_stems(
+                    j.files.iter().map(|f| f.file_stem.as_str()),
+                    r.files.iter().map(|f| f.file_stem.as_str()),
+                )
         };
 
         let path_needle = opts
@@ -1995,9 +2013,23 @@ impl Database {
                 params![m.target_asset_id, m.derivative_asset_id, now],
             )?;
 
+            // Re-point audit journal & quarantine records from absorbed derivative asset -> target asset
+            tx.execute(
+                "UPDATE operation_journal SET asset_id = ?1 WHERE asset_id = ?2",
+                params![m.target_asset_id, m.derivative_asset_id],
+            )?;
+            tx.execute(
+                "UPDATE quarantine_records SET asset_id = ?1 WHERE asset_id = ?2",
+                params![m.target_asset_id, m.derivative_asset_id],
+            )?;
+
             // Clean up now-unreferenced absorbed asset row safely
             tx.execute(
-                "DELETE FROM assets WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM files WHERE asset_id = ?1)",
+                "DELETE FROM assets
+                 WHERE id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM files WHERE asset_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM operation_journal WHERE asset_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE asset_id = ?1)",
                 params![m.derivative_asset_id],
             )?;
         }
@@ -2160,6 +2192,47 @@ impl Database {
         Ok(out)
     }
 
+
+    /// Check whether a `present` catalog entry already exists at `(storage_id, rel_path)`
+    /// (and, when `expected_hash` is provided, matches that content hash).
+    /// Used by `wingpv recover` to detect incomplete journal rows superseded by a later run.
+    pub fn has_present_file_at(
+        &self,
+        storage_id: &str,
+        rel_path: &str,
+        expected_hash: Option<&str>,
+    ) -> DbResult<bool> {
+        let found: Option<i64> = if let Some(hash) = expected_hash.filter(|h| !h.is_empty()) {
+            self.conn
+                .query_row(
+                    "SELECT 1
+                     FROM files f
+                     JOIN contents c ON c.id = f.content_id
+                     WHERE f.storage_id = ?1
+                       AND f.rel_path = ?2
+                       AND f.presence = 'present'
+                       AND c.hash_hex = ?3
+                     LIMIT 1",
+                    params![storage_id, rel_path, hash],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT 1
+                     FROM files
+                     WHERE storage_id = ?1
+                       AND rel_path = ?2
+                       AND presence = 'present'
+                     LIMIT 1",
+                    params![storage_id, rel_path],
+                    |r| r.get(0),
+                )
+                .optional()?
+        };
+        Ok(found.is_some())
+    }
 
     /// Select present files whose `content_id` does not yet exist on the destination backup
     /// failure domain (`dst_domain`), deduplicated per `content_id` preferring `hot` > `archive` > `inbox` > `backup`.
@@ -5036,6 +5109,78 @@ fn derivative_stem_matches(deriv_stem: &str, orig_stem: &str) -> bool {
     before_ok && after_ok
 }
 
+/// Extract a DCF 8-character camera frame identifier `(prefix4_lower, frame_number)` from a stem
+/// such as `1M5A6388`, `IMG_1234_edit`, `_MG_0010`, `CRW_6525`, or `DSC01234`.
+fn extract_dcf_camera_frame(stem: &str) -> Option<(String, u32)> {
+    let s = stem.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 8 {
+        return None;
+    }
+    let prefix = &bytes[..4];
+    let digits = &bytes[4..8];
+    if !prefix
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        || !prefix.iter().any(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    if !digits.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if bytes.len() > 8 && bytes[8].is_ascii_alphanumeric() {
+        return None;
+    }
+    let prefix_str = std::str::from_utf8(prefix).ok()?.to_ascii_lowercase();
+    let num = std::str::from_utf8(digits).ok()?.parse::<u32>().ok()?;
+    Some((prefix_str, num))
+}
+
+fn dcf_prefixes_same_camera_series(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    // Canon AdobeRGB replaces first char with '_' (e.g. `img_` <-> `_mg_`, `1m5a` <-> `_m5a`)
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    ab.len() == 4
+        && bb.len() == 4
+        && ab[1..] == bb[1..]
+        && (ab[0] == b'_' || bb[0] == b'_')
+}
+
+/// Fail-Closed guard against high-speed burst false positives (e.g. 30fps `1M5A6388.JPG` vs
+/// `1M5A6387.CR3` sharing the same 1/100s `timestamp+subsec`).
+fn has_conflicting_camera_frame_stems<'a, I1, I2>(j_stems: I1, r_stems: I2) -> bool
+where
+    I1: IntoIterator<Item = &'a str>,
+    I2: IntoIterator<Item = &'a str>,
+{
+    let j_frames: Vec<(String, u32)> = j_stems
+        .into_iter()
+        .filter_map(extract_dcf_camera_frame)
+        .collect();
+    let r_frames: Vec<(String, u32)> = r_stems
+        .into_iter()
+        .filter_map(extract_dcf_camera_frame)
+        .collect();
+    let mut found_match = false;
+    let mut found_conflict = false;
+    for (jp, jn) in &j_frames {
+        for (rp, rn) in &r_frames {
+            if dcf_prefixes_same_camera_series(jp, rp) {
+                if jn == rn {
+                    found_match = true;
+                } else {
+                    found_conflict = true;
+                }
+            }
+        }
+    }
+    found_conflict && !found_match
+}
+
 fn is_derivative_like_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     const KEYWORDS: &[&str] = &[
@@ -6916,6 +7061,23 @@ mod tests {
                     Some(1200),
                     Some(800),
                 ),
+                // H. High-speed burst neighbor with identical timestamp+subsec but different DCF frame number
+                // (1M5A1063.JPG vs 1M5A1060.CR3) -> MUST NOT link!
+                mk(
+                    "ssd_hot",
+                    "2025/2025_11_03/1M5A1063.JPG",
+                    ".jpg",
+                    MediaKind::Image,
+                    "jpeg",
+                    FileRole::Original,
+                    "h_burst_neighbor",
+                    "2025-11-03T10:00:01",
+                    Some("20"),
+                    Some("Canon EOS R5m2"),
+                    Some("0310112080"),
+                    Some(8192),
+                    Some(5464),
+                ),
             ],
             run_h,
         )
@@ -6946,6 +7108,29 @@ mod tests {
         assert_eq!(filtered.linked_assets, 1);
         assert_eq!(filtered.matches[0].derivative_path, first_path);
 
+        // Regression: an operation_journal entry referencing a derivative asset_id must be re-pointed
+        // to target_asset_id instead of failing with SQLite FOREIGN KEY constraint error (787).
+        let first_match = dry.matches[0].clone();
+        let jid = db
+            .insert_journal_entry(&JournalEntryInput {
+                op_group_id: "g-deriv".into(),
+                op_type: "backup".into(),
+                state: "committed".into(),
+                host_id: Some("h1".into()),
+                asset_id: Some(first_match.derivative_asset_id),
+                file_id: None,
+                src_storage_id: Some("ssd_hot".into()),
+                src_rel_path: Some(first_match.derivative_path.clone()),
+                dst_storage_id: Some("nas_bak".into()),
+                dst_rel_path: Some(first_match.derivative_path.clone()),
+                expected_algo: None,
+                expected_hash: None,
+                actual_hash: None,
+                byte_size: None,
+                error_message: None,
+            })
+            .unwrap();
+
         // Apply
         let applied = db
             .link_derivative_jpegs(&DerivativeLinkOptions::default())
@@ -6953,6 +7138,14 @@ mod tests {
         assert_eq!(applied.linked_assets, 4);
         assert_eq!(applied.ambiguous_skipped, 1);
         assert_eq!(db.status().unwrap().total_assets, assets_before - 4);
+
+        let jrow = db
+            .list_journal_entries(&JournalFilter::default())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == jid)
+            .unwrap();
+        assert_eq!(jrow.asset_id, Some(first_match.target_asset_id));
 
         // Verify role='exported' query returns exactly the 4 linked derivatives
         let exported = db

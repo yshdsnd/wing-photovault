@@ -140,16 +140,16 @@ pub fn render_setup_screen(
 
         if state.show_toml_preview {
             ui.add_space(4.0);
-            let mut preview = match draft.to_toml_string() {
+            let preview = match draft.to_toml_string() {
                 Ok(txt) => txt,
                 Err(err) => format!("# 検証エラーのため生成できません:\n# {err}"),
             };
+            let mut preview_view: &str = preview.as_str();
             ui.add(
-                egui::TextEdit::multiline(&mut preview)
+                egui::TextEdit::multiline(&mut preview_view)
                     .font(egui::TextStyle::Monospace)
                     .desired_rows(14)
-                    .desired_width(f32::INFINITY)
-                    .interactive(false),
+                    .desired_width(f32::INFINITY),
             );
         }
     });
