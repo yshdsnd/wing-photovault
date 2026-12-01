@@ -78,19 +78,65 @@ pub fn localize_cli_command(
     cmd = match lang {
         UiLang::Ja => cmd
             .about("WING PhotoVault CLI — 高速・安全な写真アセット管理ツール")
+            .disable_help_flag(true)
+            .disable_version_flag(true)
+            .disable_help_subcommand(true)
+            .arg(
+                clap::Arg::new("help")
+                    .short('h')
+                    .long("help")
+                    .action(clap::ArgAction::Help)
+                    .global(true)
+                    .help("ヘルプを表示（各コマンドの詳細は `wingpv <コマンド> --help`）"),
+            )
+            .arg(
+                clap::Arg::new("version")
+                    .short('V')
+                    .long("version")
+                    .action(clap::ArgAction::Version)
+                    .help("バージョンを表示"),
+            )
             .after_help(if show_expert {
-                "言語切り替え: --lang <auto|en|ja> または設定ファイル [general].lang\n基本コマンドのみ表示: wingpv --help"
+                "各コマンドの詳細オプション確認: wingpv <コマンド> --help（例: wingpv find --help）\n言語切り替え: --lang <auto|en|ja> または設定ファイル [general].lang\n基本コマンドのみ表示: wingpv --help"
             } else {
-                "上級者・スクリプト向けコマンドもすべて表示: wingpv --help-expert\n言語切り替え: --lang <auto|en|ja> または設定ファイル [general].lang"
+                "各コマンドの詳細オプション確認: wingpv <コマンド> --help（例: wingpv find --help）\n上級者・スクリプト向けコマンドもすべて表示: wingpv --help-expert\n言語切り替え: --lang <auto|en|ja> または設定ファイル [general].lang"
             }),
         UiLang::En => cmd
             .about("WING PhotoVault CLI — fast, safe photo asset indexing and management")
+            .disable_help_flag(true)
+            .disable_version_flag(true)
+            .disable_help_subcommand(true)
+            .arg(
+                clap::Arg::new("help")
+                    .short('h')
+                    .long("help")
+                    .action(clap::ArgAction::Help)
+                    .global(true)
+                    .help("Print help (use `wingpv <COMMAND> --help` for subcommand options)"),
+            )
+            .arg(
+                clap::Arg::new("version")
+                    .short('V')
+                    .long("version")
+                    .action(clap::ArgAction::Version)
+                    .help("Print version"),
+            )
             .after_help(if show_expert {
-                "Language: --lang <auto|en|ja> or [general].lang in wing-photovault.toml\nShow basic commands only: wingpv --help"
+                "Subcommand options: wingpv <COMMAND> --help (e.g. wingpv find --help)\nLanguage: --lang <auto|en|ja> or [general].lang in wing-photovault.toml\nShow basic commands only: wingpv --help"
             } else {
-                "Show all expert & scripting commands: wingpv --help-expert\nLanguage: --lang <auto|en|ja> or [general].lang in wing-photovault.toml"
+                "Subcommand options: wingpv <COMMAND> --help (e.g. wingpv find --help)\nShow all expert & scripting commands: wingpv --help-expert\nLanguage: --lang <auto|en|ja> or [general].lang in wing-photovault.toml"
             }),
     };
+
+    // Localize global root options
+    cmd = cmd.mut_args(|arg| {
+        let id = arg.get_id().as_str().to_string();
+        if let Some(h) = localized_global_arg_help(&id, lang) {
+            arg.help(h)
+        } else {
+            arg
+        }
+    });
 
     cmd = cmd.mut_subcommands(|sub| {
         let name = sub.get_name().to_string();
@@ -101,6 +147,14 @@ pub fn localize_cli_command(
         } else {
             sub
         };
+        s = s.mut_args(|arg| {
+            let id = arg.get_id().as_str().to_string();
+            if let Some(h) = localized_subcommand_arg_help(&name, &id, lang) {
+                arg.help(h)
+            } else {
+                arg
+            }
+        });
         if !is_basic && !show_expert {
             s = s.hide(true);
         }
@@ -108,6 +162,81 @@ pub fn localize_cli_command(
     });
 
     cmd
+}
+
+fn localized_global_arg_help(arg_id: &str, lang: UiLang) -> Option<&'static str> {
+    match (arg_id, lang) {
+        ("config", UiLang::Ja) => Some("TOML 設定ファイルのパス"),
+        ("config", UiLang::En) => Some("Path to TOML configuration file"),
+        ("format", UiLang::Ja) => Some("出力形式（text / json / jsonl）"),
+        ("format", UiLang::En) => Some("Output format (text / json / jsonl)"),
+        ("lang", UiLang::Ja) => Some("表示言語の上書き（auto / en / ja・jp）"),
+        ("lang", UiLang::En) => Some("Display language override (auto / en / ja)"),
+        ("help_expert", UiLang::Ja) => Some("上級者・スクリプト向けを含む全コマンドのヘルプを表示"),
+        ("help_expert", UiLang::En) => Some("Show help including all expert & scripting subcommands"),
+        ("verbose", UiLang::Ja) => Some("詳細ログを stderr に出力"),
+        ("verbose", UiLang::En) => Some("Enable verbose logging on stderr"),
+        ("quiet", UiLang::Ja) => Some("進捗・情報ログを抑制"),
+        ("quiet", UiLang::En) => Some("Suppress informational logs on stderr"),
+        _ => None,
+    }
+}
+
+fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Option<&'static str> {
+    match (sub, arg_id, lang) {
+        ("check", "details", UiLang::Ja) => Some("各ストレージのルートパスや未バックアップ内訳をすべて表示"),
+        ("check", "details", UiLang::En) => Some("Show full storage root paths and complete unbacked breakdown"),
+        ("import", "source", UiLang::Ja) => Some("取り込み元のカードまたはフォルダ（例: L:\\DCIM）"),
+        ("import", "source", UiLang::En) => Some("Source card or folder to import from (e.g. L:\\DCIM)"),
+        ("import", "to", UiLang::Ja) => Some("取り込み先ストレージ ID（省略時は最優先のオンライン hot を自動選択）"),
+        ("import", "to", UiLang::En) => Some("Destination storage ID (defaults to highest-priority online hot storage)"),
+        ("import", "subdir", UiLang::Ja) => Some("日付フォルダ末尾に付けるイベント名（例: tsuiki -> 2026_11_29_tsuiki）"),
+        ("import", "subdir", UiLang::En) => Some("Optional event suffix appended to date folder (e.g. tsuiki)"),
+        ("import", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行"),
+        ("import", "yes", UiLang::En) => Some("Skip confirmation prompt and execute immediately"),
+        ("import", "dry_run", UiLang::Ja) => Some("プレビューのみ表示して終了（ファイル・DB 非変更）"),
+        ("import", "dry_run", UiLang::En) => Some("Preview only without copying files or modifying the database"),
+        ("backup", "to", UiLang::Ja) => Some("同期先を特定の Managed Backup ストレージ ID に限定"),
+        ("backup", "to", UiLang::En) => Some("Restrict sync to a single Managed Backup storage ID"),
+        ("backup", "from", UiLang::Ja) => Some("同期元を特定のストレージ ID に限定"),
+        ("backup", "from", UiLang::En) => Some("Restrict source files to a single storage ID"),
+        ("backup", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行（スケジュール実行向け）"),
+        ("backup", "yes", UiLang::En) => Some("Skip confirmation prompt (for scheduled runs)"),
+        ("backup", "dry_run", UiLang::Ja) => Some("プレビューのみ表示して終了（ファイル・DB 非変更）"),
+        ("backup", "dry_run", UiLang::En) => Some("Preview only without copying files or modifying the database"),
+        ("find", "storage", UiLang::Ja) => Some("ストレージ ID で絞り込み"),
+        ("find", "storage", UiLang::En) => Some("Filter by storage ID"),
+        ("find", "ext_format", UiLang::Ja) => Some("フォーマットで絞り込み（例: cr3, jpeg）"),
+        ("find", "ext_format", UiLang::En) => Some("Filter by file format (e.g. cr3, jpeg)"),
+        ("find", "camera", UiLang::Ja) => Some("カメラ機種名の部分一致"),
+        ("find", "camera", UiLang::En) => Some("Case-insensitive substring match against camera model"),
+        ("find", "lens", UiLang::Ja) => Some("レンズ名の部分一致"),
+        ("find", "lens", UiLang::En) => Some("Case-insensitive substring match against lens model"),
+        ("find", "from", UiLang::Ja) => Some("撮影日時の下限（例: 2025-01-01）"),
+        ("find", "from", UiLang::En) => Some("Capture date lower bound (e.g. 2025-01-01)"),
+        ("find", "to", UiLang::Ja) => Some("撮影日時の上限（例: 2025-12-31）"),
+        ("find", "to", UiLang::En) => Some("Capture date upper bound (e.g. 2025-12-31)"),
+        ("find", "min_focal", UiLang::Ja) => Some("最小焦点距離（mm、例: 500）"),
+        ("find", "max_focal", UiLang::Ja) => Some("最大焦点距離（mm）"),
+        ("find", "min_iso", UiLang::Ja) => Some("最小 ISO 感度（例: 3200）"),
+        ("find", "max_iso", UiLang::Ja) => Some("最大 ISO 感度"),
+        ("find", "min_f", UiLang::Ja) => Some("最小絞り F 値（例: 2.8）"),
+        ("find", "max_f", UiLang::Ja) => Some("最大絞り F 値（例: 5.6）"),
+        ("find", "path", UiLang::Ja) => Some("相対パスの部分一致（大文字小文字無視、例: 2024_11_03）"),
+        ("find", "asset_id", UiLang::Ja) => Some("論理 asset_id による完全一致フィルタ"),
+        ("find", "role", UiLang::Ja) => Some("ファイル役割で絞り込み（original / backup / exported / sidecar）"),
+        ("find", "presence", UiLang::Ja) => Some("存在状態で絞り込み（present / missing / corrupted / all）"),
+        ("find", "unbacked", UiLang::Ja) => Some("バックアップ未完了のファイルのみ表示"),
+        ("find", "limit", UiLang::Ja) => Some("最大表示件数"),
+        ("find", "limit", UiLang::En) => Some("Maximum number of results to return"),
+        ("find", "cursor", UiLang::Ja) => Some("次ページ取得用のキーセットカーソル（`v1:<file_id>:<captured_at>`）"),
+        ("find", "page_info", UiLang::Ja) => Some("`--format json` 時に `{ items, has_more, next_cursor }` 形式で出力"),
+        ("find", "copy_to", UiLang::Ja) => Some("該当ファイルを指定フォルダへハッシュ検証付きで非破壊コピー"),
+        ("find", "with_companions", UiLang::Ja) => Some("`--copy-to` 時にペアの RAW/JPEG と .xmp/.thm サイドカーも同梱コピー"),
+        ("find", "flat", UiLang::Ja) => Some("`--copy-to` 時にサブフォルダを作らず `<copy-to>/<ファイル名>` に直接配置"),
+        ("find", "dry_run", UiLang::Ja) => Some("`--copy-to` のコピー予定のみプレビュー（ファイル非作成）"),
+        _ => None,
+    }
 }
 
 fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> {
