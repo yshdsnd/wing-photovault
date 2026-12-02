@@ -98,7 +98,7 @@
 
 1. **実運用 3 層トポロジの継続運用**
    - `Ikaros`（NVMe `ssd_hot_j/g/i` + SATA `ssd_warm_d/e` + HDD `hdd_archive_f` + `eagle` Managed Backup）で **220,451 アセット / 420,019 コンテンツ / 9.32 TB** の実データ管理稼働済み（CFexpress 286.11 GB を ~550 MB/s で実取り込み、`eagle` への `sync-backup` 実稼働・`io_workers = 4`）。
-   - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン完了後、`import-manifest` で取り込み、全写真の 3-2-1 バックアップ達成率を実測。
+   - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン完走＆`import-manifest` 取り込み完了。築城基地航空祭（5,663 枚）の `Ikaros` SSD `ingest` → `eagle` Managed Backup → 翌朝 `eagle` cron `rsync` で `saturn` 複製まで 3-2-1 実運用サイクルを一巡達成。
 2. **Phase 2 補完・運用ユーティリティ**
    - 失敗写真など不要ファイルを 1 コマンドで安全削除する `wingpv delete` サブコマンド（`--asset-id`/`--file-id`/`--storage`+`--path` 指定、`--dry-run`、`read_only`/`external`/`backup` 保護、最後の 1 コピー時は対話プロンプトで指定確認語の完全一致入力を必須とし、`operation_journal` 記録＋DB/孤児 asset・content 掃除を同時実行）
    - `sync-backup --skip-exported`（`link-derivatives` で `role = 'exported'` かつ親 Asset のオリジナルがバックアップ済みの場合に除外するオプション）
@@ -117,6 +117,11 @@
    - **タスクトレイ常駐の監視・運用コンソール UI**: 長時間スキャン・定期自動バックアップ・日次 `verify`（scrub）をバックグラウンド実行＆いつでもモニター（CLI の構造化進捗イベントから **プログレスバー＋対象ストレージ・件数・速度・ETA の補足表示** を描画）。
    - **Windows 側からの NAS ローカルスキャン SSH キック＆自動取り込み（SMB 20 MB/s 問題の解消）**:
      - 低スペック NAS は SMB 経由 `scan` だと ~20 MB/s 程度に頭打ちになるため、Windows 側（CLI / UI）から SSH で NAS ローカルの `wingpv` / `wingpv-agent`（実測 ~90 MB/s）をキックし、進捗モニター〜マニフェスト自動取得・`import-manifest` まで一気通貫で完了させる（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）。
+   - **`wingpv-agent` 増分スキャン＆`eagle` cron 連携（External Backup 追従の高速化）**:
+     - 毎回 8.2 TB フルスキャン（26 時間超）を避けるため、DB レスのまま増分だけを出力するオプションを検討：
+       - `--state-cache <file>`：`rel_path + size + mtime` の軽量キャッシュ比較で未変更ファイルをスキップ（40 万件でも ~25 MB、512 MB RAM の Saturn で稼働可能）
+       - `--changed-since <duration/timestamp>`：Linux の `ctime` 基準で直近コピー分のみ抽出（`rsync -a` が `mtime` を保持しても `ctime` は着弾時刻になるため追加メモリ 0 で確実に捕捉可能）
+     - `eagle` の cron で `rsync`（`eagle` → `saturn`）直後に `wingpv-agent` 増分モードを実行 → 差分 JSONL を `eagle` 共有領域へ自動配置（＋ `eagle-scan.db` 反映）し、`Ikaros` から数秒で `import-manifest` できる運用フロー。
    - **一般向けインストーラー＆標準配置＋DB 簡単バックアップ**: `USERPROFILE` 配下（`%LOCALAPPDATA%` 等）へのスクリプト導入、設定・DB のデフォルト隠蔽配置（上級者用上書きオプションは維持）、再スキャン回避のための安全な SQLite DB スナップショットバックアップ／復元。
    - **`link-derivatives` の画像比較プレビュー・確信度フィルタ・別物マーク（除外／復活）＆ 誤紐付け解除（`unlink-derivative`）**: 確信度別フィルタとフォルダ単位グループレビューで大量候補を絞り込み、要確認分だけサムネイル比較して別物マーク／復活・誤統合時の独立 Asset への安全再分離を行える仕組み。
    - 各種バックアップ先向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布。
