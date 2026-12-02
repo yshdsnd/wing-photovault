@@ -198,6 +198,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("import", "to", UiLang::En) => Some("Destination storage ID (defaults to highest-priority online hot storage)"),
         ("import", "subdir", UiLang::Ja) => Some("日付フォルダ末尾に付けるイベント名（例: vacation -> 2026_08_15_vacation）"),
         ("import", "subdir", UiLang::En) => Some("Optional event suffix appended to date folder (e.g. vacation)"),
+        ("import", "workers", UiLang::Ja) => Some("並列処理ワーカー数を上書き（例: CFexpress なら 8、SD なら 2〜4）"),
+        ("import", "workers", UiLang::En) => Some("Override parallel I/O worker count (e.g. 8 for CFexpress, 2-4 for SD)"),
         ("import", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行"),
         ("import", "yes", UiLang::En) => Some("Skip confirmation prompt and execute immediately"),
         ("import", "dry_run", UiLang::Ja) => Some("プレビューのみ表示して終了（ファイル・DB 非変更）"),
@@ -335,6 +337,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("ingest", "subdir", UiLang::Ja) => Some("日付フォルダ末尾に付けるイベント名（例: vacation -> 2026/2026_08_15_vacation/）"),
         ("ingest", "preserve_camera_dir", UiLang::Ja) => Some("カメラ側サブフォルダ名（100EOSR5 等）を維持して連番衝突を防止"),
         ("ingest", "include_sidecars", UiLang::Ja) => Some("カード内のサイドカー（.xmp, .thm）も取り込む"),
+        ("ingest", "workers", UiLang::Ja) => Some("並列処理ワーカー数を上書き（例: CFexpress なら 8、SD なら 2〜4）"),
         ("ingest", "dry_run", UiLang::Ja) => Some("フォルダ作成・コピー・DB 更新を行わず取り込み予定のみプレビュー"),
 
         // quarantine

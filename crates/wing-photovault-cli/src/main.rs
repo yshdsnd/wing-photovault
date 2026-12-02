@@ -334,6 +334,10 @@ enum Commands {
         #[arg(long)]
         include_sidecars: bool,
 
+        /// Override parallel I/O worker count for this ingest run (e.g. 8 for CFexpress, 2-4 for SD)
+        #[arg(long)]
+        workers: Option<usize>,
+
         /// Preview ingest plan without creating directories, copying files, or modifying DB/journal
         #[arg(long)]
         dry_run: bool,
@@ -538,6 +542,10 @@ struct ImportArgs {
     /// 日付フォルダ末尾に付けるイベント名（例: vacation -> 2026_08_15_vacation）
     #[arg(long)]
     subdir: Option<String>,
+
+    /// 並列処理ワーカー数を上書き（例: CFexpress なら 8、SD なら 2〜4）
+    #[arg(long)]
+    workers: Option<usize>,
 
     /// 確認プロンプトを省略して実行
     #[arg(short = 'y', long)]
@@ -757,6 +765,7 @@ fn run_main() -> Result<()> {
             &args.source,
             args.to.as_deref(),
             args.subdir.as_deref(),
+            args.workers,
             args.yes,
             args.dry_run,
             cli.quiet,
@@ -1020,6 +1029,7 @@ fn run_main() -> Result<()> {
             subdir,
             preserve_camera_dir,
             include_sidecars,
+            workers,
             dry_run,
         } => cmd_ingest(
             &config_path,
@@ -1030,11 +1040,13 @@ fn run_main() -> Result<()> {
                 subdir: subdir.as_deref(),
                 preserve_camera_dir,
                 include_sidecars,
+                workers_override: workers,
                 dry_run,
                 quiet: cli.quiet,
             },
             cli.format,
-        ),
+        )
+        .map(|_| ()),
         Commands::Quarantine {
             list,
             duplicates,
@@ -4832,6 +4844,7 @@ struct IngestOpts<'a> {
     subdir: Option<&'a str>,
     preserve_camera_dir: bool,
     include_sidecars: bool,
+    workers_override: Option<usize>,
     dry_run: bool,
     quiet: bool,
 }
@@ -4866,7 +4879,11 @@ struct IngestReport {
     items: Vec<IngestItemResult>,
 }
 
-fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) -> Result<()> {
+fn cmd_ingest(
+    config_path: &Path,
+    opts: IngestOpts<'_>,
+    format: OutputFormat,
+) -> Result<IngestReport> {
     let started = Instant::now();
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
@@ -5024,7 +5041,13 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
 
     let source_root_name = opts.source.file_name().and_then(|s| s.to_str());
     let batch_size = cfg.performance.db_batch_size.clamp(1, 256);
-    let workers = cfg.performance.workers_for_storage(dst_storage);
+    if let Some(0) = opts.workers_override {
+        anyhow::bail!("--workers must be >= 1");
+    }
+    let workers = opts
+        .workers_override
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or_else(|| cfg.performance.workers_for_storage(dst_storage));
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build()
@@ -5120,68 +5143,151 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
                 .collect()
         });
 
-        // Stage 2 (main thread): fast DB duplicate filter + destination path conflict guard
-        // before parallel copy dispatch so no two workers race on the same destination path.
-        let mut copy_jobs: Vec<CopyJob> = Vec::with_capacity(pre_scanned.len());
-        for item in pre_scanned {
-            let f = item.file;
-            let src_str = f.abs_path.to_string_lossy().into_owned();
+        // Stage 2a (main thread): fast DB partial-hash lookup.
+        // In --dry-run preview mode, a (byte_size + 128 KiB partial_hash) match is sufficient to
+        // classify already-ingested files in milliseconds without reading entire cards.
+        // Actual ingest (--dry-run=false) still verifies full content hashes (in parallel in Stage 2b).
+        struct Stage2Candidate {
+            item: PreScanItem,
+            src_str: String,
+            pre_partial_hash: Option<String>,
+            need_full_pre_hash: bool,
+        }
 
+        let mut candidates: Vec<Stage2Candidate> = Vec::with_capacity(pre_scanned.len());
+        let mut any_full_hash_needed = false;
+        for item in pre_scanned {
+            let src_str = item.file.abs_path.to_string_lossy().into_owned();
             let mut pre_partial_hash: Option<String> = None;
-            let need_full_pre_hash = match item.partial_hash {
+            let (partial_hit, partial_err) = match &item.partial_hash {
                 Some(Ok(ph)) => {
                     let db_partial_hit = if item.db_size_hit {
-                        db.has_present_content_size_and_partial(f.byte_size, &ph)?
+                        db.has_present_content_size_and_partial(item.file.byte_size, ph)?
                     } else {
                         false
                     };
                     let card_partial_hit =
                         item.card_size_hit && !seen_partials_this_run.insert(ph.clone());
-                    pre_partial_hash = Some(ph);
-                    db_partial_hit || card_partial_hit
+                    pre_partial_hash = Some(ph.clone());
+                    (db_partial_hit || card_partial_hit, None)
                 }
-                Some(Err(_)) => true, // Fail Closed: fall through to full hash/error handling
-                None => false,
+                Some(Err(err)) => (false, Some(err.clone())),
+                None => (false, None),
             };
 
-            let pre_hash = if need_full_pre_hash {
-                let h = match hash_file(
-                    &f.abs_path,
-                    cfg.hash.algorithm,
-                    cfg.hash.partial_hash_enabled,
-                ) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        pb.inc(1);
-                        report.errors += 1;
-                        report.items.push(IngestItemResult {
-                            src_path: src_str,
-                            dst_rel_path: None,
-                            byte_size: f.byte_size,
-                            status: "error".into(),
-                            detail: Some(err.to_string()),
-                        });
-                        continue;
-                    }
-                };
-
-                let already_in_db = db.has_present_content_hash(h.algorithm, &h.hash_hex)?;
-                if already_in_db || !seen_hashes_this_run.insert(h.hash_hex.clone()) {
+            if opts.dry_run {
+                if let Some(err) = partial_err {
+                    pb.inc(1);
+                    report.errors += 1;
+                    report.items.push(IngestItemResult {
+                        src_path: src_str,
+                        dst_rel_path: None,
+                        byte_size: item.file.byte_size,
+                        status: "error".into(),
+                        detail: Some(err),
+                    });
+                    continue;
+                }
+                if partial_hit {
                     pb.inc(1);
                     skipped_count_atomic.fetch_add(1, Ordering::Relaxed);
                     report.skipped_in_catalog += 1;
                     report.items.push(IngestItemResult {
                         src_path: src_str,
                         dst_rel_path: None,
-                        byte_size: f.byte_size,
+                        byte_size: item.file.byte_size,
                         status: "skipped_in_catalog".into(),
-                        detail: Some("content hash already present in catalog".into()),
+                        detail: Some(
+                            "size + partial hash already present in catalog (preview fast-skip)"
+                                .into(),
+                        ),
                     });
                     continue;
                 }
-                Some(h)
-            } else {
-                None
+            }
+
+            let need_full_pre_hash = !opts.dry_run && (partial_hit || partial_err.is_some());
+            if need_full_pre_hash {
+                any_full_hash_needed = true;
+            }
+            candidates.push(Stage2Candidate {
+                item,
+                src_str,
+                pre_partial_hash,
+                need_full_pre_hash,
+            });
+        }
+
+        // Stage 2b (parallel): verify full content hashes for duplicate candidates across `workers`
+        // threads instead of stalling on a single thread.
+        let hashed_candidates: Vec<(
+            Stage2Candidate,
+            Option<Result<wing_photovault_core::hashing::FileHashResult, String>>,
+        )> = if any_full_hash_needed {
+            pool.install(|| {
+                candidates
+                    .into_par_iter()
+                    .map(|cand| {
+                        let hash_res = if cand.need_full_pre_hash {
+                            Some(
+                                hash_file(
+                                    &cand.item.file.abs_path,
+                                    cfg.hash.algorithm,
+                                    cfg.hash.partial_hash_enabled,
+                                )
+                                .map_err(|e| e.to_string()),
+                            )
+                        } else {
+                            None
+                        };
+                        (cand, hash_res)
+                    })
+                    .collect()
+            })
+        } else {
+            candidates.into_iter().map(|cand| (cand, None)).collect()
+        };
+
+        // Stage 2c (main thread): deterministic DB duplicate filter + destination path conflict guard
+        // before parallel copy dispatch so no two workers race on the same destination path.
+        let mut copy_jobs: Vec<CopyJob> = Vec::with_capacity(hashed_candidates.len());
+        for (cand, hash_res) in hashed_candidates {
+            let item = cand.item;
+            let f = item.file;
+            let src_str = cand.src_str;
+            let pre_partial_hash = cand.pre_partial_hash;
+
+            let pre_hash = match hash_res {
+                Some(Ok(h)) => {
+                    let already_in_db = db.has_present_content_hash(h.algorithm, &h.hash_hex)?;
+                    if already_in_db || !seen_hashes_this_run.insert(h.hash_hex.clone()) {
+                        pb.inc(1);
+                        skipped_count_atomic.fetch_add(1, Ordering::Relaxed);
+                        report.skipped_in_catalog += 1;
+                        report.items.push(IngestItemResult {
+                            src_path: src_str,
+                            dst_rel_path: None,
+                            byte_size: f.byte_size,
+                            status: "skipped_in_catalog".into(),
+                            detail: Some("content hash already present in catalog".into()),
+                        });
+                        continue;
+                    }
+                    Some(h)
+                }
+                Some(Err(err)) => {
+                    pb.inc(1);
+                    report.errors += 1;
+                    report.items.push(IngestItemResult {
+                        src_path: src_str,
+                        dst_rel_path: None,
+                        byte_size: f.byte_size,
+                        status: "error".into(),
+                        detail: Some(err),
+                    });
+                    continue;
+                }
+                None => None,
             };
 
             let captured_at = item.meta.as_ref().and_then(|m| m.captured_at.as_deref());
@@ -5573,7 +5679,7 @@ fn cmd_ingest(config_path: &Path, opts: IngestOpts<'_>, format: OutputFormat) ->
         }
     }
 
-    Ok(())
+    Ok(report)
 }
 
 struct QuarantineOpts<'a> {
@@ -6953,6 +7059,7 @@ fn cmd_import(
     source: &Path,
     to_override: Option<&str>,
     subdir: Option<&str>,
+    workers: Option<usize>,
     yes: bool,
     dry_run: bool,
     quiet: bool,
@@ -6987,7 +7094,7 @@ fn cmd_import(
             dst_id
         );
     }
-    cmd_ingest(
+    let preview = cmd_ingest(
         config_path,
         IngestOpts {
             source,
@@ -6996,6 +7103,7 @@ fn cmd_import(
             subdir,
             preserve_camera_dir: true,
             include_sidecars: true,
+            workers_override: workers,
             dry_run: true,
             quiet,
         },
@@ -7006,10 +7114,22 @@ fn cmd_import(
         return Ok(());
     }
 
+    if preview.would_copy == 0 {
+        if matches!(format, OutputFormat::Text) {
+            println!(
+                "新規取り込み対象はありません（発見={}件、取り込み済みスキップ={}件、衝突={}件）。",
+                preview.discovered,
+                preview.skipped_in_catalog + preview.skipped_identical,
+                preview.conflicts
+            );
+        }
+        return Ok(());
+    }
+
     if !yes
         && !ux::confirm_yes_no(&format!(
-            "上記の内容で [{}] へ取り込みを実行しますか？",
-            dst_id
+            "上記の内容（新規 {} 件）で [{}] へ取り込みを実行しますか？",
+            preview.would_copy, dst_id
         ))?
     {
         println!("取り込みをキャンセルしました。");
@@ -7028,11 +7148,13 @@ fn cmd_import(
             subdir,
             preserve_camera_dir: true,
             include_sidecars: true,
+            workers_override: workers,
             dry_run: false,
             quiet,
         },
         format,
-    )
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
