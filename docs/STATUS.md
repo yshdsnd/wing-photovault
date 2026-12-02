@@ -125,7 +125,11 @@
        - `--state-cache <file>`：`rel_path + size + mtime` の軽量キャッシュ比較で未変更ファイルをスキップ（40 万件でも ~25 MB、512 MB RAM の Saturn で稼働可能）
        - `--changed-since <duration/timestamp>`：Linux の `ctime` 基準で直近コピー分のみ抽出（`rsync -a` が `mtime` を保持しても `ctime` は着弾時刻になるため追加メモリ 0 で確実に捕捉可能）
      - `eagle` の cron で `rsync`（`eagle` → `saturn`）直後に `wingpv-agent` 増分モードを実行 → 差分 JSONL を `eagle` 共有領域へ自動配置（＋ `eagle-scan.db` 反映）し、`Ikaros` から数秒で `import-manifest` できる運用フロー。
-   - **一般向けインストーラー＆標準配置＋DB 簡単バックアップ**: `USERPROFILE` 配下（`%LOCALAPPDATA%` 等）へのスクリプト導入、設定・DB のデフォルト隠蔽配置（上級者用上書きオプションは維持）、再スキャン回避のための安全な SQLite DB スナップショットバックアップ／復元。
+   - **本番／開発分離・アップデートインストーラ＆ DB スナップショット（優先度高）**:
+     - 本番環境を `%LOCALAPPDATA%\WING-PhotoVault\`（`bin/`・`config/`・`data/`・`backups/`；Unix 系は `~/.local/bin`・`~/.config/wing-photovault`・`~/.local/share/wing-photovault`）に集約し、開発リポジトリ内のバイナリ・DB と完全分離して並行運用できるようにする。
+     - デフォルト設定探索順を `--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ 本番標準配置 とし、どこから実行しても安全に本番／開発を使い分け可能にする。
+     - 開発の区切りで実行するアップデートスクリプト（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）：起動中チェック → SQLite `VACUUM INTO` による本番 DB の自動退避 → release バイナリ差し替え（初回はユーザー `PATH`・スタートメニュー登録）→ `wingpv status` 疎通確認。
+     - `wingpv db-backup <OUT.db>`（SQLite `VACUUM INTO`）：WAL 整合を保った 1 ファイルスナップショットを作成し、再スキャン回避の本番バックアップおよび開発用 DB クローン複製に活用。
    - **`link-derivatives` の画像比較プレビュー・確信度フィルタ・別物マーク（除外／復活）＆ 誤紐付け解除（`unlink-derivative`）**: 確信度別フィルタとフォルダ単位グループレビューで大量候補を絞り込み、要確認分だけサムネイル比較して別物マーク／復活・誤統合時の独立 Asset への安全再分離を行える仕組み。
    - 各種バックアップ先向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布。
 
