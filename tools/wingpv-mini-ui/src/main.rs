@@ -529,7 +529,7 @@ impl WingUiApp {
             .show(ctx, |ui| {
                 ui.add_space(8.0);
                 ui.heading("WING PhotoVault");
-                ui.small("安全な写真アセット管理");
+                ui.small(format!("v{}", env!("WINGPV_BUILD_VERSION")));
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);

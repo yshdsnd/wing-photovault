@@ -66,7 +66,7 @@ pub(crate) enum OutputFormat {
 #[derive(Debug, Parser)]
 #[command(
     name = "wingpv",
-    version,
+    version = env!("WINGPV_BUILD_VERSION"),
     about = "WING PhotoVault CLI — fast, safe photo asset indexing and management"
 )]
 struct Cli {
