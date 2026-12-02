@@ -1,7 +1,7 @@
 # WING PhotoVault — 開発ステータス・引き継ぎメモ
 
 - Last Updated: 2026-12-02
-- Current Phase: **Phase 2 完了 ＋ UX 改善 Phase A（CLI タスク型コマンド・`setup` ウィザード・日英ヘルプ統一）＆ Phase B（egui UI 作り直し）完了**
+- Current Phase: **Phase 1〜3 完了（β 本番稼働中） → 次期 Phase 4（本番運用基盤・応答性・階層移動）設計メモ整理済み**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
 - Branch: `main`（ワークスペース 54 テスト＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
@@ -11,7 +11,7 @@
 
 ---
 
-## 1. 実装済み機能（Phase 1 + Phase 2 + マルチ NAS 運用）
+## 1. 実装済み機能（Phase 1〜3 完了済み）
 
 ### Core (`crates/wing-photovault-core`)
 - 複数ストレージ定義（`[[storages]]`）：`media`（`nvme`/`ssd`/`hdd`/`nas`/`removable`）、`tier`（`inbox`/`hot`/`warm`/`archive`/`backup`/`quarantine`）、`priority`（省略時は `tier`×`media` から自動算出、`Hot+NVMe=100` > `Warm+SSD=65` > `Archive+HDD=30`）、`io_workers`（ストレージ個別の I/O 並列度オーバーライド）、`access_mode`（`managed`/`read_only`）、`backup_mode`（`none`/`managed`/`external`）、`failure_domain`、`volume_id`、`exclude_paths`、`nvme_io_workers` 分離対応、`[general].lang`（`auto`/`en`/`ja`・`jp`）
@@ -96,47 +96,42 @@
 
 ---
 
-## 3. 進行中・次のタスク候補
+## 3. 進行中・次のタスク候補（spec 第 15 節の Phase 4〜7 に整合）
 
-1. **実運用 3 層トポロジの継続運用**
-   - `Ikaros`（NVMe `ssd_hot_j/g/i` + SATA `ssd_warm_d/e` + HDD `hdd_archive_f` + `eagle` Managed Backup）で **220,451 アセット / 420,019 コンテンツ / 9.32 TB** の実データ管理稼働済み（CFexpress 286.11 GB を ~550 MB/s で実取り込み、`eagle` への `sync-backup` 実稼働・`io_workers = 4`）。
-   - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン完走＆`import-manifest` 取り込み完了。築城基地航空祭（5,663 枚）の `Ikaros` SSD `ingest` → `eagle` Managed Backup → 翌朝 `eagle` cron `rsync` で `saturn` 複製まで 3-2-1 実運用サイクルを一巡達成。
-2. **Phase 2 補完・運用ユーティリティ**
-   - 失敗写真など不要ファイルを 1 コマンドで安全削除する `wingpv delete` サブコマンド（`--asset-id`/`--file-id`/`--storage`+`--path` 指定、`--dry-run`、`read_only`/`external`/`backup` 保護、最後の 1 コピー時は対話プロンプトで指定確認語の完全一致入力を必須とし、`operation_journal` 記録＋DB/孤児 asset・content 掃除を同時実行）
-   - `sync-backup --skip-exported`（`link-derivatives` で `role = 'exported'` かつ親 Asset のオリジナルがバックアップ済みの場合に除外するオプション）
-3. **Phase 3 検討（応答性・バックグラウンド常駐運用・リモート NAS キック・パッケージング / Proposed 開発メモ）**
-   - **応答速度改善＆「読み込み中」フィードバック（だんまり解消）**:
-     - `stats` / `check` など数秒かかる集計コマンドで無反応に見えないよう、`stderr` にスピナー／処理中メッセージ（例: `集計中...`）を表示（`stdout` の `--format json` は汚さない）。
-     - **集計結果キャッシュ＆書き込み時事前集計（マテリアライズド・サマリー）**:
-       - DB 変更系コマンド（`scan` / `ingest` / `sync-backup` / `import-manifest` 等）の完了直後に、標準サマリー（`check`・基本 `stats`・`--coverage`）を事前計算して DB 内スナップショットとして保存し、読み取り側は `SELECT` 1 発（数 ms）で初回から待ち時間ゼロ応答。
-       - フィルタ付き `stats`（`--year` / `--camera` / `--lens` 等）は DB 変更世代番号 `catalog_generation`＋条件ハッシュをキーにオンデマンドキャッシュし、更新・設定変更時は自動無効化。
-     - 40 万件超 DB での `stats` / `check` クエリ計測・インデックス最適化検討。
-   - **長時間ジョブの非同期バックグラウンド実行＆ジョブ制御**:
-     - 長時間かかる `scan` / `verify` 等はコマンド実行時に端末をブロックせず即リターンし、バックグラウンドで継続実行。
-     - 実行中ジョブの状態把握（`status`：進捗・速度・ETA）・一時中断（`pause`）・再開（`resume`）・完全停止（`stop`/`cancel`）を制御できる CLI/UI オプション。
-     - 長時間 `scan` / `verify` 実行中でも `import` / `backup` 等を割り込み実行でき、完了後に自動でスキャン再開する協調的ジョブ制御。
-   - **スリープ復帰自動再開・時間バジェット・電源連動（ノート PC 対応）**:
-     - PC スリープ／休止してもレジューム後にチェックポイントから自動でスキャン／検証を再開。
-     - **一定時間実行して安全停止**（例: `--max-duration 30m` / `2h`）：`verify`（ビットロット検査）等を毎日少しずつ自動消化する日次バジェット運用に対応。
-     - **電源接続時のみ実行（`--ac-power-only` 等）**: ノート PC でバッテリー駆動時は自動一時停止し、AC 電源接続時のみスキャン／検証を回すポリシー。
-   - **タスクトレイ常駐の監視・運用コンソール UI**: 長時間スキャン・定期自動バックアップ・日次 `verify`（scrub）をバックグラウンド実行＆いつでもモニター（CLI の構造化進捗イベントから **プログレスバー＋対象ストレージ・件数・速度・ETA の補足表示** を描画）。
-   - **Windows 側からの NAS ローカルスキャン SSH キック＆自動取り込み（SMB 20 MB/s 問題の解消）**:
-     - 低スペック NAS は SMB 経由 `scan` だと ~20 MB/s 程度に頭打ちになるため、Windows 側（CLI / UI）から SSH で NAS ローカルの `wingpv` / `wingpv-agent`（実測 ~90 MB/s）をキックし、進捗モニター〜マニフェスト自動取得・`import-manifest` まで一気通貫で完了させる（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）。
-   - **`wingpv-agent` 増分スキャン＆`eagle` cron 連携（External Backup 追従の高速化）**:
-     - 毎回 8.2 TB フルスキャン（26 時間超）を避けるため、DB レスのまま増分だけを出力するオプションを検討：
-       - `--state-cache <file>`：`rel_path + size + mtime` の軽量キャッシュ比較で未変更ファイルをスキップ（40 万件でも ~25 MB、512 MB RAM の Saturn で稼働可能）
-       - `--changed-since <duration/timestamp>`：Linux の `ctime` 基準で直近コピー分のみ抽出（`rsync -a` が `mtime` を保持しても `ctime` は着弾時刻になるため追加メモリ 0 で確実に捕捉可能）
-     - `eagle` の cron で `rsync`（`eagle` → `saturn`）直後に `wingpv-agent` 増分モードを実行 → 差分 JSONL を `eagle` 共有領域へ自動配置（＋ `eagle-scan.db` 反映）し、`Ikaros` から数秒で `import-manifest` できる運用フロー。
-   - **本番／開発分離・アップデートインストーラ＆ DB スナップショット（優先度高）**:
-     - 本番環境を `%LOCALAPPDATA%\WING-PhotoVault\`（`bin/`・`config/`・`data/`・`backups/`；Unix 系は `~/.local/bin`・`~/.config/wing-photovault`・`~/.local/share/wing-photovault`）に集約し、開発リポジトリ内のバイナリ・DB と完全分離して並行運用できるようにする。
-     - デフォルト設定探索順を `--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ 本番標準配置 とし、どこから実行しても安全に本番／開発を使い分け可能にする。
-     - 開発の区切りで実行するアップデートスクリプト（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）：起動中チェック → SQLite `VACUUM INTO` による本番 DB の自動退避 → release バイナリ差し替え（初回はユーザー `PATH`・スタートメニュー登録）→ `wingpv status` 疎通確認。
-     - `wingpv db-backup <OUT.db>`（SQLite `VACUUM INTO`）：WAL 整合を保った 1 ファイルスナップショットを作成し、再スキャン回避の本番バックアップおよび開発用 DB クローン複製に活用。
-     - **別障害ドメインへの DB＋設定の自動ミラーバックアップ（OS ドライブ故障対策）**: C: ドライブがクラッシュして OS 再インストールになっても写真ディスクが無事なら 9 TB 再スキャンなしで即復帰できるよう、`wing-photovault.db`（`VACUUM INTO` スナップショット＋世代ローテーション）と `wing-photovault.toml` を、別 `failure_domain` の管理対象ストレージ（内蔵 SSD / Archive HDD / Managed Backup NAS 等の `<root>/.wing-photovault-meta/`、`read_only`/`external` には絶対書かない＆スキャナ自動除外）へ自動バックアップし、OS 再構築後に `db-restore` で即原状復帰できる仕組み。
-   - **`link-derivatives` の画像比較プレビュー・確信度フィルタ・別物マーク（除外／復活）＆ 誤紐付け解除（`unlink-derivative`）**: 確信度別フィルタとフォルダ単位グループレビューで大量候補を絞り込み、要確認分だけサムネイル比較して別物マーク／復活・誤統合時の独立 Asset への安全再分離を行える仕組み。
-   - **イベント／フォルダ単位の高速階層移動 UI＆CLI（`Hot ↔ Warm ↔ Archive`）**: 22 万枚規模でも迷わず動かせるよう、撮影日・イベントフォルダ単位の一覧＋空き容量シミュレーション＋未バックアップ警告＋Pin（Hot 固定）付きで、RAW+JPEG+`.xmp` 同伴のまま Asset ID 維持＆検証付き移動。
-   - **作業コピー時のユニーク命名オプション（`WPV_<ASSETID>.<ext>` 等）**: バックアップ／アーカイブから作業フォルダへコピー（`find --copy-to` 等）する際、カメラ連番の衝突を避けるため `WPV_<ASSETID>.CR3`（または日付＋AssetID＋元名テンプレート）で書き出せるオプション。RAW/JPEG/XMP がペアのまま衝突ゼロで揃い、現像書き出し後の `link-derivatives` でもファイル名の `WPV_<ASSETID>` から元 Asset を 100% 逆引き可能。
-   - 各種バックアップ先向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布。
+### 実運用稼働状況（Phase 1〜3 β 運用中）
+- `Ikaros`（NVMe `ssd_hot_j/g/i` + SATA `ssd_warm_d/e` + HDD `hdd_archive_f` + `eagle` Managed Backup）で **220,451 アセット / 420,019 コンテンツ / 9.32 TB** の実データ管理稼働済み（CFexpress 286.11 GB を ~550 MB/s で実取り込み、`eagle` への `sync-backup` 実稼働・`io_workers = 4`）。
+- `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン完走＆`import-manifest` 取り込み完了。築城基地航空祭（5,663 枚）の `Ikaros` SSD `ingest` → `eagle` Managed Backup → 翌朝 `eagle` cron `rsync` で `saturn` 複製まで 3-2-1 実運用サイクルを一巡達成。
+
+### Phase 4: 本番運用基盤・応答性・階層移動（次期・最優先 / Proposed 開発メモ）
+1. **本番／開発分離・アップデートインストーラ＆ DB スナップショット（最優先）**:
+   - 本番環境を `%LOCALAPPDATA%\WING-PhotoVault\`（`bin/`・`config/`・`data/`・`backups/`；Unix 系は `~/.local/bin`・`~/.config/wing-photovault`・`~/.local/share/wing-photovault`）に集約し、開発リポジトリ内のバイナリ・DB と完全分離して並行運用。
+   - デフォルト設定探索順を `--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ 本番標準配置 とし、どこから実行しても安全に本番／開発を使い分け。
+   - アップデートスクリプト（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）：起動中チェック → SQLite `VACUUM INTO` による本番 DB の自動退避 → release バイナリ差し替え（初回はユーザー `PATH`・スタートメニュー登録）→ `wingpv status` 疎通確認。
+   - `wingpv db-backup <OUT.db>`（SQLite `VACUUM INTO`）：WAL 整合を保った 1 ファイルスナップショットを作成し、本番バックアップおよび開発用 DB クローン複製に活用。
+   - **別障害ドメインへの DB＋設定の自動ミラーバックアップ（OS ドライブ故障対策）**: C: ドライブがクラッシュして OS 再インストールになっても写真ディスクが無事なら 9 TB 再スキャンなしで即復帰できるよう、`wing-photovault.db`（スナップショット＋世代ローテーション）と `wing-photovault.toml` を、別 `failure_domain` の管理対象ストレージ（`<root>/.wing-photovault-meta/`、`read_only`/`external` には絶対書かない＆スキャナ自動除外）へ自動退避し、`db-restore` で即原状復帰。
+2. **応答速度改善＆「読み込み中」フィードバック（だんまり解消）**:
+   - `stats` / `check` など数秒かかる集計コマンドで無反応に見えないよう、`stderr` にスピナー／処理中メッセージを表示（`stdout` の `--format json` は汚さない）。
+   - **書き込み時事前集計スナップショット（マテリアライズド・サマリー）＋オンデマンドキャッシュ**: DB 変更系コマンド完了直後に標準サマリー（`check`・基本 `stats`・`--coverage`）を DB 内スナップショットとして事前計算し、読み取り側は `SELECT` 1 発（数 ms）で初回から待ち時間ゼロ応答。フィルタ付き `stats` は `catalog_generation`＋条件ハッシュでオンデマンドキャッシュ＆更新時自動無効化。
+   - 40 万件超 DB での `stats` / `check` クエリ計測・インデックス最適化。
+3. **運用ユーティリティ＆作業コピー命名**:
+   - 失敗写真など不要ファイルを 1 コマンドで安全削除する `wingpv delete`（`--asset-id`/`--file-id`/`--storage`+`--path`、`--dry-run`、`read_only`/`external`/`backup` 保護、最後の 1 コピー時は確認語完全一致入力必須、`operation_journal` 記録＋DB/孤児掃除）。
+   - `sync-backup --skip-exported`（`role = 'exported'` かつ親 Asset のオリジナルがバックアップ済みの場合に除外）。
+   - **作業コピー時のユニーク命名オプション（`WPV_<ASSETID>.<ext>` 等）**: `find --copy-to` 等で連番衝突を避け、RAW/JPEG/XMP をペアのまま維持＋現像書き出し後の `link-derivatives` で 100% 逆引き可能に。
+4. **イベント／フォルダ単位の高速階層移動 UI＆CLI（`Hot ↔ Warm ↔ Archive`）**:
+   - 撮影日・イベントフォルダ単位の一覧＋空き容量シミュレーション＋未バックアップ警告＋Pin（Hot 固定）付きで、RAW+JPEG+`.xmp` 同伴のまま Asset ID 維持＆検証付き移動。
+5. **`wingpv-agent` 増分スキャン＆`eagle` cron 連携**:
+   - 毎回 8.2 TB フルスキャン（26 時間超）を避けるため、`--state-cache <file>`（`rel_path + size + mtime` 軽量比較、~25 MB）または `--changed-since`（Linux `ctime` 基準・追加メモリ 0）で増分 JSONL 出力。
+   - `eagle` の cron で `rsync`（`eagle` → `saturn`）直後に `wingpv-agent` 増分実行 → 差分 JSONL を `eagle` 共有領域へ自動配置し、`Ikaros` から数秒で `import-manifest`。
+
+### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
+- **長時間ジョブの非同期バックグラウンド実行＆ジョブ制御**: `scan` / `verify` 等は端末をブロックせず即リターンし、状態把握（`status`）・一時中断（`pause`）・再開（`resume`）・完全停止（`stop`/`cancel`）および割り込み `import`/`backup` 後の自動再開に対応。
+- **スリープ復帰自動再開・時間バジェット・電源連動**: PC スリープ復帰後の自動レジューム、一定時間実行して安全停止（`--max-duration` で日次 `verify` 消化）、ノート PC の AC 電源接続時のみ実行（`--ac-power-only`）。
+- **タスクトレイ常駐の監視・運用コンソール UI**: 構造化進捗イベントからプログレスバー＋対象ストレージ・件数・速度・ETA を常時モニター。
+- **Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター**: SMB 20 MB/s ボトルネックを避け、SSH 経由で NAS ローカル `wingpv` / `wingpv-agent`（~90 MB/s）を起動〜自動 `import-manifest`（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）。
+
+### Phase 6〜7: 写真ブラウザー・ビジュアル選別 UI・外部連携（計画中 / 将来検討）
+- **Phase 6**: サムネイル生成＆高速ブラウザー、`link-derivatives` ビジュアル比較プレビュー・確信度フィルタ・別物マーク＆`unlink-derivative`、連写グルーピング・評価・タグ・重複ビジュアル比較、マルチターゲット静的ビルド配布。
+- **Phase 7**: Google フォト縮小 JPEG 連携、外部現像／AI ツール連携（Photoshop ACR / Canon NNIP 等）、類似画像・ピント・ブレ判定、iOS PhotoKit コンパニオン連携。
 
 ---
 

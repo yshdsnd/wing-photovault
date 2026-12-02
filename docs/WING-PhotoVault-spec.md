@@ -465,56 +465,57 @@ wing_photovault/
 
 プロパティベーステスト、状態遷移モデル、フォールトインジェクションを検討する。
 
-## 15. 開発ロードマップ
+## 15. 開発ロードマップ（2026-12 再定義版）
+実装の進捗と実運用（22 万アセット / 9.3 TB）のフィードバックに合わせ、フェーズ構成を Phase 1〜7 に再整理した。
+
 ```mermaid
 flowchart TD
- P1[Phase 1: 読み取り専用インデックス] --> P2[Phase 2: 安全なファイル操作]
- P2 --> P3[Phase 3: 撮影データ取り込み]
- P3 --> P4[Phase 4: ストレージ管理]
- P4 --> P5[Phase 5: WING-UI基本GUI]
- P5 --> P6[Phase 6: WING-UI操作機能]
- P6 --> P7[Phase 7: 外部サービス連携]
- P7 --> P8[Phase 8: 発展機能]
+ P1["Phase 1: 読み取り専用カタログ基盤 (完了)"] --> P2["Phase 2: 安全操作・取り込み・3-2-1 バックアップ (完了)"]
+ P2 --> P3["Phase 3: 日常 UX・egui 管理 UI・AI 運用 (完了/β稼働)"]
+ P3 --> P4["Phase 4: 本番運用基盤・応答性・階層移動 (次期)"]
+ P4 --> P5["Phase 5: 常駐バックグラウンド運用・自動化"]
+ P5 --> P6["Phase 6: 写真ブラウザー・選別・ビジュアル管理 UI"]
+ P6 --> P7["Phase 7: 外部サービス連携・AI 発展機能"]
 ```
-| Phase | 内容 |
-|---|---|
-| 1 | 設定、CLI、DB、走査、ハッシュ、EXIF、差分、検索・統計、ベンチマーク。写真変更なし |
-| 2 | ジャーナル、コピー・移動・検証、復旧、重複、隔離・復元、dry-run |
-| 3 | カード取り込み、日付別配置、RAW/JPEG、連写、評価 |
-| 4 | SSD/HDD階層、NAS増分・検証、定期実行 |
-| 5 | ブラウザー、サムネイル、EXIF検索、統合表示、統計 |
-| 6 | 取り込みGUI、連写選別、評価・タグ、重複確認、管理画面、進捗 |
-| 7 | Googleフォト、縮小JPEG、OAuth、送信状態 |
-| 8 | 類似画像、ピント・ブレ、AI支援、Linux/FreeBSD、API・バインディング、iOS PhotoKit 連携検討 |
 
-インターフェース確定後はWING-UIの並行開発も可能。
+| Phase | 名称 | 状態 | 内容 |
+|---|---|---|---|
+| **1** | 読み取り専用カタログ基盤 | 完了 | 設定（TOML / Fail Closed）、SQLite WAL（Schema v1〜v3）、走査、BLAKE3/SHA-256、ハイブリッド EXIF（Rust ネイティブ CR3/CR2/JPEG + 常駐 ExifTool）、差分スキャン、RAW+JPEG・サイドカー統合、検索（`find`）・統計（`stats`・機材年表・焦点距離・SVG）・ベンチマーク、FreeBSD / 32bit ARM Linux マニフェスト連携（`wingpv-agent`） |
+| **2** | 安全操作・取り込み・3-2-1 バックアップ | 完了 | 操作ジャーナル（Schema v4）、整合性検証・復旧（`verify`/`journal`/`recover`）、カード取り込み（`ingest`/`import`、`--preserve-camera-dir`、並列 1 パス検証コピー、`.wing-volume-id` ガード）、重複検出・安全隔離／復元（`duplicates`/`quarantine`/`restore`、Schema v5）、Managed/External 3-2-1 バックアップ同期（`sync-backup`/`backup`、`--coverage`/`--export-coverage-svg`）、`warm`/`priority`（Schema v6）、`link-derivatives`、`prune-missing` |
+| **3** | 日常 UX・egui 管理 UI・AI 運用 | 完了（β 稼働中） | タスク型 CLI（`setup`/`check`/`import`/`backup`）・日英ヘルプ統一（`--help-expert`）、egui デスクトップ管理 UI（ホームダッシュボード・初回ウィザード・2 段階安全ガード付きタスク画面）、段階的導入ガイド＆日英 AI オペレータ規約（`AGENTS.md`/`AI_OPERATOR_GUIDE.md`） |
+| **4** | 本番運用基盤・応答性・階層移動 | 次期（最優先） | 本番／開発分離＆アップデートインストーラ（`%LOCALAPPDATA%` 標準配置・`db-backup`/`db-restore`・別障害ドメインへの DB+設定自動ミラー）、応答性改善（書き込み時事前集計スナップショット＋`catalog_generation` キャッシュ＋`stderr` スピナー）、運用ユーティリティ（`delete`・`sync-backup --skip-exported`・`WPV_<ASSETID>` 作業コピー命名）、イベント／フォルダ単位の `Hot ↔ Warm ↔ Archive` 階層移動（空き容量シミュレーション・Pin 固定）、`wingpv-agent` 増分スキャン（`--state-cache` / `ctime` 基準 `--changed-since`） |
+| **5** | 常駐バックグラウンド運用・自動化 | 計画中 | 非同期バックグラウンドジョブ実行＆制御（`status`/`pause`/`resume`/`stop`・割り込み `import`/`backup` 後の自動再開）、PC スリープ復帰自動再開・時間バジェット実行（`--max-duration` で日次 `verify` 消化）・ノート PC AC 電源連動（`--ac-power-only`）、タスクトレイ常駐監視コンソール UI、Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター |
+| **6** | 写真ブラウザー・選別・ビジュアル管理 UI | 計画中 | サムネイル生成＆高速ブラウザー、`link-derivatives` ビジュアル比較プレビュー・確信度フィルタ・別物マーク＆`unlink-derivative`、連写グルーピング・評価（レーティング）・タグ・重複ビジュアル比較、マルチターゲット配布パッケージ |
+| **7** | 外部サービス連携・AI 発展機能 | 将来検討 | Google フォト縮小 JPEG 連携、外部現像／AI ツール連携（Photoshop ACR / Canon NNIP 等）、類似画像・ピント・ブレ判定、API・バインディング、iOS PhotoKit コンパニオン連携 |
+
+インターフェース確定後は WING-UI の並行開発も可能。
 
 ## 16. 初期対象外
 RAW現像、レタッチ、動画編集、AI完全自動削除、クラウド上のオリジナル管理、複数ユーザー同時編集、Web化、スマホ専用アプリ（将来検討事項は第17節参照）、仮想ファイルシステム（WinFsp / Dokan 等）、分散DB、NAS上SQLite DBの複数ホスト直接共有。
 
 ## 17. 未決定事項・将来検討項目
 - **設計未確定事項**: WING-UI 言語・フレームワーク（Qt/QML, PySide6, Tauri, egui, Slint 等）・具体デザイン、SHA-256/BLAKE3 最終選定、CR3/MakerNote 解析方式、RAW/JPEG・サイドカー判定詳細、連写判定、保持優先順位、NASディレクトリ・検証方式、robocopyと独自コピーの使い分け、マルチホスト同期方式・認証方式（mTLS等）、Lightroom SDK 適合性、Google Photos API 適合性、実測に基づく最終性能目標。
-- **iOS 版コンパニオンアプリ / PhotoKit 連携（Proposed / Phase 8 以降の将来検討）**:
+- **iOS 版コンパニオンアプリ / PhotoKit 連携（Proposed / Phase 7 以降の将来検討）**:
   - Apple 公式 `PhotoKit`（`PHPhotoLibrary` / `PHAsset` / `PHAssetResourceManager`）を用い、ユーザーの明示的なフルアクセス許可のもとで iPhone「写真」アプリ内の写真・動画を非破壊リストアップ・原本ハッシュ化し、`ScanManifestRecord`（JSONL マニフェスト）または `wing-photovault-core` FFI 経由で自宅 PC/NAS カタログと突合（未バックアップ検出・モバイル検索）する構想。
   - 検討すべき制約: iCloud 写真「ストレージを最適化」時の不要なダウンロード抑止（`isNetworkAccessAllowed = false` 等の制御）、iOS バックグラウンド実行時間制限（フォアグラウンド差分スキャン / `BGProcessingTask`）、macOS + Xcode ビルドおよび署名運用要件。当面は iPhone から NAS/PC へ転送済みファイルを通常の `wingpv scan` で管理する運用を優先する。
 - **姉妹ツール構想: WING MusicVault（Proposed / 別プロジェクトでの将来検討）**:
   - 本プロジェクトのコア基盤（論理 Asset・ハッシュ・複数ストレージ・オフライン耐性・NAS マニフェスト連携・ジャーナル付き安全コピー＆検証）を横展開し、`FLAC` / `WAV` / `M4A (ALAC, AAC)` 等の音楽ライブラリ管理と **DAP（microSD 等）への差分転送・検証管理** を行う姉妹ツール構想。
   - 写真管理のスコープ肥大化を防ぐため本リポジトリ（WING PhotoVault）には音楽専用機能を混在させず、PhotoVault のコア確立後に共通基盤の切り出しまたは別リポジトリとして検討する。
-- **外部現像・AI処理ツール連携: Photoshop (ACR) / Canon NNIP・Upscaling Tool（Proposed / Phase 5〜6 以降の将来検討・要実機確認）**:
+- **外部現像・AI処理ツール連携: Photoshop (ACR) / Canon NNIP・Upscaling Tool（Proposed / Phase 7 以降の将来検討・要実機確認）**:
   - WING-UI で検索・選別した対象カットのみを Hot SSD 作業フォルダへ展開（原本・`read_only` NAS には非破壊）し、Photoshop（Adobe Camera Raw）や Canon Digital Photo Professional（DPP）／Neural network Image Processing Tool（NNIP）／Neural network Upscaling Tool へ安全に渡す連携構想（引数配列渡し、直接 CLI 起動可否は実機確認が必要）。
   - NNIP 処理済み RAW/DNG や現像・アップスケーリング出力を元の撮影 `Asset ID` に派生物（`role = 'exported'`、将来的に派生元参照）として紐付け、原本と多段階生成物の対応関係を維持する。
-- **長時間スキャン・検証への安全な割り込み中断＆自動再開（Proposed / Phase 3 以降の将来検討）**:
+- **長時間スキャン・検証への安全な割り込み中断＆自動再開（Proposed / Phase 5）**:
   - 長時間かかる `scan` / `verify` の実行中に、`import` や `backup` 等 DB 更新を伴う別操作をユーザーが行った場合、手動停止・手動再開を強いずに、現在のバッチ境界で安全に一時中断（チェックポイント保持・DB ロック解放）し、割り込み処理の完了後に自動で元のスキャン／検証を再開する協調的ジョブ制御機構。
-- **タスクトレイ常駐のバックグラウンド監視・運用コンソール UI（Proposed / Phase 3 以降の将来検討）**:
+- **タスクトレイ常駐のバックグラウンド監視・運用コンソール UI（Proposed / Phase 5）**:
   - 長時間スキャン、定期自動バックアップ、チェックサム再計算による整合性チェック（scrub / `verify`）をコンソール画面を開き続けずにバックグラウンド実行でき、タスクトレイ常駐からいつでも進捗・状態・履歴をモニター・制御できる専用管理コンソール。
   - CLI から構造化進捗イベント（対象ストレージ・処理フェーズ・処理件数／総数・転送速度・ETA 等）を受け取り、UI 上で **プログレスバー＋対象ストレージや処理内容の補足テキスト** として視覚的に表示する（`scan` / `import` / `backup` / `verify` 共通）。
-- **NAS ローカルスキャンのリモート投入＆モニター（Proposed / Phase 3 以降の将来検討）**:
+- **NAS ローカルスキャンのリモート投入＆モニター（Proposed / Phase 5）**:
   - リモート NAS 上の `wingpv-agent` 等を SSH 経由で起動し、進捗やマニフェスト取り込み結果をメイン PC の UI からモニターできる仕組み。
   - セキュリティ要件: 公開鍵認証前提（パスワード平文保存禁止）、ホスト鍵検証、引数配列・固定コマンド制約によるコマンドインジェクション防止、NAS 側での読み取り専用・最小権限実行。
-- **一般ユーザー向けインストーラー・標準データ配置・DB 簡単バックアップ（Proposed / Phase 3 以降の将来検討）**:
+- **一般ユーザー向けインストーラー・標準データ配置・DB 簡単バックアップ（Proposed / Phase 4）**:
   - 管理者権限不要のインストールスクリプト等で `%LOCALAPPDATA%`（`USERPROFILE` 配下）等の標準領域へ配置し、設定ファイルと SQLite DB も標準のアプリデータ領域をデフォルト参照とすることで、通常利用時にファイル配置を意識させない構成にする（デバッグ・上級者向けの `--config` 等の上書きオプションは維持）。
-  - DB 破損・環境移行時に長時間の再スキャンを避けるため、WAL 整合性を保った DB の簡単バックアップ／復元機能（SQLite Online Backup API / `VACUUM INTO` 等によるスナップショット＋世代管理）を提供する。
-- **`link-derivatives` のビジュアル比較プレビュー・確信度フィルタ・除外マーク＆解除（再分離）機能（Proposed / Phase 3〜5 の将来検討）**:
+  - DB 破損・環境移行時に長時間の再スキャンを避けるため、WAL 整合性を保った DB の簡単バックアップ／復元機能（SQLite Online Backup API / `VACUUM INTO` 等によるスナップショット＋世代管理）および別障害ドメインの管理対象ストレージへの自動ミラーを提供する。
+- **`link-derivatives` のビジュアル比較プレビュー・確信度フィルタ・除外マーク＆解除（再分離）機能（Proposed / Phase 6）**:
   - 大量候補を効率的に確認するため、マッチ確信度（`timestamp+stem` / `timestamp+subsec` / `timestamp_unique` 等）によるフィルタや、書き出しフォルダ単位のグループ表示・一括承認／一括除外をサポートする。
   - 確信度が低い少数候補のみ UI 上で元写真（RAW 埋め込みプレビュー等）と候補 JPEG を並べてサムネイル比較し、キーボード操作で高速に承認／別物マーク（除外）／保留できるようにする。
   - 「別物」とマークしたペア（または単独アセット）を DB に永続記録して次回以降の候補から除外し、誤って除外した場合でも指定して復活（除外解除）できるようにする。
