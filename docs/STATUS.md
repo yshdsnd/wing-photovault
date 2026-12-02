@@ -134,6 +134,8 @@
      - `wingpv db-backup <OUT.db>`（SQLite `VACUUM INTO`）：WAL 整合を保った 1 ファイルスナップショットを作成し、再スキャン回避の本番バックアップおよび開発用 DB クローン複製に活用。
      - **別障害ドメインへの DB＋設定の自動ミラーバックアップ（OS ドライブ故障対策）**: C: ドライブがクラッシュして OS 再インストールになっても写真ディスクが無事なら 9 TB 再スキャンなしで即復帰できるよう、`wing-photovault.db`（`VACUUM INTO` スナップショット＋世代ローテーション）と `wing-photovault.toml` を、別 `failure_domain` の管理対象ストレージ（内蔵 SSD / Archive HDD / Managed Backup NAS 等の `<root>/.wing-photovault-meta/`、`read_only`/`external` には絶対書かない＆スキャナ自動除外）へ自動バックアップし、OS 再構築後に `db-restore` で即原状復帰できる仕組み。
    - **`link-derivatives` の画像比較プレビュー・確信度フィルタ・別物マーク（除外／復活）＆ 誤紐付け解除（`unlink-derivative`）**: 確信度別フィルタとフォルダ単位グループレビューで大量候補を絞り込み、要確認分だけサムネイル比較して別物マーク／復活・誤統合時の独立 Asset への安全再分離を行える仕組み。
+   - **イベント／フォルダ単位の高速階層移動 UI＆CLI（`Hot ↔ Warm ↔ Archive`）**: 22 万枚規模でも迷わず動かせるよう、撮影日・イベントフォルダ単位の一覧＋空き容量シミュレーション＋未バックアップ警告＋Pin（Hot 固定）付きで、RAW+JPEG+`.xmp` 同伴のまま Asset ID 維持＆検証付き移動。
+   - **作業コピー時のユニーク命名オプション（`WPV_<ASSETID>.<ext>` 等）**: バックアップ／アーカイブから作業フォルダへコピー（`find --copy-to` 等）する際、カメラ連番の衝突を避けるため `WPV_<ASSETID>.CR3`（または日付＋AssetID＋元名テンプレート）で書き出せるオプション。RAW/JPEG/XMP がペアのまま衝突ゼロで揃い、現像書き出し後の `link-derivatives` でもファイル名の `WPV_<ASSETID>` から元 Asset を 100% 逆引き可能。
    - 各種バックアップ先向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布。
 
 ---
