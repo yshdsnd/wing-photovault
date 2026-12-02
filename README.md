@@ -16,18 +16,18 @@
 | CLI | WING PhotoVault CLI | WING-CLI (`wingpv`) | 管理操作のCLI・構造化出力（JSON / JSONL）・定期実行 |
 | コア / バックエンド | WING PhotoVault Core | WING-Core | スキャン、ハッシュ、EXIF抽出、DB管理、安全な移動・隔離・バックアップ |
 
-## 主な特徴（予定）
+## 主な特徴・設計方針
 
 - **Safety First**: オリジナルを失わないことを最優先とし、ジャーナル管理・コピー後検証・直接削除しない隔離（Quarantine）を採用
+- **ユーザーを待たせない徹底した高速化**: 数万〜数十万枚の大量ファイルを扱ってもユーザーを待たせないことを目標に設計。Rust ネイティブ実装、ストレージ種別（NVMe SSD / HDD / NAS）に応じた並列I/O制御、SQLite WAL、部分ハッシュによる高速判定に加え、軽量コマンド・キャッシュ・バックグラウンド実行・先回り処理などを積極的に取り入れる方針
 - **論理資産と物理ファイルの分離**: RAW+JPEG や NAS バックアップを論理的な1枚の写真（Asset）として管理し、移動後も評価・タグ・連写グループを維持
-- **高速な処理**: Rust によるネイティブ実装、ストレージ種別（NVMe SSD / HDD / NAS）に応じた並列I/O制御、SQLite WAL によるインデックス管理
 - **GUI と CLI の分離**: `wingpv` CLI 単体で検索・統計・定期バックアップが完結し、WING-UI は CLI 経由で安全に連携
 
 ## 現在のステータス
 
-**設計・仕様策定中（Draft）** です。仕様は開発を進めながら見直し・調整を行います。
+**開発中（Work in Progress）** です。CLI (`wingpv`) を中心に主要機能の実装・実データ検証を進めていますが、仕様・コマンド体系・UI は開発を進めながら見直し・調整を行っています。
 
-詳細は [docs/WING-PhotoVault-spec.md](docs/WING-PhotoVault-spec.md) を参照してください。
+実装状況は [docs/STATUS.md](docs/STATUS.md)、仕様の詳細は [docs/WING-PhotoVault-spec.md](docs/WING-PhotoVault-spec.md) を参照してください。
 
 ## ライセンス
 
