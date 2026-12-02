@@ -16,7 +16,7 @@ use wing_photovault_core::model::{
     ScanManifestRecord, StorageStatus,
 };
 
-use crate::error::DbResult;
+use crate::error::{DbError, DbResult};
 use crate::migrations::run_migrations;
 
 pub struct Database {
@@ -704,6 +704,82 @@ impl Database {
         configure_connection(&conn)?;
         run_migrations(&mut conn)?;
         Ok(Self { conn })
+    }
+
+    /// Run SQLite `PRAGMA integrity_check` and return any reported error rows (empty = healthy).
+    pub fn integrity_check(&self) -> DbResult<Vec<String>> {
+        let mut stmt = self.conn.prepare("PRAGMA integrity_check")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut issues = Vec::new();
+        for row in rows {
+            let msg = row?;
+            if !msg.eq_ignore_ascii_case("ok") {
+                issues.push(msg);
+            }
+        }
+        Ok(issues)
+    }
+
+    /// Create a self-contained, WAL-consistent SQLite snapshot at `dst_path` using `VACUUM INTO`,
+    /// verify it with `PRAGMA integrity_check`, and atomically rename into place.
+    pub fn backup_to_snapshot(&self, dst_path: &Path) -> DbResult<u64> {
+        if let Some(parent) = dst_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let file_name = dst_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| DbError::InvalidInput("backup destination must include a file name".into()))?;
+        let tmp_name = format!(
+            ".{file_name}.wingpv-snap-{}-{}.tmp",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let tmp_path = dst_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(tmp_name);
+
+        if tmp_path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+
+        let tmp_str = tmp_path
+            .to_str()
+            .ok_or_else(|| DbError::InvalidInput("non-UTF-8 snapshot path is not supported".into()))?;
+
+        if let Err(err) = self.conn.execute("VACUUM INTO ?1", params![tmp_str]) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+
+        // Verify the snapshot before publishing it to dst_path (Fail Closed).
+        let verify_res = (|| -> DbResult<()> {
+            let snap_db = Database::open_read_only(&tmp_path)?;
+            let issues = snap_db.integrity_check()?;
+            if !issues.is_empty() {
+                return Err(DbError::InvalidInput(format!(
+                    "snapshot integrity_check failed: {}",
+                    issues.join("; ")
+                )));
+            }
+            Ok(())
+        })();
+        if let Err(err) = verify_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let byte_size = fs::metadata(&tmp_path)?.len();
+        if dst_path.exists() {
+            fs::remove_file(dst_path)?;
+        }
+        fs::rename(&tmp_path, dst_path)?;
+        Ok(byte_size)
     }
 
     pub fn upsert_host(&self, host_id: &str, name: &str, os: &str) -> DbResult<()> {

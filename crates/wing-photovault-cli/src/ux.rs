@@ -12,7 +12,9 @@ use wing_photovault_core::config_edit::{
     save_config_safely, suggest_failure_domain, suggest_storage_id, StoragePurpose,
 };
 use wing_photovault_core::model::{BackupMode, MediaType, StorageTier};
-use wing_photovault_core::platform::{detect_candidate_drives, looks_like_network_path};
+use wing_photovault_core::platform::{
+    detect_candidate_drives, looks_like_network_path, resolve_default_config_path,
+};
 use wing_photovault_db::{Database, JournalFilter};
 
 use crate::{human_bytes, load_config_or_default, OutputFormat};
@@ -36,7 +38,7 @@ pub fn bootstrap_cli_help() -> CliBootstrap {
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
 
-    let mut config_path = PathBuf::from("wing-photovault.toml");
+    let mut cli_config: Option<PathBuf> = None;
     let mut cli_lang: Option<String> = None;
     let mut help_expert = false;
 
@@ -47,11 +49,11 @@ pub fn bootstrap_cli_help() -> CliBootstrap {
             help_expert = true;
         } else if a == "--config" {
             if let Some(next) = args.get(i + 1) {
-                config_path = PathBuf::from(next);
+                cli_config = Some(PathBuf::from(next));
                 i += 1;
             }
         } else if let Some(val) = a.strip_prefix("--config=") {
-            config_path = PathBuf::from(val);
+            cli_config = Some(PathBuf::from(val));
         } else if a == "--lang" {
             if let Some(next) = args.get(i + 1) {
                 cli_lang = Some(next.clone());
@@ -63,6 +65,7 @@ pub fn bootstrap_cli_help() -> CliBootstrap {
         i += 1;
     }
 
+    let config_path = resolve_default_config_path(cli_config.as_deref());
     let config_lang = Config::load(&config_path).ok().map(|c| c.general.lang);
     let lang = UiLang::resolve(cli_lang.as_deref(), config_lang.as_deref());
     CliBootstrap { lang, help_expert }
@@ -376,6 +379,19 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("recover", "limit", UiLang::Ja) => Some("解消する未完了ジャーナルの最大件数（0 で無制限）"),
         ("recover", "dry_run", UiLang::Ja) => Some("DB 更新や一時ファイル削除を行わず解消予定のみプレビュー"),
 
+        // db-backup
+        ("db-backup", "output", UiLang::Ja) => Some("スナップショット出力先の .db パス（省略時は標準バックアップフォルダへ日時付きで保存）"),
+        ("db-backup", "keep", UiLang::Ja) => Some("同一フォルダ内に残す最新世代数（0 で自動ローテーション無効）"),
+        ("db-backup", "mirror", UiLang::Ja) => Some("別障害ドメインの管理対象ストレージ（.wing-photovault-meta/）へ DB＋設定を自動ミラー"),
+        ("db-backup", "mirror_storage", UiLang::Ja) => Some("ミラー先の管理対象ストレージ ID を明示指定（read_only/external は拒否）"),
+        ("db-backup", "dry_run", UiLang::Ja) => Some("ファイルを作成・削除せず出力先・ミラー先・ローテーション予定のみプレビュー"),
+
+        // db-restore
+        ("db-restore", "backup_db", UiLang::Ja) => Some("復元元となる SQLite スナップショット .db ファイルのパス"),
+        ("db-restore", "to", UiLang::Ja) => Some("復元先の DB パス（省略時は設定ファイルの general.db_path）"),
+        ("db-restore", "config_from", UiLang::Ja) => Some("同時に復元する wing-photovault.toml のパス（任意）"),
+        ("db-restore", "dry_run", UiLang::Ja) => Some("整合性検証と復元予定のみ確認（既存 DB・設定は非変更）"),
+
         _ => None,
     }
 }
@@ -431,6 +447,10 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("prune-missing", UiLang::En) => Some("[expert] Safely prune confirmed-unwanted missing rows from DB (never touches disk)"),
         ("recover", UiLang::Ja) => Some("[上級] 未完了ジャーナルを安全に解消し、必要に応じ中断一時ファイル（.tmp）を掃除"),
         ("recover", UiLang::En) => Some("[expert] Safely reconcile incomplete journal entries and clean stale interrupted .tmp files"),
+        ("db-backup", UiLang::Ja) => Some("[上級] SQLite VACUUM INTO で WAL 整合スナップショットを作成（別障害ドメイン自動ミラー対応）"),
+        ("db-backup", UiLang::En) => Some("[expert] Create a WAL-consistent SQLite snapshot via VACUUM INTO (with optional separate-domain mirror)"),
+        ("db-restore", UiLang::Ja) => Some("[上級] スナップショット DB（および任意で設定ファイル）を整合性検証付きで安全復元"),
+        ("db-restore", UiLang::En) => Some("[expert] Safely restore SQLite database (and optional config) from a verified snapshot"),
         ("benchmark", UiLang::Ja) => Some("[上級] ハッシュ・EXIF・大規模 DB クエリの性能測定"),
         ("benchmark", UiLang::En) => Some("[expert] Benchmark hashing, EXIF extraction, or large-scale DB queries"),
         _ => None,

@@ -42,6 +42,9 @@ use wing_photovault_core::model::{
     current_host_os, is_sidecar_extension, AccessMode, BackupMode, FileRole, HashAlgorithm,
     MediaType, Presence, ScanManifestRecord, StorageStatus, StorageTier,
 };
+use wing_photovault_core::platform::{
+    default_app_paths, resolve_default_config_path, META_BACKUP_DIR_NAME,
+};
 use wing_photovault_core::scanner::{discover_storage_files, walk_storage_files, DiscoveredFile};
 use wing_photovault_core::timeline_svg::{
     render_timeline_svg, AnnualBar, TimelineBar, TimelineSvgInput,
@@ -67,9 +70,9 @@ pub(crate) enum OutputFormat {
     about = "WING PhotoVault CLI — fast, safe photo asset indexing and management"
 )]
 struct Cli {
-    /// Path to TOML configuration file
-    #[arg(long, global = true, default_value = "wing-photovault.toml")]
-    config: PathBuf,
+    /// Path to TOML configuration file (default: WINGPV_CONFIG -> ./wing-photovault.toml -> OS standard app dir)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
 
     /// Output format
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text)]
@@ -452,6 +455,52 @@ enum Commands {
 
     /// Safely reconcile incomplete operation journal entries and optionally clean stale interrupted `.wingpv-copy-*.tmp` files
     Recover(Box<RecoverArgs>),
+
+    /// Create a WAL-consistent SQLite database snapshot via `VACUUM INTO` (with optional separate-failure-domain mirror)
+    DbBackup(Box<DbBackupArgs>),
+
+    /// Safely restore the SQLite database (and optional config) from a verified snapshot
+    DbRestore(Box<DbRestoreArgs>),
+}
+
+#[derive(Debug, Args)]
+struct DbBackupArgs {
+    /// Output snapshot .db path (defaults to `<backup_dir>/wing-photovault-<YYYYMMDD-HHMMSS>.db`)
+    output: Option<PathBuf>,
+
+    /// Number of recent auto-named snapshots to retain in the destination directory (0 = keep all)
+    #[arg(long, default_value_t = 5)]
+    keep: usize,
+
+    /// Also mirror the DB snapshot and wing-photovault.toml into `<root>/.wing-photovault-meta/` on a separate-failure-domain writable managed storage
+    #[arg(long)]
+    mirror: bool,
+
+    /// Explicitly select the writable managed storage ID for mirroring (refuses read_only/external backups)
+    #[arg(long)]
+    mirror_storage: Option<String>,
+
+    /// Preview snapshot output, mirror target, and rotation plan without writing or deleting files
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+struct DbRestoreArgs {
+    /// Source SQLite snapshot .db file to restore from
+    backup_db: PathBuf,
+
+    /// Destination DB path (defaults to general.db_path from config)
+    #[arg(long)]
+    to: Option<PathBuf>,
+
+    /// Optional wing-photovault.toml backup file to restore alongside the database
+    #[arg(long)]
+    config_from: Option<PathBuf>,
+
+    /// Verify snapshot integrity and preview restore plan without modifying existing DB or config
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -675,6 +724,20 @@ struct FindArgs {
 }
 
 fn main() -> Result<()> {
+    // Windows default main-thread stack is 1 MiB, which can overflow in unoptimized debug builds
+    // when clap constructs large subcommand trees. Run on an explicit 8 MiB stack across platforms.
+    let handle = thread::Builder::new()
+        .name("wingpv-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_main)
+        .context("failed to spawn main worker thread")?;
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn run_main() -> Result<()> {
     let boot = ux::bootstrap_cli_help();
     let mut cmd = ux::localize_cli_command(Cli::command(), boot.lang, boot.help_expert);
     if boot.help_expert {
@@ -684,12 +747,13 @@ fn main() -> Result<()> {
     let matches = cmd.get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
     init_logging(cli.verbose, cli.quiet);
+    let config_path = resolve_default_config_path(cli.config.as_deref());
 
     match cli.command {
-        Commands::Setup => ux::cmd_setup(&cli.config),
-        Commands::Check { details } => ux::cmd_check(&cli.config, details, boot.lang, cli.format),
+        Commands::Setup => ux::cmd_setup(&config_path),
+        Commands::Check { details } => ux::cmd_check(&config_path, details, boot.lang, cli.format),
         Commands::Import(args) => cmd_import(
-            &cli.config,
+            &config_path,
             &args.source,
             args.to.as_deref(),
             args.subdir.as_deref(),
@@ -699,7 +763,7 @@ fn main() -> Result<()> {
             cli.format,
         ),
         Commands::Backup(args) => cmd_backup(
-            &cli.config,
+            &config_path,
             args.to.as_deref(),
             args.from.as_deref(),
             args.yes,
@@ -707,7 +771,7 @@ fn main() -> Result<()> {
             cli.quiet,
             cli.format,
         ),
-        Commands::Init { write_config } => cmd_init(&cli.config, write_config, cli.format),
+        Commands::Init { write_config } => cmd_init(&config_path, write_config, cli.format),
         Commands::Scan {
             storage,
             full,
@@ -716,7 +780,7 @@ fn main() -> Result<()> {
             cooldown_secs,
             max_files,
         } => cmd_scan(
-            &cli.config,
+            &config_path,
             ScanOpts {
                 storage_filter: storage.as_deref(),
                 full,
@@ -729,7 +793,7 @@ fn main() -> Result<()> {
             },
         ),
         Commands::ExportManifest { storage, output } => {
-            cmd_export_manifest(&cli.config, &storage, output.as_deref(), cli.format)
+            cmd_export_manifest(&config_path, &storage, output.as_deref(), cli.format)
         }
         Commands::EmitManifest {
             source,
@@ -740,7 +804,7 @@ fn main() -> Result<()> {
             cooldown_secs,
             max_files,
         } => cmd_emit_manifest(
-            &cli.config,
+            &config_path,
             &source,
             &storage,
             output.as_deref(),
@@ -751,14 +815,14 @@ fn main() -> Result<()> {
             cli.format,
         ),
         Commands::ImportManifest { input, storage } => cmd_import_manifest(
-            &cli.config,
+            &config_path,
             &input,
             storage.as_deref(),
             cli.quiet,
             cli.format,
         ),
         Commands::NormalizeLenses { dry_run } => {
-            cmd_normalize_lenses(&cli.config, dry_run, cli.format)
+            cmd_normalize_lenses(&config_path, dry_run, cli.format)
         }
         Commands::LinkDerivatives {
             dry_run,
@@ -767,7 +831,7 @@ fn main() -> Result<()> {
             raw_only,
             limit,
         } => cmd_link_derivatives(
-            &cli.config,
+            &config_path,
             DerivativeLinkOptions {
                 dry_run,
                 storage_id: storage,
@@ -777,7 +841,7 @@ fn main() -> Result<()> {
             limit,
             cli.format,
         ),
-        Commands::Status => cmd_status(&cli.config, cli.format),
+        Commands::Status => cmd_status(&config_path, cli.format),
         Commands::Stats(args) => {
             let StatsArgs {
                 percent,
@@ -803,7 +867,7 @@ fn main() -> Result<()> {
                 coverage_by_bytes,
             } = *args;
             cmd_stats(
-                &cli.config,
+                &config_path,
                 StatsOpts {
                     show_percent: percent,
                     show_by_domain: by_domain,
@@ -837,7 +901,7 @@ fn main() -> Result<()> {
             min_bytes,
             limit,
         } => cmd_duplicates(
-            &cli.config,
+            &config_path,
             DuplicateFilter {
                 storage_id: storage,
                 include_backups,
@@ -882,7 +946,7 @@ fn main() -> Result<()> {
                 None => None,
             };
             cmd_find(
-                &cli.config,
+                &config_path,
                 FindFilter {
                     storage_id: storage,
                     format: ext_format,
@@ -922,7 +986,7 @@ fn main() -> Result<()> {
             cooldown_secs,
             dry_run,
         } => cmd_verify(
-            &cli.config,
+            &config_path,
             VerifyOpts {
                 storage_filter: storage.as_deref(),
                 older_than_days,
@@ -940,7 +1004,7 @@ fn main() -> Result<()> {
             incomplete,
             limit,
         } => cmd_journal(
-            &cli.config,
+            &config_path,
             JournalFilter {
                 op_type,
                 state,
@@ -958,7 +1022,7 @@ fn main() -> Result<()> {
             include_sidecars,
             dry_run,
         } => cmd_ingest(
-            &cli.config,
+            &config_path,
             IngestOpts {
                 source: &source,
                 dst_storage_id: &to,
@@ -980,7 +1044,7 @@ fn main() -> Result<()> {
             limit,
             dry_run,
         } => cmd_quarantine(
-            &cli.config,
+            &config_path,
             QuarantineOpts {
                 list_only: list,
                 duplicates,
@@ -993,7 +1057,7 @@ fn main() -> Result<()> {
             cli.format,
         ),
         Commands::Restore { id, all, dry_run } => {
-            cmd_restore(&cli.config, id, all, dry_run, cli.format)
+            cmd_restore(&config_path, id, all, dry_run, cli.format)
         }
         Commands::SyncBackup {
             to,
@@ -1004,7 +1068,7 @@ fn main() -> Result<()> {
             cooldown_secs,
             dry_run,
         } => cmd_sync_backup(
-            &cli.config,
+            &config_path,
             SyncBackupOpts {
                 dst_storage_id: &to,
                 from_storage_id: from.as_deref(),
@@ -1026,7 +1090,7 @@ fn main() -> Result<()> {
             if let Some(n) = db_scale {
                 cmd_benchmark_db_scale(n, cli.format)
             } else if let Some(target) = path {
-                cmd_benchmark(&cli.config, &target, limit, with_exiftool, cli.format)
+                cmd_benchmark(&config_path, &target, limit, with_exiftool, cli.format)
             } else {
                 anyhow::bail!(
                     "benchmark requires either a target directory <PATH> or --db-scale <N>"
@@ -1038,14 +1102,35 @@ fn main() -> Result<()> {
             path_contains,
             show,
             dry_run,
-        } => cmd_prune_missing(&cli.config, storage, path_contains, show, dry_run, cli.format),
+        } => cmd_prune_missing(&config_path, storage, path_contains, show, dry_run, cli.format),
         Commands::Recover(args) => cmd_recover(
-            &cli.config,
+            &config_path,
             RecoverOpts {
                 cleanup_tmp: args.cleanup_tmp,
                 storage_filter: args.storage.as_deref(),
                 min_age_mins: args.min_age_mins,
                 limit: (args.limit > 0).then_some(args.limit),
+                dry_run: args.dry_run,
+            },
+            cli.format,
+        ),
+        Commands::DbBackup(args) => cmd_db_backup(
+            &config_path,
+            DbBackupOpts {
+                output: args.output.as_deref(),
+                keep: args.keep,
+                mirror: args.mirror,
+                mirror_storage: args.mirror_storage.as_deref(),
+                dry_run: args.dry_run,
+            },
+            cli.format,
+        ),
+        Commands::DbRestore(args) => cmd_db_restore(
+            &config_path,
+            DbRestoreOpts {
+                backup_db: &args.backup_db,
+                to_db: args.to.as_deref(),
+                config_from: args.config_from.as_deref(),
                 dry_run: args.dry_run,
             },
             cli.format,
@@ -4252,6 +4337,491 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
         }
     }
 
+    Ok(())
+}
+
+struct DbBackupOpts<'a> {
+    output: Option<&'a Path>,
+    keep: usize,
+    mirror: bool,
+    mirror_storage: Option<&'a str>,
+    dry_run: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DbBackupReport {
+    dry_run: bool,
+    source_db: String,
+    output_path: String,
+    snapshot_bytes: u64,
+    rotated_out: Vec<String>,
+    mirror_storage_id: Option<String>,
+    mirror_db_path: Option<String>,
+    mirror_config_path: Option<String>,
+    mirror_rotated_out: Vec<String>,
+}
+
+fn default_db_backup_dir(config_path: &Path, db_path: &Path) -> PathBuf {
+    if let Some(app) = default_app_paths() {
+        if config_path == app.config_path {
+            return app.backup_dir;
+        }
+    }
+    db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("backups")
+}
+
+fn drive_letter_upper(path: &Path) -> Option<u8> {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(bytes[0].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn select_mirror_storage<'a>(
+    cfg: &'a Config,
+    db_path: &Path,
+    explicit_id: Option<&str>,
+) -> Result<&'a StorageConfig> {
+    if let Some(id) = explicit_id {
+        let st = cfg
+            .storages
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| anyhow::anyhow!("mirror storage '{id}' not found in config"))?;
+        if !st.allows_mutation() {
+            anyhow::bail!(
+                "Fail Closed: mirror storage '{}' is read_only or external backup and cannot be written",
+                st.id
+            );
+        }
+        if !st.root.is_dir() {
+            anyhow::bail!(
+                "mirror storage '{}' is offline/inaccessible: {}",
+                st.id,
+                st.root.display()
+            );
+        }
+        return Ok(st);
+    }
+
+    let db_drive = drive_letter_upper(db_path);
+    let mut candidates: Vec<&StorageConfig> = cfg
+        .storages
+        .iter()
+        .filter(|s| {
+            s.allows_mutation() && s.tier != StorageTier::Quarantine && s.root.is_dir()
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        anyhow::bail!(
+            "no online writable managed storage available for separate-domain metadata mirror"
+        );
+    }
+
+    candidates.sort_by_key(|s| {
+        let is_different_drive = match (db_drive, drive_letter_upper(&s.root)) {
+            (Some(d1), Some(d2)) => d1 != d2,
+            (Some(_), None) => true, // UNC / network share is a separate failure domain
+            _ => s.media == MediaType::Nas,
+        };
+        let tier_rank = match s.tier {
+            StorageTier::Backup => 0,
+            StorageTier::Archive => 1,
+            StorageTier::Warm => 2,
+            StorageTier::Hot => 3,
+            _ => 4,
+        };
+        (!is_different_drive, tier_rank, s.id.clone())
+    });
+
+    Ok(candidates[0])
+}
+
+fn rotate_db_snapshots(
+    dir: &Path,
+    keep: usize,
+    pending_new_name: Option<&str>,
+    dry_run: bool,
+) -> Result<Vec<String>> {
+    if keep == 0 || !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut names: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with("wing-photovault-") && name.ends_with(".db") {
+            names.push((name, entry.path()));
+        }
+    }
+    if let Some(new_name) = pending_new_name {
+        if !names.iter().any(|(n, _)| n == new_name) {
+            names.push((new_name.to_string(), dir.join(new_name)));
+        }
+    }
+    // Descending lexicographical order matches newest-first YYYYMMDD-HHMMSS timestamps
+    names.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut removed = Vec::new();
+    for (name, path) in names.into_iter().skip(keep) {
+        if pending_new_name == Some(name.as_str()) {
+            continue;
+        }
+        if !dry_run && path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        removed.push(path.to_string_lossy().into_owned());
+    }
+    Ok(removed)
+}
+
+fn cmd_db_backup(config_path: &Path, opts: DbBackupOpts<'_>, format: OutputFormat) -> Result<()> {
+    let cfg = load_config_or_default(config_path)?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!(
+            "database does not exist: {}",
+            cfg.general.db_path.display()
+        );
+    }
+
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let auto_name = format!("wing-photovault-{stamp}.db");
+    let (output_path, is_auto_named) = match opts.output {
+        Some(p) => (p.to_path_buf(), false),
+        None => (
+            default_db_backup_dir(config_path, &cfg.general.db_path).join(&auto_name),
+            true,
+        ),
+    };
+
+    let want_mirror = opts.mirror || opts.mirror_storage.is_some();
+    let mirror_st = if want_mirror {
+        Some(select_mirror_storage(
+            &cfg,
+            &cfg.general.db_path,
+            opts.mirror_storage,
+        )?)
+    } else {
+        None
+    };
+
+    let mut report = DbBackupReport {
+        dry_run: opts.dry_run,
+        source_db: cfg.general.db_path.to_string_lossy().into_owned(),
+        output_path: output_path.to_string_lossy().into_owned(),
+        snapshot_bytes: 0,
+        rotated_out: Vec::new(),
+        mirror_storage_id: mirror_st.map(|s| s.id.clone()),
+        mirror_db_path: None,
+        mirror_config_path: None,
+        mirror_rotated_out: Vec::new(),
+    };
+
+    if opts.dry_run {
+        if is_auto_named {
+            if let Some(dir) = output_path.parent() {
+                report.rotated_out = rotate_db_snapshots(dir, opts.keep, Some(&auto_name), true)?;
+            }
+        }
+        if let Some(st) = mirror_st {
+            let meta_dir = st.root.join(META_BACKUP_DIR_NAME);
+            report.mirror_db_path = Some(meta_dir.join(&auto_name).to_string_lossy().into_owned());
+            if config_path.is_file() {
+                report.mirror_config_path = Some(
+                    meta_dir
+                        .join("wing-photovault.toml")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            report.mirror_rotated_out =
+                rotate_db_snapshots(&meta_dir, opts.keep, Some(&auto_name), true)?;
+        }
+    } else {
+        let db = Database::open(&cfg.general.db_path)?;
+        report.snapshot_bytes = db.backup_to_snapshot(&output_path)?;
+        if is_auto_named {
+            if let Some(dir) = output_path.parent() {
+                report.rotated_out = rotate_db_snapshots(dir, opts.keep, None, false)?;
+            }
+        }
+        if let Some(st) = mirror_st {
+            let meta_dir = st.root.join(META_BACKUP_DIR_NAME);
+            std::fs::create_dir_all(&meta_dir)?;
+            let mirror_db = meta_dir.join(&auto_name);
+            let snap_hash = hash_file(&output_path, HashAlgorithm::Blake3, false)?.hash_hex;
+            let copy_res = verified_copy_file(
+                &output_path,
+                &mirror_db,
+                HashAlgorithm::Blake3,
+                Some(&snap_hash),
+                false,
+            );
+            if !matches!(
+                copy_res.status,
+                CopyStatus::Copied | CopyStatus::SkippedIdentical
+            ) {
+                anyhow::bail!(
+                    "failed to mirror DB snapshot to {}: {:?}",
+                    mirror_db.display(),
+                    copy_res.detail
+                );
+            }
+            report.mirror_db_path = Some(mirror_db.to_string_lossy().into_owned());
+
+            if config_path.is_file() {
+                let mirror_cfg = meta_dir.join("wing-photovault.toml");
+                let cfg_bytes = std::fs::read(config_path)?;
+                let tmp_cfg = meta_dir.join(format!(".config-{}.tmp", std::process::id()));
+                std::fs::write(&tmp_cfg, &cfg_bytes)?;
+                if mirror_cfg.exists() {
+                    std::fs::remove_file(&mirror_cfg)?;
+                }
+                std::fs::rename(&tmp_cfg, &mirror_cfg)?;
+                report.mirror_config_path = Some(mirror_cfg.to_string_lossy().into_owned());
+            }
+
+            report.mirror_rotated_out = rotate_db_snapshots(&meta_dir, opts.keep, None, false)?;
+        }
+    }
+
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Jsonl => println!("{}", serde_json::to_string(&report)?),
+        OutputFormat::Text => {
+            if report.dry_run {
+                println!("=== DB Backup Dry-Run (no files created or removed) ===");
+            } else {
+                println!("=== DB Backup Completed (VACUUM INTO + integrity_check OK) ===");
+            }
+            println!("Source DB   : {}", report.source_db);
+            println!(
+                "Snapshot    : {}{}",
+                report.output_path,
+                if report.snapshot_bytes > 0 {
+                    format!(" ({})", human_bytes(report.snapshot_bytes))
+                } else {
+                    String::new()
+                }
+            );
+            if !report.rotated_out.is_empty() {
+                println!(
+                    "Rotated old : {} file(s) (keep={})",
+                    report.rotated_out.len(),
+                    opts.keep
+                );
+            }
+            if let Some(mid) = &report.mirror_storage_id {
+                println!("Mirror dest : {mid}");
+                if let Some(mp) = &report.mirror_db_path {
+                    println!("  DB mirror : {mp}");
+                }
+                if let Some(mc) = &report.mirror_config_path {
+                    println!("  Config    : {mc}");
+                }
+                if !report.mirror_rotated_out.is_empty() {
+                    println!(
+                        "  Rotated   : {} file(s)",
+                        report.mirror_rotated_out.len()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct DbRestoreOpts<'a> {
+    backup_db: &'a Path,
+    to_db: Option<&'a Path>,
+    config_from: Option<&'a Path>,
+    dry_run: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DbRestoreReport {
+    dry_run: bool,
+    source_snapshot: String,
+    target_db: String,
+    previous_db_backup: Option<String>,
+    restored_bytes: u64,
+    config_restored_to: Option<String>,
+    previous_config_backup: Option<String>,
+}
+
+fn cmd_db_restore(
+    config_path: &Path,
+    opts: DbRestoreOpts<'_>,
+    format: OutputFormat,
+) -> Result<()> {
+    if !opts.backup_db.is_file() {
+        anyhow::bail!(
+            "backup snapshot does not exist: {}",
+            opts.backup_db.display()
+        );
+    }
+
+    // Fail Closed: verify snapshot integrity BEFORE touching any destination file.
+    {
+        let snap = Database::open_read_only(opts.backup_db)
+            .with_context(|| format!("failed to open snapshot DB: {}", opts.backup_db.display()))?;
+        let issues = snap.integrity_check()?;
+        if !issues.is_empty() {
+            anyhow::bail!(
+                "Fail Closed: snapshot DB failed integrity_check: {}",
+                issues.join("; ")
+            );
+        }
+    }
+
+    if let Some(cfg_src) = opts.config_from {
+        if !cfg_src.is_file() {
+            anyhow::bail!("config backup does not exist: {}", cfg_src.display());
+        }
+        Config::load(cfg_src)
+            .with_context(|| format!("Fail Closed: config backup failed validation: {}", cfg_src.display()))?;
+    }
+
+    let target_db = match opts.to_db {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let cfg_src = opts.config_from.unwrap_or(config_path);
+            load_config_or_default(cfg_src)?.general.db_path
+        }
+    };
+
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let prev_db_bak = if target_db.exists() {
+        let mut s = target_db.as_os_str().to_os_string();
+        s.push(format!(".pre-restore-{stamp}.bak"));
+        Some(PathBuf::from(s))
+    } else {
+        None
+    };
+
+    let mut report = DbRestoreReport {
+        dry_run: opts.dry_run,
+        source_snapshot: opts.backup_db.to_string_lossy().into_owned(),
+        target_db: target_db.to_string_lossy().into_owned(),
+        previous_db_backup: prev_db_bak
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        restored_bytes: std::fs::metadata(opts.backup_db)?.len(),
+        config_restored_to: opts
+            .config_from
+            .map(|_| config_path.to_string_lossy().into_owned()),
+        previous_config_backup: None,
+    };
+
+    if !opts.dry_run {
+        if let Some(parent) = target_db.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        if let Some(bak) = &prev_db_bak {
+            std::fs::copy(&target_db, bak)?;
+        }
+
+        // Copy snapshot via temp file + BLAKE3 hash verification before atomic replace.
+        let src_hash = hash_file(opts.backup_db, HashAlgorithm::Blake3, false)?.hash_hex;
+        let tmp_dst = target_db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".wingpv-restore-{}.tmp", std::process::id()));
+        if tmp_dst.exists() {
+            let _ = std::fs::remove_file(&tmp_dst);
+        }
+        let copy_res = verified_copy_file(
+            opts.backup_db,
+            &tmp_dst,
+            HashAlgorithm::Blake3,
+            Some(&src_hash),
+            false,
+        );
+        if copy_res.status != CopyStatus::Copied {
+            let _ = std::fs::remove_file(&tmp_dst);
+            anyhow::bail!("verified restore copy failed: {:?}", copy_res.detail);
+        }
+
+        // Remove stale WAL/SHM sidecar files before swapping in the clean snapshot.
+        for suffix in ["-wal", "-shm"] {
+            let mut side = target_db.as_os_str().to_os_string();
+            side.push(suffix);
+            let p = PathBuf::from(side);
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        if target_db.exists() {
+            std::fs::remove_file(&target_db)?;
+        }
+        std::fs::rename(&tmp_dst, &target_db)?;
+
+        // Final integrity check on restored DB
+        let restored_db = Database::open_read_only(&target_db)?;
+        let issues = restored_db.integrity_check()?;
+        if !issues.is_empty() {
+            anyhow::bail!(
+                "restored DB failed post-restore integrity_check: {}",
+                issues.join("; ")
+            );
+        }
+
+        if let Some(cfg_src) = opts.config_from {
+            if let Some(parent) = config_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            if config_path.exists() {
+                let mut bak = config_path.as_os_str().to_os_string();
+                bak.push(format!(".pre-restore-{stamp}.bak"));
+                let bak_path = PathBuf::from(bak);
+                std::fs::copy(config_path, &bak_path)?;
+                report.previous_config_backup = Some(bak_path.to_string_lossy().into_owned());
+            }
+            std::fs::copy(cfg_src, config_path)?;
+        }
+    }
+
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Jsonl => println!("{}", serde_json::to_string(&report)?),
+        OutputFormat::Text => {
+            if report.dry_run {
+                println!("=== DB Restore Dry-Run (snapshot integrity_check OK, no files changed) ===");
+            } else {
+                println!("=== DB Restore Completed (verified & integrity_check OK) ===");
+            }
+            println!(
+                "Snapshot  : {} ({})",
+                report.source_snapshot,
+                human_bytes(report.restored_bytes)
+            );
+            println!("Target DB : {}", report.target_db);
+            if let Some(bak) = &report.previous_db_backup {
+                println!("Prev DB   : backed up to {bak}");
+            }
+            if let Some(cfg_dst) = &report.config_restored_to {
+                println!("Config    : restored to {cfg_dst}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -7750,5 +8320,167 @@ backup_mode = "external"
         assert!(hot_photo.exists());
         assert!(!hot_tmp.exists());
         assert!(ro_tmp.exists()); // read_only / external backup MUST stay untouched
+    }
+
+    #[test]
+    fn db_backup_mirror_and_restore_work_with_read_only_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed_root = dir.path().join("managed_nas");
+        let ro_root = dir.path().join("external_ro");
+        std::fs::create_dir_all(&managed_root).unwrap();
+        std::fs::create_dir_all(&ro_root).unwrap();
+
+        let db_path = dir.path().join("prod.db");
+        let cfg_path = dir.path().join("wing-photovault.toml");
+        let cfg = Config {
+            host: wing_photovault_core::config::HostConfig {
+                id: "ikaros".into(),
+                name: "Ikaros".into(),
+            },
+            general: wing_photovault_core::config::GeneralConfig {
+                db_path: db_path.clone(),
+                ..Default::default()
+            },
+            storages: vec![
+                StorageConfig {
+                    id: "nas_managed".into(),
+                    root: managed_root.clone(),
+                    media: MediaType::Nas,
+                    tier: StorageTier::Backup,
+                    access_mode: AccessMode::Managed,
+                    backup_mode: BackupMode::Managed,
+                    failure_domain: Some("nas-eagle".into()),
+                    volume_id: None,
+                    priority: None,
+                    io_workers: None,
+                    exclude_paths: vec![],
+                },
+                StorageConfig {
+                    id: "nas_external".into(),
+                    root: ro_root.clone(),
+                    media: MediaType::Nas,
+                    tier: StorageTier::Backup,
+                    access_mode: AccessMode::ReadOnly,
+                    backup_mode: BackupMode::External,
+                    failure_domain: Some("nas-saturn".into()),
+                    volume_id: None,
+                    priority: None,
+                    io_workers: None,
+                    exclude_paths: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        wing_photovault_core::config_edit::save_config_safely(&cfg_path, None, &cfg).unwrap();
+
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_host("ikaros", "Ikaros", "windows").unwrap();
+        for s in &cfg.storages {
+            db.upsert_storage(s, "ikaros", StorageStatus::Online)
+                .unwrap();
+        }
+        let run_id = db.start_scan_run("nas_managed", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "nas_managed".into(),
+                rel_path: "2026/IMG_9999.CR3".into(),
+                file_name: "IMG_9999.CR3".into(),
+                file_stem: "IMG_9999".into(),
+                ext: ".cr3".into(),
+                byte_size: 4096,
+                mtime_ns: 100,
+                ctime_ns: None,
+                media_kind: wing_photovault_core::model::MediaKind::Raw,
+                format: "cr3".into(),
+                role: FileRole::Backup,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "snap_hash_9999".into(),
+                partial_hash: None,
+                metadata: None,
+            }],
+            run_id,
+        )
+        .unwrap();
+        drop(db);
+
+        // 1. Explicit read_only/external mirror target MUST fail closed
+        let err = cmd_db_backup(
+            &cfg_path,
+            DbBackupOpts {
+                output: None,
+                keep: 5,
+                mirror: true,
+                mirror_storage: Some("nas_external"),
+                dry_run: false,
+            },
+            OutputFormat::Json,
+        );
+        assert!(err.is_err());
+        assert!(!ro_root.join(META_BACKUP_DIR_NAME).exists());
+
+        // 2. Dry-run must not write anything
+        let snap_out = dir.path().join("snap.db");
+        cmd_db_backup(
+            &cfg_path,
+            DbBackupOpts {
+                output: Some(&snap_out),
+                keep: 5,
+                mirror: true,
+                mirror_storage: None,
+                dry_run: true,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+        assert!(!snap_out.exists());
+        assert!(!managed_root.join(META_BACKUP_DIR_NAME).exists());
+
+        // 3. Real db-backup with separate-domain mirror succeeds
+        cmd_db_backup(
+            &cfg_path,
+            DbBackupOpts {
+                output: Some(&snap_out),
+                keep: 5,
+                mirror: true,
+                mirror_storage: None,
+                dry_run: false,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+        assert!(snap_out.is_file());
+        let meta_dir = managed_root.join(META_BACKUP_DIR_NAME);
+        assert!(meta_dir.join("wing-photovault.toml").is_file());
+
+        // 4. Corrupt snapshot MUST fail closed on db-restore
+        let bad_snap = dir.path().join("corrupt.db");
+        std::fs::write(&bad_snap, b"not-a-sqlite-database").unwrap();
+        assert!(cmd_db_restore(
+            &cfg_path,
+            DbRestoreOpts {
+                backup_db: &bad_snap,
+                to_db: Some(&dir.path().join("restored_bad.db")),
+                config_from: None,
+                dry_run: false,
+            },
+            OutputFormat::Json,
+        )
+        .is_err());
+
+        // 5. Valid db-restore recovers full catalog cleanly
+        let restored_path = dir.path().join("restored.db");
+        cmd_db_restore(
+            &cfg_path,
+            DbRestoreOpts {
+                backup_db: &snap_out,
+                to_db: Some(&restored_path),
+                config_from: None,
+                dry_run: false,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let restored_db = Database::open_read_only(&restored_path).unwrap();
+        assert_eq!(restored_db.status().unwrap().total_assets, 1);
     }
 }

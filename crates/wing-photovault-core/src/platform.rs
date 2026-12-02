@@ -3,6 +3,115 @@
 
 use std::path::{Path, PathBuf};
 
+/// Reserved metadata mirror directory placed under a separate-failure-domain managed storage root
+/// for DB + config disaster-recovery snapshots. Automatically skipped by the file scanner.
+pub const META_BACKUP_DIR_NAME: &str = ".wing-photovault-meta";
+
+/// Standard OS-appropriate production directories for WING PhotoVault (no admin privileges required).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPaths {
+    pub bin_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub backup_dir: PathBuf,
+}
+
+/// Return the standard production layout for the current user:
+/// - Windows: `%LOCALAPPDATA%\WING-PhotoVault\{bin,config,data,backups}`
+/// - Unix/macOS: `~/.local/bin`, `~/.config/wing-photovault`, `~/.local/share/wing-photovault`
+pub fn default_app_paths() -> Option<AppPaths> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|u| PathBuf::from(u).join("AppData").join("Local"))
+            })?;
+        let root = base.join("WING-PhotoVault");
+        let bin_dir = root.join("bin");
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        let backup_dir = root.join("backups");
+        Some(AppPaths {
+            config_path: config_dir.join("wing-photovault.toml"),
+            db_path: data_dir.join("wing-photovault.db"),
+            bin_dir,
+            config_dir,
+            data_dir,
+            backup_dir,
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let bin_dir = home.join(".local").join("bin");
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("wing-photovault");
+        let data_dir = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("share"))
+            .join("wing-photovault");
+        let backup_dir = data_dir.join("backups");
+        Some(AppPaths {
+            config_path: config_dir.join("wing-photovault.toml"),
+            db_path: data_dir.join("wing-photovault.db"),
+            bin_dir,
+            config_dir,
+            data_dir,
+            backup_dir,
+        })
+    }
+}
+
+/// Resolve the effective configuration file path using the standard precedence order:
+/// 1. Explicit `--config <PATH>` CLI argument
+/// 2. `WINGPV_CONFIG` environment variable (when non-empty)
+/// 3. `./wing-photovault.toml` in the current working directory (when present; ideal for dev repos)
+/// 4. Standard OS production config path (`default_app_paths().config_path`, when present)
+/// 5. Fallback `./wing-photovault.toml`
+pub fn resolve_default_config_path(cli_override: Option<&Path>) -> PathBuf {
+    resolve_config_path_with(
+        cli_override,
+        std::env::var_os("WINGPV_CONFIG").as_deref(),
+        Path::new("wing-photovault.toml"),
+        default_app_paths().map(|p| p.config_path).as_deref(),
+    )
+}
+
+pub(crate) fn resolve_config_path_with(
+    cli_override: Option<&Path>,
+    env_override: Option<&std::ffi::OsStr>,
+    cwd_candidate: &Path,
+    prod_candidate: Option<&Path>,
+) -> PathBuf {
+    if let Some(p) = cli_override {
+        return p.to_path_buf();
+    }
+    if let Some(env_val) = env_override {
+        let s = env_val.to_string_lossy();
+        if !s.trim().is_empty() {
+            return PathBuf::from(s.trim());
+        }
+    }
+    if cwd_candidate.is_file() {
+        return cwd_candidate.to_path_buf();
+    }
+    if let Some(prod) = prod_candidate {
+        if prod.is_file() {
+            return prod.to_path_buf();
+        }
+    }
+    cwd_candidate.to_path_buf()
+}
+
 /// A candidate drive or mount point discovered on the local host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedDrive {
@@ -150,5 +259,51 @@ mod tests {
         );
         assert_eq!(suggest_path_token(Path::new(r"J:\Users\yshd\Pictures")), "j");
         assert_eq!(suggest_path_token(Path::new("/mnt/photo-archive")), "photo_archive");
+    }
+
+    #[test]
+    fn resolves_config_path_in_standard_precedence_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd_cfg = dir.path().join("cwd.toml");
+        let prod_cfg = dir.path().join("prod.toml");
+        let cli_cfg = dir.path().join("cli.toml");
+        let env_cfg = dir.path().join("env.toml");
+
+        // 5. Neither exists -> fallback to cwd_candidate
+        assert_eq!(
+            resolve_config_path_with(None, None, &cwd_cfg, Some(&prod_cfg)),
+            cwd_cfg
+        );
+
+        // 4. Only prod exists -> pick prod
+        std::fs::write(&prod_cfg, "").unwrap();
+        assert_eq!(
+            resolve_config_path_with(None, None, &cwd_cfg, Some(&prod_cfg)),
+            prod_cfg
+        );
+
+        // 3. Both cwd and prod exist -> cwd wins (dev isolation)
+        std::fs::write(&cwd_cfg, "").unwrap();
+        assert_eq!(
+            resolve_config_path_with(None, None, &cwd_cfg, Some(&prod_cfg)),
+            cwd_cfg
+        );
+
+        // 2. WINGPV_CONFIG beats cwd & prod
+        assert_eq!(
+            resolve_config_path_with(None, Some(env_cfg.as_os_str()), &cwd_cfg, Some(&prod_cfg)),
+            env_cfg
+        );
+
+        // 1. Explicit --config beats everything
+        assert_eq!(
+            resolve_config_path_with(
+                Some(&cli_cfg),
+                Some(env_cfg.as_os_str()),
+                &cwd_cfg,
+                Some(&prod_cfg)
+            ),
+            cli_cfg
+        );
     }
 }

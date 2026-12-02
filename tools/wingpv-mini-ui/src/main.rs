@@ -194,9 +194,9 @@ struct WingUiApp {
 }
 
 fn detect_default_config_path() -> PathBuf {
-    let local = PathBuf::from("wing-photovault.toml");
-    if local.is_file() {
-        return local;
+    let resolved = wing_photovault_core::platform::resolve_default_config_path(None);
+    if resolved.is_file() {
+        return resolved;
     }
     if let Ok(cur_exe) = std::env::current_exe() {
         if let Some(dir) = cur_exe.parent() {
@@ -208,7 +208,7 @@ fn detect_default_config_path() -> PathBuf {
             }
         }
     }
-    local
+    resolved
 }
 
 impl WingUiApp {

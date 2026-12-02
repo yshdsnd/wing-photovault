@@ -1,8 +1,8 @@
 # WING PhotoVault — 開発ステータス・引き継ぎメモ
 
 - Last Updated: 2026-12-02
-- Current Phase: **Phase 1〜3 完了（β 本番稼働中） → 次期 Phase 4（本番運用基盤・応答性・階層移動）設計メモ整理済み**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
-- Branch: `main`（ワークスペース 54 テスト＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
+- Current Phase: **Phase 1〜3 完了 ＋ Phase 4-1（本番／開発分離・`db-backup`/`db-restore`・別障害ドメイン自動ミラー・アップデートスクリプト）完了 → 次は Phase 4-2（応答速度改善・事前集計キャッシュ）**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
+- Branch: `main`（ワークスペース 56 テスト＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 > ユーザー目線の段階的導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)、AI 運用プレイブックは [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) を参照してください。
@@ -102,13 +102,11 @@
 - `Ikaros`（NVMe `ssd_hot_j/g/i` + SATA `ssd_warm_d/e` + HDD `hdd_archive_f` + `eagle` Managed Backup）で **220,451 アセット / 420,019 コンテンツ / 9.32 TB** の実データ管理稼働済み（CFexpress 286.11 GB を ~550 MB/s で実取り込み、`eagle` への `sync-backup` 実稼働・`io_workers = 4`）。
 - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン完走＆`import-manifest` 取り込み完了。築城基地航空祭（5,663 枚）の `Ikaros` SSD `ingest` → `eagle` Managed Backup → 翌朝 `eagle` cron `rsync` で `saturn` 複製まで 3-2-1 実運用サイクルを一巡達成。
 
-### Phase 4: 本番運用基盤・応答性・階層移動（次期・最優先 / Proposed 開発メモ）
-1. **本番／開発分離・アップデートインストーラ＆ DB スナップショット（最優先）**:
-   - 本番環境を `%LOCALAPPDATA%\WING-PhotoVault\`（`bin/`・`config/`・`data/`・`backups/`；Unix 系は `~/.local/bin`・`~/.config/wing-photovault`・`~/.local/share/wing-photovault`）に集約し、開発リポジトリ内のバイナリ・DB と完全分離して並行運用。
-   - デフォルト設定探索順を `--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ 本番標準配置 とし、どこから実行しても安全に本番／開発を使い分け。
-   - アップデートスクリプト（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）：起動中チェック → SQLite `VACUUM INTO` による本番 DB の自動退避 → release バイナリ差し替え（初回はユーザー `PATH`・スタートメニュー登録）→ `wingpv status` 疎通確認。
-   - `wingpv db-backup <OUT.db>`（SQLite `VACUUM INTO`）：WAL 整合を保った 1 ファイルスナップショットを作成し、本番バックアップおよび開発用 DB クローン複製に活用。
-   - **別障害ドメインへの DB＋設定の自動ミラーバックアップ（OS ドライブ故障対策）**: C: ドライブがクラッシュして OS 再インストールになっても写真ディスクが無事なら 9 TB 再スキャンなしで即復帰できるよう、`wing-photovault.db`（スナップショット＋世代ローテーション）と `wing-photovault.toml` を、別 `failure_domain` の管理対象ストレージ（`<root>/.wing-photovault-meta/`、`read_only`/`external` には絶対書かない＆スキャナ自動除外）へ自動退避し、`db-restore` で即原状復帰。
+### Phase 4: 本番運用基盤・応答性・階層移動（進行中）
+1. **✅ 本番／開発分離・アップデートインストーラ＆ DB スナップショット（Step 4-1 完了）**:
+   - 標準設定探索順（`--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ 本番標準配置 `%LOCALAPPDATA%\WING-PhotoVault\config\` / `~/.config/wing-photovault/`）を Core / CLI / UI 共通で実装。
+   - `wingpv db-backup [OUT.db] [--keep N] [--mirror] [--mirror-storage ID] [--dry-run]`（SQLite `VACUUM INTO`＋`PRAGMA integrity_check`＋世代ローテーション＋別障害ドメイン `<root>/.wing-photovault-meta/` 自動ミラー、`read_only`/`external` Fail Closed 拒否＆スキャナ自動除外）および `wingpv db-restore <SNAP.db> [--to ...] [--config-from ...] [--dry-run]`（整合性事前検証＋BLAKE3 検証コピー＋旧 DB 自動退避）を実装。
+   - アップデート／インストールスクリプト（`scripts/install-windows.ps1` / `scripts/install-unix.sh`：起動中確認 → 自動 `db-backup` → release ビルド＆配置 → ユーザー `PATH`・スタートメニュー登録 → 疎通確認）を追加。
 2. **応答速度改善＆「読み込み中」フィードバック（だんまり解消）**:
    - `stats` / `check` など数秒かかる集計コマンドで無反応に見えないよう、`stderr` にスピナー／処理中メッセージを表示（`stdout` の `--format json` は汚さない）。
    - **書き込み時事前集計スナップショット（マテリアライズド・サマリー）＋オンデマンドキャッシュ**: DB 変更系コマンド完了直後に標準サマリー（`check`・基本 `stats`・`--coverage`）を DB 内スナップショットとして事前計算し、読み取り側は `SELECT` 1 発（数 ms）で初回から待ち時間ゼロ応答。フィルタ付き `stats` は `catalog_generation`＋条件ハッシュでオンデマンドキャッシュ＆更新時自動無効化。
