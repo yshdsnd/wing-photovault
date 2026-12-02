@@ -6992,7 +6992,7 @@ fn cmd_import(
         IngestOpts {
             source,
             dst_storage_id: &dst_id,
-            date_layout_raw: "yyyy_ymd",
+            date_layout_raw: "YYYY/YYYY_MM_DD",
             subdir,
             preserve_camera_dir: true,
             include_sidecars: true,
@@ -7024,7 +7024,7 @@ fn cmd_import(
         IngestOpts {
             source,
             dst_storage_id: &dst_id,
-            date_layout_raw: "yyyy_ymd",
+            date_layout_raw: "YYYY/YYYY_MM_DD",
             subdir,
             preserve_camera_dir: true,
             include_sidecars: true,
