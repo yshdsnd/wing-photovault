@@ -132,6 +132,7 @@
      - デフォルト設定探索順を `--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ 本番標準配置 とし、どこから実行しても安全に本番／開発を使い分け可能にする。
      - 開発の区切りで実行するアップデートスクリプト（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）：起動中チェック → SQLite `VACUUM INTO` による本番 DB の自動退避 → release バイナリ差し替え（初回はユーザー `PATH`・スタートメニュー登録）→ `wingpv status` 疎通確認。
      - `wingpv db-backup <OUT.db>`（SQLite `VACUUM INTO`）：WAL 整合を保った 1 ファイルスナップショットを作成し、再スキャン回避の本番バックアップおよび開発用 DB クローン複製に活用。
+     - **別障害ドメインへの DB＋設定の自動ミラーバックアップ（OS ドライブ故障対策）**: C: ドライブがクラッシュして OS 再インストールになっても写真ディスクが無事なら 9 TB 再スキャンなしで即復帰できるよう、`wing-photovault.db`（`VACUUM INTO` スナップショット＋世代ローテーション）と `wing-photovault.toml` を、別 `failure_domain` の管理対象ストレージ（内蔵 SSD / Archive HDD / Managed Backup NAS 等の `<root>/.wing-photovault-meta/`、`read_only`/`external` には絶対書かない＆スキャナ自動除外）へ自動バックアップし、OS 再構築後に `db-restore` で即原状復帰できる仕組み。
    - **`link-derivatives` の画像比較プレビュー・確信度フィルタ・別物マーク（除外／復活）＆ 誤紐付け解除（`unlink-derivative`）**: 確信度別フィルタとフォルダ単位グループレビューで大量候補を絞り込み、要確認分だけサムネイル比較して別物マーク／復活・誤統合時の独立 Asset への安全再分離を行える仕組み。
    - 各種バックアップ先向けの設定テンプレート整備と `wingpv` / `wingpv-agent` マルチターゲット静的ビルド配布。
 
