@@ -292,6 +292,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("link-derivatives", "storage", UiLang::Ja) => Some("派生物候補の JPEG を特定ストレージ ID に限定（元写真は全ストレージから検索）"),
         ("link-derivatives", "path_contains", UiLang::Ja) => Some("派生物候補の相対パス部分一致フィルタ（大文字小文字無視）"),
         ("link-derivatives", "raw_only", UiLang::Ja) => Some("RAW を持つ元アセットへの紐付けのみ行う（JPEG 同士はスキップ）"),
+        ("link-derivatives", "min_confidence", UiLang::Ja) => Some("紐付け対象とする最小確証度（high=シリアル/WPV ID/時刻+サブ秒+機種+ファイル名, medium=時刻+機種等, low=全件）"),
+        ("link-derivatives", "confidence", UiLang::Ja) => Some("特定の確証度ランクのみ抽出・適用（例: --dry-run --confidence low）"),
         ("link-derivatives", "limit", UiLang::Ja) => Some("テキスト出力に表示する一致サンプル件数（0 で全件）"),
 
         // stats

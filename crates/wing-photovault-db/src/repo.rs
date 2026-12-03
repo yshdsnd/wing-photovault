@@ -64,6 +64,41 @@ pub struct SidecarLinkReport {
     pub unmatched_or_ambiguous: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DerivativeConfidence {
+    Low,
+    Medium,
+    High,
+}
+
+impl DerivativeConfidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::High => "HIGH",
+            Self::Medium => "MED ",
+            Self::Low => "LOW ",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "high" | "h" => Some(Self::High),
+            "medium" | "med" | "m" => Some(Self::Medium),
+            "low" | "l" => Some(Self::Low),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DerivativeLinkOptions {
     /// Preview matches without modifying the database.
@@ -76,6 +111,10 @@ pub struct DerivativeLinkOptions {
     pub path_contains: Option<String>,
     /// Also link retouched/resized JPEG derivatives to original JPEG-only assets (when no RAW exists).
     pub include_jpeg_to_jpeg: bool,
+    /// Minimum confidence level required to link/include a match (`Low` = all).
+    pub min_confidence: DerivativeConfidence,
+    /// Optional exact confidence filter (e.g., inspect or apply only `low` or `medium` matches).
+    pub exact_confidence: Option<DerivativeConfidence>,
 }
 
 impl Default for DerivativeLinkOptions {
@@ -85,6 +124,8 @@ impl Default for DerivativeLinkOptions {
             storage_id: None,
             path_contains: None,
             include_jpeg_to_jpeg: true,
+            min_confidence: DerivativeConfidence::Low,
+            exact_confidence: None,
         }
     }
 }
@@ -98,6 +139,10 @@ pub struct DerivativeMatchRow {
     pub target_path: String,
     pub captured_at: String,
     pub match_reason: String,
+    pub confidence: DerivativeConfidence,
+    pub evidence: String,
+    pub matched_signals: Vec<String>,
+    pub missing_signals: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,7 +159,10 @@ pub struct DerivativeLinkReport {
     pub scanned_jpeg_assets: u64,
     pub linked_assets: u64,
     pub linked_files: u64,
+    pub by_confidence: BTreeMap<String, u64>,
+    pub by_evidence: BTreeMap<String, u64>,
     pub by_reason: BTreeMap<String, u64>,
+    pub filtered_by_confidence: u64,
     pub ambiguous_skipped: u64,
     pub matches: Vec<DerivativeMatchRow>,
     pub ambiguous_samples: Vec<DerivativeAmbiguousRow>,
@@ -758,6 +806,8 @@ pub struct FindRow {
     pub asset_public_id: Option<String>,
     pub storage_id: String,
     pub rel_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_path: Option<String>,
     pub role: String,
     pub presence: String,
     pub format: String,
@@ -2103,12 +2153,107 @@ impl Database {
                 .unwrap_or_default()
         };
 
+        let evaluate_evidence = |cand: &AssetBrief,
+                                 target: &AssetBrief,
+                                 reason: &str|
+         -> (DerivativeConfidence, String, Vec<String>, Vec<String>) {
+            let is_j2j = reason.starts_with("jpeg_to_jpeg:");
+            let is_wpv = reason == "wpv_asset_id";
+            let is_unique = reason == "timestamp_unique";
+
+            // `is_compatible` already guaranteed no conflicts whenever both sides are present.
+            let serial_matched = cand.camera_serial.is_some() && target.camera_serial.is_some();
+            let model_matched = cand.camera_model.is_some() && target.camera_model.is_some();
+            let subsec_matched = normalize_subsec(cand.captured_subsec.as_deref()).is_some()
+                && normalize_subsec(target.captured_subsec.as_deref()).is_some();
+            let stem_matched = cand.files.iter().any(|cf| {
+                target.files.iter().any(|tf| {
+                    derivative_stem_matches(&cf.file_stem, &tf.file_stem)
+                        || (is_j2j && derivative_stem_matches(&tf.file_stem, &cf.file_stem))
+                })
+            });
+            let exposure_matched = cand.focal_length_mm.is_some()
+                && target.focal_length_mm == cand.focal_length_mm
+                && cand.f_number.is_some()
+                && target.f_number == cand.f_number
+                && cand.shutter_speed_str.is_some()
+                && target.shutter_speed_str == cand.shutter_speed_str
+                && cand.iso.is_some()
+                && target.iso == cand.iso;
+
+            let mut matched = Vec::new();
+            if is_wpv {
+                matched.push("wpv_id".to_string());
+            }
+            matched.push("ts".to_string());
+            if serial_matched {
+                matched.push("serial".to_string());
+            }
+            if subsec_matched {
+                matched.push("subsec".to_string());
+            }
+            if model_matched {
+                matched.push("model".to_string());
+            }
+            if stem_matched {
+                matched.push("stem".to_string());
+            }
+            if exposure_matched {
+                matched.push("exposure".to_string());
+            }
+            if is_unique {
+                matched.push("unique".to_string());
+            }
+
+            let mut missing = Vec::new();
+            if !serial_matched {
+                missing.push("no-serial".to_string());
+            }
+            if !model_matched {
+                missing.push("no-model".to_string());
+            }
+
+            let confidence = if is_wpv
+                || serial_matched
+                || (subsec_matched && model_matched && stem_matched)
+            {
+                DerivativeConfidence::High
+            } else if model_matched
+                || (subsec_matched && stem_matched)
+                || (exposure_matched && stem_matched)
+            {
+                DerivativeConfidence::Medium
+            } else {
+                DerivativeConfidence::Low
+            };
+
+            let prefix = if is_j2j { "j2j:" } else { "" };
+            let evidence = if missing.is_empty() {
+                format!("{prefix}{}", matched.join("+"))
+            } else {
+                format!("{prefix}{} ({})", matched.join("+"), missing.join(","))
+            };
+            (confidence, evidence, matched, missing)
+        };
+
+        let confidence_passes = |conf: DerivativeConfidence| -> bool {
+            if conf < opts.min_confidence {
+                return false;
+            }
+            if let Some(exact) = opts.exact_confidence {
+                if conf != exact {
+                    return false;
+                }
+            }
+            true
+        };
+
         let mut report = DerivativeLinkReport {
             dry_run: opts.dry_run,
             scanned_jpeg_assets: jpg_only.iter().filter(|j| in_storage_scope(j)).count() as u64,
             ..Default::default()
         };
-        let mut linked_ids: HashSet<i64> = HashSet::new();
+        let mut handled_ids: HashSet<i64> = HashSet::new();
 
         // Phase 1: JPEG-only -> RAW-backed Original Asset
         for j in &jpg_only {
@@ -2194,9 +2339,21 @@ impl Database {
 
             match chosen {
                 Some((target, reason)) => {
-                    linked_ids.insert(j.asset_id);
+                    handled_ids.insert(j.asset_id);
+                    let (confidence, evidence, matched_signals, missing_signals) =
+                        evaluate_evidence(j, target, reason);
+                    if !confidence_passes(confidence) {
+                        report.filtered_by_confidence += 1;
+                        continue;
+                    }
                     report.linked_assets += 1;
                     report.linked_files += j.files.len() as u64;
+                    *report
+                        .by_confidence
+                        .entry(confidence.as_str().to_string())
+                        .or_insert(0) += 1;
+                    let ev_key = format!("[{}] {}", confidence.short_label().trim(), evidence);
+                    *report.by_evidence.entry(ev_key).or_insert(0) += 1;
                     *report.by_reason.entry(reason.to_string()).or_insert(0) += 1;
                     report.matches.push(DerivativeMatchRow {
                         derivative_asset_id: j.asset_id,
@@ -2206,6 +2363,10 @@ impl Database {
                         target_path: primary_path(target),
                         captured_at: j.captured_at.clone(),
                         match_reason: reason.to_string(),
+                        confidence,
+                        evidence,
+                        matched_signals,
+                        missing_signals,
                     });
                 }
                 None => {
@@ -2226,7 +2387,7 @@ impl Database {
         if opts.include_jpeg_to_jpeg {
             let mut rem_by_ts: HashMap<String, Vec<&AssetBrief>> = HashMap::new();
             for j in &jpg_only {
-                if !linked_ids.contains(&j.asset_id) {
+                if !handled_ids.contains(&j.asset_id) {
                     rem_by_ts.entry(j.captured_at.clone()).or_default().push(j);
                 }
             }
@@ -2275,10 +2436,22 @@ impl Database {
                         .collect();
                     if anchors.len() == 1 {
                         let target = anchors[0];
+                        let reason = "jpeg_to_jpeg:timestamp+stem";
+                        let (confidence, evidence, matched_signals, missing_signals) =
+                            evaluate_evidence(cand, target, reason);
+                        if !confidence_passes(confidence) {
+                            report.filtered_by_confidence += 1;
+                            continue;
+                        }
                         absorbed.insert(cand.asset_id);
                         report.linked_assets += 1;
                         report.linked_files += cand.files.len() as u64;
-                        let reason = "jpeg_to_jpeg:timestamp+stem";
+                        *report
+                            .by_confidence
+                            .entry(confidence.as_str().to_string())
+                            .or_insert(0) += 1;
+                        let ev_key = format!("[{}] {}", confidence.short_label().trim(), evidence);
+                        *report.by_evidence.entry(ev_key).or_insert(0) += 1;
                         *report.by_reason.entry(reason.to_string()).or_insert(0) += 1;
                         report.matches.push(DerivativeMatchRow {
                             derivative_asset_id: cand.asset_id,
@@ -2288,6 +2461,10 @@ impl Database {
                             target_path: primary_path(target),
                             captured_at: cand.captured_at.clone(),
                             match_reason: reason.to_string(),
+                            confidence,
+                            evidence,
+                            matched_signals,
+                            missing_signals,
                         });
                     }
                 }
@@ -4655,6 +4832,7 @@ impl Database {
                 asset_public_id: r.get(2)?,
                 storage_id: r.get(3)?,
                 rel_path: r.get(4)?,
+                full_path: None,
                 role: r.get(5)?,
                 presence: r.get(18)?,
                 format: r.get(6)?,
@@ -5941,27 +6119,42 @@ fn derivative_stem_matches(deriv_stem: &str, orig_stem: &str) -> bool {
     before_ok && after_ok
 }
 
-/// Extract a DCF 8-character camera frame identifier `(prefix4_lower, frame_number)` from a stem
-/// such as `1M5A6388`, `IMG_1234_edit`, `_MG_0010`, `CRW_6525`, or `DSC01234`.
+/// Extract a DCF 8-character camera frame identifier `(series_key, frame_number)` from a stem
+/// such as `1M5A6388`, `IMG_1234_edit`, `_MG_0010`, `CRW_6525`, `DSC01234`, or legacy Canon
+/// `NNN_MMMM` (e.g. `146_4698`, `147_4703`).
 fn extract_dcf_camera_frame(stem: &str) -> Option<(String, u32)> {
     let s = stem.trim();
     let bytes = s.as_bytes();
     if bytes.len() < 8 {
         return None;
     }
+    if bytes.len() > 8 && bytes[8].is_ascii_alphanumeric() {
+        return None;
+    }
     let prefix = &bytes[..4];
     let digits = &bytes[4..8];
+    if !digits.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    // Legacy Canon `NNN_MMMM` (3-digit folder number + '_' + 4-digit frame number, e.g. `146_4698`).
+    // Normalize to a common series key `"#nnn_"` and encode `(folder * 10_000 + frame)` so
+    // folder-rollover bursts (`146_4700` vs `147_4703`) are cleanly detected as distinct frames.
+    if prefix[0].is_ascii_digit()
+        && prefix[1].is_ascii_digit()
+        && prefix[2].is_ascii_digit()
+        && prefix[3] == b'_'
+    {
+        let folder = std::str::from_utf8(&prefix[..3]).ok()?.parse::<u32>().ok()?;
+        let frame = std::str::from_utf8(digits).ok()?.parse::<u32>().ok()?;
+        return Some(("#nnn_".to_string(), folder * 10_000 + frame));
+    }
+
     if !prefix
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
         || !prefix.iter().any(|b| b.is_ascii_alphabetic())
     {
-        return None;
-    }
-    if !digits.iter().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if bytes.len() > 8 && bytes[8].is_ascii_alphanumeric() {
         return None;
     }
     let prefix_str = std::str::from_utf8(prefix).ok()?.to_ascii_lowercase();
@@ -8968,6 +9161,7 @@ mod tests {
                 storage_id: Some("ssd_hot".into()),
                 path_contains: Some("Export".into()),
                 include_jpeg_to_jpeg: false,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(linked.linked_assets, 2);
@@ -8988,5 +9182,210 @@ mod tests {
         assert!(hashes.contains(&"raw2"));
         assert!(hashes.contains(&"exp2"));
         assert!(!hashes.contains(&"exp1"));
+    }
+
+    #[test]
+    fn link_derivatives_confidence_tiers_and_filtering_work() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("h1", "Host", "windows").unwrap();
+        let hot = StorageConfig {
+            id: "ssd_hot".into(),
+            root: PathBuf::from(r"G:\Photos"),
+            media: MediaType::Ssd,
+            tier: StorageTier::Hot,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("local".into()),
+            volume_id: None,
+            priority: Some(10),
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&hot, "h1", StorageStatus::Online).unwrap();
+        let run = db.start_scan_run("ssd_hot", "full").unwrap();
+
+        let mk_meta = |ts: &str, subsec: Option<&str>, model: Option<&str>, serial: Option<&str>| {
+            Some(ExtractedMetadata {
+                extractor: "test".into(),
+                captured_at: Some(ts.into()),
+                captured_subsec: subsec.map(str::to_string),
+                camera_make: Some("Canon".into()),
+                camera_model: model.map(str::to_string),
+                camera_serial: serial.map(str::to_string),
+                ..Default::default()
+            })
+        };
+
+        db.upsert_scanned_batch(
+            &[
+                // RAW 1: full EXIF (serial + subsec + model)
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "2026/IMG_0001.CR3".into(),
+                    file_name: "IMG_0001.CR3".into(),
+                    file_stem: "IMG_0001".into(),
+                    ext: "cr3".into(),
+                    byte_size: 40_000_000,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Raw,
+                    format: "cr3".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "r1".into(),
+                    partial_hash: None,
+                    metadata: mk_meta("2026-10-01T10:00:00", Some("12"), Some("EOS R5"), Some("0123456")),
+                },
+                // JPEG 1 (HIGH): serial + subsec + model + stem match
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "Export/IMG_0001_edit.jpg".into(),
+                    file_name: "IMG_0001_edit.jpg".into(),
+                    file_stem: "IMG_0001_edit".into(),
+                    ext: "jpg".into(),
+                    byte_size: 3_000_000,
+                    mtime_ns: 2,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "j1".into(),
+                    partial_hash: None,
+                    metadata: mk_meta("2026-10-01T10:00:00", Some("12"), Some("EOS R5"), Some("123456")),
+                },
+                // RAW 2: full EXIF
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "2026/IMG_0002.CR3".into(),
+                    file_name: "IMG_0002.CR3".into(),
+                    file_stem: "IMG_0002".into(),
+                    ext: "cr3".into(),
+                    byte_size: 40_000_000,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Raw,
+                    format: "cr3".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "r2".into(),
+                    partial_hash: None,
+                    metadata: mk_meta("2026-10-01T10:01:00", Some("34"), Some("EOS R5"), Some("0123456")),
+                },
+                // JPEG 2 (MEDIUM): serial & subsec stripped, model + stem match
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "Export/IMG_0002_web.jpg".into(),
+                    file_name: "IMG_0002_web.jpg".into(),
+                    file_stem: "IMG_0002_web".into(),
+                    ext: "jpg".into(),
+                    byte_size: 1_500_000,
+                    mtime_ns: 2,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "j2".into(),
+                    partial_hash: None,
+                    metadata: mk_meta("2026-10-01T10:01:00", None, Some("EOS R5"), None),
+                },
+                // RAW 3: full EXIF
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "2026/IMG_0003.CR3".into(),
+                    file_name: "IMG_0003.CR3".into(),
+                    file_stem: "IMG_0003".into(),
+                    ext: "cr3".into(),
+                    byte_size: 40_000_000,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Raw,
+                    format: "cr3".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "r3".into(),
+                    partial_hash: None,
+                    metadata: mk_meta("2026-10-01T10:02:00", Some("56"), Some("EOS R5"), Some("0123456")),
+                },
+                // JPEG 3 (LOW): serial, model, subsec all stripped; only timestamp + stem remain
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "Export/IMG_0003_sns.jpg".into(),
+                    file_name: "IMG_0003_sns.jpg".into(),
+                    file_stem: "IMG_0003_sns".into(),
+                    ext: "jpg".into(),
+                    byte_size: 800_000,
+                    mtime_ns: 2,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "j3".into(),
+                    partial_hash: None,
+                    metadata: mk_meta("2026-10-01T10:02:00", None, None, None),
+                },
+            ],
+            run,
+        )
+        .unwrap();
+
+        // Dry-run all: should classify 1 high, 1 medium, 1 low
+        let all = db
+            .plan_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all.linked_assets, 3);
+        assert_eq!(all.by_confidence.get("high"), Some(&1));
+        assert_eq!(all.by_confidence.get("medium"), Some(&1));
+        assert_eq!(all.by_confidence.get("low"), Some(&1));
+
+        let m1 = all.matches.iter().find(|m| m.derivative_path.contains("IMG_0001")).unwrap();
+        assert_eq!(m1.confidence, DerivativeConfidence::High);
+        assert!(m1.matched_signals.contains(&"serial".to_string()));
+        assert!(m1.missing_signals.is_empty());
+
+        let m2 = all.matches.iter().find(|m| m.derivative_path.contains("IMG_0002")).unwrap();
+        assert_eq!(m2.confidence, DerivativeConfidence::Medium);
+        assert!(m2.matched_signals.contains(&"model".to_string()));
+        assert!(m2.missing_signals.contains(&"no-serial".to_string()));
+
+        let m3 = all.matches.iter().find(|m| m.derivative_path.contains("IMG_0003")).unwrap();
+        assert_eq!(m3.confidence, DerivativeConfidence::Low);
+        assert!(m3.missing_signals.contains(&"no-serial".to_string()));
+        assert!(m3.missing_signals.contains(&"no-model".to_string()));
+
+        // Apply only `--min-confidence high`: links ONLY IMG_0001, leaves 2 filtered out
+        let high_only = db
+            .link_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: false,
+                min_confidence: DerivativeConfidence::High,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(high_only.linked_assets, 1);
+        assert_eq!(high_only.filtered_by_confidence, 2);
+        assert!(high_only.matches[0].derivative_path.contains("IMG_0001"));
+
+        // Exact `--confidence low` preview shows ONLY IMG_0003 (IMG_0002 is filtered out)
+        let low_only = db
+            .plan_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: true,
+                exact_confidence: Some(DerivativeConfidence::Low),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(low_only.linked_assets, 1);
+        assert_eq!(low_only.filtered_by_confidence, 1);
+        assert!(low_only.matches[0].derivative_path.contains("IMG_0003"));
+
+        // Legacy Canon NNN_MMMM (e.g. `147_4703` vs `146_4698`) must be detected as conflicting frames,
+        // while same frame (`147_4703_edit` vs `147_4703`) matches cleanly and `YYYY_MMDD` is ignored.
+        assert!(has_conflicting_camera_frame_stems(["147_4703"], ["146_4698"]));
+        assert!(!has_conflicting_camera_frame_stems(["147_4703_edit"], ["147_4703"]));
+        assert_eq!(extract_dcf_camera_frame("2024_0501"), None);
     }
 }

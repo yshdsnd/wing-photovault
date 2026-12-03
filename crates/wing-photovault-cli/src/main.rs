@@ -51,7 +51,7 @@ use wing_photovault_core::timeline_svg::{
 };
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
-    Database, DerivativeLinkOptions, DuplicateFilter, FindCursor, FindFilter,
+    Database, DerivativeConfidence, DerivativeLinkOptions, DuplicateFilter, FindCursor, FindFilter,
     FocalDistributionReport, JournalEntryInput, JournalFilter, PruneMissingFilter,
     QuarantineRecordInput, ScanRunSummary, StatsFilter, StorageCoverageReport, UpsertFileInput,
 };
@@ -96,6 +96,23 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliDerivativeConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl From<CliDerivativeConfidence> for DerivativeConfidence {
+    fn from(v: CliDerivativeConfidence) -> Self {
+        match v {
+            CliDerivativeConfidence::High => DerivativeConfidence::High,
+            CliDerivativeConfidence::Medium => DerivativeConfidence::Medium,
+            CliDerivativeConfidence::Low => DerivativeConfidence::Low,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -237,6 +254,14 @@ enum Commands {
         /// Only link to RAW-backed original Assets (skip JPEG-only -> JPEG-only derivatives)
         #[arg(long)]
         raw_only: bool,
+
+        /// Minimum confidence level to include/apply (high = serial/WPV ID/ts+subsec+model+stem, medium = ts+model etc., low = all)
+        #[arg(long, value_enum, default_value_t = CliDerivativeConfidence::Low)]
+        min_confidence: CliDerivativeConfidence,
+
+        /// Restrict output/linking to a single exact confidence level (e.g. --dry-run --confidence low)
+        #[arg(long, value_enum)]
+        confidence: Option<CliDerivativeConfidence>,
 
         /// Maximum number of sample match rows to print in text output (0 = all)
         #[arg(long, default_value_t = 30)]
@@ -983,6 +1008,8 @@ fn run_main() -> Result<()> {
             storage,
             path_contains,
             raw_only,
+            min_confidence,
+            confidence,
             limit,
         } => cmd_link_derivatives(
             &config_path,
@@ -991,8 +1018,11 @@ fn run_main() -> Result<()> {
                 storage_id: storage,
                 path_contains,
                 include_jpeg_to_jpeg: !raw_only,
+                min_confidence: min_confidence.into(),
+                exact_confidence: confidence.map(Into::into),
             },
             limit,
+            cli.quiet,
             cli.format,
         ),
         Commands::Status => cmd_status(&config_path, cli.quiet, cli.format),
@@ -2431,6 +2461,7 @@ fn cmd_link_derivatives(
     config_path: &Path,
     opts: DerivativeLinkOptions,
     limit: usize,
+    quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
@@ -2440,12 +2471,18 @@ fn cmd_link_derivatives(
 
     let report = if opts.dry_run {
         let db = Database::open_read_only(&cfg.general.db_path)?;
-        db.plan_derivative_jpegs(&opts)?
+        let sp = start_spinner(quiet, "派生物 JPEG の一致候補を解析中...");
+        let res = db.plan_derivative_jpegs(&opts);
+        sp.finish_and_clear();
+        res?
     } else {
         let mut db = Database::open(&cfg.general.db_path)?;
-        let rep = db.link_derivative_jpegs(&opts)?;
+        let sp = start_spinner(quiet, "派生物 JPEG の紐付けを解析・適用中...");
+        let res = db.link_derivative_jpegs(&opts);
+        sp.finish_and_clear();
+        let rep = res?;
         if !rep.matches.is_empty() {
-            refresh_summaries_with_spinner(&db, false);
+            refresh_summaries_with_spinner(&db, quiet);
         }
         rep
     };
@@ -2466,17 +2503,60 @@ fn cmd_link_derivatives(
             } else {
                 "linked"
             };
+            let conf_filtered_note = if report.filtered_by_confidence > 0 {
+                format!("  filtered_by_confidence={}", report.filtered_by_confidence)
+            } else {
+                String::new()
+            };
             println!(
-                "{prefix}Derivative JPEG linking: scanned_jpeg_assets={}  {verb}={} assets ({} files)  ambiguous_skipped={}",
+                "{prefix}Derivative JPEG linking: scanned_jpeg_assets={}  {verb}={} assets ({} files){}  ambiguous_skipped={}",
                 report.scanned_jpeg_assets,
                 report.linked_assets,
                 report.linked_files,
+                conf_filtered_note,
                 report.ambiguous_skipped
             );
-            if !report.by_reason.is_empty() {
-                println!("\nBy Match Reason:");
-                for (reason, cnt) in &report.by_reason {
-                    println!("  - {:<28} {:>8}", reason, cnt);
+            if !report.by_confidence.is_empty() {
+                println!("\nBy Confidence:");
+                for (key, desc) in [
+                    ("high", "WPV ID / serial / ts+subsec+model+stem"),
+                    ("medium", "ts+model / ts+subsec+stem (no-serial)"),
+                    ("low", "EXIF stripped: ts+stem / ts+unique only (review recommended)"),
+                ] {
+                    if let Some(cnt) = report.by_confidence.get(key) {
+                        println!("  - {:<6} {:>8}  ({})", key, cnt, desc);
+                    }
+                }
+                if report.dry_run
+                    && opts.exact_confidence.is_none()
+                    && (report.by_confidence.contains_key("medium")
+                        || report.by_confidence.contains_key("low"))
+                {
+                    println!(
+                        "  Tip: `--min-confidence high` で確証・高のみ一括適用、`--confidence low` で要確認分のみ抽出できます。"
+                    );
+                }
+            }
+            if !report.by_evidence.is_empty() {
+                println!("\nBy Evidence:");
+                let mut ev_rows: Vec<(&String, &u64)> = report.by_evidence.iter().collect();
+                let tier_rank = |k: &str| -> u8 {
+                    if k.starts_with("[HIGH]") {
+                        0
+                    } else if k.starts_with("[MED]") {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                ev_rows.sort_by(|(ka, ca), (kb, cb)| {
+                    tier_rank(ka)
+                        .cmp(&tier_rank(kb))
+                        .then_with(|| cb.cmp(ca))
+                        .then_with(|| ka.cmp(kb))
+                });
+                for (ev, cnt) in ev_rows {
+                    println!("  - {:<48} {:>8}", ev, cnt);
                 }
             }
             if !report.matches.is_empty() {
@@ -2485,15 +2565,67 @@ fn cmd_link_derivatives(
                 } else {
                     limit.min(report.matches.len())
                 };
+                // When truncating across multiple tiers, prioritize showing low/medium samples
+                // alongside high samples so lower-confidence matches are never hidden.
+                let mut sample_rows: Vec<&wing_photovault_db::DerivativeMatchRow> =
+                    Vec::with_capacity(show_n);
+                if show_n >= report.matches.len() {
+                    sample_rows.extend(report.matches.iter());
+                } else {
+                    let lows: Vec<_> = report
+                        .matches
+                        .iter()
+                        .filter(|m| m.confidence == DerivativeConfidence::Low)
+                        .collect();
+                    let meds: Vec<_> = report
+                        .matches
+                        .iter()
+                        .filter(|m| m.confidence == DerivativeConfidence::Medium)
+                        .collect();
+                    let highs: Vec<_> = report
+                        .matches
+                        .iter()
+                        .filter(|m| m.confidence == DerivativeConfidence::High)
+                        .collect();
+                    let non_empty_tiers = usize::from(!lows.is_empty())
+                        + usize::from(!meds.is_empty())
+                        + usize::from(!highs.is_empty());
+                    if non_empty_tiers <= 1 {
+                        sample_rows.extend(report.matches.iter().take(show_n));
+                    } else {
+                        let base = (show_n / non_empty_tiers).max(1);
+                        let mut take_low = lows.len().min(base);
+                        let mut take_med = meds.len().min(base);
+                        let mut take_high = highs.len().min(base);
+                        let mut rem = show_n.saturating_sub(take_low + take_med + take_high);
+                        for (avail, taken) in [
+                            (lows.len(), &mut take_low),
+                            (meds.len(), &mut take_med),
+                            (highs.len(), &mut take_high),
+                        ] {
+                            let add = (avail - *taken).min(rem);
+                            *taken += add;
+                            rem -= add;
+                        }
+                        sample_rows.extend(lows.into_iter().take(take_low));
+                        sample_rows.extend(meds.into_iter().take(take_med));
+                        sample_rows.extend(highs.into_iter().take(take_high));
+                    }
+                }
                 println!(
                     "\nMatched Derivatives (showing {} of {}):",
-                    show_n,
+                    sample_rows.len(),
                     report.matches.len()
                 );
-                for m in report.matches.iter().take(show_n) {
+                for m in sample_rows {
                     println!(
-                        "  - [{}] {}  ->  {}  (asset #{}, {})",
-                        m.match_reason, m.derivative_path, m.target_path, m.target_asset_id, m.captured_at
+                        "  - [{} | {}] {}  ->  {}  (asset #{}, {})",
+                        m.confidence.short_label().trim(),
+                        m.evidence,
+                        m.derivative_path,
+                        m.target_path,
+                        m.target_asset_id,
+                        m.captured_at
                     );
                 }
             }
@@ -3812,7 +3944,19 @@ fn cmd_find(
     }
     let db = Database::open_read_only(&cfg.general.db_path)?;
     let mut page = db.find_page(&filter)?;
+    let storage_roots: std::collections::HashMap<&str, &Path> = cfg
+        .storages
+        .iter()
+        .map(|s| (s.id.as_str(), s.root.as_path()))
+        .collect();
     for row in &mut page.items {
+        if let Some(root) = storage_roots.get(row.storage_id.as_str()) {
+            let mut full = root.to_path_buf();
+            for seg in row.rel_path.split('/').filter(|s| !s.is_empty()) {
+                full.push(seg);
+            }
+            row.full_path = Some(full.to_string_lossy().into_owned());
+        }
         if let Some(fl) = row.focal_length_mm {
             if let Some(res) = resolve_focal_length_35mm(
                 fl,
@@ -3886,6 +4030,7 @@ fn cmd_find(
                     "corrupted" => " [corrupted]",
                     _ => "",
                 };
+                let display_path = r.full_path.as_deref().unwrap_or(&r.rel_path);
                 println!(
                     "{} | {:<16} | {:<6} | {:<19} | {:<18} | {}{}{}",
                     r.storage_id,
@@ -3893,7 +4038,7 @@ fn cmd_find(
                     metric,
                     r.captured_at.as_deref().unwrap_or("-"),
                     r.camera_model.as_deref().unwrap_or("-"),
-                    r.rel_path,
+                    display_path,
                     role_tag,
                     presence_tag
                 );
