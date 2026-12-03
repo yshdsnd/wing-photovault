@@ -533,13 +533,13 @@ struct RecoverArgs {
     #[arg(long)]
     resolve_failed: bool,
 
-    /// Manually acknowledge specific `failed` journal entry IDs as `resolved` after addressing them (repeatable)
+    /// Manually acknowledge specific `failed` journal entries as `resolved` (supports single ID, range `10-20`, comma list `10,12,15-18`, or `group:<op_group_id>`)
     #[arg(long = "ack")]
-    ack_ids: Vec<i64>,
+    ack_ids: Vec<String>,
 
-    /// Intentionally mark specific `failed` journal entry IDs as `ignored` (preserves audit history; repeatable)
+    /// Intentionally mark specific `failed` journal entries as `ignored` (supports single ID, range `10-20`, comma list, or `group:<op_group_id>`)
     #[arg(long = "ignore")]
-    ignore_ids: Vec<i64>,
+    ignore_ids: Vec<String>,
 
     /// Optional reason/note recorded in the journal when using `--ack` or `--ignore`
     #[arg(long)]
@@ -4446,6 +4446,8 @@ fn cmd_journal(config_path: &Path, filter: JournalFilter, format: OutputFormat) 
             } else {
                 println!("Operation Journal ({} entries):", rows.len());
                 let mut auto_resolvable_count = 0usize;
+                let mut failed_groups: std::collections::BTreeMap<String, (usize, i64, i64)> =
+                    std::collections::BTreeMap::new();
                 for r in &rows {
                     let src = match (&r.src_storage_id, &r.src_rel_path) {
                         (Some(s), Some(p)) => format!("{s}:{p}"),
@@ -4463,16 +4465,35 @@ fn cmd_journal(config_path: &Path, filter: JournalFilter, format: OutputFormat) 
                         .map(|e| format!("  err={e}"))
                         .unwrap_or_default();
                     println!(
-                        "  - #{} [{} | {:<10}] {}  {}{}{}",
-                        r.id, r.op_type, r.state, r.updated_at, src, dst, err
+                        "  - #{} [{} | {:<10}] {}  group={}  {}{}{}",
+                        r.id, r.op_type, r.state, r.updated_at, r.op_group_id, src, dst, err
                     );
                     if r.state.eq_ignore_ascii_case("failed") {
+                        let entry = failed_groups
+                            .entry(r.op_group_id.clone())
+                            .or_insert((0, r.id, r.id));
+                        entry.0 += 1;
+                        entry.1 = entry.1.min(r.id);
+                        entry.2 = entry.2.max(r.id);
                         if let Ok(diag) = diagnose_failed_journal_entry(&db, r) {
                             if diag.auto_resolvable {
                                 auto_resolvable_count += 1;
                             }
                             println!("      -> {}", diag.hint);
                         }
+                    }
+                }
+                let multi_groups: Vec<_> = failed_groups
+                    .into_iter()
+                    .filter(|(_, (cnt, _, _))| *cnt >= 2)
+                    .collect();
+                if !multi_groups.is_empty() {
+                    println!("\nFailed entries grouped by operation:");
+                    for (gid, (cnt, min_id, max_id)) in multi_groups {
+                        println!(
+                            "  - group={} ({} failed, #{}..#{}) -> `wingpv recover --ack group:{} --dry-run` or `--ignore group:{} --dry-run`",
+                            gid, cnt, min_id, max_id, gid, gid
+                        );
                     }
                 }
                 if auto_resolvable_count > 0 {
@@ -4487,14 +4508,93 @@ fn cmd_journal(config_path: &Path, filter: JournalFilter, format: OutputFormat) 
     Ok(())
 }
 
+/// Parse journal target specifications for `recover --ack` / `--ignore`:
+/// - Single ID: `"12"` or `"#12"` (strict: errors if not found or not `failed`)
+/// - Range (inclusive, max 10,000): `"10-20"` (non-strict: applies to all `failed` entries in range)
+/// - Comma-separated combinations: `"10,12,15-18"`
+/// - Operation group: `"group:<op_group_id>"` (expands to all `failed` entries in that group)
+fn parse_journal_target_specs(db: &Database, specs: &[String]) -> Result<Vec<(i64, bool)>> {
+    const MAX_RANGE_SPAN: i64 = 10_000;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for raw in specs {
+        for part in raw.split(',') {
+            let tok = part.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(group_id) = tok.strip_prefix("group:").or_else(|| tok.strip_prefix("GROUP:"))
+            {
+                let gid = group_id.trim();
+                if gid.is_empty() {
+                    anyhow::bail!("invalid journal group spec '{tok}': group ID cannot be empty");
+                }
+                let ids = db.list_failed_journal_ids_by_group(gid)?;
+                if ids.is_empty() {
+                    anyhow::bail!("no 'failed' journal entries found in group '{gid}'");
+                }
+                for id in ids {
+                    if seen.insert(id) {
+                        out.push((id, false));
+                    }
+                }
+                continue;
+            }
+
+            let cleaned = tok.strip_prefix('#').unwrap_or(tok);
+            if let Some((a_str, b_str)) = cleaned.split_once('-') {
+                let start: i64 = a_str
+                    .trim()
+                    .strip_prefix('#')
+                    .unwrap_or(a_str.trim())
+                    .parse()
+                    .with_context(|| format!("invalid journal ID range start in '{tok}'"))?;
+                let end: i64 = b_str
+                    .trim()
+                    .strip_prefix('#')
+                    .unwrap_or(b_str.trim())
+                    .parse()
+                    .with_context(|| format!("invalid journal ID range end in '{tok}'"))?;
+                if start <= 0 || end < start {
+                    anyhow::bail!(
+                        "invalid journal ID range '{tok}': expected positive START-END with START <= END"
+                    );
+                }
+                if end - start >= MAX_RANGE_SPAN {
+                    anyhow::bail!(
+                        "journal ID range '{tok}' exceeds safety limit of {MAX_RANGE_SPAN} entries"
+                    );
+                }
+                for id in start..=end {
+                    if seen.insert(id) {
+                        out.push((id, false));
+                    }
+                }
+            } else {
+                let id: i64 = cleaned
+                    .parse()
+                    .with_context(|| format!("invalid journal target '{tok}' (expected ID, START-END, or group:<op_group_id>)"))?;
+                if id <= 0 {
+                    anyhow::bail!("invalid journal ID '{tok}': must be > 0");
+                }
+                if seen.insert(id) {
+                    out.push((id, true));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 struct RecoverOpts<'a> {
     cleanup_tmp: bool,
     storage_filter: Option<&'a str>,
     min_age_mins: u64,
     limit: Option<usize>,
     resolve_failed: bool,
-    ack_ids: &'a [i64],
-    ignore_ids: &'a [i64],
+    ack_ids: &'a [String],
+    ignore_ids: &'a [String],
     reason: Option<&'a str>,
     dry_run: bool,
 }
@@ -4674,18 +4774,25 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
         }
     }
 
-    for &ack_id in opts.ack_ids {
+    let ack_targets = parse_journal_target_specs(&db, opts.ack_ids)?;
+    for (ack_id, strict) in ack_targets {
         if resolved_ids.contains(&ack_id) {
             continue;
         }
         let Some(row) = db.get_journal_entry(ack_id)? else {
-            anyhow::bail!("journal entry #{ack_id} not found");
+            if strict {
+                anyhow::bail!("journal entry #{ack_id} not found");
+            }
+            continue;
         };
         if !row.state.eq_ignore_ascii_case("failed") {
-            anyhow::bail!(
-                "journal entry #{ack_id} is in state '{}' (only 'failed' entries can be acknowledged with --ack)",
-                row.state
-            );
+            if strict {
+                anyhow::bail!(
+                    "journal entry #{ack_id} is in state '{}' (only 'failed' entries can be acknowledged with --ack)",
+                    row.state
+                );
+            }
+            continue;
         }
         let reason = match opts.reason.map(str::trim).filter(|s| !s.is_empty()) {
             Some(r) => format!("acknowledged by user: {r}"),
@@ -4717,18 +4824,25 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
         });
     }
 
-    for &ignore_id in opts.ignore_ids {
+    let ignore_targets = parse_journal_target_specs(&db, opts.ignore_ids)?;
+    for (ignore_id, strict) in ignore_targets {
         if resolved_ids.contains(&ignore_id) {
             continue;
         }
         let Some(row) = db.get_journal_entry(ignore_id)? else {
-            anyhow::bail!("journal entry #{ignore_id} not found");
+            if strict {
+                anyhow::bail!("journal entry #{ignore_id} not found");
+            }
+            continue;
         };
         if !row.state.eq_ignore_ascii_case("failed") {
-            anyhow::bail!(
-                "journal entry #{ignore_id} is in state '{}' (only 'failed' entries can be ignored with --ignore)",
-                row.state
-            );
+            if strict {
+                anyhow::bail!(
+                    "journal entry #{ignore_id} is in state '{}' (only 'failed' entries can be ignored with --ignore)",
+                    row.state
+                );
+            }
+            continue;
         }
         let reason = match opts.reason.map(str::trim).filter(|s| !s.is_empty()) {
             Some(r) => format!("ignored by user: {r}"),
@@ -9069,7 +9183,7 @@ backup_mode = "external"
         );
         drop(db);
 
-        // Manual --ignore closes the remaining conflict as 'ignored' with audit reason
+        // Manual --ignore with group:<op_group_id> closes the remaining conflict as 'ignored' with audit reason
         cmd_recover(
             &cfg_path,
             RecoverOpts {
@@ -9079,7 +9193,7 @@ backup_mode = "external"
                 limit: None,
                 resolve_failed: false,
                 ack_ids: &[],
-                ignore_ids: &[failed_conflict_id],
+                ignore_ids: &["group:g-fail".to_string()],
                 reason: Some("intentional test conflict"),
                 dry_run: false,
             },
@@ -9094,6 +9208,13 @@ backup_mode = "external"
             .as_deref()
             .unwrap_or("")
             .contains("intentional test conflict"));
+        // Verify range & comma target parsing
+        let parsed = parse_journal_target_specs(
+            &db,
+            &["#1,3-5".to_string(), "4".to_string()],
+        )
+        .unwrap();
+        assert_eq!(parsed, vec![(1, true), (3, false), (4, false), (5, false)]);
         assert!(db
             .list_journal_entries(&JournalFilter {
                 op_type: None,

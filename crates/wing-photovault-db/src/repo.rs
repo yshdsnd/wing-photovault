@@ -2430,6 +2430,20 @@ impl Database {
     /// Check whether a `present` catalog entry already exists at `(storage_id, rel_path)`
     /// (and, when `expected_hash` is provided, matches that content hash).
     /// Used by `wingpv recover` to detect incomplete journal rows superseded by a later run.
+    pub fn list_failed_journal_ids_by_group(&self, op_group_id: &str) -> DbResult<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM operation_journal
+             WHERE state = 'failed' AND op_group_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![op_group_id], |r| r.get::<_, i64>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
     pub fn get_journal_entry(&self, id: i64) -> DbResult<Option<JournalRow>> {
         self.conn
             .query_row(

@@ -384,8 +384,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("recover", "min_age_mins", UiLang::Ja) => Some("中断一時ファイルを削除対象とする最小経過分数（実行中ジョブ保護）"),
         ("recover", "limit", UiLang::Ja) => Some("解消する未完了ジャーナルの最大件数（0 で無制限）"),
         ("recover", "resolve_failed", UiLang::Ja) => Some("すでに DB 上で解消済みの failed ジャーナルを自動で resolved へ遷移（履歴は保持）"),
-        ("recover", "ack_ids", UiLang::Ja) => Some("手動で対処済みの failed ジャーナル ID を指定して resolved へ遷移（複数指定可）"),
-        ("recover", "ignore_ids", UiLang::Ja) => Some("解消不要と判断した failed ジャーナル ID を ignored へ遷移（履歴は保持・複数指定可）"),
+        ("recover", "ack_ids", UiLang::Ja) => Some("対処済みの failed ジャーナルを resolved へ遷移（例: 12 / 10-20 / 10,12,15-18 / group:<op_group_id>）"),
+        ("recover", "ignore_ids", UiLang::Ja) => Some("解消不要の failed ジャーナルを ignored へ遷移（例: 12 / 10-20 / group:<op_group_id>・履歴は保持）"),
         ("recover", "reason", UiLang::Ja) => Some("`--ack` / `--ignore` 時にジャーナルへ記録するメモ・理由"),
         ("recover", "dry_run", UiLang::Ja) => Some("DB 更新や一時ファイル削除を行わず解消予定のみプレビュー"),
 
