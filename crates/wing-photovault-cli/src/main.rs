@@ -473,6 +473,9 @@ enum Commands {
 
     /// Safely restore the SQLite database (and optional config) from a verified snapshot
     DbRestore(Box<DbRestoreArgs>),
+
+    /// Safely delete unwanted managed files with backup/read_only protection, last-copy confirmation, and journal audit
+    Delete(Box<DeleteArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -511,6 +514,41 @@ struct DbRestoreArgs {
     config_from: Option<PathBuf>,
 
     /// Verify snapshot integrity and preview restore plan without modifying existing DB or config
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+struct DeleteArgs {
+    /// Target file ID(s) to delete (repeatable)
+    #[arg(long = "file-id")]
+    file_ids: Vec<i64>,
+
+    /// Target Asset ID(s) to delete (selects present files on writable non-backup storages; repeatable)
+    #[arg(long = "asset-id")]
+    asset_ids: Vec<i64>,
+
+    /// Storage ID (required with `--path`; optional filter with `--asset-id`)
+    #[arg(long)]
+    storage: Option<String>,
+
+    /// Exact relative path within `--storage` to delete
+    #[arg(long)]
+    path: Option<String>,
+
+    /// Allow deleting the LAST remaining copy of a content (requires exact confirmation word `DELETE`)
+    #[arg(long)]
+    allow_last_copy: bool,
+
+    /// Non-interactive confirmation word for `--allow-last-copy` (must be exact `DELETE`)
+    #[arg(long)]
+    confirm_last_copy: Option<String>,
+
+    /// Skip standard y/N prompt when other copies remain (never bypasses `--allow-last-copy`)
+    #[arg(short = 'y', long)]
+    yes: bool,
+
+    /// Preview deletion plan without removing files or modifying the database
     #[arg(long)]
     dry_run: bool,
 }
@@ -1188,6 +1226,21 @@ fn run_main() -> Result<()> {
                 to_db: args.to.as_deref(),
                 config_from: args.config_from.as_deref(),
                 dry_run: args.dry_run,
+            },
+            cli.format,
+        ),
+        Commands::Delete(args) => cmd_delete(
+            &config_path,
+            DeleteOpts {
+                file_ids: &args.file_ids,
+                asset_ids: &args.asset_ids,
+                storage: args.storage.as_deref(),
+                path: args.path.as_deref(),
+                allow_last_copy: args.allow_last_copy,
+                confirm_last_copy: args.confirm_last_copy.as_deref(),
+                yes: args.yes,
+                dry_run: args.dry_run,
+                quiet: cli.quiet,
             },
             cli.format,
         ),
@@ -5495,6 +5548,453 @@ fn cmd_db_restore(
     Ok(())
 }
 
+struct DeleteOpts<'a> {
+    file_ids: &'a [i64],
+    asset_ids: &'a [i64],
+    storage: Option<&'a str>,
+    path: Option<&'a str>,
+    allow_last_copy: bool,
+    confirm_last_copy: Option<&'a str>,
+    yes: bool,
+    dry_run: bool,
+    quiet: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DeleteItemResult {
+    file_id: i64,
+    asset_id: Option<i64>,
+    storage_id: String,
+    rel_path: String,
+    byte_size: u64,
+    is_last_copy: bool,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DeleteReport {
+    dry_run: bool,
+    matched: usize,
+    actionable: usize,
+    last_copy_count: usize,
+    deleted: usize,
+    freed_bytes: u64,
+    skipped_protected: usize,
+    deleted_orphan_assets: u64,
+    deleted_orphan_contents: u64,
+    errors: usize,
+    items: Vec<DeleteItemResult>,
+}
+
+fn cmd_delete(config_path: &Path, opts: DeleteOpts<'_>, format: OutputFormat) -> Result<()> {
+    if opts.file_ids.is_empty() && opts.asset_ids.is_empty() && opts.path.is_none() {
+        anyhow::bail!(
+            "specify at least one target: --file-id <ID>, --asset-id <ID>, or --storage <ID> --path <REL_PATH>"
+        );
+    }
+    let storage_and_path = match (opts.storage, opts.path) {
+        (Some(st), Some(p)) => Some((st, p)),
+        (None, Some(_)) => {
+            anyhow::bail!("--path requires --storage <STORAGE_ID>");
+        }
+        _ => None,
+    };
+
+    let cfg = Config::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+
+    let mut db = if opts.dry_run {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        let db = Database::open(&cfg.general.db_path)?;
+        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
+        db
+    };
+
+    let candidates = db.resolve_delete_candidates(
+        opts.file_ids,
+        opts.asset_ids,
+        storage_and_path,
+        if storage_and_path.is_some() {
+            None
+        } else {
+            opts.storage
+        },
+    )?;
+
+    if candidates.is_empty() {
+        anyhow::bail!("no matching catalog files found for deletion");
+    }
+
+    let storage_map: std::collections::HashMap<&str, &StorageConfig> = cfg
+        .storages
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let explicit_file_ids: std::collections::HashSet<i64> =
+        opts.file_ids.iter().copied().collect();
+
+    struct ActionableDelete<'a> {
+        cand: wing_photovault_db::DeleteCandidateRow,
+        storage: &'a StorageConfig,
+        abs_path: PathBuf,
+        is_last_copy: bool,
+    }
+
+    let mut actionable: Vec<ActionableDelete<'_>> = Vec::new();
+    let mut skipped_items: Vec<DeleteItemResult> = Vec::new();
+    let mut verified_storages: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for cand in candidates {
+        let is_explicit =
+            explicit_file_ids.contains(&cand.file_id) || storage_and_path.is_some();
+
+        let Some(&st) = storage_map.get(cand.storage_id.as_str()) else {
+            anyhow::bail!(
+                "storage '{}' for file #{} is not configured in {} (Fail Closed)",
+                cand.storage_id,
+                cand.file_id,
+                config_path.display()
+            );
+        };
+
+        // Non-negotiable invariant: NEVER delete from read_only, external backup, or backup tier storages.
+        if !st.allows_mutation() || st.tier == StorageTier::Backup {
+            if is_explicit {
+                anyhow::bail!(
+                    "refusing to delete file #{} ({}:{}): storage '{}' is protected (tier={}, access_mode={}, backup_mode={})",
+                    cand.file_id,
+                    cand.storage_id,
+                    cand.rel_path,
+                    st.id,
+                    st.tier,
+                    st.access_mode,
+                    st.backup_mode
+                );
+            }
+            skipped_items.push(DeleteItemResult {
+                file_id: cand.file_id,
+                asset_id: cand.asset_id,
+                storage_id: cand.storage_id,
+                rel_path: cand.rel_path,
+                byte_size: cand.byte_size.max(0) as u64,
+                is_last_copy: false,
+                status: "skipped_protected".into(),
+                detail: Some(format!(
+                    "protected storage (tier={}, access_mode={}, backup_mode={})",
+                    st.tier, st.access_mode, st.backup_mode
+                )),
+            });
+            continue;
+        }
+
+        if cand.presence != "present" {
+            skipped_items.push(DeleteItemResult {
+                file_id: cand.file_id,
+                asset_id: cand.asset_id,
+                storage_id: cand.storage_id,
+                rel_path: cand.rel_path,
+                byte_size: cand.byte_size.max(0) as u64,
+                is_last_copy: false,
+                status: "skipped_not_present".into(),
+                detail: Some(format!(
+                    "presence='{}' (use `wingpv prune-missing` for DB-only cleanup)",
+                    cand.presence
+                )),
+            });
+            continue;
+        }
+
+        if !st.root.is_dir() {
+            anyhow::bail!(
+                "storage '{}' is offline/inaccessible ({}); refusing deletion (Fail Closed)",
+                st.id,
+                st.root.display()
+            );
+        }
+
+        if verified_storages.insert(st.id.clone()) {
+            let expected_vid = st
+                .volume_id
+                .clone()
+                .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
+            match verify_volume_identity(&st.root, expected_vid.as_deref()) {
+                VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
+                VolumeCheck::MissingMarker { expected } => {
+                    anyhow::bail!(
+                        "storage '{}' is missing .wing-volume-id marker (expected '{}'); refusing deletion (Fail Closed)",
+                        st.id,
+                        expected
+                    );
+                }
+                VolumeCheck::Mismatch { expected, found } => {
+                    anyhow::bail!(
+                        "storage '{}' has wrong volume mounted (expected '{}', found '{}'); refusing deletion (Fail Closed)",
+                        st.id,
+                        expected,
+                        found
+                    );
+                }
+            }
+        }
+
+        let abs_path = safe_join_rel_path(&st.root, &cand.rel_path, false)
+            .map_err(|e| anyhow::anyhow!("unsafe path for file #{}: {e}", cand.file_id))?;
+
+        match std::fs::symlink_metadata(&abs_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "refusing to delete symlink at {} (Fail Closed)",
+                        abs_path.display()
+                    );
+                }
+                if !meta.is_file() {
+                    anyhow::bail!(
+                        "refusing to delete non-regular file at {} (Fail Closed)",
+                        abs_path.display()
+                    );
+                }
+            }
+            Err(err) => {
+                anyhow::bail!(
+                    "target file does not exist on disk ({}): {err} (run `wingpv scan` / `prune-missing` instead)",
+                    abs_path.display()
+                );
+            }
+        }
+
+        actionable.push(ActionableDelete {
+            cand,
+            storage: st,
+            abs_path,
+            is_last_copy: false,
+        });
+    }
+
+    // Count how many actionable deletions target each content_id so we accurately detect last-copy deletion
+    let mut targeted_per_content: std::collections::HashMap<i64, i64> =
+        std::collections::HashMap::new();
+    for item in &actionable {
+        if let Some(cid) = item.cand.content_id {
+            *targeted_per_content.entry(cid).or_insert(0) += 1;
+        }
+    }
+    let mut last_copy_count = 0usize;
+    for item in &mut actionable {
+        let targeted = item
+            .cand
+            .content_id
+            .and_then(|cid| targeted_per_content.get(&cid).copied())
+            .unwrap_or(1);
+        let remaining = item.cand.total_present_copies_of_content - targeted;
+        if remaining <= 0 {
+            item.is_last_copy = true;
+            last_copy_count += 1;
+        }
+    }
+
+    let mut report = DeleteReport {
+        dry_run: opts.dry_run,
+        matched: actionable.len() + skipped_items.len(),
+        actionable: actionable.len(),
+        last_copy_count,
+        deleted: 0,
+        freed_bytes: 0,
+        skipped_protected: skipped_items.len(),
+        deleted_orphan_assets: 0,
+        deleted_orphan_contents: 0,
+        errors: 0,
+        items: skipped_items,
+    };
+
+    if opts.dry_run {
+        for item in &actionable {
+            report.items.push(DeleteItemResult {
+                file_id: item.cand.file_id,
+                asset_id: item.cand.asset_id,
+                storage_id: item.cand.storage_id.clone(),
+                rel_path: item.cand.rel_path.clone(),
+                byte_size: item.cand.byte_size.max(0) as u64,
+                is_last_copy: item.is_last_copy,
+                status: "would_delete".into(),
+                detail: if item.is_last_copy {
+                    Some("LAST REMAINING COPY in catalog (requires --allow-last-copy + 'DELETE')".into())
+                } else {
+                    Some("other healthy copy exists in catalog".into())
+                },
+            });
+        }
+        print_delete_report(&report, format)?;
+        return Ok(());
+    }
+
+    if actionable.is_empty() {
+        print_delete_report(&report, format)?;
+        return Ok(());
+    }
+
+    // Confirmation gates before ANY physical removal
+    if last_copy_count > 0 {
+        if !opts.allow_last_copy {
+            anyhow::bail!(
+                "refusing to permanently delete {last_copy_count} file(s) that are the LAST remaining copy in the catalog; preview with `--dry-run`, or pass `--allow-last-copy` and confirm with exact word `DELETE`"
+            );
+        }
+        if let Some(word) = opts.confirm_last_copy {
+            if word != "DELETE" {
+                anyhow::bail!(
+                    "confirmation word mismatch for --confirm-last-copy (expected exact 'DELETE')"
+                );
+            }
+        } else {
+            use std::io::Write;
+            eprint!(
+                "警告: カタログ内で最後の 1 コピーとなる {last_copy_count} 件を含む計 {} 件を完全削除します。\n続行するには大文字で DELETE と入力してください: ",
+                actionable.len()
+            );
+            let _ = std::io::stderr().flush();
+            let mut input = String::new();
+            std::io::stdin().read_line(&mut input)?;
+            if input.trim() != "DELETE" {
+                println!("削除をキャンセルしました。");
+                return Ok(());
+            }
+        }
+    } else if !opts.yes {
+        let total_bytes: u64 = actionable
+            .iter()
+            .map(|a| a.cand.byte_size.max(0) as u64)
+            .sum();
+        if !ux::confirm_yes_no(&format!(
+            "他コピーが残る管理対象ファイル {} 件（{}）を削除しますか？",
+            actionable.len(),
+            human_bytes(total_bytes)
+        ))? {
+            println!("削除をキャンセルしました。");
+            return Ok(());
+        }
+    }
+
+    let op_group_id = format!("delete-{}", chrono::Utc::now().timestamp_millis());
+
+    for item in actionable {
+        let jid = db.insert_journal_entry(&JournalEntryInput {
+            op_group_id: op_group_id.clone(),
+            op_type: "delete".to_string(),
+            state: "planned".to_string(),
+            host_id: Some(cfg.host.id.clone()),
+            asset_id: item.cand.asset_id,
+            file_id: Some(item.cand.file_id),
+            src_storage_id: Some(item.storage.id.clone()),
+            src_rel_path: Some(item.cand.rel_path.clone()),
+            dst_storage_id: None,
+            dst_rel_path: None,
+            expected_algo: item.cand.hash_algo.clone(),
+            expected_hash: item.cand.hash_hex.clone(),
+            actual_hash: None,
+            byte_size: Some(item.cand.byte_size),
+            error_message: if item.is_last_copy {
+                Some("last_copy_confirmed".to_string())
+            } else {
+                None
+            },
+        })?;
+
+        match std::fs::remove_file(&item.abs_path) {
+            Ok(()) => {
+                let (oa, oc) = db.commit_deleted_file(item.cand.file_id, jid)?;
+                let sz = item.cand.byte_size.max(0) as u64;
+                report.deleted += 1;
+                report.freed_bytes += sz;
+                report.deleted_orphan_assets += oa;
+                report.deleted_orphan_contents += oc;
+                report.items.push(DeleteItemResult {
+                    file_id: item.cand.file_id,
+                    asset_id: item.cand.asset_id,
+                    storage_id: item.cand.storage_id,
+                    rel_path: item.cand.rel_path,
+                    byte_size: sz,
+                    is_last_copy: item.is_last_copy,
+                    status: "deleted".into(),
+                    detail: None,
+                });
+            }
+            Err(err) => {
+                let msg = format!("failed to remove file {}: {err}", item.abs_path.display());
+                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                report.errors += 1;
+                report.items.push(DeleteItemResult {
+                    file_id: item.cand.file_id,
+                    asset_id: item.cand.asset_id,
+                    storage_id: item.cand.storage_id,
+                    rel_path: item.cand.rel_path,
+                    byte_size: item.cand.byte_size.max(0) as u64,
+                    is_last_copy: item.is_last_copy,
+                    status: "error".into(),
+                    detail: Some(msg),
+                });
+            }
+        }
+    }
+
+    if report.deleted > 0 {
+        refresh_summaries_with_spinner(&db, opts.quiet);
+    }
+
+    print_delete_report(&report, format)
+}
+
+fn print_delete_report(report: &DeleteReport, format: OutputFormat) -> Result<()> {
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(report)?),
+        OutputFormat::Jsonl => {
+            for item in &report.items {
+                println!("{}", serde_json::to_string(item)?);
+            }
+        }
+        OutputFormat::Text => {
+            let prefix = if report.dry_run { "[dry-run] " } else { "" };
+            println!(
+                "{prefix}Delete: matched={} actionable={} deleted={} freed={} last_copy={} skipped_protected={} orphan_assets={} orphan_contents={} errors={}",
+                report.matched,
+                report.actionable,
+                report.deleted,
+                human_bytes(report.freed_bytes),
+                report.last_copy_count,
+                report.skipped_protected,
+                report.deleted_orphan_assets,
+                report.deleted_orphan_contents,
+                report.errors
+            );
+            for item in &report.items {
+                let warn = if item.is_last_copy { " [LAST COPY!]" } else { "" };
+                let detail = item
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                println!(
+                    "  - [{:<17}] #{} {}:{} ({}){}{}",
+                    item.status,
+                    item.file_id,
+                    item.storage_id,
+                    item.rel_path,
+                    human_bytes(item.byte_size),
+                    warn,
+                    detail
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 struct IngestOpts<'a> {
     source: &'a Path,
     dst_storage_id: &'a str,
@@ -9402,5 +9902,234 @@ backup_mode = "external"
         .unwrap();
         let restored_db = Database::open_read_only(&restored_path).unwrap();
         assert_eq!(restored_db.status().unwrap().total_assets, 1);
+    }
+
+    #[test]
+    fn delete_protects_backups_enforces_last_copy_guard_and_cleans_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+        std::fs::create_dir_all(&hot_root).unwrap();
+        std::fs::create_dir_all(&bak_root).unwrap();
+        let db_path = dir.path().join("test.db");
+        let cfg_path = dir.path().join("wing-photovault.toml");
+
+        let toml = format!(
+            r#"[host]
+id = "test-host"
+name = "Test Host"
+
+[general]
+db_path = "{}"
+
+[[storages]]
+id = "ssd_hot"
+root = "{}"
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+
+[[storages]]
+id = "nas_bak"
+root = "{}"
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+"#,
+            db_path.to_string_lossy().replace('\\', "/"),
+            hot_root.to_string_lossy().replace('\\', "/"),
+            bak_root.to_string_lossy().replace('\\', "/"),
+        );
+        std::fs::write(&cfg_path, toml).unwrap();
+
+        let p_only = hot_root.join("bad_shot.jpg");
+        let p_hot_dup = hot_root.join("backed.jpg");
+        let p_bak_dup = bak_root.join("backed.jpg");
+        std::fs::write(&p_only, b"only-copy-bytes").unwrap();
+        std::fs::write(&p_hot_dup, b"backed-up-bytes").unwrap();
+        std::fs::write(&p_bak_dup, b"backed-up-bytes").unwrap();
+
+        let cfg = Config::load(&cfg_path).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_host("test-host", "Test Host", "windows").unwrap();
+        for st in &cfg.storages {
+            db.upsert_storage(st, "test-host", StorageStatus::Online).unwrap();
+        }
+        let r1 = db.start_scan_run("ssd_hot", "full").unwrap();
+        let r2 = db.start_scan_run("nas_bak", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "bad_shot.jpg".into(),
+                    file_name: "bad_shot.jpg".into(),
+                    file_stem: "bad_shot".into(),
+                    ext: "jpg".into(),
+                    byte_size: 15,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "h_only".into(),
+                    partial_hash: None,
+                    metadata: None,
+                },
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "backed.jpg".into(),
+                    file_name: "backed.jpg".into(),
+                    file_stem: "backed".into(),
+                    ext: "jpg".into(),
+                    byte_size: 15,
+                    mtime_ns: 2,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "h_backed".into(),
+                    partial_hash: None,
+                    metadata: None,
+                },
+            ],
+            r1,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "nas_bak".into(),
+                rel_path: "backed.jpg".into(),
+                file_name: "backed.jpg".into(),
+                file_stem: "backed".into(),
+                ext: "jpg".into(),
+                byte_size: 15,
+                mtime_ns: 2,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Backup,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "h_backed".into(),
+                partial_hash: None,
+                metadata: None,
+            }],
+            r2,
+        )
+        .unwrap();
+        drop(db);
+
+        // 1. Refuses explicit deletion on backup storage (Fail Closed)
+        assert!(cmd_delete(
+            &cfg_path,
+            DeleteOpts {
+                file_ids: &[],
+                asset_ids: &[],
+                storage: Some("nas_bak"),
+                path: Some("backed.jpg"),
+                allow_last_copy: true,
+                confirm_last_copy: Some("DELETE"),
+                yes: true,
+                dry_run: false,
+                quiet: true,
+            },
+            OutputFormat::Json,
+        )
+        .is_err());
+        assert!(p_bak_dup.exists());
+
+        // 2. Dry-run leaves last-copy file untouched
+        cmd_delete(
+            &cfg_path,
+            DeleteOpts {
+                file_ids: &[],
+                asset_ids: &[],
+                storage: Some("ssd_hot"),
+                path: Some("bad_shot.jpg"),
+                allow_last_copy: false,
+                confirm_last_copy: None,
+                yes: true,
+                dry_run: true,
+                quiet: true,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+        assert!(p_only.exists());
+
+        // 3. Refuses last-copy deletion without --allow-last-copy even with --yes
+        assert!(cmd_delete(
+            &cfg_path,
+            DeleteOpts {
+                file_ids: &[],
+                asset_ids: &[],
+                storage: Some("ssd_hot"),
+                path: Some("bad_shot.jpg"),
+                allow_last_copy: false,
+                confirm_last_copy: None,
+                yes: true,
+                dry_run: false,
+                quiet: true,
+            },
+            OutputFormat::Json,
+        )
+        .is_err());
+        assert!(p_only.exists());
+
+        // 4. Succeeds on last copy with --allow-last-copy + exact "DELETE", cleans orphan asset/content & records journal
+        cmd_delete(
+            &cfg_path,
+            DeleteOpts {
+                file_ids: &[],
+                asset_ids: &[],
+                storage: Some("ssd_hot"),
+                path: Some("bad_shot.jpg"),
+                allow_last_copy: true,
+                confirm_last_copy: Some("DELETE"),
+                yes: false,
+                dry_run: false,
+                quiet: true,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+        assert!(!p_only.exists());
+
+        // 5. Non-last copy deletes with --yes without needing --allow-last-copy, keeping backup copy intact
+        cmd_delete(
+            &cfg_path,
+            DeleteOpts {
+                file_ids: &[],
+                asset_ids: &[],
+                storage: Some("ssd_hot"),
+                path: Some("backed.jpg"),
+                allow_last_copy: false,
+                confirm_last_copy: None,
+                yes: true,
+                dry_run: false,
+                quiet: true,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+        assert!(!p_hot_dup.exists());
+        assert!(p_bak_dup.exists());
+
+        let db = Database::open_read_only(&db_path).unwrap();
+        let st = db.status().unwrap();
+        assert_eq!(st.total_present_files, 1);
+        assert_eq!(st.total_assets, 1);
+        assert_eq!(st.total_contents, 1);
+        let j = db
+            .list_journal_entries(&JournalFilter {
+                op_type: Some("delete".into()),
+                state: Some("committed".into()),
+                incomplete_only: false,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(j.len(), 2);
     }
 }

@@ -405,6 +405,16 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("db-restore", "config_from", UiLang::Ja) => Some("同時に復元する wing-photovault.toml のパス（任意）"),
         ("db-restore", "dry_run", UiLang::Ja) => Some("整合性検証と復元予定のみ確認（既存 DB・設定は非変更）"),
 
+        // delete
+        ("delete", "file_ids", UiLang::Ja) => Some("削除対象のファイル ID（複数指定可）"),
+        ("delete", "asset_ids", UiLang::Ja) => Some("削除対象のアセット ID（書き込み可能・非バックアップ上のファイルのみ対象、複数指定可）"),
+        ("delete", "storage", UiLang::Ja) => Some("ストレージ ID（--path 指定時は必須、--asset-id 指定時は絞り込み用）"),
+        ("delete", "path", UiLang::Ja) => Some("`--storage` 内の削除対象相対パス（完全一致）"),
+        ("delete", "allow_last_copy", UiLang::Ja) => Some("カタログ内で最後の 1 コピーとなるファイルの削除を許可（確認語 DELETE の一致必須）"),
+        ("delete", "confirm_last_copy", UiLang::Ja) => Some("`--allow-last-copy` の非対話確認語（完全一致で `DELETE` を指定）"),
+        ("delete", "yes", UiLang::Ja) => Some("他コピーが残る場合の y/N 確認を省略（最後の 1 コピー保護は解除しない）"),
+        ("delete", "dry_run", UiLang::Ja) => Some("実ファイルや DB を変更せず削除予定と最後の 1 コピー警告のみプレビュー"),
+
         _ => None,
     }
 }
@@ -464,6 +474,8 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("db-backup", UiLang::En) => Some("[expert] Create a WAL-consistent SQLite snapshot via VACUUM INTO (with optional separate-domain mirror)"),
         ("db-restore", UiLang::Ja) => Some("[上級] スナップショット DB（および任意で設定ファイル）を整合性検証付きで安全復元"),
         ("db-restore", UiLang::En) => Some("[expert] Safely restore SQLite database (and optional config) from a verified snapshot"),
+        ("delete", UiLang::Ja) => Some("[上級] 不要な管理対象ファイルを安全に 1 コマンド削除（backup/read_only 保護・最後の 1 コピー確認付き）"),
+        ("delete", UiLang::En) => Some("[expert] Safely delete unwanted managed files with backup/read_only protection and last-copy guard"),
         ("benchmark", UiLang::Ja) => Some("[上級] ハッシュ・EXIF・大規模 DB クエリの性能測定"),
         ("benchmark", UiLang::En) => Some("[expert] Benchmark hashing, EXIF extraction, or large-scale DB queries"),
         _ => None,

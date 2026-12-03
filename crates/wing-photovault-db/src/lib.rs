@@ -6,7 +6,8 @@ pub mod repo;
 
 pub use error::{DbError, DbResult};
 pub use repo::{
-    BucketCount, CameraCropSummary, CopyCandidateRow, Database, DerivativeAmbiguousRow,
+    BucketCount, CameraCropSummary, CopyCandidateRow, Database, DeleteCandidateRow,
+    DerivativeAmbiguousRow,
     DerivativeLinkOptions,
     DerivativeLinkReport, DerivativeMatchRow, DuplicateFileRow, DuplicateFilter, DuplicateGroup,
     DuplicateReport, ExistingFileSig, FindCursor, FindFilter, FindPage, FindRow,

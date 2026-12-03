@@ -618,6 +618,21 @@ pub struct PruneMissingReport {
     pub sample_paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteCandidateRow {
+    pub file_id: i64,
+    pub asset_id: Option<i64>,
+    pub content_id: Option<i64>,
+    pub storage_id: String,
+    pub rel_path: String,
+    pub role: String,
+    pub presence: String,
+    pub byte_size: i64,
+    pub hash_algo: Option<String>,
+    pub hash_hex: Option<String>,
+    pub total_present_copies_of_content: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct CopyCandidateRow {
     pub file_id: i64,
@@ -4576,6 +4591,157 @@ impl Database {
             has_more,
             next_cursor,
         })
+    }
+
+    /// Resolve catalog file rows targeted by `wingpv delete` (`--file-id`, `--asset-id`, or `--storage`+`--path`).
+    pub fn resolve_delete_candidates(
+        &self,
+        file_ids: &[i64],
+        asset_ids: &[i64],
+        storage_and_path: Option<(&str, &str)>,
+        storage_filter: Option<&str>,
+    ) -> DbResult<Vec<DeleteCandidateRow>> {
+        let mut out: Vec<DeleteCandidateRow> = Vec::new();
+        let mut seen: HashSet<i64> = HashSet::new();
+
+        let base_select = "SELECT f.id, f.asset_id, f.content_id, f.storage_id, f.rel_path,
+                                  f.role, f.presence, f.byte_size, c.hash_algo, c.hash_hex,
+                                  CASE
+                                      WHEN f.content_id IS NULL THEN 1
+                                      ELSE (SELECT COUNT(*) FROM files fc WHERE fc.content_id = f.content_id AND fc.presence = 'present')
+                                  END AS total_copies
+                           FROM files f
+                           LEFT JOIN contents c ON c.id = f.content_id";
+
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DeleteCandidateRow> {
+            Ok(DeleteCandidateRow {
+                file_id: r.get(0)?,
+                asset_id: r.get(1)?,
+                content_id: r.get(2)?,
+                storage_id: r.get(3)?,
+                rel_path: r.get(4)?,
+                role: r.get(5)?,
+                presence: r.get(6)?,
+                byte_size: r.get(7)?,
+                hash_algo: r.get(8)?,
+                hash_hex: r.get(9)?,
+                total_present_copies_of_content: r.get(10)?,
+            })
+        };
+
+        for &fid in file_ids {
+            let sql = format!("{base_select} WHERE f.id = ?1");
+            if let Some(row) = self.conn.query_row(&sql, params![fid], map_row).optional()? {
+                if seen.insert(row.file_id) {
+                    out.push(row);
+                }
+            }
+        }
+
+        for &aid in asset_ids {
+            let mut sql = format!("{base_select} WHERE f.asset_id = ?1 AND f.presence = 'present'");
+            let mut binds: Vec<rusqlite::types::Value> = vec![aid.into()];
+            if let Some(st) = storage_filter {
+                sql.push_str(" AND f.storage_id = ?2");
+                binds.push(st.to_string().into());
+            }
+            sql.push_str(" ORDER BY f.storage_id ASC, f.rel_path ASC");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(binds), map_row)?;
+            for row in rows {
+                let r = row?;
+                if seen.insert(r.file_id) {
+                    out.push(r);
+                }
+            }
+        }
+
+        if let Some((st, rel)) = storage_and_path {
+            let norm_rel = rel.replace('\\', "/");
+            let sql = format!(
+                "{base_select} WHERE f.storage_id = ?1 AND (f.rel_path = ?2 OR LOWER(f.rel_path) = LOWER(?2))"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![st, norm_rel], map_row)?;
+            for row in rows {
+                let r = row?;
+                if seen.insert(r.file_id) {
+                    out.push(r);
+                }
+            }
+        }
+
+        out.sort_by(|a, b| {
+            a.storage_id
+                .cmp(&b.storage_id)
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+                .then_with(|| a.file_id.cmp(&b.file_id))
+        });
+        Ok(out)
+    }
+
+    /// Atomically remove a deleted file from `files` (or mark `missing` if referenced by `quarantine_records`),
+    /// clean up orphaned `assets`/`contents`, commit its `operation_journal` row, and bump `catalog_generation`.
+    pub fn commit_deleted_file(&mut self, file_id: i64, journal_id: i64) -> DbResult<(u64, u64)> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+
+        // Preserve journal audit rows before removing the `files` row
+        tx.execute(
+            "UPDATE operation_journal SET file_id = NULL WHERE file_id = ?1",
+            params![file_id],
+        )?;
+
+        let has_quarantine_ref: bool = tx
+            .query_row(
+                "SELECT 1 FROM quarantine_records WHERE file_id = ?1 LIMIT 1",
+                params![file_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+
+        if has_quarantine_ref {
+            tx.execute(
+                "UPDATE files SET presence = 'missing', updated_at = ?1 WHERE id = ?2",
+                params![now, file_id],
+            )?;
+        } else {
+            tx.execute("DELETE FROM files WHERE id = ?1", params![file_id])?;
+        }
+
+        // Preserve audit history in operation_journal before deleting orphaned assets
+        tx.execute(
+            "UPDATE operation_journal
+             SET asset_id = NULL
+             WHERE asset_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM files WHERE files.asset_id = operation_journal.asset_id)
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = operation_journal.asset_id)",
+            [],
+        )?;
+
+        let deleted_orphan_assets = tx.execute(
+            "DELETE FROM assets
+             WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.asset_id = assets.id)
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = assets.id)",
+            [],
+        )? as u64;
+
+        let deleted_orphan_contents = tx.execute(
+            "DELETE FROM contents
+             WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.content_id = contents.id)
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.content_id = contents.id)",
+            [],
+        )? as u64;
+
+        tx.execute(
+            "UPDATE operation_journal SET state = 'committed', updated_at = ?1 WHERE id = ?2",
+            params![now, journal_id],
+        )?;
+
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok((deleted_orphan_assets, deleted_orphan_contents))
     }
 
     /// Safely prune DB records for files whose `presence = 'missing'` and remove any resulting
