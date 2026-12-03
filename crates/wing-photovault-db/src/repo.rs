@@ -2560,12 +2560,15 @@ impl Database {
 
     /// Select present files whose `content_id` does not yet exist on the destination backup
     /// failure domain (`dst_domain`), deduplicated per `content_id` preferring `hot` > `archive` > `inbox` > `backup`.
+    /// When `skip_exported` is true, `role = 'exported'` derivative files are omitted **only** when
+    /// their parent `asset_id` already has a present non-exported original backed up on `dst_domain` (Fail Closed).
     pub fn select_sync_backup_candidates(
         &self,
         dst_storage_id: &str,
         dst_domain: &str,
         src_storage_filter: Option<&str>,
         include_sidecars: bool,
+        skip_exported: bool,
         limit: Option<usize>,
     ) -> DbResult<Vec<SyncBackupCandidateRow>> {
         let mut sql = String::from(
@@ -2595,6 +2598,25 @@ impl Database {
         ];
         if !include_sidecars {
             sql.push_str(" AND f.role != 'sidecar'");
+        }
+        if skip_exported {
+            sql.push_str(
+                " AND NOT (
+                    f.role = 'exported'
+                    AND f.asset_id IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                        FROM files fo
+                        JOIN storages so ON so.id = fo.storage_id
+                        WHERE fo.asset_id = f.asset_id
+                          AND fo.presence = 'present'
+                          AND fo.role NOT IN ('exported', 'sidecar', 'quarantined')
+                          AND (fo.storage_id = ? OR (so.tier = 'backup' AND COALESCE(NULLIF(TRIM(so.failure_domain), ''), so.id) = ?))
+                    )
+                )",
+            );
+            binds.push(dst_storage_id.to_string().into());
+            binds.push(dst_domain.to_string().into());
         }
         if let Some(src) = src_storage_filter {
             sql.push_str(" AND f.storage_id = ?");
@@ -7868,7 +7890,14 @@ mod tests {
 
         // Sync candidates for eagle: only C.JPG!
         let cands = db
-            .select_sync_backup_candidates("nas_backup_eagle", "nas-eagle", None, false, None)
+            .select_sync_backup_candidates(
+                "nas_backup_eagle",
+                "nas-eagle",
+                None,
+                false,
+                false,
+                None,
+            )
             .unwrap();
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].rel_path, "2026/C.JPG");
@@ -7980,7 +8009,7 @@ mod tests {
 
         // Sync-backup source selection prefers highest priority online copy!
         let cands = db
-            .select_sync_backup_candidates("nas_bak", "nas_bak", None, false, None)
+            .select_sync_backup_candidates("nas_bak", "nas_bak", None, false, false, None)
             .unwrap();
         assert_eq!(cands.len(), 2);
         let c1 = cands.iter().find(|c| c.hash_hex == "hash_photo1").unwrap();
@@ -8329,5 +8358,180 @@ mod tests {
         assert!(gen2 > gen1);
         assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_none());
         assert_eq!(db.status().unwrap().total_present_files, 2);
+    }
+
+    #[test]
+    fn sync_backup_skip_exported_only_skips_when_parent_original_backed_up() {
+        use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier};
+
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("h1", "host1", "windows").unwrap();
+        let hot = StorageConfig {
+            id: "ssd_hot".into(),
+            root: PathBuf::from("/hot"),
+            media: MediaType::Nvme,
+            tier: StorageTier::Hot,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc".into()),
+            volume_id: None,
+            priority: Some(100),
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        let bak = StorageConfig {
+            id: "nas_bak".into(),
+            root: PathBuf::from("/bak"),
+            media: MediaType::Nas,
+            tier: StorageTier::Backup,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::Managed,
+            failure_domain: Some("nas".into()),
+            volume_id: None,
+            priority: Some(20),
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&hot, "h1", StorageStatus::Online).unwrap();
+        db.upsert_storage(&bak, "h1", StorageStatus::Online).unwrap();
+
+        let r_hot = db.start_scan_run("ssd_hot", "full").unwrap();
+        let r_bak = db.start_scan_run("nas_bak", "full").unwrap();
+
+        // Asset 1: RAW backed up on nas_bak + retouched exported JPEG on ssd_hot
+        // Asset 2: RAW NOT backed up yet + retouched exported JPEG on ssd_hot
+        let mk_meta = |ts: &str| {
+            Some(ExtractedMetadata {
+                extractor: "native".into(),
+                captured_at: Some(ts.into()),
+                camera_model: Some("Canon EOS R5".into()),
+                ..Default::default()
+            })
+        };
+        db.upsert_scanned_batch(
+            &[
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "2026/IMG_0001.CR3".into(),
+                    file_name: "IMG_0001.CR3".into(),
+                    file_stem: "IMG_0001".into(),
+                    ext: "cr3".into(),
+                    byte_size: 40_000_000,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Raw,
+                    format: "cr3".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "raw1".into(),
+                    partial_hash: None,
+                    metadata: mk_meta("2026-10-01T10:00:00"),
+                },
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "2026/Export/IMG_0001.JPG".into(),
+                    file_name: "IMG_0001.JPG".into(),
+                    file_stem: "IMG_0001".into(),
+                    ext: "jpg".into(),
+                    byte_size: 3_000_000,
+                    mtime_ns: 2,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "exp1".into(),
+                    partial_hash: None,
+                    metadata: mk_meta("2026-10-01T10:00:00"),
+                },
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "2026/IMG_0002.CR3".into(),
+                    file_name: "IMG_0002.CR3".into(),
+                    file_stem: "IMG_0002".into(),
+                    ext: "cr3".into(),
+                    byte_size: 41_000_000,
+                    mtime_ns: 3,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Raw,
+                    format: "cr3".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "raw2".into(),
+                    partial_hash: None,
+                    metadata: mk_meta("2026-10-01T10:05:00"),
+                },
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "2026/Export/IMG_0002.JPG".into(),
+                    file_name: "IMG_0002.JPG".into(),
+                    file_stem: "IMG_0002".into(),
+                    ext: "jpg".into(),
+                    byte_size: 3_100_000,
+                    mtime_ns: 4,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "exp2".into(),
+                    partial_hash: None,
+                    metadata: mk_meta("2026-10-01T10:05:00"),
+                },
+            ],
+            r_hot,
+        )
+        .unwrap();
+
+        // Back up ONLY raw1 onto nas_bak
+        db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "nas_bak".into(),
+                rel_path: "2026/IMG_0001.CR3".into(),
+                file_name: "IMG_0001.CR3".into(),
+                file_stem: "IMG_0001".into(),
+                ext: "cr3".into(),
+                byte_size: 40_000_000,
+                mtime_ns: 1,
+                ctime_ns: None,
+                media_kind: MediaKind::Raw,
+                format: "cr3".into(),
+                role: FileRole::Backup,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "raw1".into(),
+                partial_hash: None,
+                metadata: mk_meta("2026-10-01T10:00:00"),
+            }],
+            r_bak,
+        )
+        .unwrap();
+
+        // Link both exported JPEGs to their parent RAW assets (sets role = 'exported')
+        let linked = db
+            .link_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: false,
+                storage_id: Some("ssd_hot".into()),
+                path_contains: Some("Export".into()),
+                include_jpeg_to_jpeg: false,
+            })
+            .unwrap();
+        assert_eq!(linked.linked_assets, 2);
+
+        // Without skip_exported: exp1, raw2, exp2 are all candidates (3 items)
+        let all_cands = db
+            .select_sync_backup_candidates("nas_bak", "nas", None, false, false, None)
+            .unwrap();
+        assert_eq!(all_cands.len(), 3);
+
+        // With skip_exported: exp1 is skipped (parent raw1 is backed up on nas),
+        // while raw2 AND exp2 remain candidates (parent raw2 is NOT backed up yet — Fail Closed!)
+        let filtered = db
+            .select_sync_backup_candidates("nas_bak", "nas", None, false, true, None)
+            .unwrap();
+        let hashes: Vec<&str> = filtered.iter().map(|c| c.hash_hex.as_str()).collect();
+        assert_eq!(hashes.len(), 2);
+        assert!(hashes.contains(&"raw2"));
+        assert!(hashes.contains(&"exp2"));
+        assert!(!hashes.contains(&"exp1"));
     }
 }

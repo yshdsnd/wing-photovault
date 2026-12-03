@@ -406,6 +406,10 @@ enum Commands {
         #[arg(long)]
         include_sidecars: bool,
 
+        /// Skip `role=exported` derivative JPEGs when their parent Asset original is already backed up on the target domain
+        #[arg(long)]
+        skip_exported: bool,
+
         /// Maximum number of unique contents to sync in this run (0 = unlimited)
         #[arg(long, default_value_t = 0)]
         limit: usize,
@@ -585,6 +589,10 @@ struct BackupArgs {
     /// 同期元を特定のストレージ ID に限定
     #[arg(long)]
     from: Option<String>,
+
+    /// 親 Asset のオリジナルがバックアップ済みの派生 JPEG（role=exported）を除外
+    #[arg(long)]
+    skip_exported: bool,
 
     /// 確認プロンプトを省略して実行（スケジュール実行向け）
     #[arg(short = 'y', long)]
@@ -801,6 +809,7 @@ fn run_main() -> Result<()> {
             &config_path,
             args.to.as_deref(),
             args.from.as_deref(),
+            args.skip_exported,
             args.yes,
             args.dry_run,
             cli.quiet,
@@ -1104,6 +1113,7 @@ fn run_main() -> Result<()> {
             to,
             from,
             include_sidecars,
+            skip_exported,
             limit,
             cooldown_every,
             cooldown_secs,
@@ -1114,6 +1124,7 @@ fn run_main() -> Result<()> {
                 dst_storage_id: &to,
                 from_storage_id: from.as_deref(),
                 include_sidecars,
+                skip_exported,
                 limit: (limit > 0).then_some(limit),
                 cooldown_every,
                 cooldown_secs,
@@ -7028,6 +7039,7 @@ struct SyncBackupOpts<'a> {
     dst_storage_id: &'a str,
     from_storage_id: Option<&'a str>,
     include_sidecars: bool,
+    skip_exported: bool,
     limit: Option<usize>,
     cooldown_every: usize,
     cooldown_secs: u64,
@@ -7140,6 +7152,7 @@ fn cmd_sync_backup(
         &dst_domain,
         opts.from_storage_id,
         opts.include_sidecars,
+        opts.skip_exported,
         opts.limit,
     )?;
 
@@ -7599,6 +7612,7 @@ fn cmd_backup(
     config_path: &Path,
     to_filter: Option<&str>,
     from_filter: Option<&str>,
+    skip_exported: bool,
     yes: bool,
     dry_run: bool,
     quiet: bool,
@@ -7657,6 +7671,7 @@ fn cmd_backup(
                 dst_storage_id: &st.id,
                 from_storage_id: from_filter,
                 include_sidecars: true,
+                skip_exported,
                 limit: None,
                 cooldown_every: 0,
                 cooldown_secs: 0,
@@ -7693,6 +7708,7 @@ fn cmd_backup(
                 dst_storage_id: &st.id,
                 from_storage_id: from_filter,
                 include_sidecars: true,
+                skip_exported,
                 limit: None,
                 cooldown_every: 0,
                 cooldown_secs: 0,

@@ -114,7 +114,7 @@
 3. **運用ユーティリティ＆作業コピー命名（Step 4-3 進行中）**:
    - ✅ **4-3a: `failed` ジャーナル診断＆解消**: `wingpv journal --state failed` に原因別の対処ヒント（オフライン→リトライ、JPEG 衝突→`link-derivatives`、同名別ファイル→リネーム、すでに解消済み→`recover --resolve-failed`）を自動表示。`wingpv recover --resolve-failed [--ack <ID>] [--dry-run]` で監査ログを残したまま `state = 'resolved'` へ遷移可能にし、`ingest`/`sync-backup` の後続成功時にも同一宛先の過去 `failed` を自動 `resolved` 化。
    - 失敗写真など不要ファイルを 1 コマンドで安全削除する `wingpv delete`（`--asset-id`/`--file-id`/`--storage`+`--path`、`--dry-run`、`read_only`/`external`/`backup` 保護、最後の 1 コピー時は確認語完全一致入力必須、`operation_journal` 記録＋DB/孤児掃除）。
-   - `sync-backup --skip-exported`（`role = 'exported'` かつ親 Asset のオリジナルがバックアップ済みの場合に除外）。
+   - ✅ **4-3b: `sync-backup --skip-exported` / `backup --skip-exported`**（`role = 'exported'` かつ親 Asset の非 exported オリジナルが宛先バックアップ障害ドメインにバックアップ済みの場合のみ安全除外、Fail Closed）。
    - **作業コピー時のユニーク命名オプション（`WPV_<ASSETID>.<ext>` 等）**: `find --copy-to` 等で連番衝突を避け、RAW/JPEG/XMP をペアのまま維持＋現像書き出し後の `link-derivatives` で 100% 逆引き可能に。
 4. **イベント／フォルダ単位の高速階層移動 UI＆CLI（`Hot ↔ Warm ↔ Archive`）**:
    - 撮影日・イベントフォルダ単位の一覧＋空き容量シミュレーション＋未バックアップ警告＋Pin（Hot 固定）付きで、RAW+JPEG+`.xmp` 同伴のまま Asset ID 維持＆検証付き移動。
