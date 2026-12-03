@@ -294,6 +294,10 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("link-derivatives", "raw_only", UiLang::Ja) => Some("RAW を持つ元アセットへの紐付けのみ行う（JPEG 同士はスキップ）"),
         ("link-derivatives", "min_confidence", UiLang::Ja) => Some("紐付け対象とする最小確証度（high=シリアル/WPV ID/時刻+サブ秒+機種+ファイル名, medium=時刻+機種等, low=全件）"),
         ("link-derivatives", "confidence", UiLang::Ja) => Some("特定の確証度ランクのみ抽出・適用（例: --dry-run --confidence low）"),
+        ("link-derivatives", "evidence", UiLang::Ja) => Some("一致根拠（By Evidence 表記）の部分一致フィルタ（例: \"j2j:\", \"no-serial\"）"),
+        ("link-derivatives", "year", UiLang::Ja) => Some("撮影年（EXIF captured_at）で派生物候補を絞り込み（例: 2006）"),
+        ("link-derivatives", "from", UiLang::Ja) => Some("撮影日時の下限で派生物候補を絞り込み（YYYY / YYYY-MM / YYYY-MM-DD）"),
+        ("link-derivatives", "to", UiLang::Ja) => Some("撮影日時の上限で派生物候補を絞り込み（YYYY / YYYY-MM / YYYY-MM-DD）"),
         ("link-derivatives", "limit", UiLang::Ja) => Some("テキスト出力に表示する一致サンプル件数（0 で全件）"),
 
         // stats

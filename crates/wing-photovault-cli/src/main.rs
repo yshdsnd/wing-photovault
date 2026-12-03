@@ -263,6 +263,22 @@ enum Commands {
         #[arg(long, value_enum)]
         confidence: Option<CliDerivativeConfidence>,
 
+        /// Case-insensitive substring filter against match evidence (e.g. "j2j:", "ts+model+stem+exposure", "no-serial")
+        #[arg(long)]
+        evidence: Option<String>,
+
+        /// Restrict candidate derivatives by capture year (e.g. 2006; shorthand for --from YYYY --to YYYY)
+        #[arg(long)]
+        year: Option<u16>,
+
+        /// Restrict candidate derivatives by capture date lower bound (YYYY, YYYY-MM, YYYY-MM-DD, or ISO timestamp)
+        #[arg(long)]
+        from: Option<String>,
+
+        /// Restrict candidate derivatives by capture date upper bound (YYYY, YYYY-MM, YYYY-MM-DD, or ISO timestamp)
+        #[arg(long)]
+        to: Option<String>,
+
         /// Maximum number of sample match rows to print in text output (0 = all)
         #[arg(long, default_value_t = 30)]
         limit: usize,
@@ -1010,21 +1026,32 @@ fn run_main() -> Result<()> {
             raw_only,
             min_confidence,
             confidence,
+            evidence,
+            year,
+            from,
+            to,
             limit,
-        } => cmd_link_derivatives(
-            &config_path,
-            DerivativeLinkOptions {
-                dry_run,
-                storage_id: storage,
-                path_contains,
-                include_jpeg_to_jpeg: !raw_only,
-                min_confidence: min_confidence.into(),
-                exact_confidence: confidence.map(Into::into),
-            },
-            limit,
-            cli.quiet,
-            cli.format,
-        ),
+        } => {
+            let captured_from = from.or_else(|| year.map(|y| format!("{y:04}")));
+            let captured_to = to.or_else(|| year.map(|y| format!("{y:04}")));
+            cmd_link_derivatives(
+                &config_path,
+                DerivativeLinkOptions {
+                    dry_run,
+                    storage_id: storage,
+                    path_contains,
+                    include_jpeg_to_jpeg: !raw_only,
+                    min_confidence: min_confidence.into(),
+                    exact_confidence: confidence.map(Into::into),
+                    evidence_contains: evidence,
+                    captured_from,
+                    captured_to,
+                },
+                limit,
+                cli.quiet,
+                cli.format,
+            )
+        }
         Commands::Status => cmd_status(&config_path, cli.quiet, cli.format),
         Commands::Stats(args) => {
             let StatsArgs {
@@ -2508,12 +2535,18 @@ fn cmd_link_derivatives(
             } else {
                 String::new()
             };
+            let ev_filtered_note = if report.filtered_by_evidence > 0 {
+                format!("  filtered_by_evidence={}", report.filtered_by_evidence)
+            } else {
+                String::new()
+            };
             println!(
-                "{prefix}Derivative JPEG linking: scanned_jpeg_assets={}  {verb}={} assets ({} files){}  ambiguous_skipped={}",
+                "{prefix}Derivative JPEG linking: scanned_jpeg_assets={}  {verb}={} assets ({} files){}{}  ambiguous_skipped={}",
                 report.scanned_jpeg_assets,
                 report.linked_assets,
                 report.linked_files,
                 conf_filtered_note,
+                ev_filtered_note,
                 report.ambiguous_skipped
             );
             if !report.by_confidence.is_empty() {

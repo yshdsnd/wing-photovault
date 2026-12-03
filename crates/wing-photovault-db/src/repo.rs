@@ -115,6 +115,13 @@ pub struct DerivativeLinkOptions {
     pub min_confidence: DerivativeConfidence,
     /// Optional exact confidence filter (e.g., inspect or apply only `low` or `medium` matches).
     pub exact_confidence: Option<DerivativeConfidence>,
+    /// Optional case-insensitive substring filter against the formatted evidence string
+    /// (e.g. `j2j:`, `ts+model+stem+exposure`, `no-serial`).
+    pub evidence_contains: Option<String>,
+    /// Optional inclusive capture-date lower bound (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or ISO timestamp).
+    pub captured_from: Option<String>,
+    /// Optional inclusive capture-date upper bound (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or ISO timestamp).
+    pub captured_to: Option<String>,
 }
 
 impl Default for DerivativeLinkOptions {
@@ -126,6 +133,9 @@ impl Default for DerivativeLinkOptions {
             include_jpeg_to_jpeg: true,
             min_confidence: DerivativeConfidence::Low,
             exact_confidence: None,
+            evidence_contains: None,
+            captured_from: None,
+            captured_to: None,
         }
     }
 }
@@ -163,6 +173,7 @@ pub struct DerivativeLinkReport {
     pub by_evidence: BTreeMap<String, u64>,
     pub by_reason: BTreeMap<String, u64>,
     pub filtered_by_confidence: u64,
+    pub filtered_by_evidence: u64,
     pub ambiguous_skipped: u64,
     pub matches: Vec<DerivativeMatchRow>,
     pub ambiguous_samples: Vec<DerivativeAmbiguousRow>,
@@ -2130,7 +2141,35 @@ impl Database {
             .path_contains
             .as_deref()
             .map(|s| s.to_ascii_lowercase());
+        let date_from = opts.captured_from.as_deref().map(|raw| {
+            let s = raw.trim();
+            match s.len() {
+                4 => format!("{s}-01-01T00:00:00"),
+                7 => format!("{s}-01T00:00:00"),
+                10 => format!("{s}T00:00:00"),
+                _ => s.to_string(),
+            }
+        });
+        let date_to = opts.captured_to.as_deref().map(|raw| {
+            let s = raw.trim();
+            match s.len() {
+                4 => format!("{s}-12-31T23:59:59"),
+                7 => format!("{s}-31T23:59:59"),
+                10 => format!("{s}T23:59:59"),
+                _ => s.to_string(),
+            }
+        });
         let in_storage_scope = |j: &AssetBrief| -> bool {
+            if let Some(ref f) = date_from {
+                if j.captured_at.as_str() < f.as_str() {
+                    return false;
+                }
+            }
+            if let Some(ref t) = date_to {
+                if j.captured_at.as_str() > t.as_str() {
+                    return false;
+                }
+            }
             j.files.iter().any(|f| {
                 let storage_ok = match &opts.storage_id {
                     Some(sid) => f.storage_id == *sid,
@@ -2247,6 +2286,17 @@ impl Database {
             }
             true
         };
+        let evidence_needle = opts
+            .evidence_contains
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let evidence_passes = |ev_key: &str| -> bool {
+            match &evidence_needle {
+                Some(sub) => ev_key.to_ascii_lowercase().contains(sub.as_str()),
+                None => true,
+            }
+        };
 
         let mut report = DerivativeLinkReport {
             dry_run: opts.dry_run,
@@ -2346,13 +2396,17 @@ impl Database {
                         report.filtered_by_confidence += 1;
                         continue;
                     }
+                    let ev_key = format!("[{}] {}", confidence.short_label().trim(), evidence);
+                    if !evidence_passes(&ev_key) {
+                        report.filtered_by_evidence += 1;
+                        continue;
+                    }
                     report.linked_assets += 1;
                     report.linked_files += j.files.len() as u64;
                     *report
                         .by_confidence
                         .entry(confidence.as_str().to_string())
                         .or_insert(0) += 1;
-                    let ev_key = format!("[{}] {}", confidence.short_label().trim(), evidence);
                     *report.by_evidence.entry(ev_key).or_insert(0) += 1;
                     *report.by_reason.entry(reason.to_string()).or_insert(0) += 1;
                     report.matches.push(DerivativeMatchRow {
@@ -2443,6 +2497,11 @@ impl Database {
                             report.filtered_by_confidence += 1;
                             continue;
                         }
+                        let ev_key = format!("[{}] {}", confidence.short_label().trim(), evidence);
+                        if !evidence_passes(&ev_key) {
+                            report.filtered_by_evidence += 1;
+                            continue;
+                        }
                         absorbed.insert(cand.asset_id);
                         report.linked_assets += 1;
                         report.linked_files += cand.files.len() as u64;
@@ -2450,7 +2509,6 @@ impl Database {
                             .by_confidence
                             .entry(confidence.as_str().to_string())
                             .or_insert(0) += 1;
-                        let ev_key = format!("[{}] {}", confidence.short_label().trim(), evidence);
                         *report.by_evidence.entry(ev_key).or_insert(0) += 1;
                         *report.by_reason.entry(reason.to_string()).or_insert(0) += 1;
                         report.matches.push(DerivativeMatchRow {
@@ -9381,6 +9439,40 @@ mod tests {
         assert_eq!(low_only.linked_assets, 1);
         assert_eq!(low_only.filtered_by_confidence, 1);
         assert!(low_only.matches[0].derivative_path.contains("IMG_0003"));
+
+        // Evidence substring filter (e.g. "no-model" matches only IMG_0003; IMG_0002 is filtered_by_evidence)
+        let ev_only = db
+            .plan_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: true,
+                evidence_contains: Some("no-model".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ev_only.linked_assets, 1);
+        assert_eq!(ev_only.filtered_by_evidence, 1);
+        assert!(ev_only.matches[0].derivative_path.contains("IMG_0003"));
+
+        // Date range filter (`captured_from` / `captured_to`) works on EXIF captured_at regardless of path
+        let in_year = db
+            .plan_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: true,
+                captured_from: Some("2026".into()),
+                captured_to: Some("2026".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(in_year.linked_assets, 2);
+
+        let other_year = db
+            .plan_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: true,
+                captured_from: Some("2006".into()),
+                captured_to: Some("2006".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(other_year.linked_assets, 0);
+        assert_eq!(other_year.scanned_jpeg_assets, 0);
 
         // Legacy Canon NNN_MMMM (e.g. `147_4703` vs `146_4698`) must be detected as conflicting frames,
         // while same frame (`147_4703_edit` vs `147_4703`) matches cleanly and `YYYY_MMDD` is ignored.
