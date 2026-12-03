@@ -190,6 +190,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         // check
         ("check", "details", UiLang::Ja) => Some("各ストレージのルートパスや未バックアップ内訳をすべて表示"),
         ("check", "details", UiLang::En) => Some("Show full storage root paths and complete unbacked breakdown"),
+        ("check", "no_cache", UiLang::Ja) => Some("事前集計キャッシュを使わず DB から再計算する"),
+        ("check", "no_cache", UiLang::En) => Some("Bypass summary cache and recompute directly from database"),
 
         // import
         ("import", "source", UiLang::Ja) => Some("取り込み元のカードまたはフォルダ（例: L:\\DCIM）"),
@@ -308,6 +310,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("stats", "coverage", UiLang::Ja) => Some("ストレージ横断の分布・ローカル重複・未バックアップマトリクスを表示"),
         ("stats", "export_coverage_svg", UiLang::Ja) => Some("ストレージ横断分布の帯グラフ（リボン図）SVG を指定パスへ出力"),
         ("stats", "coverage_by_bytes", UiLang::Ja) => Some("`--export-coverage-svg` の帯幅をファイル数ではなく容量（バイト）基準にする"),
+        ("stats", "no_cache", UiLang::Ja) => Some("集計キャッシュを使わず DB から再計算する"),
 
         // duplicates
         ("duplicates", "storage", UiLang::Ja) => Some("重複検索を特定のストレージ ID に限定"),
@@ -956,9 +959,64 @@ pub struct CheckReport {
     pub recommendations: Vec<RecommendedAction>,
 }
 
+#[cfg(test)]
 pub fn build_check_report(cfg: &Config, db: &Database) -> Result<CheckReport> {
-    let status = db.status()?;
-    let coverage = db.storage_coverage_matrix()?;
+    build_check_report_with_options(cfg, db, false, true, UiLang::En)
+}
+
+pub fn build_check_report_with_options(
+    cfg: &Config,
+    db: &Database,
+    no_cache: bool,
+    quiet: bool,
+    lang: UiLang,
+) -> Result<CheckReport> {
+    let db_gen = db.catalog_generation().unwrap_or(0);
+    let cached_status = if no_cache {
+        None
+    } else {
+        db.read_summary_cache::<wing_photovault_db::StatusReport>("status")?
+    };
+    let cached_coverage = if no_cache {
+        None
+    } else {
+        db.read_summary_cache::<wing_photovault_db::StorageCoverageReport>("coverage")?
+    };
+
+    let spinner = if cached_status.is_none() || cached_coverage.is_none() {
+        let msg = if lang == UiLang::Ja {
+            "ヘルスチェックを集計中..."
+        } else {
+            "Computing health check..."
+        };
+        Some(crate::start_spinner(quiet, msg))
+    } else {
+        None
+    };
+
+    let status = match cached_status {
+        Some(s) => s,
+        None => {
+            let s = db.status_uncached()?;
+            if !no_cache {
+                Database::try_cache_summary_at_path(&cfg.general.db_path, "status", db_gen, &s);
+            }
+            s
+        }
+    };
+    let coverage = match cached_coverage {
+        Some(c) => c,
+        None => {
+            let c = db.storage_coverage_matrix_uncached()?;
+            if !no_cache {
+                Database::try_cache_summary_at_path(&cfg.general.db_path, "coverage", db_gen, &c);
+            }
+            c
+        }
+    };
+    if let Some(sp) = spinner {
+        sp.finish_and_clear();
+    }
     let failed_journal = db.list_journal_entries(&JournalFilter {
         op_type: None,
         state: Some("failed".to_string()),
@@ -1117,6 +1175,8 @@ pub fn build_check_report(cfg: &Config, db: &Database) -> Result<CheckReport> {
 pub fn cmd_check(
     config_path: &Path,
     details: bool,
+    no_cache: bool,
+    quiet: bool,
     lang: UiLang,
     format: OutputFormat,
 ) -> Result<()> {
@@ -1135,7 +1195,7 @@ pub fn cmd_check(
         }
     }
     let db = Database::open_read_only(&cfg.general.db_path)?;
-    let report = build_check_report(&cfg, &db)?;
+    let report = build_check_report_with_options(&cfg, &db, no_cache, quiet, lang)?;
 
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),

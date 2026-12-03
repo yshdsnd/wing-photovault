@@ -1,8 +1,8 @@
 # WING PhotoVault — 開発ステータス・引き継ぎメモ
 
-- Last Updated: 2026-12-02
-- Current Phase: **Phase 1〜3 完了 ＋ Phase 4-1（本番／開発分離・`db-backup`/`db-restore`・別障害ドメイン自動ミラー・アップデートスクリプト）完了 → 次は Phase 4-2（応答速度改善・事前集計キャッシュ）**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
-- Branch: `main`（ワークスペース 56 テスト＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
+- Last Updated: 2026-12-03
+- Current Phase: **Phase 1〜3 完了 ＋ Phase 4-1〜4-2（本番／開発分離・`db-backup`/`db-restore`・応答速度改善・事前集計キャッシュ）完了 → 次は Phase 4-3（運用ユーティリティ）または Phase 4-4（階層移動）**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
+- Branch: `main`（ワークスペース 57 テスト＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 > ユーザー目線の段階的導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)、AI 運用プレイブックは [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) を参照してください。
@@ -107,10 +107,10 @@
    - 標準設定探索順（`--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ 本番標準配置 `%LOCALAPPDATA%\WING-PhotoVault\config\` / `~/.config/wing-photovault/`）を Core / CLI / UI 共通で実装。
    - `wingpv db-backup [OUT.db] [--keep N] [--mirror] [--mirror-storage ID] [--dry-run]`（SQLite `VACUUM INTO`＋`PRAGMA integrity_check`＋世代ローテーション＋別障害ドメイン `<root>/.wing-photovault-meta/` 自動ミラー、`read_only`/`external` Fail Closed 拒否＆スキャナ自動除外）および `wingpv db-restore <SNAP.db> [--to ...] [--config-from ...] [--dry-run]`（整合性事前検証＋BLAKE3 検証コピー＋旧 DB 自動退避）を実装。
    - アップデート／インストールスクリプト（`scripts/install-windows.ps1` / `scripts/install-unix.sh`：起動中確認 → 自動 `db-backup` → release ビルド＆配置 → ユーザー `PATH`・スタートメニュー登録 → 疎通確認）を追加。
-2. **応答速度改善＆「読み込み中」フィードバック（だんまり解消）**:
-   - `stats` / `check` など数秒かかる集計コマンドで無反応に見えないよう、`stderr` にスピナー／処理中メッセージを表示（`stdout` の `--format json` は汚さない）。
-   - **書き込み時事前集計スナップショット（マテリアライズド・サマリー）＋オンデマンドキャッシュ**: DB 変更系コマンド完了直後に標準サマリー（`check`・基本 `stats`・`--coverage`）を DB 内スナップショットとして事前計算し、読み取り側は `SELECT` 1 発（数 ms）で初回から待ち時間ゼロ応答。フィルタ付き `stats` は `catalog_generation`＋条件ハッシュでオンデマンドキャッシュ＆更新時自動無効化。
-   - 40 万件超 DB での `stats` / `check` クエリ計測・インデックス最適化。
+2. **✅ 応答速度改善＆「読み込み中」フィードバック（Step 4-2 完了）**:
+   - **Schema v7**（`catalog_meta` の単調増加 `catalog_generation`、`summary_cache`、カバリングインデックス `idx_files_presence_content_storage(presence, content_id, storage_id)`）を追加。
+   - DB 変更系コマンド（`scan` / `ingest` / `sync-backup` / `import-manifest` / `normalize-lenses` / `link-derivatives` / `prune-missing`）完了時に標準サマリー（`status`・`coverage`・`stats:default`）を事前集計キャッシュし、すべてのカタログ変更で `catalog_generation` を自動インクリメントして古いキャッシュを自動無効化。
+   - `check` / `status` / `stats`（フィルタ・`--by-year`・`--gear-history`・`--focal-dist`・`--coverage` 含む）でキャッシュヒット時は即座（数 ms）に応答し、キャッシュミス時のみ `stderr` スピナー（`stdout` の `--format json` 非汚染）を表示して計算結果をオンデマンドキャッシュへ書き戻し。`--no-cache` での強制再計算にも対応。
 3. **運用ユーティリティ＆作業コピー命名**:
    - 失敗写真など不要ファイルを 1 コマンドで安全削除する `wingpv delete`（`--asset-id`/`--file-id`/`--storage`+`--path`、`--dry-run`、`read_only`/`external`/`backup` 保護、最後の 1 コピー時は確認語完全一致入力必須、`operation_journal` 記録＋DB/孤児掃除）。
    - `sync-backup --skip-exported`（`role = 'exported'` かつ親 Asset のオリジナルがバックアップ済みの場合に除外）。

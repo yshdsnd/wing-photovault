@@ -4,7 +4,8 @@ use std::path::Path;
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wing_photovault_core::config::StorageConfig;
 use wing_photovault_core::metadata::{
@@ -268,7 +269,7 @@ pub struct ScanRunSummary {
     pub raw_jpeg_merged: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageStatsRow {
     pub storage_id: String,
     pub root_path: String,
@@ -285,7 +286,7 @@ pub struct StorageStatsRow {
     pub last_seen_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
     pub schema_version: i64,
     pub total_assets: i64,
@@ -296,14 +297,14 @@ pub struct StatusReport {
     pub storages: Vec<StorageStatsRow>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BucketCount {
     pub label: String,
     pub count: i64,
     pub total_bytes: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatsReport {
     pub total_assets: i64,
     pub total_contents: i64,
@@ -318,7 +319,7 @@ pub struct StatsReport {
     pub by_storage: Vec<StorageStatsRow>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageCoverageStorage {
     pub storage_id: String,
     pub tier: String,
@@ -330,7 +331,7 @@ pub struct StorageCoverageStorage {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageCoverageSegment {
     pub storage_ids: Vec<String>,
     pub content_count: u64,
@@ -340,7 +341,7 @@ pub struct StorageCoverageSegment {
     pub local_copy_count: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageCoverageReport {
     pub total_contents: u64,
     pub total_bytes: u64,
@@ -355,7 +356,7 @@ pub struct StorageCoverageReport {
     pub segments: Vec<StorageCoverageSegment>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YearStatsRow {
     pub year: String,
     pub assets: i64,
@@ -364,7 +365,7 @@ pub struct YearStatsRow {
     pub top_lens: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GearTimelineRow {
     pub name: String,
     pub assets: i64,
@@ -374,7 +375,7 @@ pub struct GearTimelineRow {
     pub top_partner: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GearHistoryReport {
     pub cameras: Vec<GearTimelineRow>,
     pub lenses: Vec<GearTimelineRow>,
@@ -396,21 +397,37 @@ impl StatsFilter {
     pub fn has_asset_filter(&self) -> bool {
         self.year.is_some() || self.camera.is_some() || self.lens.is_some()
     }
+
+    pub fn is_default(&self) -> bool {
+        !self.has_asset_filter() && !self.split_extenders
+    }
+
+    /// Build a deterministic cache key for `summary_cache`.
+    pub fn cache_key(&self, prefix: &str, extra: &str) -> String {
+        if self.is_default() && extra.is_empty() {
+            return format!("{prefix}:default");
+        }
+        let y = self.year.as_deref().unwrap_or("");
+        let c = self.camera.as_deref().unwrap_or("");
+        let l = self.lens.as_deref().unwrap_or("");
+        let se = if self.split_extenders { 1 } else { 0 };
+        format!("{prefix}:y={y}|c={c}|l={l}|se={se}|x={extra}")
+    }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FocalBucketRow {
     pub label: String,
     pub count: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FocalExactRow {
     pub focal_mm: i64,
     pub count: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraCropSummary {
     pub camera: String,
     pub crop_factor: f64,
@@ -418,7 +435,7 @@ pub struct CameraCropSummary {
     pub count: i64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Focal35DistributionReport {
     pub resolved_count: i64,
     pub converted_non_ff_count: i64,
@@ -434,7 +451,7 @@ pub struct Focal35DistributionReport {
     pub top_exact_mm: Vec<FocalExactRow>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FocalDistributionReport {
     pub total_with_focal: i64,
     pub min_mm: Option<f64>,
@@ -782,6 +799,113 @@ impl Database {
         Ok(byte_size)
     }
 
+    /// Return the current monotonic `catalog_generation` counter (0 if pre-v7 schema).
+    pub fn catalog_generation(&self) -> DbResult<i64> {
+        let res = self.conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM catalog_meta WHERE key = 'catalog_generation'",
+            [],
+            |r| r.get::<_, i64>(0),
+        );
+        match res {
+            Ok(g) => Ok(g),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0),
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("no such table") =>
+            {
+                Ok(0)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Increment `catalog_generation` so any cached summaries from earlier generations become stale.
+    pub fn bump_catalog_generation(&self) -> DbResult<i64> {
+        bump_catalog_generation_conn(&self.conn)
+    }
+
+    /// Read a cached summary JSON payload for `cache_key` if it matches the current `catalog_generation`.
+    /// Works on read-only connections and gracefully returns `Ok(None)` on pre-v7 DBs or schema drift.
+    pub fn read_summary_cache<T: DeserializeOwned>(&self, cache_key: &str) -> DbResult<Option<T>> {
+        let gen = self.catalog_generation()?;
+        if gen <= 0 {
+            return Ok(None);
+        }
+        let res = self.conn.query_row(
+            "SELECT payload_json FROM summary_cache WHERE cache_key = ?1 AND generation = ?2",
+            params![cache_key, gen],
+            |r| r.get::<_, String>(0),
+        );
+        match res {
+            Ok(json) => Ok(serde_json::from_str::<T>(&json).ok()),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("no such table") =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Persist a summary JSON payload into `summary_cache` tagged with the current `catalog_generation`.
+    pub fn write_summary_cache<T: Serialize>(&self, cache_key: &str, value: &T) -> DbResult<()> {
+        let gen = self.catalog_generation()?;
+        if gen <= 0 {
+            return Ok(());
+        }
+        let json = serde_json::to_string(value)
+            .map_err(|e| DbError::InvalidInput(format!("failed to serialize summary cache: {e}")))?;
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO summary_cache (cache_key, generation, payload_json, computed_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               generation = excluded.generation,
+               payload_json = excluded.payload_json,
+               computed_at = excluded.computed_at",
+            params![cache_key, gen, json, now],
+        )?;
+        Ok(())
+    }
+
+    /// Best-effort write-back of an on-demand computed summary for read-only CLI commands.
+    /// Silently no-ops if the DB is read-only, locked, or its generation has already advanced.
+    pub fn try_cache_summary_at_path<T: Serialize>(
+        db_path: &Path,
+        cache_key: &str,
+        expected_generation: i64,
+        value: &T,
+    ) {
+        if let Ok(rw_db) = Database::open(db_path) {
+            if let Ok(cur_gen) = rw_db.catalog_generation() {
+                if cur_gen > 0 && (expected_generation == 0 || cur_gen == expected_generation) {
+                    let _ = rw_db.write_summary_cache(cache_key, value);
+                }
+            }
+        }
+    }
+
+    /// Pre-compute and cache standard summaries (`status`, `coverage`, `stats:default`) right after
+    /// mutating operations so subsequent `check`, `status`, `stats`, and UI dashboard loads are instant.
+    pub fn refresh_standard_summaries(&self) -> DbResult<()> {
+        let gen = self.catalog_generation()?;
+        if gen <= 0 {
+            return Ok(());
+        }
+        let status = self.status_uncached()?;
+        let coverage = self.storage_coverage_matrix_uncached()?;
+        let default_stats = self.stats_filtered_uncached(&StatsFilter::default())?;
+
+        self.write_summary_cache("status", &status)?;
+        self.write_summary_cache("coverage", &coverage)?;
+        self.write_summary_cache("stats:default", &default_stats)?;
+        let _ = self.conn.execute(
+            "DELETE FROM summary_cache WHERE generation < ?1",
+            params![gen],
+        );
+        Ok(())
+    }
+
     pub fn upsert_host(&self, host_id: &str, name: &str, os: &str) -> DbResult<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -852,6 +976,7 @@ impl Database {
                updated_at = excluded.updated_at",
             params![storage.id, host_id, root_str, now],
         )?;
+        bump_catalog_generation_conn(&self.conn)?;
         Ok(())
     }
 
@@ -1357,6 +1482,9 @@ impl Database {
             }
         }
 
+        if added + updated > 0 {
+            bump_catalog_generation_conn(&tx)?;
+        }
         tx.commit()?;
         Ok((added, updated))
     }
@@ -1369,6 +1497,9 @@ impl Database {
                AND (last_seen_scan_id IS NULL OR last_seen_scan_id != ?3)",
             params![now, storage_id, scan_run_id],
         )?;
+        if n > 0 {
+            bump_catalog_generation_conn(&self.conn)?;
+        }
         Ok(n as u64)
     }
 
@@ -1548,6 +1679,9 @@ impl Database {
             )?;
 
             report.pairs_merged += 1;
+        }
+        if report.pairs_merged > 0 {
+            bump_catalog_generation_conn(&tx)?;
         }
         tx.commit()?;
 
@@ -2109,6 +2243,9 @@ impl Database {
                 params![m.derivative_asset_id],
             )?;
         }
+        if !report.matches.is_empty() {
+            bump_catalog_generation_conn(&tx)?;
+        }
         tx.commit()?;
 
         Ok(report)
@@ -2505,6 +2642,7 @@ impl Database {
             "UPDATE files SET presence = ?1, updated_at = ?2 WHERE id = ?3",
             params![presence.as_str(), now, file_id],
         )?;
+        bump_catalog_generation_conn(&self.conn)?;
         Ok(())
     }
 
@@ -2571,6 +2709,7 @@ impl Database {
             "UPDATE files SET role = 'quarantined', presence = 'missing', updated_at = ?1 WHERE id = ?2",
             params![now, input.file_id],
         )?;
+        bump_catalog_generation_conn(&tx)?;
         tx.commit()?;
         Ok(rec_id)
     }
@@ -2597,6 +2736,7 @@ impl Database {
              WHERE id = ?2",
             params![now, record_id],
         )?;
+        bump_catalog_generation_conn(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -2779,6 +2919,13 @@ impl Database {
     }
 
     pub fn status(&self) -> DbResult<StatusReport> {
+        if let Some(cached) = self.read_summary_cache::<StatusReport>("status")? {
+            return Ok(cached);
+        }
+        self.status_uncached()
+    }
+
+    pub fn status_uncached(&self) -> DbResult<StatusReport> {
         let schema_version: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
             [],
@@ -2826,6 +2973,13 @@ impl Database {
     /// - local overlaps across Hot / Warm / Archive drives
     /// - unbacked contents protruding beyond backup coverage
     pub fn storage_coverage_matrix(&self) -> DbResult<StorageCoverageReport> {
+        if let Some(cached) = self.read_summary_cache::<StorageCoverageReport>("coverage")? {
+            return Ok(cached);
+        }
+        self.storage_coverage_matrix_uncached()
+    }
+
+    pub fn storage_coverage_matrix_uncached(&self) -> DbResult<StorageCoverageReport> {
         // 1. Load non-quarantine storages ordered: backup rows first, then priority DESC, id ASC.
         let mut st_stmt = self.conn.prepare(
             "SELECT s.id, s.tier, s.media_type, s.priority,
@@ -3007,7 +3161,15 @@ impl Database {
     }
 
     pub fn stats_filtered(&self, filter: &StatsFilter) -> DbResult<StatsReport> {
-        let st = self.status()?;
+        let key = filter.cache_key("stats", "");
+        if let Some(cached) = self.read_summary_cache::<StatsReport>(&key)? {
+            return Ok(cached);
+        }
+        self.stats_filtered_uncached(filter)
+    }
+
+    pub fn stats_filtered_uncached(&self, filter: &StatsFilter) -> DbResult<StatsReport> {
+        let st = self.status_uncached()?;
         let has_filter = filter.has_asset_filter();
 
         let (
@@ -4392,6 +4554,9 @@ impl Database {
             [],
         )? as u64;
 
+        if deleted_files > 0 {
+            bump_catalog_generation_conn(&tx)?;
+        }
         tx.commit()?;
 
         Ok(PruneMissingReport {
@@ -4635,6 +4800,9 @@ impl Database {
                 }
             }
 
+            if a_total + c_total > 0 {
+                bump_catalog_generation_conn(&tx)?;
+            }
             tx.commit()?;
             (a_total, c_total)
         };
@@ -5277,6 +5445,33 @@ fn is_derivative_like_path(rel_path: &str) -> bool {
         "/resize",
     ];
     KEYWORDS.iter().any(|k| lower.contains(k))
+}
+
+fn bump_catalog_generation_conn(conn: &Connection) -> DbResult<i64> {
+    let now = Utc::now().to_rfc3339();
+    let res = conn.execute(
+        "INSERT INTO catalog_meta (key, value, updated_at)
+         VALUES ('catalog_generation', '2', ?1)
+         ON CONFLICT(key) DO UPDATE SET
+           value = CAST(CAST(value AS INTEGER) + 1 AS TEXT),
+           updated_at = excluded.updated_at",
+        params![now],
+    );
+    match res {
+        Ok(_) => {}
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("no such table") =>
+        {
+            return Ok(0);
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let next: i64 = conn.query_row(
+        "SELECT CAST(value AS INTEGER) FROM catalog_meta WHERE key = 'catalog_generation'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(next)
 }
 
 fn configure_connection(conn: &Connection) -> DbResult<()> {
@@ -7260,7 +7455,7 @@ mod tests {
     #[test]
     fn operation_journal_lifecycle_and_verify_candidates_work() {
         let mut db = Database::open_in_memory().unwrap();
-        assert_eq!(db.status().unwrap().schema_version, 6);
+        assert_eq!(db.status().unwrap().schema_version, 7);
 
         db.upsert_host("h1", "Host", "windows").unwrap();
         let hot = StorageConfig {
@@ -7934,5 +8129,94 @@ mod tests {
         // Unbacked segment is placed last (rightmost)
         assert!(!cov.segments.last().unwrap().has_backup);
         assert_eq!(cov.segments.last().unwrap().storage_ids, vec!["ssd_hot_g"]);
+    }
+
+    #[test]
+    fn summary_cache_hits_and_invalidates_on_catalog_mutation() {
+        use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier};
+
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("h1", "host1", "windows").unwrap();
+        let hot = StorageConfig {
+            id: "ssd_hot".into(),
+            root: PathBuf::from("/hot"),
+            media: MediaType::Nvme,
+            tier: StorageTier::Hot,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc".into()),
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&hot, "h1", StorageStatus::Online).unwrap();
+        let r1 = db.start_scan_run("ssd_hot", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "a.jpg".into(),
+                file_name: "a.jpg".into(),
+                file_stem: "a".into(),
+                ext: "jpg".into(),
+                byte_size: 1000,
+                mtime_ns: 1,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "h1".into(),
+                partial_hash: None,
+                metadata: None,
+            }],
+            r1,
+        )
+        .unwrap();
+
+        let gen1 = db.catalog_generation().unwrap();
+        assert!(gen1 >= 2);
+        assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_none());
+
+        // Pre-aggregate standard summaries -> cache must hit for status, coverage, stats:default
+        db.refresh_standard_summaries().unwrap();
+        let cached_status = db.read_summary_cache::<StatusReport>("status").unwrap().unwrap();
+        assert_eq!(cached_status.total_present_files, 1);
+        assert!(db
+            .read_summary_cache::<StorageCoverageReport>("coverage")
+            .unwrap()
+            .is_some());
+        assert!(db
+            .read_summary_cache::<StatsReport>("stats:default")
+            .unwrap()
+            .is_some());
+
+        // Mutate catalog -> generation advances and old cache entries are ignored automatically
+        db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "b.jpg".into(),
+                file_name: "b.jpg".into(),
+                file_stem: "b".into(),
+                ext: "jpg".into(),
+                byte_size: 2000,
+                mtime_ns: 2,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "h2".into(),
+                partial_hash: None,
+                metadata: None,
+            }],
+            r1,
+        )
+        .unwrap();
+
+        let gen2 = db.catalog_generation().unwrap();
+        assert!(gen2 > gen1);
+        assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_none());
+        assert_eq!(db.status().unwrap().total_present_files, 2);
     }
 }

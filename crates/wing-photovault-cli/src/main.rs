@@ -108,6 +108,10 @@ enum Commands {
         /// 各ストレージのルートパスや未バックアップ内訳をすべて表示
         #[arg(long)]
         details: bool,
+
+        /// 事前集計キャッシュを使わず DB から再計算する
+        #[arg(long)]
+        no_cache: bool,
     },
 
     /// [基本] SD/CFexpress カードからおすすめ設定で安全に取り込む（ingest の簡略版）
@@ -660,6 +664,10 @@ struct StatsArgs {
     /// Scale horizontal ribbon widths in `--export-coverage-svg` by byte size instead of file count
     #[arg(long)]
     coverage_by_bytes: bool,
+
+    /// Bypass summary cache and recompute directly from database
+    #[arg(long)]
+    no_cache: bool,
 }
 
 #[derive(Debug, Args)]
@@ -759,7 +767,9 @@ fn run_main() -> Result<()> {
 
     match cli.command {
         Commands::Setup => ux::cmd_setup(&config_path),
-        Commands::Check { details } => ux::cmd_check(&config_path, details, boot.lang, cli.format),
+        Commands::Check { details, no_cache } => {
+            ux::cmd_check(&config_path, details, no_cache, cli.quiet, boot.lang, cli.format)
+        }
         Commands::Import(args) => cmd_import(
             &config_path,
             &args.source,
@@ -850,7 +860,7 @@ fn run_main() -> Result<()> {
             limit,
             cli.format,
         ),
-        Commands::Status => cmd_status(&config_path, cli.format),
+        Commands::Status => cmd_status(&config_path, cli.quiet, cli.format),
         Commands::Stats(args) => {
             let StatsArgs {
                 percent,
@@ -874,6 +884,7 @@ fn run_main() -> Result<()> {
                 coverage,
                 export_coverage_svg,
                 coverage_by_bytes,
+                no_cache,
             } = *args;
             cmd_stats(
                 &config_path,
@@ -899,6 +910,8 @@ fn run_main() -> Result<()> {
                     show_coverage: coverage,
                     export_coverage_svg,
                     coverage_by_bytes,
+                    no_cache,
+                    quiet: cli.quiet,
                 },
                 cli.format,
             )
@@ -1785,6 +1798,14 @@ fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         summaries.push(summary);
     }
 
+    if !export_jsonl
+        && summaries
+            .iter()
+            .any(|s| s.files_added + s.files_updated + s.files_missing + s.raw_jpeg_merged > 0)
+    {
+        refresh_summaries_with_spinner(&db, quiet);
+    }
+
     if !export_jsonl {
         match format {
             OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&summaries)?),
@@ -2125,6 +2146,9 @@ fn cmd_import_manifest(
         db.finish_scan_run(&summary, None)?;
     }
     pb.finish_and_clear();
+    if total_added + total_updated > 0 {
+        refresh_summaries_with_spinner(&db, quiet);
+    }
 
     #[derive(Serialize)]
     struct ImportSummary {
@@ -2179,6 +2203,9 @@ fn cmd_normalize_lenses(config_path: &Path, dry_run: bool, format: OutputFormat)
     };
 
     let report = db.reapply_lens_aliases(&cfg.exif.lens_aliases, dry_run)?;
+    if !dry_run && (report.assets_updated + report.contents_updated > 0) {
+        refresh_summaries_with_spinner(&db, false);
+    }
 
     match format {
         OutputFormat::Json | OutputFormat::Jsonl => {
@@ -2226,7 +2253,11 @@ fn cmd_link_derivatives(
         db.plan_derivative_jpegs(&opts)?
     } else {
         let mut db = Database::open(&cfg.general.db_path)?;
-        db.link_derivative_jpegs(&opts)?
+        let rep = db.link_derivative_jpegs(&opts)?;
+        if !rep.matches.is_empty() {
+            refresh_summaries_with_spinner(&db, false);
+        }
+        rep
     };
 
     match format {
@@ -2296,10 +2327,44 @@ fn cmd_link_derivatives(
     Ok(())
 }
 
-fn cmd_status(config_path: &Path, format: OutputFormat) -> Result<()> {
+pub(crate) fn start_spinner(quiet: bool, msg: &str) -> ProgressBar {
+    if quiet {
+        return ProgressBar::hidden();
+    }
+    let pb = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr());
+    pb.set_style(
+        ProgressStyle::with_template("{spinner:.cyan} {msg} ({elapsed_precise})")
+            .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+    );
+    pb.set_message(msg.to_string());
+    pb.enable_steady_tick(std::time::Duration::from_millis(120));
+    pb
+}
+
+pub(crate) fn refresh_summaries_with_spinner(db: &Database, quiet: bool) {
+    let sp = start_spinner(quiet, "集計キャッシュを更新中...");
+    let _ = db.refresh_standard_summaries();
+    sp.finish_and_clear();
+}
+
+fn cmd_status(config_path: &Path, quiet: bool, format: OutputFormat) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
-    let db = Database::open(&cfg.general.db_path)?;
-    let st = db.status()?;
+    let db = if cfg.general.db_path.exists() {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        Database::open(&cfg.general.db_path)?
+    };
+    let db_gen = db.catalog_generation().unwrap_or(0);
+    let st = match db.read_summary_cache::<wing_photovault_db::StatusReport>("status")? {
+        Some(cached) => cached,
+        None => {
+            let sp = start_spinner(quiet, "ステータスを集計中...");
+            let computed = db.status_uncached()?;
+            sp.finish_and_clear();
+            Database::try_cache_summary_at_path(&cfg.general.db_path, "status", db_gen, &computed);
+            computed
+        }
+    };
 
     match format {
         OutputFormat::Json | OutputFormat::Jsonl => {
@@ -2360,6 +2425,8 @@ struct StatsOpts {
     show_coverage: bool,
     export_coverage_svg: Option<PathBuf>,
     coverage_by_bytes: bool,
+    no_cache: bool,
+    quiet: bool,
 }
 
 fn calc_percent(part: i64, total: i64) -> f64 {
@@ -2842,32 +2909,140 @@ fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Resul
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
     let db = Database::open_read_only(&cfg.general.db_path)?;
+    let db_gen = db.catalog_generation().unwrap_or(0);
     let filter = StatsFilter {
         year: opts.year.clone(),
         camera: opts.camera.clone(),
         lens: opts.lens.clone(),
         split_extenders: opts.split_extenders,
     };
-    let report = db.stats_filtered(&filter)?;
+
+    let stats_key = filter.cache_key("stats", "");
+    let report = if !opts.no_cache {
+        if let Some(cached) = db.read_summary_cache::<wing_photovault_db::StatsReport>(&stats_key)? {
+            cached
+        } else {
+            let sp = start_spinner(opts.quiet, "統計を集計中...");
+            let computed = db.stats_filtered_uncached(&filter)?;
+            sp.finish_and_clear();
+            Database::try_cache_summary_at_path(&cfg.general.db_path, &stats_key, db_gen, &computed);
+            computed
+        }
+    } else {
+        let sp = start_spinner(opts.quiet, "統計を再計算中...");
+        let computed = db.stats_filtered_uncached(&filter)?;
+        sp.finish_and_clear();
+        computed
+    };
+
     let need_year = opts.show_by_year || opts.export_timeline_svg.is_some();
     let need_gear = opts.show_gear_history || opts.export_timeline_svg.is_some();
     let by_year = if need_year {
-        Some(db.stats_by_year_filtered(&filter)?)
+        let key = filter.cache_key("by_year", "");
+        let val = if !opts.no_cache {
+            if let Some(cached) = db.read_summary_cache::<Vec<wing_photovault_db::YearStatsRow>>(&key)? {
+                cached
+            } else {
+                let sp = start_spinner(opts.quiet, "年別統計を集計中...");
+                let computed = db.stats_by_year_filtered(&filter)?;
+                sp.finish_and_clear();
+                Database::try_cache_summary_at_path(&cfg.general.db_path, &key, db_gen, &computed);
+                computed
+            }
+        } else {
+            let sp = start_spinner(opts.quiet, "年別統計を再計算中...");
+            let computed = db.stats_by_year_filtered(&filter)?;
+            sp.finish_and_clear();
+            computed
+        };
+        Some(val)
     } else {
         None
     };
+
     let gear_history = if need_gear {
-        Some(db.gear_history_filtered(&filter)?)
+        let key = filter.cache_key("gear_history", "");
+        let val = if !opts.no_cache {
+            if let Some(cached) = db.read_summary_cache::<wing_photovault_db::GearHistoryReport>(&key)? {
+                cached
+            } else {
+                let sp = start_spinner(opts.quiet, "機材タイムラインを集計中...");
+                let computed = db.gear_history_filtered(&filter)?;
+                sp.finish_and_clear();
+                Database::try_cache_summary_at_path(&cfg.general.db_path, &key, db_gen, &computed);
+                computed
+            }
+        } else {
+            let sp = start_spinner(opts.quiet, "機材タイムラインを再計算中...");
+            let computed = db.gear_history_filtered(&filter)?;
+            sp.finish_and_clear();
+            computed
+        };
+        Some(val)
     } else {
         None
     };
+
     let focal_dist = if opts.show_focal_dist || opts.show_focal_35mm {
-        Some(db.focal_distribution_with_crops(&filter, &cfg.stats.camera_crop_factors)?)
+        let mut crop_pairs: Vec<String> = cfg
+            .stats
+            .camera_crop_factors
+            .iter()
+            .map(|(k, v)| format!("{k}={v:.4}"))
+            .collect();
+        crop_pairs.sort();
+        let crop_sig = crop_pairs.join(",");
+        let key = filter.cache_key("focal_dist", &crop_sig);
+        let val = if !opts.no_cache {
+            if let Some(cached) =
+                db.read_summary_cache::<wing_photovault_db::FocalDistributionReport>(&key)?
+            {
+                cached
+            } else {
+                let sp = start_spinner(opts.quiet, "焦点距離分布を集計中...");
+                let computed =
+                    db.focal_distribution_with_crops(&filter, &cfg.stats.camera_crop_factors)?;
+                sp.finish_and_clear();
+                Database::try_cache_summary_at_path(&cfg.general.db_path, &key, db_gen, &computed);
+                computed
+            }
+        } else {
+            let sp = start_spinner(opts.quiet, "焦点距離分布を再計算中...");
+            let computed =
+                db.focal_distribution_with_crops(&filter, &cfg.stats.camera_crop_factors)?;
+            sp.finish_and_clear();
+            computed
+        };
+        Some(val)
     } else {
         None
     };
+
     let coverage = if opts.show_coverage || opts.export_coverage_svg.is_some() {
-        Some(db.storage_coverage_matrix()?)
+        let val = if !opts.no_cache {
+            if let Some(cached) =
+                db.read_summary_cache::<wing_photovault_db::StorageCoverageReport>("coverage")?
+            {
+                cached
+            } else {
+                let sp = start_spinner(opts.quiet, "ストレージカバレッジを集計中...");
+                let computed = db.storage_coverage_matrix_uncached()?;
+                sp.finish_and_clear();
+                Database::try_cache_summary_at_path(
+                    &cfg.general.db_path,
+                    "coverage",
+                    db_gen,
+                    &computed,
+                );
+                computed
+            }
+        } else {
+            let sp = start_spinner(opts.quiet, "ストレージカバレッジを再計算中...");
+            let computed = db.storage_coverage_matrix_uncached()?;
+            sp.finish_and_clear();
+            computed
+        };
+        Some(val)
     } else {
         None
     };
@@ -3564,6 +3739,9 @@ fn cmd_prune_missing(
         },
         dry_run,
     )?;
+    if !dry_run && report.deleted_files > 0 {
+        refresh_summaries_with_spinner(&db, false);
+    }
 
     match format {
         OutputFormat::Json => {
@@ -5634,6 +5812,9 @@ fn cmd_ingest(
             },
             None,
         )?;
+        if added_total + updated_total > 0 {
+            refresh_summaries_with_spinner(&db, opts.quiet);
+        }
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
@@ -6859,6 +7040,9 @@ fn cmd_sync_backup(
                 },
                 None,
             )?;
+            if total_db_added + total_db_updated > 0 {
+                refresh_summaries_with_spinner(&db, opts.quiet);
+            }
         }
     }
 

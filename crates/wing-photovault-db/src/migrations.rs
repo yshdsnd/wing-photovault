@@ -18,6 +18,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (4, "v4_operation_journal", V4_OPERATION_JOURNAL),
     (5, "v5_quarantine_records", V5_QUARANTINE_RECORDS),
     (6, "v6_storage_priority", V6_STORAGE_PRIORITY),
+    (
+        7,
+        "v7_summary_cache_and_perf_indexes",
+        V7_SUMMARY_CACHE_AND_PERF_INDEXES,
+    ),
 ];
 
 const V1_INITIAL_SCHEMA: &str = r#"
@@ -248,6 +253,30 @@ CREATE INDEX IF NOT EXISTS idx_quarantine_file_id ON quarantine_records(file_id)
 
 const V6_STORAGE_PRIORITY: &str = r#"
 ALTER TABLE storages ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+"#;
+
+const V7_SUMMARY_CACHE_AND_PERF_INDEXES: &str = r#"
+-- Phase 4-2: Catalog generation counter + materialized/on-demand summary cache
+-- so check / status / stats respond in milliseconds on 400k+ file catalogs.
+CREATE TABLE IF NOT EXISTS catalog_meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO catalog_meta (key, value, updated_at)
+VALUES ('catalog_generation', '1', datetime('now'));
+
+CREATE TABLE IF NOT EXISTS summary_cache (
+    cache_key    TEXT PRIMARY KEY,
+    generation   INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    computed_at  TEXT NOT NULL
+);
+
+-- Covering index for storage_coverage_matrix and backup-domain aggregation queries.
+CREATE INDEX IF NOT EXISTS idx_files_presence_content_storage
+    ON files(presence, content_id, storage_id);
 "#;
 
 pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {
