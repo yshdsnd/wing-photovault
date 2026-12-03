@@ -1339,6 +1339,7 @@ fn run_main() -> Result<()> {
                 reason: args.reason.as_deref(),
                 dry_run: args.dry_run,
             },
+            cli.quiet,
             cli.format,
         ),
         Commands::DbBackup(args) => cmd_db_backup(
@@ -4991,7 +4992,12 @@ struct RecoverSummary {
     tmp_actions: Vec<RecoverTmpAction>,
 }
 
-fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) -> Result<()> {
+fn cmd_recover(
+    config_path: &Path,
+    opts: RecoverOpts<'_>,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
@@ -5002,6 +5008,7 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
         Database::open(&cfg.general.db_path)?
     };
 
+    let sp = start_spinner(quiet, "未完了ジャーナルを確認中...");
     let incomplete = db.list_journal_entries(&JournalFilter {
         op_type: None,
         state: None,
@@ -5084,6 +5091,7 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
     let mut resolved_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
     if opts.resolve_failed {
+        sp.set_message("失敗ジャーナルを取得中...");
         let failed_rows = db.list_journal_entries(&JournalFilter {
             op_type: None,
             state: Some("failed".to_string()),
@@ -5091,7 +5099,15 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
             limit: opts.limit,
         })?;
         summary.failed_checked = failed_rows.len();
-        for row in &failed_rows {
+        let total_failed = failed_rows.len();
+        for (idx, row) in failed_rows.iter().enumerate() {
+            if idx == 0 || (idx + 1) % 25 == 0 || idx + 1 == total_failed {
+                sp.set_message(format!(
+                    "失敗ジャーナルを診断中... ({}/{})",
+                    idx + 1,
+                    total_failed
+                ));
+            }
             let diag = diagnose_failed_journal_entry(&db, row)?;
             if !diag.auto_resolvable {
                 continue;
@@ -5241,6 +5257,7 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
                 continue;
             }
             summary.tmp_scanned_storages += 1;
+            sp.set_message(format!("一時ファイル (.tmp) を走査中: {}...", st.id));
 
             for cand in find_wingpv_copy_tmp_files(&st.root) {
                 let age_mins = cand.age_secs / 60;
@@ -5283,6 +5300,8 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
             }
         }
     }
+
+    sp.finish_and_clear();
 
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&summary)?),
@@ -10480,6 +10499,7 @@ backup_mode = "external"
                 reason: None,
                 dry_run: true,
             },
+            true,
             OutputFormat::Json,
         )
         .unwrap();
@@ -10513,6 +10533,7 @@ backup_mode = "external"
                 reason: None,
                 dry_run: false,
             },
+            true,
             OutputFormat::Json,
         )
         .unwrap();
@@ -10598,6 +10619,7 @@ backup_mode = "external"
                 reason: None,
                 dry_run: false,
             },
+            true,
             OutputFormat::Json,
         )
         .unwrap();
@@ -10632,6 +10654,7 @@ backup_mode = "external"
                 reason: Some("intentional test conflict"),
                 dry_run: false,
             },
+            true,
             OutputFormat::Json,
         )
         .unwrap();
