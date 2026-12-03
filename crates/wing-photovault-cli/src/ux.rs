@@ -439,6 +439,21 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("move", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行"),
         ("move", "dry_run", UiLang::Ja) => Some("実ファイル移動や DB 更新を行わず対象フォルダと容量シミュレーションのみプレビュー"),
 
+        // resolve-conflict
+        ("resolve-conflict", "journal_id", UiLang::Ja) => Some("対象とする失敗ジャーナル ID（--storage / --path / --from を自動補完）"),
+        ("resolve-conflict", "storage", UiLang::Ja) => Some("衝突している管理対象ストレージ ID（--journal-id の代替）"),
+        ("resolve-conflict", "path", UiLang::Ja) => Some("衝突しているファイルの相対パス（末尾 `*` や `/` でフォルダ一括モード）"),
+        ("resolve-conflict", "path_prefix", UiLang::Ja) => Some("一括モード: 指定プレフィックス配下の同パス衝突をまとめて対象化（例: `2017/`）"),
+        ("resolve-conflict", "all", UiLang::Ja) => Some("一括モード: --storage と --from 間の全同パス衝突を対象化"),
+        ("resolve-conflict", "from", UiLang::Ja) => Some("原本を保持しているバックアップ先ストレージ ID（--mode use-backup / 一括モード時に指定）"),
+        ("resolve-conflict", "mode", UiLang::Ja) => Some("解決方式（use-backup=元を隔離退避して原本で差し替え / rename-src=元を別名リネーム）"),
+        ("resolve-conflict", "suffix", UiLang::Ja) => Some("`--mode rename-src` 時に拡張子直前へ付与する接尾辞（既定: `_conflict`）"),
+        ("resolve-conflict", "quarantine_to", UiLang::Ja) => Some("`--mode use-backup` 時の元ファイル退避先ディレクトリ（既定: 設定済みの `tier = \"quarantine\"` ストレージ）"),
+        ("resolve-conflict", "allow_larger_src", UiLang::Ja) => Some("一括 `use-backup` 時に `src >= dst` のファイルも置換対象に含める（既定: 安全のためスキップ）"),
+        ("resolve-conflict", "limit", UiLang::Ja) => Some("一括モードのテキスト出力に表示するサンプル件数（0 で全件）"),
+        ("resolve-conflict", "dry_run", UiLang::Ja) => Some("実ファイルや DB を変更せずに解決プランのみプレビュー"),
+        ("resolve-conflict", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行"),
+
         _ => None,
     }
 }
@@ -494,6 +509,8 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("prune-missing", UiLang::En) => Some("[expert] Safely prune confirmed-unwanted missing rows from DB (never touches disk)"),
         ("recover", UiLang::Ja) => Some("[上級] 未完了ジャーナルを安全に解消し、必要に応じ中断一時ファイル（.tmp）を掃除"),
         ("recover", UiLang::En) => Some("[expert] Safely reconcile incomplete journal entries and clean stale interrupted .tmp files"),
+        ("resolve-conflict", UiLang::Ja) => Some("[上級] 同パス内容衝突を 1 コマンド解決（元を隔離退避してバックアップ原本で差し替え／元を安全リネーム）"),
+        ("resolve-conflict", UiLang::En) => Some("[expert] Resolve same-path content conflicts in 1 command (quarantine+replace from backup, or safe rename)"),
         ("db-backup", UiLang::Ja) => Some("[上級] SQLite VACUUM INTO で WAL 整合スナップショットを作成（別障害ドメイン自動ミラー対応）"),
         ("db-backup", UiLang::En) => Some("[expert] Create a WAL-consistent SQLite snapshot via VACUUM INTO (with optional separate-domain mirror)"),
         ("db-restore", UiLang::Ja) => Some("[上級] スナップショット DB（および任意で設定ファイル）を整合性検証付きで安全復元"),

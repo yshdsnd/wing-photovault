@@ -6,7 +6,8 @@ pub mod repo;
 
 pub use error::{DbError, DbResult};
 pub use repo::{
-    extract_event_folder, summarize_move_folders, BucketCount, CameraCropSummary, CopyCandidateRow,
+    extract_event_folder, summarize_move_folders, BucketCount, CameraCropSummary,
+    ConflictFileDetail, CopyCandidateRow,
     Database, DeleteCandidateRow, DerivativeAmbiguousRow, DerivativeConfidence,
     DerivativeLinkOptions,
     DerivativeLinkReport, DerivativeMatchRow, DuplicateFileRow, DuplicateFilter, DuplicateGroup,

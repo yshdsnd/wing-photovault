@@ -678,6 +678,25 @@ pub struct PruneMissingReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ConflictFileDetail {
+    pub file_id: i64,
+    pub asset_id: Option<i64>,
+    pub content_id: Option<i64>,
+    pub storage_id: String,
+    pub rel_path: String,
+    pub role: String,
+    pub presence: String,
+    pub byte_size: i64,
+    pub mtime_ns: i64,
+    pub hash_algo: Option<String>,
+    pub hash_hex: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub captured_at: Option<String>,
+    pub camera_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DeleteCandidateRow {
     pub file_id: i64,
     pub asset_id: Option<i64>,
@@ -3205,6 +3224,333 @@ impl Database {
     // -------------------------------------------------------------------------
     // Phase 2-3: Quarantine & Restore Records (preserving Asset ID)
     // -------------------------------------------------------------------------
+
+    /// List all present same-path content conflicts between `src_storage_id` and `dst_storage_id`
+    /// (where both storages have a present file at the exact same `rel_path` with differing `content_id`).
+    /// Optional `path_prefix` filters `rel_path` case-insensitively (`\` normalized to `/`).
+    pub fn list_same_path_conflicts(
+        &self,
+        src_storage_id: &str,
+        dst_storage_id: &str,
+        path_prefix: Option<&str>,
+    ) -> DbResult<Vec<(ConflictFileDetail, ConflictFileDetail)>> {
+        let norm_prefix = path_prefix
+            .map(|p| p.replace('\\', "/").trim_end_matches('*').to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
+
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                s.id, s.asset_id, s.content_id, s.storage_id, s.rel_path,
+                s.role, s.presence, s.byte_size, s.mtime_ns,
+                sc.hash_algo, sc.hash_hex, sa.width, sa.height, sa.captured_at, sa.camera_model,
+                d.id, d.asset_id, d.content_id, d.storage_id, d.rel_path,
+                d.role, d.presence, d.byte_size, d.mtime_ns,
+                dc.hash_algo, dc.hash_hex, da.width, da.height, da.captured_at, da.camera_model
+             FROM files s
+             JOIN files d
+               ON d.storage_id = ?2
+              AND d.rel_path = s.rel_path
+              AND d.presence = 'present'
+             LEFT JOIN contents sc ON sc.id = s.content_id
+             LEFT JOIN assets sa ON sa.id = s.asset_id
+             LEFT JOIN contents dc ON dc.id = d.content_id
+             LEFT JOIN assets da ON da.id = d.asset_id
+             WHERE s.storage_id = ?1
+               AND s.presence = 'present'
+               AND s.content_id IS NOT NULL
+               AND d.content_id IS NOT NULL
+               AND s.content_id != d.content_id
+             ORDER BY s.rel_path ASC",
+        )?;
+
+        let rows = stmt.query_map(params![src_storage_id, dst_storage_id], |r| {
+            let src = ConflictFileDetail {
+                file_id: r.get(0)?,
+                asset_id: r.get(1)?,
+                content_id: r.get(2)?,
+                storage_id: r.get(3)?,
+                rel_path: r.get(4)?,
+                role: r.get(5)?,
+                presence: r.get(6)?,
+                byte_size: r.get(7)?,
+                mtime_ns: r.get(8)?,
+                hash_algo: r.get(9)?,
+                hash_hex: r.get(10)?,
+                width: r.get(11)?,
+                height: r.get(12)?,
+                captured_at: r.get(13)?,
+                camera_model: r.get(14)?,
+            };
+            let dst = ConflictFileDetail {
+                file_id: r.get(15)?,
+                asset_id: r.get(16)?,
+                content_id: r.get(17)?,
+                storage_id: r.get(18)?,
+                rel_path: r.get(19)?,
+                role: r.get(20)?,
+                presence: r.get(21)?,
+                byte_size: r.get(22)?,
+                mtime_ns: r.get(23)?,
+                hash_algo: r.get(24)?,
+                hash_hex: r.get(25)?,
+                width: r.get(26)?,
+                height: r.get(27)?,
+                captured_at: r.get(28)?,
+                camera_model: r.get(29)?,
+            };
+            Ok((src, dst))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (src, dst) = row?;
+            if let Some(ref pfx) = norm_prefix {
+                if !src.rel_path.to_ascii_lowercase().starts_with(pfx.as_str()) {
+                    continue;
+                }
+            }
+            out.push((src, dst));
+        }
+        Ok(out)
+    }
+
+    /// Fetch detailed metadata for a single cataloged file at `(storage_id, rel_path)`
+    /// for conflict inspection and resolution.
+    pub fn get_file_conflict_detail(
+        &self,
+        storage_id: &str,
+        rel_path: &str,
+    ) -> DbResult<Option<ConflictFileDetail>> {
+        self.conn
+            .query_row(
+                "SELECT f.id, f.asset_id, f.content_id, f.storage_id, f.rel_path,
+                        f.role, f.presence, f.byte_size, f.mtime_ns,
+                        c.hash_algo, c.hash_hex,
+                        a.width, a.height, a.captured_at, a.camera_model
+                 FROM files f
+                 LEFT JOIN contents c ON c.id = f.content_id
+                 LEFT JOIN assets a ON a.id = f.asset_id
+                 WHERE f.storage_id = ?1 AND f.rel_path = ?2",
+                params![storage_id, rel_path],
+                |r| {
+                    Ok(ConflictFileDetail {
+                        file_id: r.get(0)?,
+                        asset_id: r.get(1)?,
+                        content_id: r.get(2)?,
+                        storage_id: r.get(3)?,
+                        rel_path: r.get(4)?,
+                        role: r.get(5)?,
+                        presence: r.get(6)?,
+                        byte_size: r.get(7)?,
+                        mtime_ns: r.get(8)?,
+                        hash_algo: r.get(9)?,
+                        hash_hex: r.get(10)?,
+                        width: r.get(11)?,
+                        height: r.get(12)?,
+                        captured_at: r.get(13)?,
+                        camera_model: r.get(14)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Atomically record a conflict resolution where `src_file_id` was safely quarantined and
+    /// replaced on disk with a verified copy of the backup's original content.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_conflict_replace_from_backup(
+        &mut self,
+        quarantine_input: &QuarantineRecordInput,
+        src_file_id: i64,
+        new_content_id: Option<i64>,
+        new_asset_id: Option<i64>,
+        new_byte_size: i64,
+        new_mtime_ns: i64,
+        journal_id: i64,
+        actual_hash: &str,
+        failed_journal_id: Option<i64>,
+    ) -> DbResult<i64> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO quarantine_records (
+                file_id, asset_id, content_id, orig_storage_id, orig_rel_path, orig_role,
+                quarantine_path, hash_algo, hash_hex, byte_size, reason, status, quarantined_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'quarantined', ?12)",
+            params![
+                quarantine_input.file_id,
+                quarantine_input.asset_id,
+                quarantine_input.content_id,
+                quarantine_input.orig_storage_id,
+                quarantine_input.orig_rel_path,
+                quarantine_input.orig_role,
+                quarantine_input.quarantine_path,
+                quarantine_input.hash_algo,
+                quarantine_input.hash_hex,
+                quarantine_input.byte_size,
+                quarantine_input.reason,
+                now,
+            ],
+        )?;
+        let qrec_id = tx.last_insert_rowid();
+
+        tx.execute(
+            "UPDATE files
+             SET content_id = ?1,
+                 asset_id = ?2,
+                 byte_size = ?3,
+                 mtime_ns = ?4,
+                 presence = 'present',
+                 last_seen_at = ?5,
+                 last_verified_at = ?5,
+                 updated_at = ?5
+             WHERE id = ?6",
+            params![
+                new_content_id,
+                new_asset_id,
+                new_byte_size,
+                new_mtime_ns,
+                now,
+                src_file_id,
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE operation_journal
+             SET state = 'committed', actual_hash = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![actual_hash, now, journal_id],
+        )?;
+
+        let resolve_note = format!(
+            "resolved via resolve-conflict --mode use-backup (quarantine #{qrec_id})"
+        );
+        if let Some(fid) = failed_journal_id {
+            tx.execute(
+                "UPDATE operation_journal
+                 SET state = 'resolved',
+                     error_message = CASE
+                         WHEN error_message IS NULL OR error_message = '' THEN ?1
+                         ELSE error_message || ' | ' || ?1
+                     END,
+                     updated_at = ?2
+                 WHERE id = ?3 AND state = 'failed'",
+                params![resolve_note, now, fid],
+            )?;
+        }
+        // Also close any matching failed backup/copy journal entries for this exact file
+        tx.execute(
+            "UPDATE operation_journal
+             SET state = 'resolved',
+                 error_message = CASE
+                     WHEN error_message IS NULL OR error_message = '' THEN ?1
+                     ELSE error_message || ' | ' || ?1
+                 END,
+                 updated_at = ?2
+             WHERE state = 'failed'
+               AND src_storage_id = ?3
+               AND src_rel_path = ?4",
+            params![
+                resolve_note,
+                now,
+                quarantine_input.orig_storage_id,
+                quarantine_input.orig_rel_path
+            ],
+        )?;
+
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok(qrec_id)
+    }
+
+    /// Atomically update `files.rel_path` / `file_name` / `file_stem` after safely renaming a
+    /// conflicting source file in place (preserving `file_id`, `asset_id`, and `content_id`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_conflict_rename_src(
+        &mut self,
+        file_id: i64,
+        storage_id: &str,
+        new_rel_path: &str,
+        new_file_name: &str,
+        new_file_stem: &str,
+        journal_id: i64,
+        failed_journal_id: Option<i64>,
+    ) -> DbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+
+        let collision: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM files WHERE storage_id = ?1 AND rel_path = ?2 AND id != ?3",
+                params![storage_id, new_rel_path, file_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if collision.is_some() {
+            return Err(DbError::InvalidInput(format!(
+                "catalog already has a file at {storage_id}:{new_rel_path}"
+            )));
+        }
+
+        let old_rel_path: String = tx.query_row(
+            "SELECT rel_path FROM files WHERE id = ?1",
+            params![file_id],
+            |r| r.get(0),
+        )?;
+
+        tx.execute(
+            "UPDATE files
+             SET rel_path = ?1,
+                 file_name = ?2,
+                 file_stem = ?3,
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![new_rel_path, new_file_name, new_file_stem, now, file_id],
+        )?;
+
+        tx.execute(
+            "UPDATE operation_journal
+             SET state = 'committed', updated_at = ?1
+             WHERE id = ?2",
+            params![now, journal_id],
+        )?;
+
+        let resolve_note = format!(
+            "resolved via resolve-conflict --mode rename-src (renamed to {new_rel_path})"
+        );
+        if let Some(fid) = failed_journal_id {
+            tx.execute(
+                "UPDATE operation_journal
+                 SET state = 'resolved',
+                     error_message = CASE
+                         WHEN error_message IS NULL OR error_message = '' THEN ?1
+                         ELSE error_message || ' | ' || ?1
+                     END,
+                     updated_at = ?2
+                 WHERE id = ?3 AND state = 'failed'",
+                params![resolve_note, now, fid],
+            )?;
+        }
+        tx.execute(
+            "UPDATE operation_journal
+             SET state = 'resolved',
+                 error_message = CASE
+                     WHEN error_message IS NULL OR error_message = '' THEN ?1
+                     ELSE error_message || ' | ' || ?1
+                 END,
+                 updated_at = ?2
+             WHERE state = 'failed'
+               AND src_storage_id = ?3
+               AND src_rel_path = ?4
+               AND id != ?5",
+            params![resolve_note, now, storage_id, old_rel_path, journal_id],
+        )?;
+
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
 
     /// Record a completed file quarantine and update the `files` row to `role = 'quarantined'`,
     /// `presence = 'missing'` in a single atomic transaction (preserving `asset_id`).

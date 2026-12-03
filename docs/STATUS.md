@@ -102,7 +102,7 @@
 - `Ikaros`（NVMe `ssd_hot_j/g/i` + SATA `ssd_warm_d/e` + HDD `hdd_archive_f` + `eagle` Managed Backup）で **220,451 アセット / 420,019 コンテンツ / 9.32 TB** の実データ管理稼働済み（CFexpress 286.11 GB を ~550 MB/s で実取り込み、`eagle` への `sync-backup` 実稼働・`io_workers = 4`）。
 - `saturn.local`（`/volume1/Public/Photo` 約 8.2 TB）の `wingpv-agent` フルスキャン完走＆`import-manifest` 取り込み完了。築城基地航空祭（5,663 枚）の `Ikaros` SSD `ingest` → `eagle` Managed Backup → 翌朝 `eagle` cron `rsync` で `saturn` 複製まで 3-2-1 実運用サイクルを一巡達成。
 
-### Phase 4: 本番運用基盤・応答性・階層移動（進行中）
+### Phase 4: 本番運用基盤・応答性・階層移動（完了・実データ検証中）
 1. **✅ 本番／開発分離・アップデートインストーラ＆ DB スナップショット（Step 4-1 完了）**:
    - 標準設定探索順（`--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ 本番標準配置 `%LOCALAPPDATA%\WING-PhotoVault\config\` / `~/.config/wing-photovault/`）を Core / CLI / UI 共通で実装。
    - `wingpv db-backup [OUT.db] [--keep N] [--mirror] [--mirror-storage ID] [--dry-run]`（SQLite `VACUUM INTO`＋`PRAGMA integrity_check`＋世代ローテーション＋別障害ドメイン `<root>/.wing-photovault-meta/` 自動ミラー、`read_only`/`external` Fail Closed 拒否＆スキャナ自動除外）および `wingpv db-restore <SNAP.db> [--to ...] [--config-from ...] [--dry-run]`（整合性事前検証＋BLAKE3 検証コピー＋旧 DB 自動退避）を実装。
@@ -122,6 +122,11 @@
 5. **✅ `wingpv-agent` 増分スキャン（Step 4-5 完了）**:
    - `wingpv-agent` および `wingpv emit-manifest` に **`--state-cache <file>`**（軽量 TSV `size\tmtime_ns\trel_path` の原子的保存＆未変更スキップ、~25 MB RAM）と **`--changed-since <24h|7d|YYYY-MM-DD|RFC3339|epoch>`**（`max(ctime, mtime)` 基準・O(1) 追加メモリ 0 で `rsync` 直後の増分抽出に対応）を実装。
    - `eagle` の cron で `rsync`（`eagle` → `saturn`）直後に `wingpv-agent --changed-since 26h`（または `--state-cache`）で差分 JSONL を出力し、`Ikaros` から数秒で `import-manifest` 取り込み可能。
+6. **✅ 実データ検証による運用改善（Phase 4 磨き込み）**:
+   - **`link-derivatives` の確証度・根拠可視化＆絞り込み**: 確証度ランク（`high`/`medium`/`low`）・一致／欠落シグナル内訳（`By Evidence`）・段階適用フィルタ（`--min-confidence` / `--confidence` / `--evidence` / `--year` / `--from` / `--to`）・Canon 旧連番 `NNN_MMMM` 別コマ衝突ガード・`stderr` スピナーを追加。
+   - **`find` 実フルパス表示**: 設定ストレージのルートと結合したネイティブ OS フルパスをテキスト出力および JSON `full_path` に表示。
+   - **`recover --resolve-failed` 高速化＆進捗表示**: `has_present_content_hash_on_storage` を両テーブルのカバリングインデックス引きへ最適化＋単一トランザクションバッチ更新化（実データ 4,887 件で 10 分超 → 1 秒未満）、`stderr` スピナーを追加。
+   - **`wingpv resolve-conflict`（単一＆一括解決）**: 同パス内容衝突（Picasa 縮小版 vs NAS 原本等）をエクスプローラー操作・再スキャン不要の 1 コマンドで安全解決。`--mode use-backup`（元を隔離退避して原本を検証コピー復元、一括時は既定で `src >= dst` を自動スキップ保護、`--dry-run` は隔離先未指定でもプレビュー可能）および `--mode rename-src --suffix ...`（上書き拒否付きリネーム＋DB・失敗ジャーナル即時更新）に対応（`--journal-id` / `--path` / `--path-prefix` / `--all`）。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:
