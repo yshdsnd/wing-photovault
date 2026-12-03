@@ -529,6 +529,22 @@ struct RecoverArgs {
     #[arg(long, default_value_t = 0)]
     limit: usize,
 
+    /// Auto-resolve `failed` journal entries that are already satisfied in the catalog (transitions to `resolved`, preserving audit history)
+    #[arg(long)]
+    resolve_failed: bool,
+
+    /// Manually acknowledge specific `failed` journal entry IDs as `resolved` after addressing them (repeatable)
+    #[arg(long = "ack")]
+    ack_ids: Vec<i64>,
+
+    /// Intentionally mark specific `failed` journal entry IDs as `ignored` (preserves audit history; repeatable)
+    #[arg(long = "ignore")]
+    ignore_ids: Vec<i64>,
+
+    /// Optional reason/note recorded in the journal when using `--ack` or `--ignore`
+    #[arg(long)]
+    reason: Option<String>,
+
     /// Preview recovery plan without modifying the database or removing any temporary files
     #[arg(long)]
     dry_run: bool,
@@ -1135,6 +1151,10 @@ fn run_main() -> Result<()> {
                 storage_filter: args.storage.as_deref(),
                 min_age_mins: args.min_age_mins,
                 limit: (args.limit > 0).then_some(args.limit),
+                resolve_failed: args.resolve_failed,
+                ack_ids: &args.ack_ids,
+                ignore_ids: &args.ignore_ids,
+                reason: args.reason.as_deref(),
                 dry_run: args.dry_run,
             },
             cli.format,
@@ -4241,6 +4261,168 @@ fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: OutputFormat) ->
     Ok(())
 }
 
+struct FailedJournalDiagnosis {
+    auto_resolvable: bool,
+    auto_resolve_reason: Option<String>,
+    hint: String,
+}
+
+fn diagnose_failed_journal_entry(
+    db: &Database,
+    row: &wing_photovault_db::JournalRow,
+) -> Result<FailedJournalDiagnosis> {
+    // 1. Already satisfied at the exact destination path with matching hash
+    if let (Some(dst_st), Some(dst_rel)) =
+        (row.dst_storage_id.as_deref(), row.dst_rel_path.as_deref())
+    {
+        if db.has_present_file_at(dst_st, dst_rel, row.expected_hash.as_deref())? {
+            return Ok(FailedJournalDiagnosis {
+                auto_resolvable: true,
+                auto_resolve_reason: Some(
+                    "destination already present in catalog with matching hash".to_string(),
+                ),
+                hint: "解消済み（宛先に同一ファイル存在）: `wingpv recover --resolve-failed` でクローズできます".to_string(),
+            });
+        }
+        // 2. Matching content hash already exists elsewhere on the destination storage (e.g. renamed)
+        if let Some(hash) = row.expected_hash.as_deref() {
+            if db.has_present_content_hash_on_storage(dst_st, hash)? {
+                return Ok(FailedJournalDiagnosis {
+                    auto_resolvable: true,
+                    auto_resolve_reason: Some(
+                        "matching content hash already present on destination storage".to_string(),
+                    ),
+                    hint: "解消済み（宛先ストレージの別パスに同一ハッシュ存在）: `wingpv recover --resolve-failed` でクローズできます".to_string(),
+                });
+            }
+        }
+    }
+
+    // 3. Source file was linked as derivative (exported) or removed/quarantined
+    if matches!(row.op_type.as_str(), "backup" | "copy") {
+        if let (Some(src_st), Some(src_rel)) =
+            (row.src_storage_id.as_deref(), row.src_rel_path.as_deref())
+        {
+            match db.get_file_role_and_presence(src_st, src_rel)? {
+                Some((role, _)) if role == "exported" => {
+                    return Ok(FailedJournalDiagnosis {
+                        auto_resolvable: true,
+                        auto_resolve_reason: Some(
+                            "source file was linked as derivative (role=exported)".to_string(),
+                        ),
+                        hint: "解消済み（派生JPEGとして統合済み）: `wingpv recover --resolve-failed` でクローズできます".to_string(),
+                    });
+                }
+                Some((_, presence)) if presence != "present" => {
+                    return Ok(FailedJournalDiagnosis {
+                        auto_resolvable: true,
+                        auto_resolve_reason: Some(format!(
+                            "source file is no longer present in catalog (presence={presence})"
+                        )),
+                        hint: "解消済み（元ファイルは隔離/削除済み）: `wingpv recover --resolve-failed` でクローズできます".to_string(),
+                    });
+                }
+                None => {
+                    return Ok(FailedJournalDiagnosis {
+                        auto_resolvable: true,
+                        auto_resolve_reason: Some(
+                            "source file record no longer exists in catalog".to_string(),
+                        ),
+                        hint: "解消済み（元ファイルはカタログから削除済み）: `wingpv recover --resolve-failed` でクローズできます".to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 4. Not yet auto-resolved: classify root cause and provide actionable guidance
+    let err_lower = row
+        .error_message
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_jpeg = row
+        .src_rel_path
+        .as_deref()
+        .or(row.dst_rel_path.as_deref())
+        .map(|p| {
+            let l = p.to_ascii_lowercase();
+            l.ends_with(".jpg") || l.ends_with(".jpeg")
+        })
+        .unwrap_or(false);
+
+    let hint = if row.op_type.eq_ignore_ascii_case("quarantine") {
+        format!(
+            "隔離失敗（元ファイルは安全に保持されています）: 隔離先の空き容量・権限を確認して再実行、または不要なら `wingpv recover --ignore {}` で無視してください",
+            row.id
+        )
+    } else if row.op_type.eq_ignore_ascii_case("restore") {
+        format!(
+            "復元失敗: 元パスに別ファイルが既に存在する場合は退避してから `wingpv restore` を再実行、不要なら `wingpv recover --ignore {}` で無視してください",
+            row.id
+        )
+    } else if err_lower.contains("different size/content")
+        || err_lower.contains("different content")
+        || err_lower.contains("conflict")
+        || err_lower.contains("refusing overwrite")
+    {
+        if is_jpeg {
+            format!(
+                "同名・内容違いの衝突: レタッチ/縮小JPEGなら `wingpv link-derivatives --dry-run` で統合、別写真ならリネームして再同期（対処後: `--ack {}` / 無視: `--ignore {}`）",
+                row.id, row.id
+            )
+        } else {
+            format!(
+                "同名・別内容の衝突: 別ファイルならリネームして再同期、不要側なら隔離してください（対処後: `--ack {}` / 無視: `--ignore {}`）",
+                row.id, row.id
+            )
+        }
+    } else if err_lower.contains("no space")
+        || err_lower.contains("disk full")
+        || err_lower.contains("os error 112")
+        || err_lower.contains("os error 28")
+        || err_lower.contains("空き容量")
+    {
+        "ディスク容量不足: 宛先ストレージの空き容量を確保してから再実行すると自動で resolved になります".to_string()
+    } else if err_lower.contains("permission denied")
+        || err_lower.contains("access is denied")
+        || err_lower.contains("アクセスが拒否")
+        || err_lower.contains("os error 5")
+        || err_lower.contains("os error 32")
+        || err_lower.contains("being used by another process")
+    {
+        format!(
+            "権限エラーまたはファイルロック: 他アプリ（現像ソフト等）を閉じて権限を確認後に再実行してください（無視: `wingpv recover --ignore {}`）",
+            row.id
+        )
+    } else if err_lower.contains("offline")
+        || err_lower.contains("inaccessible")
+        || err_lower.contains("not found")
+        || err_lower.contains("missing")
+        || err_lower.contains("timed out")
+        || err_lower.contains("network")
+    {
+        "ストレージオフライン/一時I/Oエラー: 接続後に `wingpv backup`（または `sync-backup` / `import`）を再実行すると自動で resolved になります".to_string()
+    } else if row.op_type.eq_ignore_ascii_case("verify") {
+        format!(
+            "整合性検証エラー: 他ストレージの健全コピーから復元し `wingpv verify` で再確認後、`wingpv recover --ack {}`（意図的に無視する場合は `--ignore {}`）",
+            row.id, row.id
+        )
+    } else {
+        format!(
+            "原因に対処して再実行するか、確認済みなら `wingpv recover --ack {}`（無視する場合は `--ignore {}`）",
+            row.id, row.id
+        )
+    };
+
+    Ok(FailedJournalDiagnosis {
+        auto_resolvable: false,
+        auto_resolve_reason: None,
+        hint,
+    })
+}
+
 fn cmd_journal(config_path: &Path, filter: JournalFilter, format: OutputFormat) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
     if !cfg.general.db_path.exists() {
@@ -4263,6 +4445,7 @@ fn cmd_journal(config_path: &Path, filter: JournalFilter, format: OutputFormat) 
                 println!("No operation journal entries found.");
             } else {
                 println!("Operation Journal ({} entries):", rows.len());
+                let mut auto_resolvable_count = 0usize;
                 for r in &rows {
                     let src = match (&r.src_storage_id, &r.src_rel_path) {
                         (Some(s), Some(p)) => format!("{s}:{p}"),
@@ -4283,6 +4466,20 @@ fn cmd_journal(config_path: &Path, filter: JournalFilter, format: OutputFormat) 
                         "  - #{} [{} | {:<10}] {}  {}{}{}",
                         r.id, r.op_type, r.state, r.updated_at, src, dst, err
                     );
+                    if r.state.eq_ignore_ascii_case("failed") {
+                        if let Ok(diag) = diagnose_failed_journal_entry(&db, r) {
+                            if diag.auto_resolvable {
+                                auto_resolvable_count += 1;
+                            }
+                            println!("      -> {}", diag.hint);
+                        }
+                    }
+                }
+                if auto_resolvable_count > 0 {
+                    println!(
+                        "\nHint: {} failed entry/entries are already resolved in catalog -> run `wingpv recover --resolve-failed --dry-run`",
+                        auto_resolvable_count
+                    );
                 }
             }
         }
@@ -4295,6 +4492,10 @@ struct RecoverOpts<'a> {
     storage_filter: Option<&'a str>,
     min_age_mins: u64,
     limit: Option<usize>,
+    resolve_failed: bool,
+    ack_ids: &'a [i64],
+    ignore_ids: &'a [i64],
+    reason: Option<&'a str>,
     dry_run: bool,
 }
 
@@ -4326,6 +4527,10 @@ struct RecoverSummary {
     journal_reconciled: usize,
     journal_superseded: usize,
     journal_interrupted: usize,
+    failed_checked: usize,
+    failed_resolved: usize,
+    failed_acked: usize,
+    failed_ignored: usize,
     tmp_scanned_storages: usize,
     tmp_removed: usize,
     tmp_removed_bytes: u64,
@@ -4358,6 +4563,10 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
         journal_reconciled: 0,
         journal_superseded: 0,
         journal_interrupted: 0,
+        failed_checked: 0,
+        failed_resolved: 0,
+        failed_acked: 0,
+        failed_ignored: 0,
         tmp_scanned_storages: 0,
         tmp_removed: 0,
         tmp_removed_bytes: 0,
@@ -4415,6 +4624,137 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
             previous_state: row.state.clone(),
             new_state: "rolled_back".to_string(),
             disposition,
+            destination,
+            reason,
+        });
+    }
+
+    let mut resolved_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+
+    if opts.resolve_failed {
+        let failed_rows = db.list_journal_entries(&JournalFilter {
+            op_type: None,
+            state: Some("failed".to_string()),
+            incomplete_only: false,
+            limit: opts.limit,
+        })?;
+        summary.failed_checked = failed_rows.len();
+        for row in &failed_rows {
+            let diag = diagnose_failed_journal_entry(&db, row)?;
+            if !diag.auto_resolvable {
+                continue;
+            }
+            let reason = diag
+                .auto_resolve_reason
+                .unwrap_or_else(|| "resolved in catalog".to_string());
+            let merged_msg = match row.error_message.as_deref() {
+                Some(prev) if !prev.is_empty() => format!("{prev} | resolved: {reason}"),
+                _ => format!("resolved: {reason}"),
+            };
+            if !opts.dry_run {
+                db.update_journal_state(row.id, "resolved", None, Some(&merged_msg))?;
+            }
+            resolved_ids.insert(row.id);
+            summary.failed_resolved += 1;
+
+            let destination = match (&row.dst_storage_id, &row.dst_rel_path) {
+                (Some(s), Some(p)) => Some(format!("{s}:{p}")),
+                (None, Some(p)) => Some(p.clone()),
+                _ => None,
+            };
+            summary.journal_actions.push(RecoverJournalAction {
+                id: row.id,
+                op_type: row.op_type.clone(),
+                previous_state: row.state.clone(),
+                new_state: "resolved".to_string(),
+                disposition: "auto_resolved_failed".to_string(),
+                destination,
+                reason,
+            });
+        }
+    }
+
+    for &ack_id in opts.ack_ids {
+        if resolved_ids.contains(&ack_id) {
+            continue;
+        }
+        let Some(row) = db.get_journal_entry(ack_id)? else {
+            anyhow::bail!("journal entry #{ack_id} not found");
+        };
+        if !row.state.eq_ignore_ascii_case("failed") {
+            anyhow::bail!(
+                "journal entry #{ack_id} is in state '{}' (only 'failed' entries can be acknowledged with --ack)",
+                row.state
+            );
+        }
+        let reason = match opts.reason.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => format!("acknowledged by user: {r}"),
+            None => "acknowledged by user via `wingpv recover --ack`".to_string(),
+        };
+        let merged_msg = match row.error_message.as_deref() {
+            Some(prev) if !prev.is_empty() => format!("{prev} | resolved: {reason}"),
+            _ => format!("resolved: {reason}"),
+        };
+        if !opts.dry_run {
+            db.update_journal_state(row.id, "resolved", None, Some(&merged_msg))?;
+        }
+        resolved_ids.insert(row.id);
+        summary.failed_acked += 1;
+
+        let destination = match (&row.dst_storage_id, &row.dst_rel_path) {
+            (Some(s), Some(p)) => Some(format!("{s}:{p}")),
+            (None, Some(p)) => Some(p.clone()),
+            _ => None,
+        };
+        summary.journal_actions.push(RecoverJournalAction {
+            id: row.id,
+            op_type: row.op_type.clone(),
+            previous_state: row.state.clone(),
+            new_state: "resolved".to_string(),
+            disposition: "acked_failed".to_string(),
+            destination,
+            reason,
+        });
+    }
+
+    for &ignore_id in opts.ignore_ids {
+        if resolved_ids.contains(&ignore_id) {
+            continue;
+        }
+        let Some(row) = db.get_journal_entry(ignore_id)? else {
+            anyhow::bail!("journal entry #{ignore_id} not found");
+        };
+        if !row.state.eq_ignore_ascii_case("failed") {
+            anyhow::bail!(
+                "journal entry #{ignore_id} is in state '{}' (only 'failed' entries can be ignored with --ignore)",
+                row.state
+            );
+        }
+        let reason = match opts.reason.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => format!("ignored by user: {r}"),
+            None => "ignored by user via `wingpv recover --ignore`".to_string(),
+        };
+        let merged_msg = match row.error_message.as_deref() {
+            Some(prev) if !prev.is_empty() => format!("{prev} | ignored: {reason}"),
+            _ => format!("ignored: {reason}"),
+        };
+        if !opts.dry_run {
+            db.update_journal_state(row.id, "ignored", None, Some(&merged_msg))?;
+        }
+        resolved_ids.insert(row.id);
+        summary.failed_ignored += 1;
+
+        let destination = match (&row.dst_storage_id, &row.dst_rel_path) {
+            (Some(s), Some(p)) => Some(format!("{s}:{p}")),
+            (None, Some(p)) => Some(p.clone()),
+            _ => None,
+        };
+        summary.journal_actions.push(RecoverJournalAction {
+            id: row.id,
+            op_type: row.op_type.clone(),
+            previous_state: row.state.clone(),
+            new_state: "ignored".to_string(),
+            disposition: "ignored_failed".to_string(),
             destination,
             reason,
         });
@@ -4501,6 +4841,15 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
                     act.id, act.op_type, act.previous_state, act.new_state, act.disposition, dst
                 );
             }
+            if opts.resolve_failed || !opts.ack_ids.is_empty() || !opts.ignore_ids.is_empty() {
+                println!(
+                    "Failed journal resolution: checked={}, auto_resolved={}, acked={}, ignored={}",
+                    summary.failed_checked,
+                    summary.failed_resolved,
+                    summary.failed_acked,
+                    summary.failed_ignored
+                );
+            }
             if opts.cleanup_tmp {
                 println!(
                     "\nTemp file cleanup (.wingpv-copy-*.tmp): scanned {} writable storage(s), removed {} ({}), skipped recent/active {}",
@@ -4521,7 +4870,13 @@ fn cmd_recover(config_path: &Path, opts: RecoverOpts<'_>, format: OutputFormat) 
                     );
                 }
             }
-            if summary.dry_run && (summary.incomplete_found > 0 || !summary.tmp_actions.is_empty()) {
+            if summary.dry_run
+                && (summary.incomplete_found > 0
+                    || summary.failed_resolved > 0
+                    || summary.failed_acked > 0
+                    || summary.failed_ignored > 0
+                    || !summary.tmp_actions.is_empty())
+            {
                 println!("\nRun without `--dry-run` to apply recovery.");
             }
         }
@@ -8570,6 +8925,10 @@ backup_mode = "external"
                 storage_filter: None,
                 min_age_mins: 0,
                 limit: None,
+                resolve_failed: false,
+                ack_ids: &[],
+                ignore_ids: &[],
+                reason: None,
                 dry_run: true,
             },
             OutputFormat::Json,
@@ -8599,6 +8958,10 @@ backup_mode = "external"
                 storage_filter: None,
                 min_age_mins: 0,
                 limit: None,
+                resolve_failed: false,
+                ack_ids: &[],
+                ignore_ids: &[],
+                reason: None,
                 dry_run: false,
             },
             OutputFormat::Json,
@@ -8626,6 +8989,120 @@ backup_mode = "external"
         assert!(hot_photo.exists());
         assert!(!hot_tmp.exists());
         assert!(ro_tmp.exists()); // read_only / external backup MUST stay untouched
+        drop(db);
+
+        // 3. Failed journal resolution: --resolve-failed auto-resolves removed source, --ack closes conflict
+        let db = Database::open(&db_path).unwrap();
+        let failed_removed_src_id = db
+            .insert_journal_entry(&JournalEntryInput {
+                op_group_id: "g-fail".into(),
+                op_type: "backup".into(),
+                state: "failed".into(),
+                host_id: Some("test-host".into()),
+                asset_id: None,
+                file_id: None,
+                src_storage_id: Some("ssd_hot".into()),
+                src_rel_path: Some("2026/GONE.JPG".into()),
+                dst_storage_id: Some("nas_ro".into()),
+                dst_rel_path: Some("2026/GONE.JPG".into()),
+                expected_algo: Some("blake3".into()),
+                expected_hash: Some("deadbeef".into()),
+                actual_hash: None,
+                byte_size: Some(512),
+                error_message: Some("destination offline".into()),
+            })
+            .unwrap();
+        let failed_conflict_id = db
+            .insert_journal_entry(&JournalEntryInput {
+                op_group_id: "g-fail".into(),
+                op_type: "ingest".into(),
+                state: "failed".into(),
+                host_id: Some("test-host".into()),
+                asset_id: None,
+                file_id: None,
+                src_storage_id: None,
+                src_rel_path: Some("L:\\DCIM\\IMG_0009.JPG".into()),
+                dst_storage_id: Some("ssd_hot".into()),
+                dst_rel_path: Some("2026/IMG_0009.JPG".into()),
+                expected_algo: Some("blake3".into()),
+                expected_hash: Some("cafebabe".into()),
+                actual_hash: None,
+                byte_size: Some(1024),
+                error_message: Some(
+                    "destination exists with different size/content (refusing overwrite)".into(),
+                ),
+            })
+            .unwrap();
+        drop(db);
+
+        // Auto-resolve removed source only (conflict stays failed)
+        cmd_recover(
+            &cfg_path,
+            RecoverOpts {
+                cleanup_tmp: false,
+                storage_filter: None,
+                min_age_mins: 30,
+                limit: None,
+                resolve_failed: true,
+                ack_ids: &[],
+                ignore_ids: &[],
+                reason: None,
+                dry_run: false,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let db = Database::open_read_only(&db_path).unwrap();
+        assert_eq!(
+            db.get_journal_entry(failed_removed_src_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "resolved"
+        );
+        assert_eq!(
+            db.get_journal_entry(failed_conflict_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
+        drop(db);
+
+        // Manual --ignore closes the remaining conflict as 'ignored' with audit reason
+        cmd_recover(
+            &cfg_path,
+            RecoverOpts {
+                cleanup_tmp: false,
+                storage_filter: None,
+                min_age_mins: 30,
+                limit: None,
+                resolve_failed: false,
+                ack_ids: &[],
+                ignore_ids: &[failed_conflict_id],
+                reason: Some("intentional test conflict"),
+                dry_run: false,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let db = Database::open_read_only(&db_path).unwrap();
+        let ignored_row = db.get_journal_entry(failed_conflict_id).unwrap().unwrap();
+        assert_eq!(ignored_row.state, "ignored");
+        assert!(ignored_row
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("intentional test conflict"));
+        assert!(db
+            .list_journal_entries(&JournalFilter {
+                op_type: None,
+                state: None,
+                incomplete_only: true,
+                limit: None,
+            })
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

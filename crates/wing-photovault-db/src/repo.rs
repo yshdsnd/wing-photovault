@@ -2301,6 +2301,18 @@ impl Database {
                     created_at, updated_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
             )?;
+            let mut resolve_stmt = tx.prepare_cached(
+                "UPDATE operation_journal
+                 SET state = 'resolved',
+                     error_message = CASE
+                         WHEN error_message IS NULL OR error_message = '' THEN 'resolved by subsequent committed copy'
+                         ELSE error_message || ' | resolved by subsequent committed copy'
+                     END,
+                     updated_at = ?1
+                 WHERE state = 'failed'
+                   AND dst_storage_id = ?2
+                   AND dst_rel_path = ?3",
+            )?;
             for input in inputs {
                 stmt.execute(params![
                     input.op_group_id,
@@ -2320,6 +2332,13 @@ impl Database {
                     input.error_message,
                     now,
                 ])?;
+                if input.state.eq_ignore_ascii_case("committed") {
+                    if let (Some(dst_st), Some(dst_rel)) =
+                        (input.dst_storage_id.as_deref(), input.dst_rel_path.as_deref())
+                    {
+                        resolve_stmt.execute(params![now, dst_st, dst_rel])?;
+                    }
+                }
             }
         }
         tx.commit()?;
@@ -2365,7 +2384,9 @@ impl Database {
             binds.push(st.clone().into());
         }
         if filter.incomplete_only {
-            sql.push_str(" AND state NOT IN ('committed', 'failed', 'rolled_back')");
+            sql.push_str(
+                " AND state NOT IN ('committed', 'failed', 'rolled_back', 'resolved', 'ignored')",
+            );
         }
         sql.push_str(" ORDER BY id DESC");
         if let Some(limit) = filter.limit {
@@ -2409,6 +2430,82 @@ impl Database {
     /// Check whether a `present` catalog entry already exists at `(storage_id, rel_path)`
     /// (and, when `expected_hash` is provided, matches that content hash).
     /// Used by `wingpv recover` to detect incomplete journal rows superseded by a later run.
+    pub fn get_journal_entry(&self, id: i64) -> DbResult<Option<JournalRow>> {
+        self.conn
+            .query_row(
+                "SELECT id, op_group_id, op_type, state, host_id, asset_id, file_id,
+                        src_storage_id, src_rel_path, dst_storage_id, dst_rel_path,
+                        expected_algo, expected_hash, actual_hash, byte_size, error_message,
+                        created_at, updated_at
+                 FROM operation_journal
+                 WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(JournalRow {
+                        id: r.get(0)?,
+                        op_group_id: r.get(1)?,
+                        op_type: r.get(2)?,
+                        state: r.get(3)?,
+                        host_id: r.get(4)?,
+                        asset_id: r.get(5)?,
+                        file_id: r.get(6)?,
+                        src_storage_id: r.get(7)?,
+                        src_rel_path: r.get(8)?,
+                        dst_storage_id: r.get(9)?,
+                        dst_rel_path: r.get(10)?,
+                        expected_algo: r.get(11)?,
+                        expected_hash: r.get(12)?,
+                        actual_hash: r.get(13)?,
+                        byte_size: r.get(14)?,
+                        error_message: r.get(15)?,
+                        created_at: r.get(16)?,
+                        updated_at: r.get(17)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Check whether a content hash is already present anywhere on `storage_id` (even under a different path).
+    pub fn has_present_content_hash_on_storage(
+        &self,
+        storage_id: &str,
+        hash_hex: &str,
+    ) -> DbResult<bool> {
+        let hit: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1
+                 FROM files f
+                 JOIN contents c ON c.id = f.content_id
+                 WHERE f.storage_id = ?1
+                   AND f.presence = 'present'
+                   AND c.hash_hex = ?2
+                 LIMIT 1",
+                params![storage_id, hash_hex],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
+    }
+
+    /// Return `(role, presence)` for a cataloged file at `(storage_id, rel_path)`, if any.
+    pub fn get_file_role_and_presence(
+        &self,
+        storage_id: &str,
+        rel_path: &str,
+    ) -> DbResult<Option<(String, String)>> {
+        self.conn
+            .query_row(
+                "SELECT role, presence FROM files WHERE storage_id = ?1 AND rel_path = ?2",
+                params![storage_id, rel_path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn has_present_file_at(
         &self,
         storage_id: &str,

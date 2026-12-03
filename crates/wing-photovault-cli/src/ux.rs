@@ -383,6 +383,10 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("recover", "storage", UiLang::Ja) => Some("`--cleanup-tmp` の対象を特定の書き込み可能ストレージ ID に限定"),
         ("recover", "min_age_mins", UiLang::Ja) => Some("中断一時ファイルを削除対象とする最小経過分数（実行中ジョブ保護）"),
         ("recover", "limit", UiLang::Ja) => Some("解消する未完了ジャーナルの最大件数（0 で無制限）"),
+        ("recover", "resolve_failed", UiLang::Ja) => Some("すでに DB 上で解消済みの failed ジャーナルを自動で resolved へ遷移（履歴は保持）"),
+        ("recover", "ack_ids", UiLang::Ja) => Some("手動で対処済みの failed ジャーナル ID を指定して resolved へ遷移（複数指定可）"),
+        ("recover", "ignore_ids", UiLang::Ja) => Some("解消不要と判断した failed ジャーナル ID を ignored へ遷移（履歴は保持・複数指定可）"),
+        ("recover", "reason", UiLang::Ja) => Some("`--ack` / `--ignore` 時にジャーナルへ記録するメモ・理由"),
         ("recover", "dry_run", UiLang::Ja) => Some("DB 更新や一時ファイル削除を行わず解消予定のみプレビュー"),
 
         // db-backup
@@ -1133,7 +1137,10 @@ pub fn build_check_report_with_options(
     if !failed_journal.is_empty() {
         recommendations.push(RecommendedAction {
             command: "wingpv journal --state failed".to_string(),
-            reason: format!("直近の conflict / エラー {} 件を確認", failed_journal.len()),
+            reason: format!(
+                "直近の conflict / エラー {} 件の対処ヒントを確認（解消済み整理: wingpv recover --resolve-failed --dry-run）",
+                failed_journal.len()
+            ),
         });
     }
     if !incomplete_journal.is_empty() {
