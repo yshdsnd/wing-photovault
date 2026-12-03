@@ -5002,13 +5002,14 @@ fn cmd_recover(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = if opts.dry_run {
+    let mut db = if opts.dry_run {
         Database::open_read_only(&cfg.general.db_path)?
     } else {
         Database::open(&cfg.general.db_path)?
     };
 
     let sp = start_spinner(quiet, "未完了ジャーナルを確認中...");
+    let mut pending_journal_updates: Vec<(i64, &'static str, String)> = Vec::new();
     let incomplete = db.list_journal_entries(&JournalFilter {
         op_type: None,
         state: None,
@@ -5067,7 +5068,7 @@ fn cmd_recover(
         };
 
         if !opts.dry_run {
-            db.update_journal_state(row.id, "rolled_back", None, Some(&reason))?;
+            pending_journal_updates.push((row.id, "rolled_back", reason.clone()));
             summary.journal_reconciled += 1;
         }
 
@@ -5120,7 +5121,7 @@ fn cmd_recover(
                 _ => format!("resolved: {reason}"),
             };
             if !opts.dry_run {
-                db.update_journal_state(row.id, "resolved", None, Some(&merged_msg))?;
+                pending_journal_updates.push((row.id, "resolved", merged_msg));
             }
             resolved_ids.insert(row.id);
             summary.failed_resolved += 1;
@@ -5171,7 +5172,7 @@ fn cmd_recover(
             _ => format!("resolved: {reason}"),
         };
         if !opts.dry_run {
-            db.update_journal_state(row.id, "resolved", None, Some(&merged_msg))?;
+            pending_journal_updates.push((row.id, "resolved", merged_msg));
         }
         resolved_ids.insert(row.id);
         summary.failed_acked += 1;
@@ -5221,7 +5222,7 @@ fn cmd_recover(
             _ => format!("ignored: {reason}"),
         };
         if !opts.dry_run {
-            db.update_journal_state(row.id, "ignored", None, Some(&merged_msg))?;
+            pending_journal_updates.push((row.id, "ignored", merged_msg));
         }
         resolved_ids.insert(row.id);
         summary.failed_ignored += 1;
@@ -5240,6 +5241,18 @@ fn cmd_recover(
             destination,
             reason,
         });
+    }
+
+    if !opts.dry_run && !pending_journal_updates.is_empty() {
+        sp.set_message(format!(
+            "ジャーナル更新をコミット中... ({}件)",
+            pending_journal_updates.len()
+        ));
+        let refs: Vec<(i64, &str, Option<&str>, Option<&str>)> = pending_journal_updates
+            .iter()
+            .map(|(id, st, msg)| (*id, *st, None, Some(msg.as_str())))
+            .collect();
+        db.batch_update_journal_states(&refs)?;
     }
 
     if opts.cleanup_tmp {

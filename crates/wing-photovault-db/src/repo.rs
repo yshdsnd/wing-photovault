@@ -2848,21 +2848,54 @@ impl Database {
         storage_id: &str,
         hash_hex: &str,
     ) -> DbResult<bool> {
+        // Drive from `contents(hash_algo, hash_hex)` unique index into the covering index
+        // `idx_files_presence_content_storage(presence, content_id, storage_id)` to avoid
+        // scanning all files on `storage_id` per journal entry.
         let hit: Option<i64> = self
             .conn
             .query_row(
                 "SELECT 1
-                 FROM files f
-                 JOIN contents c ON c.id = f.content_id
-                 WHERE f.storage_id = ?1
-                   AND f.presence = 'present'
+                 FROM contents c
+                 CROSS JOIN files f
+                 WHERE c.hash_algo IN ('blake3', 'sha256')
                    AND c.hash_hex = ?2
+                   AND f.presence = 'present'
+                   AND f.content_id = c.id
+                   AND f.storage_id = ?1
                  LIMIT 1",
                 params![storage_id, hash_hex],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(hit.is_some())
+    }
+
+    /// Batch-update multiple `operation_journal` entries inside a single SQLite transaction.
+    pub fn batch_update_journal_states(
+        &mut self,
+        updates: &[(i64, &str, Option<&str>, Option<&str>)],
+    ) -> DbResult<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE operation_journal
+                 SET state = ?1,
+                     actual_hash = COALESCE(?2, actual_hash),
+                     error_message = COALESCE(?3, error_message),
+                     updated_at = ?4
+                 WHERE id = ?5",
+            )?;
+            for (id, state, actual_hash, error_message) in updates {
+                changed += stmt.execute(params![state, actual_hash, error_message, now, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Return `(role, presence)` for a cataloged file at `(storage_id, rel_path)`, if any.
@@ -9479,5 +9512,37 @@ mod tests {
         assert!(has_conflicting_camera_frame_stems(["147_4703"], ["146_4698"]));
         assert!(!has_conflicting_camera_frame_stems(["147_4703_edit"], ["147_4703"]));
         assert_eq!(extract_dcf_camera_frame("2024_0501"), None);
+
+        // Regression: `has_present_content_hash_on_storage` must use covering index seeks on both
+        // `contents` and `files` (never full-scanning `files` per journal entry).
+        assert!(db.has_present_content_hash_on_storage("ssd_hot", "r1").unwrap());
+        assert!(!db.has_present_content_hash_on_storage("ssd_hot", "nonexistent").unwrap());
+        let mut plan_stmt = db
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT 1
+                 FROM contents c
+                 CROSS JOIN files f
+                 WHERE c.hash_algo IN ('blake3', 'sha256')
+                   AND c.hash_hex = ?2
+                   AND f.presence = 'present'
+                   AND f.content_id = c.id
+                   AND f.storage_id = ?1
+                 LIMIT 1",
+            )
+            .unwrap();
+        let plan_lines: Vec<String> = plan_stmt
+            .query_map(params!["ssd_hot", "r1"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let plan_joined = plan_lines.join(" | ");
+        assert!(
+            plan_joined.contains("sqlite_autoindex_contents_1")
+                && plan_joined.contains("idx_files_presence_content_storage")
+                && !plan_joined.contains("SCAN "),
+            "unexpected query plan: {plan_joined}"
+        );
     }
 }
