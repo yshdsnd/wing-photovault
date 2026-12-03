@@ -250,6 +250,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("find", "copy_to", UiLang::Ja) => Some("該当ファイルを指定フォルダへハッシュ検証付きで非破壊コピー"),
         ("find", "with_companions", UiLang::Ja) => Some("`--copy-to` 時にペアの RAW/JPEG と .xmp/.thm サイドカーも同梱コピー"),
         ("find", "flat", UiLang::Ja) => Some("`--copy-to` 時にサブフォルダを作らず `<copy-to>/<ファイル名>` に直接配置"),
+        ("find", "unique_names", UiLang::Ja) => Some("`--copy-to` 時に `<PREFIX>_<ASSETID>_<元ファイル名>` 形式で連番衝突を防ぎ、RAW/JPEG/XMP ペア維持＆現像後 `link-derivatives` 100% 逆引きに対応"),
+        ("find", "name_prefix", UiLang::Ja) => Some("`--unique-names` のファイル名プレフィックスを指定（既定: `WPV`、単体指定時は自動でユニーク命名を有効化）"),
         ("find", "dry_run", UiLang::Ja) => Some("`--copy-to` のコピー予定のみプレビュー（ファイル非作成）"),
 
         // init

@@ -2053,7 +2053,22 @@ impl Database {
                 Vec::new()
             };
 
-            let chosen: Option<(&AssetBrief, &'static str)> = if stem_hits.len() == 1 {
+            // Priority 0: Exact WPV_<ASSETID> prefix embedded by `find --copy-to --unique-names`
+            let wpv_hit: Option<&AssetBrief> = j
+                .files
+                .iter()
+                .find_map(|jf| wing_photovault_core::copy::parse_wpv_asset_id_from_name(&jf.file_stem))
+                .and_then(|aid| {
+                    if aid == j.asset_id {
+                        None
+                    } else {
+                        compat.iter().copied().find(|r| r.asset_id == aid)
+                    }
+                });
+
+            let chosen: Option<(&AssetBrief, &'static str)> = if let Some(target) = wpv_hit {
+                Some((target, "wpv_asset_id"))
+            } else if stem_hits.len() == 1 {
                 Some((stem_hits[0], "timestamp+stem"))
             } else if subsec_hits.len() == 1 {
                 Some((subsec_hits[0], "timestamp+subsec"))

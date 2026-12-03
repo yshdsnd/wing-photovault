@@ -68,6 +68,131 @@ pub fn safe_join_rel_path(dest_root: &Path, rel_path: &str, flat: bool) -> Resul
     Ok(out)
 }
 
+/// Validate and normalize a custom prefix for `--unique-names` / `--name-prefix`.
+/// Accepts 1..=32 safe ASCII characters (`A-Z`, `a-z`, `0-9`, `_`, `-`) and trims trailing `_`
+/// so both `"WPV"` and `"WPV_"` yield `"WPV_<ASSETID>_<filename>"`.
+pub fn sanitize_work_copy_prefix(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('_');
+    if trimmed.is_empty() {
+        return Err("invalid --name-prefix: cannot be empty".to_string());
+    }
+    if trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "invalid --name-prefix '{raw}': use 1..=32 ASCII letters, digits, '_', or '-'"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Format a collision-free working-copy filename that preserves RAW+JPEG+sidecar pairing
+/// (including double sidecar extensions like `.CR3.xmp`) and enables 100% deterministic
+/// reverse lookup by `link-derivatives` after external RAW development (with default prefix `"WPV"`):
+/// - With `asset_id = Some(12345)`, prefix `"WPV"`, and `IMG_0001.CR3` -> `WPV_12345_IMG_0001.CR3`
+/// - With `asset_id = Some(12345)`, prefix `"WPV"`, and `IMG_0001.CR3.xmp` -> `WPV_12345_IMG_0001.CR3.xmp`
+/// - Without `asset_id` (orphan sidecar) -> `<PREFIX>F_<file_id>_<filename>`
+///
+/// If the filename already starts with the exact `<PREFIX>_<asset_id>_` prefix, it is not double-prefixed.
+pub fn format_unique_work_copy_name_with_prefix(
+    asset_id: Option<i64>,
+    file_id: i64,
+    original_file_name: &str,
+    prefix: &str,
+) -> String {
+    let clean = prefix.trim().trim_end_matches('_');
+    let clean = if clean.is_empty() { "WPV" } else { clean };
+    if let Some(aid) = asset_id {
+        let head_prefix = format!("{clean}_{aid}_");
+        if original_file_name
+            .get(..head_prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&head_prefix))
+        {
+            original_file_name.to_string()
+        } else {
+            format!("{head_prefix}{original_file_name}")
+        }
+    } else {
+        let head_prefix = format!("{clean}F_{file_id}_");
+        if original_file_name
+            .get(..head_prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&head_prefix))
+        {
+            original_file_name.to_string()
+        } else {
+            format!("{head_prefix}{original_file_name}")
+        }
+    }
+}
+
+/// Convenience wrapper using the default `"WPV"` prefix.
+pub fn format_unique_work_copy_name(
+    asset_id: Option<i64>,
+    file_id: i64,
+    original_file_name: &str,
+) -> String {
+    format_unique_work_copy_name_with_prefix(asset_id, file_id, original_file_name, "WPV")
+}
+
+/// Rewrite the filename component of `rel_path` using [`format_unique_work_copy_name_with_prefix`]
+/// while preserving any parent directory segments.
+pub fn apply_unique_work_copy_rel_path_with_prefix(
+    rel_path: &str,
+    asset_id: Option<i64>,
+    file_id: i64,
+    prefix: &str,
+) -> String {
+    let normalized = rel_path.replace('\\', "/");
+    if let Some((dir, fname)) = normalized.rsplit_once('/') {
+        let unique = format_unique_work_copy_name_with_prefix(asset_id, file_id, fname, prefix);
+        if dir.is_empty() {
+            unique
+        } else {
+            format!("{dir}/{unique}")
+        }
+    } else {
+        format_unique_work_copy_name_with_prefix(asset_id, file_id, &normalized, prefix)
+    }
+}
+
+/// Convenience wrapper using the default `"WPV"` prefix.
+pub fn apply_unique_work_copy_rel_path(
+    rel_path: &str,
+    asset_id: Option<i64>,
+    file_id: i64,
+) -> String {
+    apply_unique_work_copy_rel_path_with_prefix(rel_path, asset_id, file_id, "WPV")
+}
+
+/// Extract the embedded `asset_id` from a `WPV_<ASSETID>...` filename or stem
+/// (e.g. `WPV_12345_IMG_0001`, `WPV_12345_IMG_0001-Edit.jpg`, `WPV_12345.jpg`).
+pub fn parse_wpv_asset_id_from_name(name_or_stem: &str) -> Option<i64> {
+    let trimmed = name_or_stem.trim();
+    let rest = trimmed
+        .strip_prefix("WPV_")
+        .or_else(|| trimmed.strip_prefix("wpv_"))
+        .or_else(|| {
+            if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("wpv_") {
+                Some(&trimmed[4..])
+            } else {
+                None
+            }
+        })?;
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    if let Some(&next) = rest.as_bytes().get(digits_len) {
+        if !matches!(next, b'_' | b'-' | b'.') {
+            return None;
+        }
+    }
+    let id: i64 = rest[..digits_len].parse().ok()?;
+    (id > 0).then_some(id)
+}
+
 /// Non-destructive, hash-verified file copy:
 /// - Never mutates or deletes `src`.
 /// - Never overwrites an existing `dst` with differing content (Fail Closed).
@@ -610,5 +735,41 @@ mod tests {
         assert_eq!(parse_wingpv_copy_tmp_filename(".wingpv-copy-abc-1.tmp"), None);
         assert_eq!(parse_wingpv_copy_tmp_filename(".wingpv-copy-1-2-3.tmp"), None);
         assert_eq!(parse_wingpv_copy_tmp_filename("wingpv-copy-1-2.tmp"), None);
+    }
+
+    #[test]
+    fn formats_and_parses_unique_work_copy_names() {
+        assert_eq!(
+            format_unique_work_copy_name(Some(12345), 99, "IMG_0001.CR3"),
+            "WPV_12345_IMG_0001.CR3"
+        );
+        assert_eq!(
+            format_unique_work_copy_name(Some(12345), 100, "IMG_0001.CR3.xmp"),
+            "WPV_12345_IMG_0001.CR3.xmp"
+        );
+        // Idempotent: does not double-prefix
+        assert_eq!(
+            format_unique_work_copy_name(Some(12345), 99, "WPV_12345_IMG_0001.CR3"),
+            "WPV_12345_IMG_0001.CR3"
+        );
+        assert_eq!(
+            apply_unique_work_copy_rel_path("2026/2026_10_01/IMG_0001.CR3", Some(42), 7),
+            "2026/2026_10_01/WPV_42_IMG_0001.CR3"
+        );
+        assert_eq!(parse_wpv_asset_id_from_name("WPV_12345_IMG_0001"), Some(12345));
+        assert_eq!(
+            parse_wpv_asset_id_from_name("wpv_12345_IMG_0001-Edit.jpg"),
+            Some(12345)
+        );
+        assert_eq!(parse_wpv_asset_id_from_name("WPV_999.jpg"), Some(999));
+        assert_eq!(parse_wpv_asset_id_from_name("WPV_0_IMG.jpg"), None);
+        assert_eq!(parse_wpv_asset_id_from_name("IMG_0001.JPG"), None);
+        // Custom prefix sanitization and formatting
+        assert_eq!(sanitize_work_copy_prefix("AIRSHOW_").unwrap(), "AIRSHOW");
+        assert!(sanitize_work_copy_prefix("../bad").is_err());
+        assert_eq!(
+            format_unique_work_copy_name_with_prefix(Some(42), 7, "IMG_0001.CR3", "AIRSHOW_"),
+            "AIRSHOW_42_IMG_0001.CR3"
+        );
     }
 }

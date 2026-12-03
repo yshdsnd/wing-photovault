@@ -796,6 +796,12 @@ struct FindArgs {
     /// With `--copy-to`, place copied files directly in `<copy-to>/<filename>` instead of preserving subdirectories
     #[arg(long)]
     flat: bool,
+    /// With `--copy-to`, prefix filenames with `<PREFIX>_<ASSETID>_` (default prefix `WPV`) to avoid frame-number collisions while keeping RAW/JPEG/XMP paired
+    #[arg(long)]
+    unique_names: bool,
+    /// Custom filename prefix for `--copy-to --unique-names` (default: `WPV`; specifying this also enables unique naming)
+    #[arg(long)]
+    name_prefix: Option<String>,
     /// With `--copy-to`, preview the copy plan without creating directories or writing files
     #[arg(long)]
     dry_run: bool,
@@ -1021,6 +1027,8 @@ fn run_main() -> Result<()> {
                 copy_to,
                 with_companions,
                 flat,
+                unique_names,
+                name_prefix,
                 dry_run,
             } = *args;
             let decoded_cursor = match cursor {
@@ -1058,6 +1066,8 @@ fn run_main() -> Result<()> {
                     copy_to,
                     with_companions,
                     flat,
+                    unique_names: unique_names || name_prefix.is_some(),
+                    name_prefix,
                     dry_run,
                 },
                 cli.format,
@@ -3679,6 +3689,8 @@ struct FindExecOpts {
     copy_to: Option<PathBuf>,
     with_companions: bool,
     flat: bool,
+    unique_names: bool,
+    name_prefix: Option<String>,
     dry_run: bool,
 }
 
@@ -3725,6 +3737,8 @@ fn cmd_find(
             dest_dir,
             exec_opts.with_companions,
             exec_opts.flat,
+            exec_opts.unique_names,
+            exec_opts.name_prefix.as_deref(),
             exec_opts.dry_run,
             format,
         );
@@ -8334,9 +8348,20 @@ fn run_verified_copy_to(
     dest_dir: &Path,
     with_companions: bool,
     flat: bool,
+    unique_names: bool,
+    name_prefix: Option<&str>,
     dry_run: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    let resolved_prefix = if unique_names {
+        match name_prefix {
+            Some(raw) => wing_photovault_core::copy::sanitize_work_copy_prefix(raw)
+                .map_err(|msg| anyhow::anyhow!(msg))?,
+            None => "WPV".to_string(),
+        }
+    } else {
+        "WPV".to_string()
+    };
     let storage_roots: std::collections::HashMap<&str, &Path> = cfg
         .storages
         .iter()
@@ -8378,7 +8403,17 @@ fn run_verified_copy_to(
     let mut items: Vec<VerifiedCopyResult> = Vec::new();
 
     for c in chosen {
-        let dst = match safe_join_rel_path(dest_dir, &c.rel_path, flat) {
+        let effective_rel = if unique_names {
+            wing_photovault_core::copy::apply_unique_work_copy_rel_path_with_prefix(
+                &c.rel_path,
+                c.asset_id,
+                c.file_id,
+                &resolved_prefix,
+            )
+        } else {
+            c.rel_path.clone()
+        };
+        let dst = match safe_join_rel_path(dest_dir, &effective_rel, flat) {
             Ok(p) => p,
             Err(err) => {
                 items.push(VerifiedCopyResult {
