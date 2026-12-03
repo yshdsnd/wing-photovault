@@ -116,8 +116,9 @@
    - ✅ **4-3b: `sync-backup --skip-exported` / `backup --skip-exported`**（`role = 'exported'` かつ親 Asset の非 exported オリジナルが宛先バックアップ障害ドメインにバックアップ済みの場合のみ安全除外、Fail Closed）。
    - ✅ **4-3c: `wingpv delete`**（`--file-id` / `--asset-id` / `--storage`+`--path`、`--dry-run`、`read_only`/`external`/`backup` 保護、`volume_id`・シンボリックリンク検証、最後の 1 コピー時は `--allow-last-copy`＋確認語 `DELETE` 完全一致必須、`operation_journal` 記録＋DB/孤児 asset・content 掃除＋キャッシュ自動更新）。
    - ✅ **4-3d: `find --copy-to --unique-names`**（`WPV_<ASSETID>_<元ファイル名>` 形式で連番衝突を防ぎ、RAW/JPEG/XMP・`.CR3.xmp` をペアのまま維持＋現像書き出し後の `link-derivatives` で `wpv_asset_id` 100% 逆引きに対応）。
-4. **イベント／フォルダ単位の高速階層移動 UI＆CLI（`Hot ↔ Warm ↔ Archive`）**:
-   - 撮影日・イベントフォルダ単位の一覧＋空き容量シミュレーション＋未バックアップ警告＋Pin（Hot 固定）付きで、RAW+JPEG+`.xmp` 同伴のまま Asset ID 維持＆検証付き移動。
+4. **✅ イベント／フォルダ単位の高速階層移動 CLI（`Hot ↔ Warm ↔ Archive`・Step 4-4 完了）**:
+   - `wingpv move --from <SRC> --list-folders`（古い順のイベント／日付フォルダ一覧＋容量・バックアップ率・Pin 数表示）および `wingpv move --from <SRC> --to <DST> [--path-prefix ...] [--year ...] [--older-than-days N] [--free-gb N] [--allow-unbacked] [--include-pinned] [--workers N] [--dry-run]` を実装。
+   - **安全不変条件**: `read_only`/`external`/`backup`/`quarantine` ストレージ拒否、双方の `volume_id` 検証、既定で未バックアップ＆`hot_pinned` を保護、並列検証コピー（`sync_all`＋ハッシュ検証）完了後にのみ元ファイル削除＆空フォルダ掃除、`files.storage_id`/`rel_path` 原子的更新で **Asset ID・評価・タグ・Pin を完全維持**、`operation_journal` (`move`) 記録＋キャッシュ自動更新。
 5. **`wingpv-agent` 増分スキャン＆`eagle` cron 連携**:
    - 毎回 8.2 TB フルスキャン（26 時間超）を避けるため、`--state-cache <file>`（`rel_path + size + mtime` 軽量比較、~25 MB）または `--changed-since`（Linux `ctime` 基準・追加メモリ 0）で増分 JSONL 出力。
    - `eagle` の cron で `rsync`（`eagle` → `saturn`）直後に `wingpv-agent` 増分実行 → 差分 JSONL を `eagle` 共有領域へ自動配置し、`Ikaros` から数秒で `import-manifest`。

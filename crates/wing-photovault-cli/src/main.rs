@@ -476,6 +476,9 @@ enum Commands {
 
     /// Safely delete unwanted managed files with backup/read_only protection, last-copy confirmation, and journal audit
     Delete(Box<DeleteArgs>),
+
+    /// Safely migrate folders across Hot / Warm / Archive tiers (preserving Asset IDs, sidecars, and backup/pin guards)
+    Move(Box<MoveArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -549,6 +552,57 @@ struct DeleteArgs {
     yes: bool,
 
     /// Preview deletion plan without removing files or modifying the database
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+struct MoveArgs {
+    /// Source writable non-backup storage ID (e.g. ssd_hot_j)
+    #[arg(long)]
+    from: String,
+
+    /// Destination writable non-backup storage ID (e.g. ssd_warm_d or hdd_archive_f; omit with `--list-folders`)
+    #[arg(long)]
+    to: Option<String>,
+
+    /// List event/date folders on `--from` sorted oldest-first with sizes, backup%, and pin counts
+    #[arg(long)]
+    list_folders: bool,
+
+    /// Restrict move to files under this relative folder prefix (e.g. `2025/2025_08_15`)
+    #[arg(long)]
+    path_prefix: Option<String>,
+
+    /// Restrict move to a specific 4-digit capture year (e.g. 2025)
+    #[arg(long)]
+    year: Option<String>,
+
+    /// Select folders whose newest capture date is older than N days
+    #[arg(long)]
+    older_than_days: Option<u64>,
+
+    /// Auto-select oldest eligible folders until at least this many GB are freed from `--from`
+    #[arg(long)]
+    free_gb: Option<f64>,
+
+    /// Allow moving files that do not yet have a backup copy (default: skip unbacked files)
+    #[arg(long)]
+    allow_unbacked: bool,
+
+    /// Also move assets marked `hot_pinned` (default: protect pinned assets on Hot storages)
+    #[arg(long)]
+    include_pinned: bool,
+
+    /// Override parallel I/O worker count for copy/verify
+    #[arg(long)]
+    workers: Option<usize>,
+
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    yes: bool,
+
+    /// Preview folders, file counts, and space simulation without moving files or modifying DB
     #[arg(long)]
     dry_run: bool,
 }
@@ -1248,6 +1302,25 @@ fn run_main() -> Result<()> {
                 path: args.path.as_deref(),
                 allow_last_copy: args.allow_last_copy,
                 confirm_last_copy: args.confirm_last_copy.as_deref(),
+                yes: args.yes,
+                dry_run: args.dry_run,
+                quiet: cli.quiet,
+            },
+            cli.format,
+        ),
+        Commands::Move(args) => cmd_move(
+            &config_path,
+            MoveOpts {
+                from_storage_id: &args.from,
+                to_storage_id: args.to.as_deref(),
+                list_folders: args.list_folders,
+                path_prefix: args.path_prefix.as_deref(),
+                year: args.year.as_deref(),
+                older_than_days: args.older_than_days,
+                free_gb: args.free_gb,
+                allow_unbacked: args.allow_unbacked,
+                include_pinned: args.include_pinned,
+                workers_override: args.workers,
                 yes: args.yes,
                 dry_run: args.dry_run,
                 quiet: cli.quiet,
@@ -6009,6 +6082,616 @@ fn print_delete_report(report: &DeleteReport, format: OutputFormat) -> Result<()
     Ok(())
 }
 
+struct MoveOpts<'a> {
+    from_storage_id: &'a str,
+    to_storage_id: Option<&'a str>,
+    list_folders: bool,
+    path_prefix: Option<&'a str>,
+    year: Option<&'a str>,
+    older_than_days: Option<u64>,
+    free_gb: Option<f64>,
+    allow_unbacked: bool,
+    include_pinned: bool,
+    workers_override: Option<usize>,
+    yes: bool,
+    dry_run: bool,
+    quiet: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MoveItemResult {
+    file_id: i64,
+    asset_id: Option<i64>,
+    rel_path: String,
+    byte_size: u64,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MoveReport {
+    dry_run: bool,
+    from_storage_id: String,
+    to_storage_id: String,
+    selected_folders: Vec<wing_photovault_db::MoveFolderSummary>,
+    actionable_files: usize,
+    actionable_bytes: u64,
+    moved: usize,
+    moved_bytes: u64,
+    skipped_unbacked: usize,
+    skipped_pinned: usize,
+    conflicts: usize,
+    errors: usize,
+    elapsed_ms: u128,
+    items: Vec<MoveItemResult>,
+}
+
+fn prune_empty_parent_dirs(start_file: &Path, stop_root: &Path) {
+    let mut cur = start_file.parent();
+    while let Some(dir) = cur {
+        if dir == stop_root || !dir.starts_with(stop_root) {
+            break;
+        }
+        match std::fs::remove_dir(dir) {
+            Ok(()) => cur = dir.parent(),
+            Err(_) => break,
+        }
+    }
+}
+
+fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFormat) -> Result<()> {
+    let started = Instant::now();
+    let cfg = Config::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+
+    let Some(src_storage) = cfg.storages.iter().find(|s| s.id == opts.from_storage_id) else {
+        anyhow::bail!(
+            "source storage '{}' is not configured in {}",
+            opts.from_storage_id,
+            config_path.display()
+        );
+    };
+
+    if opts.list_folders {
+        let db = Database::open_read_only(&cfg.general.db_path)?;
+        let cands = db.select_move_candidates(&src_storage.id, opts.path_prefix, opts.year)?;
+        let folders = wing_photovault_db::summarize_move_folders(&cands);
+        match format {
+            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&folders)?),
+            OutputFormat::Jsonl => {
+                for f in &folders {
+                    println!("{}", serde_json::to_string(f)?);
+                }
+            }
+            OutputFormat::Text => {
+                let total_bytes: u64 = folders.iter().map(|f| f.bytes).sum();
+                let total_files: u64 = folders.iter().map(|f| f.files).sum();
+                println!(
+                    "Folders on [{}] ({} folders, {} files, {}, oldest-first):",
+                    src_storage.id,
+                    folders.len(),
+                    total_files,
+                    human_bytes(total_bytes)
+                );
+                for f in &folders {
+                    let b_pct = if f.files == 0 {
+                        100.0
+                    } else {
+                        (f.backed_up_files as f64 / f.files as f64) * 100.0
+                    };
+                    let oldest = f
+                        .oldest_captured_at
+                        .as_deref()
+                        .map(|s| &s[..10.min(s.len())])
+                        .unwrap_or("-");
+                    let pin_tag = if f.pinned_files > 0 {
+                        format!("  pinned={}", f.pinned_files)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  - {:<28} {:>6} files {:>10}  backed={:>5.1}%  oldest={}{}",
+                        f.folder,
+                        f.files,
+                        human_bytes(f.bytes),
+                        b_pct,
+                        oldest,
+                        pin_tag
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(dst_id) = opts.to_storage_id else {
+        anyhow::bail!("--to <DEST_STORAGE_ID> is required unless --list-folders is specified");
+    };
+    if dst_id == opts.from_storage_id {
+        anyhow::bail!("--from and --to must be different storages");
+    }
+    let Some(dst_storage) = cfg.storages.iter().find(|s| s.id == dst_id) else {
+        anyhow::bail!(
+            "destination storage '{dst_id}' is not configured in {}",
+            config_path.display()
+        );
+    };
+
+    // Fail Closed: never move from or to read_only / external / backup / quarantine storages.
+    for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
+        if !st.allows_mutation()
+            || st.tier == StorageTier::Backup
+            || st.tier == StorageTier::Quarantine
+        {
+            anyhow::bail!(
+                "refusing tier move: {label} storage '{}' is not a writable Hot/Warm/Archive storage (tier={}, access_mode={}, backup_mode={})",
+                st.id,
+                st.tier,
+                st.access_mode,
+                st.backup_mode
+            );
+        }
+        if !st.root.is_dir() {
+            anyhow::bail!(
+                "{label} storage '{}' root is offline/inaccessible: {}",
+                st.id,
+                st.root.display()
+            );
+        }
+    }
+
+    if opts.path_prefix.is_none()
+        && opts.year.is_none()
+        && opts.older_than_days.is_none()
+        && opts.free_gb.is_none()
+    {
+        anyhow::bail!(
+            "specify at least one selection filter: --path-prefix, --year, --older-than-days, or --free-gb (or use --list-folders to inspect)"
+        );
+    }
+    if let Some(gb) = opts.free_gb {
+        if !gb.is_finite() || gb <= 0.0 {
+            anyhow::bail!("--free-gb must be a positive number");
+        }
+    }
+    if let Some(0) = opts.workers_override {
+        anyhow::bail!("--workers must be >= 1");
+    }
+
+    let mut db = if opts.dry_run {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        let db = Database::open(&cfg.general.db_path)?;
+        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
+        db.upsert_storage(src_storage, &cfg.host.id, StorageStatus::Online)?;
+        db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
+        db
+    };
+
+    // Enforce volume_id identity on BOTH source and destination storages (Fail Closed)
+    for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
+        let expected_vid = st
+            .volume_id
+            .clone()
+            .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
+        match verify_volume_identity(&st.root, expected_vid.as_deref()) {
+            VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
+            VolumeCheck::MissingMarker { expected } => {
+                anyhow::bail!(
+                    "{label} storage '{}' is missing .wing-volume-id marker (expected '{}'); refusing move (Fail Closed)",
+                    st.id,
+                    expected
+                );
+            }
+            VolumeCheck::Mismatch { expected, found } => {
+                anyhow::bail!(
+                    "{label} storage '{}' has wrong volume mounted (expected '{}', found '{}'); refusing move (Fail Closed)",
+                    st.id,
+                    expected,
+                    found
+                );
+            }
+        }
+    }
+
+    let all_cands = db.select_move_candidates(&src_storage.id, opts.path_prefix, opts.year)?;
+    let cutoff_date = opts.older_than_days.map(|days| {
+        (chrono::Utc::now() - chrono::Duration::days(days as i64))
+            .format("%Y-%m-%d")
+            .to_string()
+    });
+
+    let protect_pinned = src_storage.tier == StorageTier::Hot && !opts.include_pinned;
+    let mut skipped_unbacked = 0usize;
+    let mut skipped_pinned = 0usize;
+    let mut eligible: Vec<wing_photovault_db::MoveCandidateRow> = Vec::new();
+    for c in all_cands {
+        if protect_pinned && c.is_hot_pinned {
+            skipped_pinned += 1;
+            continue;
+        }
+        if !opts.allow_unbacked && !c.is_backed_up {
+            skipped_unbacked += 1;
+            continue;
+        }
+        eligible.push(c);
+    }
+
+    let mut folder_summaries = wing_photovault_db::summarize_move_folders(&eligible);
+    if let Some(ref cutoff) = cutoff_date {
+        folder_summaries.retain(|f| {
+            f.newest_captured_at
+                .as_deref()
+                .map(|ts| &ts[..10.min(ts.len())] <= cutoff.as_str())
+                .unwrap_or(false)
+        });
+    }
+
+    if let Some(gb) = opts.free_gb {
+        let target_bytes = (gb * 1_000_000_000.0) as u64;
+        let mut acc = 0u64;
+        let mut picked = Vec::new();
+        for f in folder_summaries {
+            if acc >= target_bytes {
+                break;
+            }
+            acc = acc.saturating_add(f.bytes);
+            picked.push(f);
+        }
+        folder_summaries = picked;
+    }
+
+    let chosen_folders: std::collections::HashSet<&str> = folder_summaries
+        .iter()
+        .map(|f| f.folder.as_str())
+        .collect();
+    let actionable: Vec<wing_photovault_db::MoveCandidateRow> = eligible
+        .into_iter()
+        .filter(|c| chosen_folders.contains(c.folder.as_str()))
+        .collect();
+    let actionable_bytes: u64 = actionable.iter().map(|c| c.byte_size.max(0) as u64).sum();
+
+    let mut report = MoveReport {
+        dry_run: opts.dry_run,
+        from_storage_id: src_storage.id.clone(),
+        to_storage_id: dst_storage.id.clone(),
+        selected_folders: folder_summaries,
+        actionable_files: actionable.len(),
+        actionable_bytes,
+        moved: 0,
+        moved_bytes: 0,
+        skipped_unbacked,
+        skipped_pinned,
+        conflicts: 0,
+        errors: 0,
+        elapsed_ms: 0,
+        items: Vec::new(),
+    };
+
+    if opts.dry_run || actionable.is_empty() {
+        for c in &actionable {
+            report.items.push(MoveItemResult {
+                file_id: c.file_id,
+                asset_id: c.asset_id,
+                rel_path: c.rel_path.clone(),
+                byte_size: c.byte_size.max(0) as u64,
+                status: "would_move".into(),
+                detail: None,
+            });
+        }
+        report.elapsed_ms = started.elapsed().as_millis();
+        print_move_report(&report, format)?;
+        return Ok(());
+    }
+
+    if !opts.yes
+        && !ux::confirm_yes_no(&format!(
+            "[{}] -> [{}] へ {} フォルダ / {} ファイル（{}）を移動しますか？（コピー検証後に元ファイルを削除します）",
+            src_storage.id,
+            dst_storage.id,
+            report.selected_folders.len(),
+            actionable.len(),
+            human_bytes(actionable_bytes)
+        ))?
+    {
+        println!("移動をキャンセルしました。");
+        return Ok(());
+    }
+
+    let default_workers = cfg
+        .performance
+        .workers_for_storage(src_storage)
+        .min(cfg.performance.workers_for_storage(dst_storage))
+        .max(1);
+    let workers = opts
+        .workers_override
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(default_workers);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .context("failed to build move worker pool")?;
+
+    let op_group_id = format!("move-{}", chrono::Utc::now().timestamp_millis());
+    let total = actionable.len() as u64;
+    let pb = if opts.quiet || total == 0 {
+        ProgressBar::hidden()
+    } else {
+        let p = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr());
+        p.set_style(
+            ProgressStyle::with_template(
+                "[{elapsed_precise}] move {pos}/{len} ({percent}%) {msg} ETA {eta}",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        p
+    };
+
+    let bytes_moved_atomic = AtomicU64::new(0);
+    let moved_count_atomic = AtomicU64::new(0);
+
+    struct MoveJob {
+        cand: wing_photovault_db::MoveCandidateRow,
+        journal_id: i64,
+        src_abs: PathBuf,
+        dst_abs: PathBuf,
+        algo: HashAlgorithm,
+    }
+
+    let mut jobs: Vec<MoveJob> = Vec::with_capacity(actionable.len());
+    for cand in actionable {
+        let src_abs = match safe_join_rel_path(&src_storage.root, &cand.rel_path, false) {
+            Ok(p) => p,
+            Err(err) => {
+                report.errors += 1;
+                report.items.push(MoveItemResult {
+                    file_id: cand.file_id,
+                    asset_id: cand.asset_id,
+                    rel_path: cand.rel_path,
+                    byte_size: cand.byte_size.max(0) as u64,
+                    status: "error".into(),
+                    detail: Some(err),
+                });
+                continue;
+            }
+        };
+        let dst_abs = match safe_join_rel_path(&dst_storage.root, &cand.rel_path, false) {
+            Ok(p) => p,
+            Err(err) => {
+                report.errors += 1;
+                report.items.push(MoveItemResult {
+                    file_id: cand.file_id,
+                    asset_id: cand.asset_id,
+                    rel_path: cand.rel_path,
+                    byte_size: cand.byte_size.max(0) as u64,
+                    status: "error".into(),
+                    detail: Some(err),
+                });
+                continue;
+            }
+        };
+        let jid = db.insert_journal_entry(&JournalEntryInput {
+            op_group_id: op_group_id.clone(),
+            op_type: "move".to_string(),
+            state: "planned".to_string(),
+            host_id: Some(cfg.host.id.clone()),
+            asset_id: cand.asset_id,
+            file_id: Some(cand.file_id),
+            src_storage_id: Some(src_storage.id.clone()),
+            src_rel_path: Some(cand.rel_path.clone()),
+            dst_storage_id: Some(dst_storage.id.clone()),
+            dst_rel_path: Some(cand.rel_path.clone()),
+            expected_algo: Some(cand.hash_algo.clone()),
+            expected_hash: cand.hash_hex.clone(),
+            actual_hash: None,
+            byte_size: Some(cand.byte_size),
+            error_message: None,
+        })?;
+        let algo = match cand.hash_algo.as_str() {
+            "sha256" => HashAlgorithm::Sha256,
+            _ => HashAlgorithm::Blake3,
+        };
+        jobs.push(MoveJob {
+            cand,
+            journal_id: jid,
+            src_abs,
+            dst_abs,
+            algo,
+        });
+    }
+
+    // Process in bounded chunks so DB commits & source removals stay incremental and resumable
+    let chunk_size = 64usize;
+    let mut job_iter = jobs.into_iter();
+    loop {
+        let chunk: Vec<MoveJob> = job_iter.by_ref().take(chunk_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        let copied_chunk: Vec<(MoveJob, VerifiedCopyResult)> = pool.install(|| {
+            chunk
+                .into_par_iter()
+                .map(|job| {
+                    let res = verified_copy_file(
+                        &job.src_abs,
+                        &job.dst_abs,
+                        job.algo,
+                        job.cand.hash_hex.as_deref(),
+                        false,
+                    );
+                    if matches!(res.status, CopyStatus::Copied | CopyStatus::SkippedIdentical) {
+                        moved_count_atomic.fetch_add(1, Ordering::Relaxed);
+                        bytes_moved_atomic.fetch_add(res.byte_size, Ordering::Relaxed);
+                    }
+                    pb.inc(1);
+                    let elapsed_s = started.elapsed().as_secs_f64().max(0.001);
+                    let b = bytes_moved_atomic.load(Ordering::Relaxed);
+                    pb.set_message(format!(
+                        "moved={} ({}, {:.1} MB/s)",
+                        moved_count_atomic.load(Ordering::Relaxed),
+                        human_bytes(b),
+                        (b as f64 / 1_000_000.0) / elapsed_s
+                    ));
+                    (job, res)
+                })
+                .collect()
+        });
+
+        for (job, copy_res) in copied_chunk {
+            match copy_res.status {
+                CopyStatus::Copied | CopyStatus::SkippedIdentical => {
+                    // Destination is written, flushed, and hash-verified; record 'verified' before removing source
+                    let actual_hash = copy_res
+                        .hash_hex
+                        .as_deref()
+                        .or(job.cand.hash_hex.as_deref());
+                    db.update_journal_state(job.journal_id, "verified", actual_hash, None)?;
+
+                    match std::fs::remove_file(&job.src_abs) {
+                        Ok(()) => {
+                            prune_empty_parent_dirs(&job.src_abs, &src_storage.root);
+                            db.commit_moved_file(
+                                job.cand.file_id,
+                                &dst_storage.id,
+                                &job.cand.rel_path,
+                                job.journal_id,
+                            )?;
+                            let sz = job.cand.byte_size.max(0) as u64;
+                            report.moved += 1;
+                            report.moved_bytes += sz;
+                            report.items.push(MoveItemResult {
+                                file_id: job.cand.file_id,
+                                asset_id: job.cand.asset_id,
+                                rel_path: job.cand.rel_path,
+                                byte_size: sz,
+                                status: "moved".into(),
+                                detail: None,
+                            });
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "destination verified, but failed to remove source {}: {err}",
+                                job.src_abs.display()
+                            );
+                            let _ = db.update_journal_state(
+                                job.journal_id,
+                                "failed",
+                                actual_hash,
+                                Some(&msg),
+                            );
+                            report.errors += 1;
+                            report.items.push(MoveItemResult {
+                                file_id: job.cand.file_id,
+                                asset_id: job.cand.asset_id,
+                                rel_path: job.cand.rel_path,
+                                byte_size: job.cand.byte_size.max(0) as u64,
+                                status: "error".into(),
+                                detail: Some(msg),
+                            });
+                        }
+                    }
+                }
+                CopyStatus::ConflictDifferentContent => {
+                    let _ = db.update_journal_state(
+                        job.journal_id,
+                        "failed",
+                        None,
+                        copy_res.detail.as_deref(),
+                    );
+                    report.conflicts += 1;
+                    report.items.push(MoveItemResult {
+                        file_id: job.cand.file_id,
+                        asset_id: job.cand.asset_id,
+                        rel_path: job.cand.rel_path,
+                        byte_size: job.cand.byte_size.max(0) as u64,
+                        status: "conflict".into(),
+                        detail: copy_res.detail,
+                    });
+                }
+                _ => {
+                    let _ = db.update_journal_state(
+                        job.journal_id,
+                        "failed",
+                        None,
+                        copy_res.detail.as_deref(),
+                    );
+                    report.errors += 1;
+                    report.items.push(MoveItemResult {
+                        file_id: job.cand.file_id,
+                        asset_id: job.cand.asset_id,
+                        rel_path: job.cand.rel_path,
+                        byte_size: job.cand.byte_size.max(0) as u64,
+                        status: "error".into(),
+                        detail: copy_res.detail,
+                    });
+                }
+            }
+        }
+    }
+    pb.finish_and_clear();
+
+    if report.moved > 0 {
+        refresh_summaries_with_spinner(&db, opts.quiet);
+    }
+
+    report.elapsed_ms = started.elapsed().as_millis();
+    print_move_report(&report, format)
+}
+
+fn print_move_report(report: &MoveReport, format: OutputFormat) -> Result<()> {
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(report)?),
+        OutputFormat::Jsonl => {
+            for item in &report.items {
+                println!("{}", serde_json::to_string(item)?);
+            }
+        }
+        OutputFormat::Text => {
+            let prefix = if report.dry_run { "[dry-run] " } else { "" };
+            println!(
+                "{prefix}Move [{}] -> [{}] ({:.2}s): folders={} actionable={} ({}) moved={} ({}) skipped_unbacked={} skipped_pinned={} conflicts={} errors={}",
+                report.from_storage_id,
+                report.to_storage_id,
+                report.elapsed_ms as f64 / 1000.0,
+                report.selected_folders.len(),
+                report.actionable_files,
+                human_bytes(report.actionable_bytes),
+                report.moved,
+                human_bytes(report.moved_bytes),
+                report.skipped_unbacked,
+                report.skipped_pinned,
+                report.conflicts,
+                report.errors
+            );
+            for f in &report.selected_folders {
+                println!(
+                    "  * folder {:<28} {:>6} files {:>10}",
+                    f.folder,
+                    f.files,
+                    human_bytes(f.bytes)
+                );
+            }
+            if report.skipped_unbacked > 0 {
+                println!(
+                    "  (note: {} unbacked file(s) protected; run `wingpv backup` first or pass `--allow-unbacked`)",
+                    report.skipped_unbacked
+                );
+            }
+            if report.skipped_pinned > 0 {
+                println!(
+                    "  (note: {} hot-pinned file(s) protected; pass `--include-pinned` to override)",
+                    report.skipped_pinned
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 struct IngestOpts<'a> {
     source: &'a Path,
     dst_storage_id: &'a str,
@@ -10166,5 +10849,289 @@ backup_mode = "managed"
             })
             .unwrap();
         assert_eq!(j.len(), 2);
+    }
+
+    #[test]
+    fn move_preserves_asset_id_protects_unbacked_and_pinned_and_supports_free_gb() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let warm_root = dir.path().join("warm");
+        let bak_root = dir.path().join("bak");
+        std::fs::create_dir_all(hot_root.join("2024/2024_01_01")).unwrap();
+        std::fs::create_dir_all(hot_root.join("2025/2025_06_01")).unwrap();
+        std::fs::create_dir_all(&warm_root).unwrap();
+        std::fs::create_dir_all(&bak_root).unwrap();
+        let db_path = dir.path().join("test.db");
+        let cfg_path = dir.path().join("wing-photovault.toml");
+
+        let toml = format!(
+            r#"[host]
+id = "test-host"
+name = "Test Host"
+
+[general]
+db_path = "{}"
+
+[[storages]]
+id = "ssd_hot"
+root = "{}"
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+
+[[storages]]
+id = "ssd_warm"
+root = "{}"
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+
+[[storages]]
+id = "nas_bak"
+root = "{}"
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+"#,
+            db_path.to_string_lossy().replace('\\', "/"),
+            hot_root.to_string_lossy().replace('\\', "/"),
+            warm_root.to_string_lossy().replace('\\', "/"),
+            bak_root.to_string_lossy().replace('\\', "/"),
+        );
+        std::fs::write(&cfg_path, toml).unwrap();
+
+        let p_old_backed = hot_root.join("2024/2024_01_01/old.jpg");
+        let p_old_pinned = hot_root.join("2024/2024_01_01/pinned.jpg");
+        let p_new_unbacked = hot_root.join("2025/2025_06_01/unbacked.jpg");
+        std::fs::write(&p_old_backed, b"old-backed-photo").unwrap();
+        std::fs::write(&p_old_pinned, b"old-pinned-photo").unwrap();
+        std::fs::write(&p_new_unbacked, b"new-unbacked-pic").unwrap();
+
+        let h_old = wing_photovault_core::hashing::hash_file(
+            &p_old_backed,
+            HashAlgorithm::Blake3,
+            false,
+        )
+        .unwrap()
+        .hash_hex;
+        let h_pin = wing_photovault_core::hashing::hash_file(
+            &p_old_pinned,
+            HashAlgorithm::Blake3,
+            false,
+        )
+        .unwrap()
+        .hash_hex;
+        let h_unb = wing_photovault_core::hashing::hash_file(
+            &p_new_unbacked,
+            HashAlgorithm::Blake3,
+            false,
+        )
+        .unwrap()
+        .hash_hex;
+
+        let cfg = Config::load(&cfg_path).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_host("test-host", "Test Host", "windows").unwrap();
+        for st in &cfg.storages {
+            db.upsert_storage(st, "test-host", StorageStatus::Online).unwrap();
+        }
+        let r_hot = db.start_scan_run("ssd_hot", "full").unwrap();
+        let r_bak = db.start_scan_run("nas_bak", "full").unwrap();
+        let mk_meta = |ts: &str| {
+            Some(wing_photovault_core::model::ExtractedMetadata {
+                extractor: "native".into(),
+                captured_at: Some(ts.into()),
+                ..Default::default()
+            })
+        };
+        db.upsert_scanned_batch(
+            &[
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "2024/2024_01_01/old.jpg".into(),
+                    file_name: "old.jpg".into(),
+                    file_stem: "old".into(),
+                    ext: "jpg".into(),
+                    byte_size: 16,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: h_old.clone(),
+                    partial_hash: None,
+                    metadata: mk_meta("2024-01-01T10:00:00"),
+                },
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "2024/2024_01_01/pinned.jpg".into(),
+                    file_name: "pinned.jpg".into(),
+                    file_stem: "pinned".into(),
+                    ext: "jpg".into(),
+                    byte_size: 16,
+                    mtime_ns: 2,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: h_pin.clone(),
+                    partial_hash: None,
+                    metadata: mk_meta("2024-01-01T10:01:00"),
+                },
+                UpsertFileInput {
+                    storage_id: "ssd_hot".into(),
+                    rel_path: "2025/2025_06_01/unbacked.jpg".into(),
+                    file_name: "unbacked.jpg".into(),
+                    file_stem: "unbacked".into(),
+                    ext: "jpg".into(),
+                    byte_size: 16,
+                    mtime_ns: 3,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Original,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: h_unb,
+                    partial_hash: None,
+                    metadata: mk_meta("2025-06-01T10:00:00"),
+                },
+            ],
+            r_hot,
+        )
+        .unwrap();
+        // Back up old.jpg and pinned.jpg on nas_bak (unbacked.jpg has NO backup)
+        db.upsert_scanned_batch(
+            &[
+                UpsertFileInput {
+                    storage_id: "nas_bak".into(),
+                    rel_path: "2024/2024_01_01/old.jpg".into(),
+                    file_name: "old.jpg".into(),
+                    file_stem: "old".into(),
+                    ext: "jpg".into(),
+                    byte_size: 16,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Backup,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: h_old,
+                    partial_hash: None,
+                    metadata: mk_meta("2024-01-01T10:00:00"),
+                },
+                UpsertFileInput {
+                    storage_id: "nas_bak".into(),
+                    rel_path: "2024/2024_01_01/pinned.jpg".into(),
+                    file_name: "pinned.jpg".into(),
+                    file_stem: "pinned".into(),
+                    ext: "jpg".into(),
+                    byte_size: 16,
+                    mtime_ns: 2,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpeg".into(),
+                    role: FileRole::Backup,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: h_pin,
+                    partial_hash: None,
+                    metadata: mk_meta("2024-01-01T10:01:00"),
+                },
+            ],
+            r_bak,
+        )
+        .unwrap();
+
+        // Record original Asset ID of old.jpg and pin pinned.jpg
+        let old_rows = db
+            .find(&FindFilter {
+                storage_id: Some("ssd_hot".into()),
+                path_contains: Some("old.jpg".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let orig_old_asset_id = old_rows[0].asset_id.unwrap();
+        let pin_rows = db
+            .find(&FindFilter {
+                storage_id: Some("ssd_hot".into()),
+                path_contains: Some("pinned.jpg".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        db.set_asset_hot_pinned(&[pin_rows[0].asset_id.unwrap()], true)
+            .unwrap();
+        drop(db);
+
+        // 1. Refuse moving to/from backup tier
+        assert!(cmd_move(
+            &cfg_path,
+            MoveOpts {
+                from_storage_id: "ssd_hot",
+                to_storage_id: Some("nas_bak"),
+                list_folders: false,
+                path_prefix: Some("2024/2024_01_01"),
+                year: None,
+                older_than_days: None,
+                free_gb: None,
+                allow_unbacked: false,
+                include_pinned: false,
+                workers_override: Some(2),
+                yes: true,
+                dry_run: false,
+                quiet: true,
+            },
+            OutputFormat::Json,
+        )
+        .is_err());
+
+        // 2. Move with --free-gb 0.000001 (oldest-first): moves ONLY old.jpg; protects pinned.jpg and unbacked.jpg!
+        cmd_move(
+            &cfg_path,
+            MoveOpts {
+                from_storage_id: "ssd_hot",
+                to_storage_id: Some("ssd_warm"),
+                list_folders: false,
+                path_prefix: None,
+                year: None,
+                older_than_days: None,
+                free_gb: Some(0.000_001),
+                allow_unbacked: false,
+                include_pinned: false,
+                workers_override: Some(2),
+                yes: true,
+                dry_run: false,
+                quiet: true,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap();
+
+        assert!(!p_old_backed.exists());
+        assert!(warm_root.join("2024/2024_01_01/old.jpg").exists());
+        assert!(p_old_pinned.exists()); // hot_pinned protected!
+        assert!(p_new_unbacked.exists()); // unbacked protected!
+
+        // Verify Asset ID was strictly preserved on ssd_warm and journal committed
+        let db = Database::open_read_only(&db_path).unwrap();
+        let moved_rows = db
+            .find(&FindFilter {
+                storage_id: Some("ssd_warm".into()),
+                path_contains: Some("old.jpg".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(moved_rows.len(), 1);
+        assert_eq!(moved_rows[0].asset_id, Some(orig_old_asset_id));
+        let j = db
+            .list_journal_entries(&JournalFilter {
+                op_type: Some("move".into()),
+                state: Some("committed".into()),
+                incomplete_only: false,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(j.len(), 1);
     }
 }

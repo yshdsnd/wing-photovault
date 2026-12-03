@@ -417,6 +417,20 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("delete", "yes", UiLang::Ja) => Some("他コピーが残る場合の y/N 確認を省略（最後の 1 コピー保護は解除しない）"),
         ("delete", "dry_run", UiLang::Ja) => Some("実ファイルや DB を変更せず削除予定と最後の 1 コピー警告のみプレビュー"),
 
+        // move
+        ("move", "from", UiLang::Ja) => Some("移動元の書き込み可能ストレージ ID（例: ssd_hot_j）"),
+        ("move", "to", UiLang::Ja) => Some("移動先の書き込み可能ストレージ ID（例: ssd_warm_d / hdd_archive_f、`--list-folders` 時は省略可）"),
+        ("move", "list_folders", UiLang::Ja) => Some("移動元ストレージのイベント／日付フォルダ一覧を古い順（容量・バックアップ率・Pin数付き）で表示"),
+        ("move", "path_prefix", UiLang::Ja) => Some("移動対象を特定の相対フォルダ配下に限定（例: 2025/2025_08_15）"),
+        ("move", "year", UiLang::Ja) => Some("移動対象を 4 桁の撮影年で絞り込み（例: 2025）"),
+        ("move", "older_than_days", UiLang::Ja) => Some("最新撮影日が N 日以上前のフォルダのみを対象にする"),
+        ("move", "free_gb", UiLang::Ja) => Some("移動元から指定 GB 以上空くまで古い対象フォルダを自動選定（Hot 空き容量確保モード）"),
+        ("move", "allow_unbacked", UiLang::Ja) => Some("未バックアップのファイルも移動対象に含める（既定: 安全のため未バックアップはスキップ）"),
+        ("move", "include_pinned", UiLang::Ja) => Some("`hot_pinned`（Hot 固定）アセットも移動対象に含める（既定: Pin 固定を保護）"),
+        ("move", "workers", UiLang::Ja) => Some("並列コピーワーカー数を上書き（既定: 移動元・移動先の小さい方）"),
+        ("move", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行"),
+        ("move", "dry_run", UiLang::Ja) => Some("実ファイル移動や DB 更新を行わず対象フォルダと容量シミュレーションのみプレビュー"),
+
         _ => None,
     }
 }
@@ -478,6 +492,8 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("db-restore", UiLang::En) => Some("[expert] Safely restore SQLite database (and optional config) from a verified snapshot"),
         ("delete", UiLang::Ja) => Some("[上級] 不要な管理対象ファイルを安全に 1 コマンド削除（backup/read_only 保護・最後の 1 コピー確認付き）"),
         ("delete", UiLang::En) => Some("[expert] Safely delete unwanted managed files with backup/read_only protection and last-copy guard"),
+        ("move", UiLang::Ja) => Some("[上級] イベント／フォルダ単位で Hot ↔ Warm ↔ Archive 階層移動・古いデータ自動退避（Asset ID 維持・検証付き）"),
+        ("move", UiLang::En) => Some("[expert] Verified Hot/Warm/Archive tier migration & oldest-first space freeing preserving Asset IDs"),
         ("benchmark", UiLang::Ja) => Some("[上級] ハッシュ・EXIF・大規模 DB クエリの性能測定"),
         ("benchmark", UiLang::En) => Some("[expert] Benchmark hashing, EXIF extraction, or large-scale DB queries"),
         _ => None,

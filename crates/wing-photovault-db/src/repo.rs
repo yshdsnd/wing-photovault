@@ -633,6 +633,102 @@ pub struct DeleteCandidateRow {
     pub total_present_copies_of_content: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MoveCandidateRow {
+    pub file_id: i64,
+    pub asset_id: Option<i64>,
+    pub content_id: Option<i64>,
+    pub storage_id: String,
+    pub rel_path: String,
+    pub folder: String,
+    pub role: String,
+    pub byte_size: i64,
+    pub hash_algo: String,
+    pub hash_hex: Option<String>,
+    pub is_backed_up: bool,
+    pub is_hot_pinned: bool,
+    pub captured_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MoveFolderSummary {
+    pub folder: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub backed_up_files: u64,
+    pub unbacked_files: u64,
+    pub pinned_files: u64,
+    pub oldest_captured_at: Option<String>,
+    pub newest_captured_at: Option<String>,
+}
+
+/// Derive a logical event/date folder key from a catalog `rel_path`:
+/// - `2025/2025_08_15/100EOSR5/IMG_0001.CR3` -> `2025/2025_08_15`
+/// - `2025/2025_08_15/IMG_0001.CR3` -> `2025/2025_08_15`
+/// - `2025_08_15/IMG_0001.CR3` -> `2025_08_15`
+/// - `IMG_0001.CR3` -> `.`
+pub fn extract_event_folder(rel_path: &str) -> String {
+    let normalized = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    match parts.len() {
+        0 | 1 => ".".to_string(),
+        2 => parts[0].to_string(),
+        _ => format!("{}/{}", parts[0], parts[1]),
+    }
+}
+
+/// Group `MoveCandidateRow`s into event/date folder summaries ordered oldest-first.
+pub fn summarize_move_folders(candidates: &[MoveCandidateRow]) -> Vec<MoveFolderSummary> {
+    let mut map: BTreeMap<String, MoveFolderSummary> = BTreeMap::new();
+    for c in candidates {
+        let entry = map
+            .entry(c.folder.clone())
+            .or_insert_with(|| MoveFolderSummary {
+                folder: c.folder.clone(),
+                files: 0,
+                bytes: 0,
+                backed_up_files: 0,
+                unbacked_files: 0,
+                pinned_files: 0,
+                oldest_captured_at: None,
+                newest_captured_at: None,
+            });
+        entry.files += 1;
+        entry.bytes += c.byte_size.max(0) as u64;
+        if c.is_backed_up {
+            entry.backed_up_files += 1;
+        } else {
+            entry.unbacked_files += 1;
+        }
+        if c.is_hot_pinned {
+            entry.pinned_files += 1;
+        }
+        if let Some(ts) = c.captured_at.as_deref() {
+            if entry
+                .oldest_captured_at
+                .as_deref()
+                .is_none_or(|cur| ts < cur)
+            {
+                entry.oldest_captured_at = Some(ts.to_string());
+            }
+            if entry
+                .newest_captured_at
+                .as_deref()
+                .is_none_or(|cur| ts > cur)
+            {
+                entry.newest_captured_at = Some(ts.to_string());
+            }
+        }
+    }
+    let mut out: Vec<MoveFolderSummary> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        let ka = a.oldest_captured_at.as_deref().unwrap_or("9999");
+        let kb = b.oldest_captured_at.as_deref().unwrap_or("9999");
+        ka.cmp(kb).then_with(|| a.folder.cmp(&b.folder))
+    });
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct CopyCandidateRow {
     pub file_id: i64,
@@ -4757,6 +4853,184 @@ impl Database {
         bump_catalog_generation_conn(&tx)?;
         tx.commit()?;
         Ok((deleted_orphan_assets, deleted_orphan_contents))
+    }
+
+    /// Select present files on `src_storage_id` eligible for tier migration (`wingpv move`),
+    /// annotated with backup presence and `hot_pinned` status.
+    pub fn select_move_candidates(
+        &self,
+        src_storage_id: &str,
+        path_prefix: Option<&str>,
+        year: Option<&str>,
+    ) -> DbResult<Vec<MoveCandidateRow>> {
+        let mut sql = String::from(
+            "SELECT f.id, f.asset_id, f.content_id, f.storage_id, f.rel_path, f.role, f.byte_size,
+                    COALESCE(c.hash_algo, 'blake3'), c.hash_hex,
+                    CASE
+                        WHEN f.content_id IS NULL THEN 0
+                        WHEN EXISTS (
+                            SELECT 1
+                            FROM files fb
+                            JOIN storages sb ON sb.id = fb.storage_id
+                            WHERE fb.content_id = f.content_id
+                              AND fb.presence = 'present'
+                              AND sb.tier = 'backup'
+                        ) THEN 1
+                        ELSE 0
+                    END AS is_backed_up,
+                    COALESCE(a.hot_pinned, 0) AS is_hot_pinned,
+                    a.captured_at
+             FROM files f
+             LEFT JOIN contents c ON c.id = f.content_id
+             LEFT JOIN assets a ON a.id = f.asset_id
+             WHERE f.storage_id = ?1
+               AND f.presence = 'present'
+               AND f.role != 'quarantined'",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = vec![src_storage_id.to_string().into()];
+
+        if let Some(prefix) = path_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = prefix.replace('\\', "/").trim_matches('/').to_string();
+            if !norm.is_empty() {
+                sql.push_str(" AND (LOWER(f.rel_path) = LOWER(?) OR LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\')");
+                let mut escaped = String::with_capacity(norm.len() + 2);
+                for ch in norm.chars() {
+                    if matches!(ch, '\\' | '%' | '_') {
+                        escaped.push('\\');
+                    }
+                    escaped.push(ch);
+                }
+                escaped.push_str("/%");
+                binds.push(norm.into());
+                binds.push(escaped.into());
+            }
+        }
+
+        if let Some(y) = year.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND substr(a.captured_at, 1, 4) = ?");
+            binds.push(y.to_string().into());
+        }
+
+        sql.push_str(" ORDER BY COALESCE(a.captured_at, '9999') ASC, f.rel_path ASC, f.id ASC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+            let rel_path: String = r.get(4)?;
+            let folder = extract_event_folder(&rel_path);
+            Ok(MoveCandidateRow {
+                file_id: r.get(0)?,
+                asset_id: r.get(1)?,
+                content_id: r.get(2)?,
+                storage_id: r.get(3)?,
+                rel_path,
+                folder,
+                role: r.get(5)?,
+                byte_size: r.get(6)?,
+                hash_algo: r.get(7)?,
+                hash_hex: r.get(8)?,
+                is_backed_up: r.get::<_, i64>(9)? != 0,
+                is_hot_pinned: r.get::<_, i64>(10)? != 0,
+                captured_at: r.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Set or clear `assets.hot_pinned` for the given Asset IDs (prevents eviction off Hot tier).
+    pub fn set_asset_hot_pinned(&mut self, asset_ids: &[i64], pinned: bool) -> DbResult<u64> {
+        if asset_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let val = if pinned { 1i64 } else { 0i64 };
+        let tx = self.conn.transaction()?;
+        let mut updated = 0u64;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE assets SET hot_pinned = ?1, updated_at = ?2 WHERE id = ?3",
+            )?;
+            for &aid in asset_ids {
+                updated += stmt.execute(params![val, now, aid])? as u64;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically commit a verified tier move (`files.storage_id` + `rel_path`) while preserving
+    /// `file_id`, `asset_id`, ratings, tags, and `hot_pinned`. If an identical row already exists
+    /// at `(dst_storage_id, dst_rel_path)`, deduplicates cleanly instead of violating UNIQUE constraint.
+    pub fn commit_moved_file(
+        &mut self,
+        file_id: i64,
+        dst_storage_id: &str,
+        dst_rel_path: &str,
+        journal_id: i64,
+    ) -> DbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+
+        let existing_dst_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM files WHERE storage_id = ?1 AND rel_path = ?2 AND id != ?3",
+                params![dst_storage_id, dst_rel_path, file_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(dst_fid) = existing_dst_id {
+            // Destination row already exists (e.g. SkippedIdentical): refresh dst row and retire src row
+            tx.execute(
+                "UPDATE files
+                 SET presence = 'present', last_seen_at = ?1, last_verified_at = ?1, updated_at = ?1
+                 WHERE id = ?2",
+                params![now, dst_fid],
+            )?;
+            tx.execute(
+                "UPDATE operation_journal SET file_id = ?1 WHERE file_id = ?2",
+                params![dst_fid, file_id],
+            )?;
+            let has_quarantine_ref: bool = tx
+                .query_row(
+                    "SELECT 1 FROM quarantine_records WHERE file_id = ?1 LIMIT 1",
+                    params![file_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if has_quarantine_ref {
+                tx.execute(
+                    "UPDATE files SET presence = 'missing', updated_at = ?1 WHERE id = ?2",
+                    params![now, file_id],
+                )?;
+            } else {
+                tx.execute("DELETE FROM files WHERE id = ?1", params![file_id])?;
+            }
+        } else {
+            tx.execute(
+                "UPDATE files
+                 SET storage_id = ?1,
+                     rel_path = ?2,
+                     presence = 'present',
+                     last_seen_at = ?3,
+                     last_verified_at = ?3,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![dst_storage_id, dst_rel_path, now, file_id],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE operation_journal SET state = 'committed', updated_at = ?1 WHERE id = ?2",
+            params![now, journal_id],
+        )?;
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Safely prune DB records for files whose `presence = 'missing'` and remove any resulting

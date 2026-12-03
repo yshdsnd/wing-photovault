@@ -6,14 +6,15 @@ pub mod repo;
 
 pub use error::{DbError, DbResult};
 pub use repo::{
-    BucketCount, CameraCropSummary, CopyCandidateRow, Database, DeleteCandidateRow,
-    DerivativeAmbiguousRow,
+    extract_event_folder, summarize_move_folders, BucketCount, CameraCropSummary, CopyCandidateRow,
+    Database, DeleteCandidateRow, DerivativeAmbiguousRow,
     DerivativeLinkOptions,
     DerivativeLinkReport, DerivativeMatchRow, DuplicateFileRow, DuplicateFilter, DuplicateGroup,
     DuplicateReport, ExistingFileSig, FindCursor, FindFilter, FindPage, FindRow,
     Focal35DistributionReport, FocalBucketRow, FocalDistributionReport, FocalExactRow,
     GearHistoryReport, GearTimelineRow, JournalEntryInput, JournalFilter, JournalRow,
-    LensAliasChange, NormalizeLensesReport, PairReport, PruneMissingFilter, PruneMissingReport,
+    LensAliasChange, MoveCandidateRow, MoveFolderSummary, NormalizeLensesReport, PairReport,
+    PruneMissingFilter, PruneMissingReport,
     QuarantineRecordInput, QuarantineRecordRow,
     ScanRunSummary, SeedBenchmarkReport, SidecarLinkReport, StatsFilter, StatsReport, StatusReport,
     StorageCoverageReport, StorageCoverageSegment, StorageCoverageStorage, StorageStatsRow,
