@@ -504,6 +504,12 @@ RAW現像、レタッチ、動画編集、AI完全自動削除、クラウド上
 - **外部現像・AI処理ツール連携: Photoshop (ACR) / Canon NNIP・Upscaling Tool（Proposed / Phase 7 以降の将来検討・要実機確認）**:
   - WING-UI で検索・選別した対象カットのみを Hot SSD 作業フォルダへ展開（原本・`read_only` NAS には非破壊）し、Photoshop（Adobe Camera Raw）や Canon Digital Photo Professional（DPP）／Neural network Image Processing Tool（NNIP）／Neural network Upscaling Tool へ安全に渡す連携構想（引数配列渡し、直接 CLI 起動可否は実機確認が必要）。
   - NNIP 処理済み RAW/DNG や現像・アップスケーリング出力を元の撮影 `Asset ID` に派生物（`role = 'exported'`、将来的に派生元参照）として紐付け、原本と多段階生成物の対応関係を維持する。
+- **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・完了通知（Proposed / Phase 5）**:
+  - **既定バックグラウンド＆`--foreground`（`-f`）**: 長時間コマンド（`scan` / `verify` / `move` / `sync-backup` / `backup` / `ingest` / `import`）は既定でバックグラウンド実行とし、対話確認があるコマンドはプレビュー＆`y/N` 承認までを端末上で行い、承認直後に子プロセスをデタッチ起動して即プロンプトへ返却する（`--dry-run` は常にフォアグラウンドで即時返却）。バッチ連携（`&&` 等）向けに `--foreground`（`-f`）を提供し、`--quiet` で端末出力を抑えても DB の `background_jobs` テーブルへ進捗・速度・ETA を記録することで、別ターミナルの `wingpv jobs` からリアルタイム監視可能にする。
+  - **ストレージ単位キューイング＆キュー上限（バックプレッシャー）**: 同一ストレージを扱うジョブは自動で `queued` にして直列実行し（別ストレージ同士は並列許可）、`[performance].max_queued_jobs`（既定 10 件）に達している場合は新規投入を Fail Closed で拒否し、完了を待ってから再実行するよう案内する。
+  - **ジョブ制御（`wingpv jobs`）**: 一覧・進捗・速度・ETA 表示、`--follow <ID>` によるログ追従、およびファイル単位・チャンク境界での安全な `pause` / `resume` / `cancel` 制御を提供する。
+  - **OS 再起動時の中断ジョブ自動再開**: `background_jobs` テーブルに元のコマンド引数（`args_json`）と `resume_policy`（`auto` / `manual`）を保持し、OS ログオン時スタートアップ（Windows タスクスケジューラ / Unix `@reboot`）から `wingpv jobs --resume-interrupted` を実行する。PID 不在の実行中ジョブを `interrupted` と判定して `operation_journal` を安全解消したのち、`auto` 対象（`move` / `sync-backup` / `verify` / `scan`）で対象ストレージがオンラインのもののみ冪等に再開する（`ingest`/`import` 等リムーバブルカード系は `manual`、オフラインストレージは保留の Fail Closed）。
+  - **完了／失敗時の OS 標準通知**: Phase 5-1 では常駐プロセス不要の OS 標準デスクトップ通知（Windows トースト通知 / macOS 通知 / Linux `notify-send`、ヘッドレス環境は自動スキップ、`[notifications]` 設定で有効化・エラー時のみ通知を切替）を提供し、タスクトレイ常駐監視 UI は Phase 5-2 以降の拡張とする。
 - **長時間スキャン・検証への安全な割り込み中断＆自動再開（Proposed / Phase 5）**:
   - 長時間かかる `scan` / `verify` の実行中に、`import` や `backup` 等 DB 更新を伴う別操作をユーザーが行った場合、手動停止・手動再開を強いずに、現在のバッチ境界で安全に一時中断（チェックポイント保持・DB ロック解放）し、割り込み処理の完了後に自動で元のスキャン／検証を再開する協調的ジョブ制御機構。
 - **タスクトレイ常駐のバックグラウンド監視・運用コンソール UI（Proposed / Phase 5）**:

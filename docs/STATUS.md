@@ -124,9 +124,13 @@
    - `eagle` の cron で `rsync`（`eagle` → `saturn`）直後に `wingpv-agent --changed-since 26h`（または `--state-cache`）で差分 JSONL を出力し、`Ikaros` から数秒で `import-manifest` 取り込み可能。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
-- **長時間ジョブの非同期バックグラウンド実行＆ジョブ制御**: `scan` / `verify` 等は端末をブロックせず即リターンし、状態把握（`status`）・一時中断（`pause`）・再開（`resume`）・完全停止（`stop`/`cancel`）および割り込み `import`/`backup` 後の自動再開に対応。
-- **スリープ復帰自動再開・時間バジェット・電源連動**: PC スリープ復帰後の自動レジューム、一定時間実行して安全停止（`--max-duration` で日次 `verify` 消化）、ノート PC の AC 電源接続時のみ実行（`--ac-power-only`）。
-- **タスクトレイ常駐の監視・運用コンソール UI**: 構造化進捗イベントからプログレスバー＋対象ストレージ・件数・速度・ETA を常時モニター。
+- **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:
+  - `scan` / `verify` / `move` / `sync-backup` / `backup` / `ingest` / `import` は既定でバックグラウンド実行（プレビュー＆`y/N` 承認後に即デタッチ返却、`--dry-run` は常にフォアグラウンド、バッチ連携向け `--foreground`/`-f` は `--quiet` 時も `background_jobs` 経由で別ターミナルの `wingpv jobs` から監視可能）。
+  - 同一ストレージ競合を防ぐ自動キューイング（別ストレージは並列可）＋ `[performance].max_queued_jobs`（既定 10）のバックプレッシャー上限。
+  - `wingpv jobs`（状態・進捗・速度・ETA・`--follow`・安全な `pause`/`resume`/`cancel`）およびスタートアップ連携 `wingpv jobs --resume-interrupted`（`operation_journal` 回復＋オンライン確認後の冪等自動再開、カード系は `manual`）。
+  - ジョブ完了／失敗時の OS 標準通知（Windows トースト通知 / macOS / Linux、常駐プロセス不要、`[notifications]` 設定対応、ヘッドレス環境自動スキップ）。
+- **割り込み自動再開・スリープ復帰・時間バジェット・電源連動**: 割り込み `import`/`backup` 後の自動再開、PC スリープ復帰後の自動レジューム、一定時間実行して安全停止（`--max-duration` で日次 `verify` 消化）、ノート PC の AC 電源接続時のみ実行（`--ac-power-only`）。
+- **タスクトレイ常駐の監視・運用コンソール UI（Phase 5-2）**: 構造化進捗イベントからプログレスバー＋対象ストレージ・件数・速度・ETA を常時モニター。
 - **Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター**: SMB 20 MB/s ボトルネックを避け、SSH 経由で NAS ローカル `wingpv` / `wingpv-agent`（~90 MB/s）を起動〜自動 `import-manifest`（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）。
 
 ### Phase 6〜7: 写真ブラウザー・ビジュアル選別 UI・外部連携（計画中 / 将来検討）

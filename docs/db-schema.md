@@ -314,8 +314,9 @@ CREATE INDEX IF NOT EXISTS idx_quarantine_file_id ON quarantine_records(file_id)
 ```
 
 ## 5. 今後のフェーズで追加予定のテーブル
-- `file_move_history`（Phase 2: 物理パス移動履歴 — Lightroom 等の外部アプリ参照復旧支援）
-- `folder_pins`（Phase 2/4: フォルダ単位の自動移動除外 Pin）
-- `thumbnails`（Phase 5: ローカル SSD 上の永続縮小サムネイル管理）
-- `burst_groups` / `tags` / `asset_tags`（Phase 3: 連写グループ・タグ管理）
+- `background_jobs`（Proposed / Phase 5 / Schema v8: 非同期バックグラウンド実行・同一ストレージ直列キューイング・キュー上限制御・`pause`/`resume`/`cancel`・OS 再起動時自動再開用のジョブ管理テーブル。主なカラム: `id`, `host_id`, `pid`, `op_type`, `args_json`, `target_storages_json`, `state` (`queued`/`running`/`paused`/`completed`/`failed`/`cancelled`/`interrupted`), `requested_state` (`pause`/`cancel`), `resume_policy` (`auto`/`manual`), `progress_done`, `progress_total`, `bytes_done`, `speed_mbps`, `log_path`, `error_message`, `created_at`, `started_at`, `updated_at`, `finished_at`）
+- `file_move_history`（Phase 2/5: 物理パス移動履歴 — Lightroom 等の外部アプリ参照復旧支援）
+- `folder_pins`（Phase 4/5: フォルダ単位の自動移動除外 Pin）
+- `thumbnails`（Phase 6: ローカル SSD 上の永続縮小サムネイル管理）
+- `burst_groups` / `tags` / `asset_tags`（Phase 6: 連写グループ・タグ管理）
 - `gphotos_uploads`（Phase 7: Google フォト送信履歴）
