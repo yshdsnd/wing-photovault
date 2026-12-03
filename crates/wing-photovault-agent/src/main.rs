@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use wing_photovault_core::manifest_emit::{
-    emit_manifest_jsonl, validate_emit_root, EmitManifestOptions,
+    emit_manifest_jsonl, parse_changed_since_ns, validate_emit_root, EmitManifestOptions,
 };
 use wing_photovault_core::model::HashAlgorithm;
 
@@ -53,6 +53,14 @@ struct Cli {
     #[arg(long)]
     max_files: Option<usize>,
 
+    /// Lightweight TSV state cache (`size\tmtime_ns\trel_path`) to skip unchanged files on incremental runs
+    #[arg(long)]
+    state_cache: Option<PathBuf>,
+
+    /// Skip files whose `max(ctime, mtime)` is older than this cutoff (O(1) RAM; e.g. `24h`, `7d`, `2026-12-01`, RFC3339, or Unix seconds)
+    #[arg(long)]
+    changed_since: Option<String>,
+
     /// Exclude path prefix (repeatable)
     #[arg(long)]
     exclude: Vec<PathBuf>,
@@ -69,6 +77,11 @@ fn main() -> Result<()> {
     }
     validate_emit_root(&cli.source).map_err(|e| anyhow::anyhow!(e))?;
 
+    let changed_since_ns = match cli.changed_since.as_deref() {
+        Some(raw) => Some(parse_changed_since_ns(raw).map_err(|e| anyhow::anyhow!(e))?),
+        None => None,
+    };
+
     let opts = EmitManifestOptions {
         storage_id: cli.storage.trim().to_string(),
         root: cli.source,
@@ -84,6 +97,8 @@ fn main() -> Result<()> {
         cooldown_secs: cli.cooldown_secs,
         max_files: cli.max_files,
         allowed_exts: None,
+        state_cache: cli.state_cache,
+        changed_since_ns,
     };
 
     let progress_every = cli.progress_every;
@@ -112,9 +127,10 @@ fn main() -> Result<()> {
     };
 
     eprintln!(
-        "[wingpv-agent] done: storage={} files={} bytes={:.2} MB errors={} elapsed={:.2}s",
+        "[wingpv-agent] done: storage={} emitted={} skipped={} bytes={:.2} MB errors={} elapsed={:.2}s",
         summary.storage_id,
         summary.files_emitted,
+        summary.files_skipped_unchanged,
         summary.bytes_hashed as f64 / (1024.0 * 1024.0),
         summary.errors,
         summary.elapsed_ms as f64 / 1000.0

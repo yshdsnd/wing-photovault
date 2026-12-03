@@ -277,6 +277,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("emit-manifest", "cooldown_every", UiLang::Ja) => Some("N 件処理ごとに `--cooldown-secs` 秒休止"),
         ("emit-manifest", "cooldown_secs", UiLang::Ja) => Some("クールダウン休止の秒数"),
         ("emit-manifest", "max_files", UiLang::Ja) => Some("指定件数出力したら停止"),
+        ("emit-manifest", "state_cache", UiLang::Ja) => Some("未変更ファイルをスキップするための軽量 TSV 状態キャッシュファイル"),
+        ("emit-manifest", "changed_since", UiLang::Ja) => Some("`max(ctime, mtime)` が指定時刻より古いファイルをスキップ（O(1) RAM、例: `24h` / `7d` / `2026-12-01`）"),
 
         // import-manifest
         ("import-manifest", "input", UiLang::Ja) => Some("取り込む JSONL マニフェストファイルのパス"),

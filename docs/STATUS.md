@@ -1,8 +1,8 @@
 # WING PhotoVault — 開発ステータス・引き継ぎメモ
 
 - Last Updated: 2026-12-03
-- Current Phase: **Phase 1〜3 完了 ＋ Phase 4-1〜4-2（本番／開発分離・`db-backup`/`db-restore`・応答速度改善・事前集計キャッシュ）完了 → 次は Phase 4-3（運用ユーティリティ）または Phase 4-4（階層移動）**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
-- Branch: `main`（ワークスペース 57 テスト＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
+- Current Phase: **Phase 1〜4 完了（本番／開発分離・応答性＆キャッシュ・運用ユーティリティ・階層移動・`wingpv-agent` 増分スキャンすべて実装済み）→ 実データ検証＆Phase 5 へ**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
+- Branch: `main`（ワークスペース 62 テスト＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 > ユーザー目線の段階的導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)、AI 運用プレイブックは [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) を参照してください。
@@ -119,9 +119,9 @@
 4. **✅ イベント／フォルダ単位の高速階層移動 CLI（`Hot ↔ Warm ↔ Archive`・Step 4-4 完了）**:
    - `wingpv move --from <SRC> --list-folders`（古い順のイベント／日付フォルダ一覧＋容量・バックアップ率・Pin 数表示）および `wingpv move --from <SRC> --to <DST> [--path-prefix ...] [--year ...] [--older-than-days N] [--free-gb N] [--allow-unbacked] [--include-pinned] [--workers N] [--dry-run]` を実装。
    - **安全不変条件**: `read_only`/`external`/`backup`/`quarantine` ストレージ拒否、双方の `volume_id` 検証、既定で未バックアップ＆`hot_pinned` を保護、並列検証コピー（`sync_all`＋ハッシュ検証）完了後にのみ元ファイル削除＆空フォルダ掃除、`files.storage_id`/`rel_path` 原子的更新で **Asset ID・評価・タグ・Pin を完全維持**、`operation_journal` (`move`) 記録＋キャッシュ自動更新。
-5. **`wingpv-agent` 増分スキャン＆`eagle` cron 連携**:
-   - 毎回 8.2 TB フルスキャン（26 時間超）を避けるため、`--state-cache <file>`（`rel_path + size + mtime` 軽量比較、~25 MB）または `--changed-since`（Linux `ctime` 基準・追加メモリ 0）で増分 JSONL 出力。
-   - `eagle` の cron で `rsync`（`eagle` → `saturn`）直後に `wingpv-agent` 増分実行 → 差分 JSONL を `eagle` 共有領域へ自動配置し、`Ikaros` から数秒で `import-manifest`。
+5. **✅ `wingpv-agent` 増分スキャン（Step 4-5 完了）**:
+   - `wingpv-agent` および `wingpv emit-manifest` に **`--state-cache <file>`**（軽量 TSV `size\tmtime_ns\trel_path` の原子的保存＆未変更スキップ、~25 MB RAM）と **`--changed-since <24h|7d|YYYY-MM-DD|RFC3339|epoch>`**（`max(ctime, mtime)` 基準・O(1) 追加メモリ 0 で `rsync` 直後の増分抽出に対応）を実装。
+   - `eagle` の cron で `rsync`（`eagle` → `saturn`）直後に `wingpv-agent --changed-since 26h`（または `--state-cache`）で差分 JSONL を出力し、`Ikaros` から数秒で `import-manifest` 取り込み可能。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの非同期バックグラウンド実行＆ジョブ制御**: `scan` / `verify` 等は端末をブロックせず即リターンし、状態把握（`status`）・一時中断（`pause`）・再開（`resume`）・完全停止（`stop`/`cancel`）および割り込み `import`/`backup` 後の自動再開に対応。
