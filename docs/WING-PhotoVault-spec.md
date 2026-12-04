@@ -192,6 +192,8 @@ flowchart TD
 ## 8. CLI（v2 統一体系 / 移行計画確定）
 `wingpv [global-options] <command> [target] [options]`
 
+> 全コマンド・全オプションの詳細リファレンス（共通オプショングループ・ショートオプション・使用例・v1→v2 移行表）は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)** を参照してください。
+
 ### 8.1 設計 3 原則
 1. **対象の名詞を 1 コマンドに集約**: 既定（または `--list`）は読み取り専用の一覧・確認とし、実行アクションは同じコマンド配下のオプション／サブコマンドで行う。重複コマンド（`ingest`, `sync-backup`, `link-derivatives`, `resolve-conflict`, `restore`, `recover`, `prune-missing` 等）は廃止して統合する。
 2. **同じ名前のオプションは全コマンドで必ず同じ意味にする**:
@@ -200,8 +202,16 @@ flowchart TD
    - `--limit <N>`: 表示・処理件数上限（`--show` は廃止）。
    - `--dry-run` / `--yes`: 変更前プレビュー / 確認プロンプト省略（全変更系共通）。
 3. **`storage:path` 記法の共通採用**: ログ出力と同じ `hdd_archive_f:2017/2017_12_24/IMG_1044.CR2`（または `hdd_archive_f:2017/`、`hdd_archive_f` 単体）を位置引数ターゲットとして直接受け付ける（コロン前 1 文字の Windows ドライブレター `F:\...` とは設定ストレージ ID 照合で明確に区別し、コロン直後の先頭 `/` は自動正規化）。
+4. **サブコマンド前方一致省略＆安全なショートオプション**:
+   - `clap` の `infer_subcommands = true` をトップレベルおよびネストサブコマンド（`stats` / `db` / `manifest`）へ適用し、一意に区別できる最短接頭辞での省略入力を許可する（例: `derivatives` → `der`、`conflict` → `co`、`quarantine` → `q`、`stats gear` → `st g`。曖昧な接頭辞は Fail Closed で候補一覧エラー）。
+   - 危険性の低い頻出オプションに統一ショートオプションを付与する（全コマンド共通、衝突禁止）：
+     - `-v` / `--version`（`--verbose` はロングのみに変更して衝突回避）
+     - `-c` / `--config`、`-q` / `--quiet`
+     - `-n` / `--dry-run`（`rsync`/`git` 準拠の安全なプレビュー）
+     - `-l` / `--list`（読み取り専用一覧）
+     - `--yes` や `--allow-last-copy` / `--allow-larger-src` 等の安全ガード解除系には誤爆防止のためショートオプションを付けない。
 
-グローバルオプション: `--config <path>`、`--format <text|json|jsonl>`、`--verbose`、`--quiet`、`--help`、`--help-expert`、`--version`。
+グローバルオプション: `-c`/`--config <path>`、`--format <text|json|jsonl>`、`--verbose`、`-q`/`--quiet`、`-h`/`--help`、`--help-expert`、`-v`/`--version`。
 
 ### 8.2 コマンド一覧（19 コマンド）
 
