@@ -2245,21 +2245,31 @@ fn cmd_emit_manifest(
         changed_since_ns,
     };
 
+    let mut last_report = Instant::now();
     let summary = match output_path {
         Some(path) => {
             let file = File::create(path)
                 .with_context(|| format!("failed to create manifest file: {}", path.display()))?;
             let mut writer = BufWriter::new(file);
-            emit_manifest_jsonl(&opts, &mut writer, |count, bytes| {
-                if count.is_multiple_of(1000) {
-                    eprintln!("emitted={} files ({})", count, human_bytes(bytes));
+            emit_manifest_jsonl(&opts, &mut writer, |p| {
+                if (p.emitted > 0 && p.emitted.is_multiple_of(1000))
+                    || last_report.elapsed() >= Duration::from_secs(5)
+                {
+                    eprintln!(
+                        "scanned={} emitted={} skipped={} ({})",
+                        p.scanned,
+                        p.emitted,
+                        p.skipped,
+                        human_bytes(p.bytes_hashed)
+                    );
+                    last_report = Instant::now();
                 }
             })?
         }
         None => {
             let stdout = io::stdout();
             let mut writer = BufWriter::new(stdout.lock());
-            let _ = emit_manifest_jsonl(&opts, &mut writer, |_, _| {})?;
+            let _ = emit_manifest_jsonl(&opts, &mut writer, |_| {})?;
             return Ok(());
         }
     };

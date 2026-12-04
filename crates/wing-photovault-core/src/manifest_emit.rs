@@ -37,6 +37,14 @@ pub struct EmitManifestOptions {
     pub changed_since_ns: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmitProgress {
+    pub scanned: u64,
+    pub emitted: u64,
+    pub skipped: u64,
+    pub bytes_hashed: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct EmitManifestSummary {
     pub storage_id: String,
@@ -178,7 +186,7 @@ pub fn emit_manifest_jsonl<W, F>(
 ) -> io::Result<EmitManifestSummary>
 where
     W: Write,
-    F: FnMut(u64, u64),
+    F: FnMut(EmitProgress),
 {
     let started = Instant::now();
     let allowed_exts = opts
@@ -240,6 +248,14 @@ where
                 if let Some(ns) = next_state.as_mut() {
                     ns.insert(f.rel_path, (f.byte_size, f.mtime_ns));
                 }
+                if summary.files_skipped_unchanged.is_multiple_of(256) {
+                    on_progress(EmitProgress {
+                        scanned: summary.files_emitted + summary.files_skipped_unchanged,
+                        emitted: summary.files_emitted,
+                        skipped: summary.files_skipped_unchanged,
+                        bytes_hashed: summary.bytes_hashed,
+                    });
+                }
                 return ControlFlow::Continue(());
             }
         }
@@ -250,6 +266,14 @@ where
                 summary.files_skipped_unchanged += 1;
                 if let Some(ns) = next_state.as_mut() {
                     ns.insert(f.rel_path, (f.byte_size, f.mtime_ns));
+                }
+                if summary.files_skipped_unchanged.is_multiple_of(256) {
+                    on_progress(EmitProgress {
+                        scanned: summary.files_emitted + summary.files_skipped_unchanged,
+                        emitted: summary.files_emitted,
+                        skipped: summary.files_skipped_unchanged,
+                        bytes_hashed: summary.bytes_hashed,
+                    });
                 }
                 return ControlFlow::Continue(());
             }
@@ -306,7 +330,12 @@ where
         summary.files_emitted += 1;
         summary.bytes_hashed += hash.bytes_read;
         since_cooldown += 1;
-        on_progress(summary.files_emitted, summary.bytes_hashed);
+        on_progress(EmitProgress {
+            scanned: summary.files_emitted + summary.files_skipped_unchanged,
+            emitted: summary.files_emitted,
+            skipped: summary.files_skipped_unchanged,
+            bytes_hashed: summary.bytes_hashed,
+        });
 
         if opts.cooldown_every > 0
             && opts.cooldown_secs > 0
@@ -382,7 +411,7 @@ mod tests {
         };
 
         let mut buf: Vec<u8> = Vec::new();
-        let summary = emit_manifest_jsonl(&opts, &mut buf, |_, _| {}).unwrap();
+        let summary = emit_manifest_jsonl(&opts, &mut buf, |_| {}).unwrap();
         assert_eq!(summary.files_emitted, 2);
         assert_eq!(summary.errors, 0);
 
@@ -423,14 +452,14 @@ mod tests {
 
         // Run 1: emits both files and persists TSV state cache
         let mut buf1 = Vec::new();
-        let s1 = emit_manifest_jsonl(&opts, &mut buf1, |_, _| {}).unwrap();
+        let s1 = emit_manifest_jsonl(&opts, &mut buf1, |_| {}).unwrap();
         assert_eq!(s1.files_emitted, 2);
         assert_eq!(s1.files_skipped_unchanged, 0);
         assert!(cache_path.exists());
 
         // Run 2: skips both unchanged files (0 bytes hashed)
         let mut buf2 = Vec::new();
-        let s2 = emit_manifest_jsonl(&opts, &mut buf2, |_, _| {}).unwrap();
+        let s2 = emit_manifest_jsonl(&opts, &mut buf2, |_| {}).unwrap();
         assert_eq!(s2.files_emitted, 0);
         assert_eq!(s2.files_skipped_unchanged, 2);
         assert_eq!(s2.bytes_hashed, 0);
@@ -438,7 +467,7 @@ mod tests {
         // Run 3: add 1 new file -> emits ONLY the new file
         fs::write(sub.join("IMG_0003.JPG"), b"photo-three").unwrap();
         let mut buf3 = Vec::new();
-        let s3 = emit_manifest_jsonl(&opts, &mut buf3, |_, _| {}).unwrap();
+        let s3 = emit_manifest_jsonl(&opts, &mut buf3, |_| {}).unwrap();
         assert_eq!(s3.files_emitted, 1);
         assert_eq!(s3.files_skipped_unchanged, 2);
 
@@ -452,7 +481,7 @@ mod tests {
         opts_since.state_cache = None;
         opts_since.changed_since_ns = Some(i64::MAX);
         let mut buf4 = Vec::new();
-        let s4 = emit_manifest_jsonl(&opts_since, &mut buf4, |_, _| {}).unwrap();
+        let s4 = emit_manifest_jsonl(&opts_since, &mut buf4, |_| {}).unwrap();
         assert_eq!(s4.files_emitted, 0);
         assert_eq!(s4.files_skipped_unchanged, 3);
     }

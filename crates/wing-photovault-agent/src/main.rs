@@ -3,11 +3,13 @@
 use std::fs::File;
 use std::io::{self, BufWriter};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use wing_photovault_core::manifest_emit::{
     emit_manifest_jsonl, parse_changed_since_ns, validate_emit_root, EmitManifestOptions,
+    EmitProgress,
 };
 use wing_photovault_core::model::HashAlgorithm;
 
@@ -102,13 +104,27 @@ fn main() -> Result<()> {
     };
 
     let progress_every = cli.progress_every;
-    let on_progress = move |count: u64, bytes: u64| {
-        if progress_every > 0 && count.is_multiple_of(progress_every) {
+    let started = Instant::now();
+    let mut last_report = Instant::now();
+    let mut last_emitted_reported = 0u64;
+    let on_progress = move |p: EmitProgress| {
+        if progress_every == 0 {
+            return;
+        }
+        let hit_count = p.emitted > 0
+            && p.emitted.is_multiple_of(progress_every)
+            && p.emitted != last_emitted_reported;
+        let hit_time = last_report.elapsed() >= Duration::from_secs(5);
+        if hit_count || hit_time {
+            let secs = started.elapsed().as_secs_f64().max(0.001);
+            let mb = p.bytes_hashed as f64 / (1024.0 * 1024.0);
+            let mbps = mb / secs;
             eprintln!(
-                "[wingpv-agent] emitted={} files ({:.1} MB)",
-                count,
-                bytes as f64 / (1024.0 * 1024.0)
+                "[wingpv-agent] scanned={} emitted={} skipped={} ({:.1} MB, {:.1} MB/s, {:.0}s)",
+                p.scanned, p.emitted, p.skipped, mb, mbps, secs
             );
+            last_report = Instant::now();
+            last_emitted_reported = p.emitted;
         }
     };
 
