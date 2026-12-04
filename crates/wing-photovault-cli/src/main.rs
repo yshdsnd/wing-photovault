@@ -2309,10 +2309,14 @@ fn cmd_import_manifest(
     let mut db = Database::open(&cfg.general.db_path)?;
     db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
 
-    let file = File::open(input_path)
-        .with_context(|| format!("failed to open manifest file: {}", input_path.display()))?;
-    let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut reader = BufReader::new(file);
+    let (mut reader, total_bytes): (Box<dyn BufRead>, u64) = if input_path == Path::new("-") {
+        (Box::new(BufReader::new(io::stdin())), 0)
+    } else {
+        let file = File::open(input_path)
+            .with_context(|| format!("failed to open manifest file: {}", input_path.display()))?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        (Box::new(BufReader::new(file)), len)
+    };
     let batch_size = cfg.performance.db_batch_size.max(1);
 
     let pb = if quiet || total_bytes == 0 {
