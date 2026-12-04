@@ -127,6 +127,28 @@
    - **`find` 実フルパス表示**: 設定ストレージのルートと結合したネイティブ OS フルパスをテキスト出力および JSON `full_path` に表示。
    - **`recover --resolve-failed` 高速化＆進捗表示**: `has_present_content_hash_on_storage` を両テーブルのカバリングインデックス引きへ最適化＋単一トランザクションバッチ更新化（実データ 4,887 件で 10 分超 → 1 秒未満）、`stderr` スピナーを追加。
    - **`wingpv resolve-conflict`（単一＆一括解決）**: 同パス内容衝突（Picasa 縮小版 vs NAS 原本等）をエクスプローラー操作・再スキャン不要の 1 コマンドで安全解決。`--mode use-backup`（元を隔離退避して原本を検証コピー復元、一括時は既定で `src >= dst` を自動スキップ保護、`--dry-run` は隔離先未指定でもプレビュー可能）および `--mode rename-src --suffix ...`（上書き拒否付きリネーム＋DB・失敗ジャーナル即時更新）に対応（`--journal-id` / `--path` / `--path-prefix` / `--all`）。
+   - **`wingpv-agent` 5 秒進捗表示＆`import-manifest -` 標準入力対応**: `wingpv-agent` の進捗を 5 秒ごとの時間ベース（`scanned`/`emitted`/`skipped`/`MB/s`）に改善し、`wingpv import-manifest -` で標準入力パイプ取り込みに対応。
+
+### Phase 4.5: CLI v2 統一リファクタリング（設計確定・未着手／Phase 5 着手前に実施）
+> 正式仕様は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 8 節を参照。α/β 段階のため旧重複コマンドは互換維持せずクリーンに廃止・統合する。各ステップは独立して `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` を通過する単位で分割。
+
+- [ ] **Step C-1: `storage:path` 共通ターゲット記法＆共通オプション規約の整備**
+  - `parse_storage_target` 共通ヘルパー（`hdd_archive_f:2017/...` / `hdd_archive_f:/2017/...` / `hdd_archive_f`、Windows ドライブレター衝突回避）を実装。
+  - `find` の日付範囲を `--since` / `--until` へ変更＋位置引数 `[TARGET]` 対応。`scan` / `verify` / `duplicates` / `delete` / `move` に `[TARGET]` 対応を追加。
+- [ ] **Step C-2: 名詞ベース整理コマンド群の新設・統合（`conflict` / `derivatives` / `quarantine` / `journal` / `missing`）**
+  - `conflict`（既定 `--list` で全衝突のストレージ組・フォルダ別集計＆一覧、`--resolve use-backup|rename`、旧 `resolve-conflict` 廃止）。
+  - `derivatives`（`--list` / `--candidates` / `--link` / `--unlink`、`--since`/`--until`/`--year`/`--evidence`/`--min-confidence`、旧 `link-derivatives` 廃止）。
+  - `quarantine`（`--list` / `--candidates` / `--apply` / `--restore <ID|--all>`、旧 `restore` 廃止）。
+  - `journal`（`--list` / `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp`、旧 `recover` 廃止）。
+  - `missing`（`--list` / `--prune`、`--limit` 統一、旧 `prune-missing` 廃止）。
+- [ ] **Step C-3: 日常コマンドの重複解消（`import` / `backup`）**
+  - `ingest` の詳細オプションを `import` へ統合し、`ingest` を廃止。
+  - `sync-backup` の詳細オプションを `backup` へ統合し、`sync-backup` を廃止。
+- [ ] **Step C-4: `stats` の 3 サブコマンド分割（`storage` / `gear` / `photos`）**
+  - `stats`（全体サマリー）、`stats storage`（ドメイン・フォーマット・網羅・`--export-svg`）、`stats gear`（カメラ・レンズ・`--history`・`--cost`・`--split-extenders`・`--export-svg`）、`stats photos`（`--by-year`・`--focal`・`--35mm`）。
+- [ ] **Step C-5: 保守サブコマンド集約（`db` / `manifest`）＆ Mini UI・ドキュメント同期**
+  - `db`（`init`/`status`/`backup`/`restore`/`normalize-lenses`）と `manifest`（`export`/`emit`/`import`）へ集約し旧フラットコマンドを廃止。
+  - `tools/wingpv-mini-ui` の CLI 呼び出し、`crates/wing-photovault-cli/src/ux.rs` 日本語ヘルプ、`tests/cli_e2e.rs`、`docs/AI_OPERATOR_GUIDE.md`、`docs/ARCHITECTURE_AND_GUIDE.md` を同期更新。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:

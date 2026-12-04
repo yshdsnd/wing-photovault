@@ -189,42 +189,64 @@ flowchart TD
 
 その他: メタデータ、サイドカー関連付け、移動履歴、連写、タグ、隔離・送信・スキャン履歴、操作ジャーナル。移動・復元後も Asset ID を維持する。詳細スキーマとインデックスは [db-schema.md](db-schema.md) に定義する。
 
-## 8. CLI
-`wingpv [global-options] <command> [options]`
+## 8. CLI（v2 統一体系 / 移行計画確定）
+`wingpv [global-options] <command> [target] [options]`
 
-グローバルオプション: `--config <path>`、`--dry-run`、`--format <text|json|jsonl>`、`--verbose`、`--quiet`、`--help`、`--version`。
+### 8.1 設計 3 原則
+1. **対象の名詞を 1 コマンドに集約**: 既定（または `--list`）は読み取り専用の一覧・確認とし、実行アクションは同じコマンド配下のオプション／サブコマンドで行う。重複コマンド（`ingest`, `sync-backup`, `link-derivatives`, `resolve-conflict`, `restore`, `recover`, `prune-missing` 等）は廃止して統合する。
+2. **同じ名前のオプションは全コマンドで必ず同じ意味にする**:
+   - `--since <DATE>` / `--until <DATE>` / `--year <YYYY>`: 撮影日時（`captured_at`）の範囲指定（`--from`/`--to` は日付に使わない）。
+   - `--from` / `--to`: データの移動・同期の向き（元 → 先）のみ。
+   - `--limit <N>`: 表示・処理件数上限（`--show` は廃止）。
+   - `--dry-run` / `--yes`: 変更前プレビュー / 確認プロンプト省略（全変更系共通）。
+3. **`storage:path` 記法の共通採用**: ログ出力と同じ `hdd_archive_f:2017/2017_12_24/IMG_1044.CR2`（または `hdd_archive_f:2017/`、`hdd_archive_f` 単体）を位置引数ターゲットとして直接受け付ける（コロン前 1 文字の Windows ドライブレター `F:\...` とは設定ストレージ ID 照合で明確に区別し、コロン直後の先頭 `/` は自動正規化）。
 
-| コマンド | 機能 |
-|---|---|
-| setup | [基本] 対話式の設定ウィザード（新規作成・コメント保持の差分編集・`.bak` 退避＋検証ロールバック） |
-| check | [基本] 全体の状態・バックアップ達成率・注意項目・推奨アクションを 1 画面で確認（読み取り専用・`--format json` 対応） |
-| import | [基本] SD/CFexpress カードからおすすめ設定で安全取り込み（`ingest` 簡略版、自動宛先選定・プレビュー確認付き） |
-| backup | [基本] 全 Managed Backup 宛てに未バックアップ分を一括同期（`sync-backup` 簡略版、プレビュー確認付き・`--yes` 対応） |
-| init | 初期化 |
-| scan | スキャン・DB更新 |
-| export-manifest | ストレージのインデックス情報をJSONLマニフェスト出力 |
-| import-manifest | リモート/NASスキャン由来のJSONLマニフェスト取り込み（`lens_aliases` 適用） |
-| normalize-lenses | 既存DBの `lens_model_raw` へ `[exif.lens_aliases]` を再適用（`--dry-run` 対応） |
-| import | 取り込み |
-| duplicates | 重複検出 |
-| quarantine | 隔離 |
-| restore | 復元 |
-| tier | 階層移動 |
-| backup-nas | NASバックアップ |
-| verify | 整合性検証 |
-| find | 検索・抽出（`--presence present\|missing\|corrupted\|all` / `copy-to`） |
-| prune-missing | 確認済みの不要な `missing` レコードをDBから安全削除・孤児asset/content掃除（`--dry-run` 対応、実ファイル非操作） |
-| delete | 確認済みの不要写真（失敗写真等）を厳重確認付きで実ファイル＋DB同時削除（`--dry-run`・最後の1コピー対話確認付き、予定） |
-| stats | 統計 |
-| groups | 連写管理 |
-| rate | 評価更新 |
-| upload-gphotos | Googleフォト送信 |
-| status | 状態確認 |
-| recover | 復旧（未完了ジャーナル照合・中断残骸 `.wingpv-copy-*.tmp` の安全掃除） |
-| cleanup | 管理対象ストレージ内の中断一時ファイル（`.wingpv-copy-*.tmp` 等）の検出・削除（`--dry-run` 対応、予定） |
-| benchmark | 性能測定 |
+グローバルオプション: `--config <path>`、`--format <text|json|jsonl>`、`--verbose`、`--quiet`、`--help`、`--help-expert`、`--version`。
 
-変更系操作のdry-runは対象、予定、移動先、容量を出力し、写真資産・永続管理状態を変更しない。
+### 8.2 コマンド一覧（19 コマンド）
+
+#### 日常の基本操作（5 コマンド）
+| コマンド | 機能 | 旧コマンドからの移行 |
+|---|---|---|
+| `setup` | [基本] 対話式の設定ウィザード（新規作成・コメント保持差分編集） | — |
+| `check` | [基本] 全体の状態・バックアップ達成率・注意項目を 1 画面で確認（読み取り専用） | — |
+| `import` | [基本] カード／フォルダからの安全取り込み（おすすめ既定＋詳細レイアウト等） | `ingest` を統合・廃止 |
+| `backup` | [基本] バックアップ同期（既定＝全 Managed Backup、`--to <ID>` で単一宛先指定） | `sync-backup` を統合・廃止 |
+| `find` | [基本] 検索・抽出・作業コピー（`[storage:path]`、`--since`/`--until`/`--year`/`--copy-to`） | `--from`/`--to` → `--since`/`--until` |
+
+#### 状態確認＋整理（名詞ベース・既定＝読み取り専用一覧：6 コマンド）
+| コマンド | 確認系（読み取り専用） | 実行系 | 旧コマンドからの移行 |
+|---|---|---|---|
+| `conflict` | `[--list]`（全同パス衝突をストレージ組・フォルダ別に一覧） | `--resolve use-backup\|rename` | `resolve-conflict` を置換 |
+| `derivatives` | `[--list]`（リンク済み一覧） / `--candidates`（確証度・根拠付き候補一覧） | `--link` / `--unlink` | `link-derivatives` を置換＋`--unlink` 追加 |
+| `quarantine` | `[--list]`（隔離中一覧） / `--candidates`（重複隔離候補） | `--apply` / `--restore <ID\|--all>` | `restore` を統合・廃止 |
+| `journal` | `[--list]`（操作履歴・`failed` 原因診断） | `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp` | `recover` を統合・廃止 |
+| `missing` | `[--list]`（`missing` レコード一覧） | `--prune`（DB から安全削除・孤児掃除） | `prune-missing` を置換 |
+| `duplicates` | `[--list]`（完全一致ハッシュ重複の検出） | （隔離は `quarantine` へ案内） | — |
+
+#### ストレージ操作・統計（5 コマンド）
+| コマンド | 機能 | 主な記法 |
+|---|---|---|
+| `scan` | ストレージ非破壊スキャン・DB 更新 | `wingpv scan [storage]` |
+| `verify` | ハッシュ再計算によるビットロット・欠損検証 | `wingpv verify [storage]` |
+| `move` | Hot ↔ Warm ↔ Archive 階層移動（Asset ID 維持・`--list-folders` / `--free-gb`） | `wingpv move <src[:path]> <dst>` |
+| `delete` | 管理対象ファイルの安全削除（`backup`/`read_only` 保護・最後 1 コピー確認） | `wingpv delete <storage:path>` |
+| `stats` | 統計・可視化（引数なし＝全体サマリー、`storage` / `gear` / `photos` サブコマンド） | `wingpv stats [storage\|gear\|photos]` |
+
+- `stats storage`: ドメイン別・フォーマット別・網羅マトリクス・`--export-svg <FILE>`
+- `stats gear`: カメラ別・レンズ別・`--history`（年表）・`--cost`（1 ショット単価）・`--split-extenders`・`--export-svg <FILE>`
+- `stats photos`: `--by-year`（年別推移）・`--focal`（焦点距離分布）・`--35mm`・`--year`/`--camera`/`--lens`
+
+#### 保守・外部連携・検証（3 コマンド）
+| コマンド | サブコマンド・機能 | 旧コマンドからの移行 |
+|---|---|---|
+| `db` | `init` / `status` / `backup` / `restore` / `normalize-lenses` | `init`, `status`, `db-backup`, `db-restore`, `normalize-lenses` を集約 |
+| `manifest` | `export` / `emit` / `import`（`-` 標準入力対応） | `export-manifest`, `emit-manifest`, `import-manifest` を集約 |
+| `benchmark` | ハッシュ・EXIF・大規模 DB 性能測定 | — |
+
+将来拡張予定: `jobs`（Phase 5 バックグラウンド制御）、`groups`（連写）、`rate`（評価）、`upload-gphotos`（Phase 7）。
+
+変更系操作の `--dry-run` は対象、予定、移動先、容量を出力し、写真資産・永続管理状態を変更しない。
 
 ## 9. インターフェース
 CLIから検索・統計・進捗・結果・エラーを構造化出力し、安定した終了コードを提供する。JSONLによる逐次取得、stdoutとstderrの分離、インターフェースのバージョン管理を行う。WING-UIはSQLiteを直接更新しない。将来はPyO3、ライブラリ直接利用、IPCを検討する。
