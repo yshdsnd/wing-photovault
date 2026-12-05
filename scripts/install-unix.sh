@@ -51,8 +51,8 @@ mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$DATA_DIR" "$BACKUP_DIR"
 # 1. Auto-backup existing production DB before replacing binaries
 if [ -x "$PROD_CLI" ] && [ -f "$PROD_CONFIG" ]; then
     echo "[1/4] Taking automatic WAL-safe snapshot of existing production DB..."
-    if ! "$PROD_CLI" --config "$PROD_CONFIG" db-backup; then
-        echo "Warning: pre-update db-backup failed (DB may not be initialized yet). Continuing." >&2
+    if ! "$PROD_CLI" --config "$PROD_CONFIG" db backup && ! "$PROD_CLI" --config "$PROD_CONFIG" db-backup; then
+        echo "Warning: pre-update db backup failed (DB may not be initialized yet). Continuing." >&2
     fi
 else
     echo "[1/4] No existing production DB/config detected (fresh install)."
@@ -84,7 +84,7 @@ echo "[4/4] Verifying installed binary..."
 "$PROD_CLI" --version
 
 if [ -f "$PROD_CONFIG" ]; then
-    "$PROD_CLI" --config "$PROD_CONFIG" status || true
+    "$PROD_CLI" --config "$PROD_CONFIG" db status || true
 else
     echo ""
     echo "Next step for first-time production setup:"

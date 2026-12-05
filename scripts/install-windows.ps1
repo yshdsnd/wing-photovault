@@ -12,7 +12,7 @@
     %LOCALAPPDATA%\WING-PhotoVault\data\wing-photovault.db
     %LOCALAPPDATA%\WING-PhotoVault\backups\
 
-  Before replacing binaries, any existing production DB is automatically snapshotted via `wingpv db-backup`.
+  Before replacing binaries, any existing production DB is automatically snapshotted via `wingpv db backup`.
 
 .PARAMETER SkipBuild
   Skip `cargo build --release` and install already-built binaries from target/release.
@@ -70,9 +70,13 @@ foreach ($d in @($BinDir, $ConfigDir, $DataDir, $BackupDir)) {
 # 3. Auto-backup existing production DB before updating binaries
 if ((Test-Path $ProdCli) -and (Test-Path $ProdConfig)) {
     Write-Host "[1/4] Taking automatic WAL-safe snapshot of existing production DB..." -ForegroundColor Yellow
-    & $ProdCli --config $ProdConfig db-backup
+    & $ProdCli --config $ProdConfig db backup
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Automatic pre-update db-backup returned exit code $LASTEXITCODE (DB may not be initialized yet). Continuing."
+        # Fallback for upgrading from pre-v0.2 binaries where the command was `db-backup`
+        & $ProdCli --config $ProdConfig db-backup
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Automatic pre-update db backup returned exit code $LASTEXITCODE (DB may not be initialized yet). Continuing."
     }
 } else {
     Write-Host "[1/4] No existing production DB/config detected (fresh install)." -ForegroundColor Gray
@@ -146,7 +150,7 @@ Write-Host "[4/4] Verifying installed binary..." -ForegroundColor Yellow
 if ($LASTEXITCODE -ne 0) { throw "Verification failed for $ProdCli" }
 
 if (Test-Path $ProdConfig) {
-    & $ProdCli --config $ProdConfig status
+    & $ProdCli --config $ProdConfig db status
 } else {
     Write-Host ""
     Write-Host "Next step for first-time production setup:" -ForegroundColor Cyan
@@ -154,7 +158,7 @@ if (Test-Path $ProdConfig) {
     Write-Host "     wingpv --config `"$ProdConfig`" setup"
     Write-Host "  2. Set general.db_path = `"$($DataDir -replace '\\', '/')/wing-photovault.db`""
     Write-Host "  3. To copy an existing DB safely into production:"
-    Write-Host "     wingpv db-backup `"$DataDir\wing-photovault.db`""
+    Write-Host "     wingpv db backup `"$DataDir\wing-photovault.db`""
 }
 
 Write-Host "`nDone." -ForegroundColor Green
