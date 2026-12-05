@@ -428,10 +428,12 @@ pub fn build_link_derivatives_args(
     args.push("--link".to_string());
     let st = params.storage.trim();
     let path = params.path_contains.trim();
-    if !st.is_empty() && !path.is_empty() {
-        args.push(format!("{st}:{path}"));
-    } else if !st.is_empty() {
+    if !st.is_empty() {
         args.push(st.to_string());
+    }
+    if !path.is_empty() {
+        args.push("--path-contains".to_string());
+        args.push(path.to_string());
     }
     if params.raw_only {
         args.push("--raw-only".to_string());
@@ -455,10 +457,12 @@ pub fn build_prune_missing_args(
     args.push("--prune".to_string());
     let st = params.storage.trim();
     let path = params.path_contains.trim();
-    if !st.is_empty() && !path.is_empty() {
-        args.push(format!("{st}:{path}"));
-    } else if !st.is_empty() {
+    if !st.is_empty() {
         args.push(st.to_string());
+    }
+    if !path.is_empty() {
+        args.push("--path-contains".to_string());
+        args.push(path.to_string());
     }
     if let Ok(n) = params.show.trim().parse::<usize>() {
         args.push("--limit".to_string());
@@ -1207,7 +1211,29 @@ mod tests {
                 r"C:\test\wing-photovault.toml",
                 "missing",
                 "--prune",
-                "nas_eagle:._",
+                "nas_eagle",
+                "--path-contains",
+                "._",
+                "--limit",
+                "25",
+                "--dry-run",
+            ]
+        );
+        // Empty storage MUST still preserve `--path-contains` (never silently drop filter!)
+        let prune_all_storages = PruneMissingParams {
+            storage: String::new(),
+            path_contains: "._".into(),
+            show: "25".into(),
+        };
+        assert_eq!(
+            build_prune_missing_args(cfg, &prune_all_storages, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "missing",
+                "--prune",
+                "--path-contains",
+                "._",
                 "--limit",
                 "25",
                 "--dry-run",
@@ -1227,8 +1253,30 @@ mod tests {
                 r"C:\test\wing-photovault.toml",
                 "derivatives",
                 "--link",
-                "ssd_hot_j:Export",
+                "ssd_hot_j",
+                "--path-contains",
+                "Export",
                 "--raw-only",
+                "--limit",
+                "30",
+                "--dry-run",
+            ]
+        );
+        let link_all_storages = LinkDerivativesParams {
+            storage: String::new(),
+            path_contains: "Export".into(),
+            raw_only: false,
+            limit: "30".into(),
+        };
+        assert_eq!(
+            build_link_derivatives_args(cfg, &link_all_storages, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "derivatives",
+                "--link",
+                "--path-contains",
+                "Export",
                 "--limit",
                 "30",
                 "--dry-run",

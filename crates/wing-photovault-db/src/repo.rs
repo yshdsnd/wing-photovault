@@ -106,6 +106,9 @@ pub struct DerivativeLinkOptions {
     /// Optional filter restricting candidate derivative JPEGs to a single storage ID
     /// (original RAW/JPEG targets are still searched across all storages).
     pub storage_id: Option<String>,
+    /// Optional boundary-aware relative path exact/folder-prefix filter against candidate derivative `rel_path`
+    /// (e.g. `2017/` matches `2017/a.jpg` but not `old/2017/b.jpg`).
+    pub path_prefix: Option<String>,
     /// Optional case-insensitive substring filter against candidate derivative `rel_path`
     /// (original RAW/JPEG targets are still searched across all paths).
     pub path_contains: Option<String>,
@@ -129,6 +132,7 @@ impl Default for DerivativeLinkOptions {
         Self {
             dry_run: false,
             storage_id: None,
+            path_prefix: None,
             path_contains: None,
             include_jpeg_to_jpeg: true,
             min_confidence: DerivativeConfidence::Low,
@@ -631,6 +635,8 @@ pub struct FindFilter {
     pub max_iso: Option<i64>,
     pub min_f_number: Option<f64>,
     pub max_f_number: Option<f64>,
+    /// Boundary-aware exact file or folder-prefix match (`2017/` matches `2017/a.jpg`, never `old/2017/b.jpg`).
+    pub path_prefix: Option<String>,
     pub path_contains: Option<String>,
     pub asset_id: Option<i64>,
     pub role: Option<String>,
@@ -645,9 +651,53 @@ pub struct FindFilter {
 #[derive(Debug, Clone, Default)]
 pub struct PruneMissingFilter {
     pub storage_id: Option<String>,
+    /// Boundary-aware exact file or folder-prefix match (`2017/` matches `2017/a.jpg`, never `old/2017/b.jpg`).
+    pub path_prefix: Option<String>,
     pub path_contains: Option<String>,
+    /// Maximum number of missing rows to prune (`None` = unlimited).
+    pub max_delete: Option<usize>,
     /// Maximum number of sample paths to include in the report (`None` = unlimited).
     pub sample_limit: Option<usize>,
+}
+
+fn normalize_path_prefix(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .trim_end_matches('*')
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn rel_path_matches_prefix(rel_path: &str, normalized_prefix_lower: &str) -> bool {
+    if normalized_prefix_lower.is_empty() {
+        return true;
+    }
+    let rel_lower = rel_path.replace('\\', "/").to_ascii_lowercase();
+    if rel_lower == normalized_prefix_lower {
+        return true;
+    }
+    rel_lower.starts_with(normalized_prefix_lower)
+        && rel_lower
+            .as_bytes()
+            .get(normalized_prefix_lower.len())
+            == Some(&b'/')
+}
+
+fn escape_like_prefix_dir(normalized_prefix: &str) -> String {
+    let mut out = String::with_capacity(normalized_prefix.len() + 2);
+    for ch in normalized_prefix.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('/');
+    out.push('%');
+    out
 }
 
 fn escape_like_contains(needle: &str) -> String {
@@ -2156,6 +2206,11 @@ impl Database {
                 )
         };
 
+        let path_prefix_norm = opts
+            .path_prefix
+            .as_deref()
+            .map(|s| normalize_path_prefix(s).to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let path_needle = opts
             .path_contains
             .as_deref()
@@ -2194,11 +2249,15 @@ impl Database {
                     Some(sid) => f.storage_id == *sid,
                     None => true,
                 };
+                let prefix_ok = match &path_prefix_norm {
+                    Some(pref) => rel_path_matches_prefix(&f.rel_path, pref),
+                    None => true,
+                };
                 let path_ok = match &path_needle {
                     Some(sub) => f.rel_path.to_ascii_lowercase().contains(sub.as_str()),
                     None => true,
                 };
-                storage_ok && path_ok
+                storage_ok && prefix_ok && path_ok
             })
         };
 
@@ -5467,6 +5526,16 @@ impl Database {
             sql.push_str(" AND a.f_number <= ?");
             bind_values.push(max_f.into());
         }
+        if let Some(raw_prefix) = &filter.path_prefix {
+            let norm = normalize_path_prefix(raw_prefix);
+            if !norm.is_empty() {
+                sql.push_str(
+                    " AND (LOWER(f.rel_path) = LOWER(?) OR LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\')",
+                );
+                bind_values.push(norm.clone().into());
+                bind_values.push(escape_like_prefix_dir(&norm).into());
+            }
+        }
         if let Some(path_sub) = &filter.path_contains {
             sql.push_str(" AND LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\'");
             bind_values.push(escape_like_contains(path_sub).into());
@@ -5502,7 +5571,7 @@ impl Database {
 
         sql.push_str(" ORDER BY COALESCE(a.captured_at, '') DESC, f.id ASC");
 
-        let effective_limit = filter.limit.map(|l| l.max(1));
+        let effective_limit = filter.limit.filter(|&l| l > 0);
         if let Some(limit) = effective_limit {
             sql.push_str(" LIMIT ?");
             bind_values.push(limit.saturating_add(1).into());
@@ -5915,6 +5984,16 @@ impl Database {
             where_clause.push_str(" AND f.storage_id = ?");
             bind_values.push(s.clone().into());
         }
+        if let Some(raw_prefix) = &filter.path_prefix {
+            let norm = normalize_path_prefix(raw_prefix);
+            if !norm.is_empty() {
+                where_clause.push_str(
+                    " AND (LOWER(f.rel_path) = LOWER(?) OR LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\')",
+                );
+                bind_values.push(norm.clone().into());
+                bind_values.push(escape_like_prefix_dir(&norm).into());
+            }
+        }
         if let Some(p) = &filter.path_contains {
             where_clause.push_str(" AND LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\'");
             bind_values.push(escape_like_contains(p).into());
@@ -5936,7 +6015,12 @@ impl Database {
              AND NOT EXISTS (SELECT 1 FROM quarantine_records q WHERE q.file_id = f.id)
              ORDER BY f.storage_id ASC, f.rel_path ASC"
         );
-        let sample_cap = filter.sample_limit.unwrap_or(usize::MAX);
+        let delete_cap = filter.max_delete.filter(|&n| n > 0).unwrap_or(usize::MAX);
+        let sample_cap = filter
+            .sample_limit
+            .unwrap_or(usize::MAX)
+            .min(delete_cap);
+        let mut matched_files: u64 = 0;
         let mut eligible_ids: Vec<i64> = Vec::new();
         let mut sample_paths: Vec<String> = Vec::new();
         {
@@ -5946,14 +6030,16 @@ impl Database {
             })?;
             for row in rows {
                 let (file_id, storage_id, rel_path) = row?;
-                eligible_ids.push(file_id);
+                matched_files += 1;
+                if eligible_ids.len() < delete_cap {
+                    eligible_ids.push(file_id);
+                }
                 if sample_paths.len() < sample_cap {
                     sample_paths.push(format!("{storage_id}:{rel_path}"));
                 }
             }
         }
 
-        let matched_files = eligible_ids.len() as u64;
         if dry_run || eligible_ids.is_empty() {
             return Ok(PruneMissingReport {
                 dry_run,
@@ -9454,6 +9540,7 @@ mod tests {
                     storage_id: Some("nas_bak".into()),
                     path_contains: Some("._".into()),
                     sample_limit: Some(10),
+                    ..Default::default()
                 },
                 true,
             )
@@ -9470,6 +9557,7 @@ mod tests {
                     storage_id: Some("nas_bak".into()),
                     path_contains: None,
                     sample_limit: None,
+                    ..Default::default()
                 },
                 true,
             )
@@ -9485,6 +9573,7 @@ mod tests {
                     storage_id: Some("nas_bak".into()),
                     path_contains: Some("._".into()),
                     sample_limit: Some(10),
+                    ..Default::default()
                 },
                 false,
             )

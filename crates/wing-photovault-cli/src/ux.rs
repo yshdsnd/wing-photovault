@@ -330,7 +330,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("db normalize-lenses", "dry_run", UiLang::Ja) => Some("DB を変更せずに変更予定のみプレビュー"),
 
         // derivatives
-        ("derivatives", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<相対パス>`、例: `hdd_archive_f:2017/`）"),
+        ("derivatives", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<フォルダ/ファイル前方一致>`、例: `hdd_archive_f:2017/`）"),
+        ("derivatives", "path_contains", UiLang::Ja) => Some("相対パスの部分一致フィルタ（大文字小文字無視・ストレージ未指定でも利用可、例: `Export`）"),
         ("derivatives", "list", UiLang::Ja) => Some("現在紐付け済みの派生 JPEG（role=exported）一覧を表示（既定の読み取り専用動作）"),
         ("derivatives", "candidates", UiLang::Ja) => Some("未紐付けの派生 JPEG 一致候補をプレビュー（DB 非変更）"),
         ("derivatives", "link", UiLang::Ja) => Some("派生 JPEG を元アセットへ紐付け適用（`-n/--dry-run` で事前確認可）"),
@@ -424,10 +425,11 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("benchmark", "db_scale", UiLang::Ja) => Some("一時合成 DB（N 件、例: 100000）でクエリ・集計性能を測定"),
 
         // missing
-        ("missing", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<パス部分一致>`、例: `hdd_archive_f:._`）"),
+        ("missing", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<フォルダ/ファイル前方一致>`、例: `hdd_archive_f:2017/`）"),
+        ("missing", "path_contains", UiLang::Ja) => Some("相対パスの部分一致フィルタ（大文字小文字無視・ストレージ未指定でも利用可、例: `._`）"),
         ("missing", "list", UiLang::Ja) => Some("`presence = 'missing'` レコード一覧を表示（既定の読み取り専用動作）"),
         ("missing", "prune", UiLang::Ja) => Some("確認済みの不要な `missing` レコードを DB から安全削除（実ファイル非操作）"),
-        ("missing", "limit", UiLang::Ja) => Some("表示する対象パスの最大件数（`0` で省略なし全件表示）"),
+        ("missing", "limit", UiLang::Ja) => Some("一覧表示の最大件数（既定 50）または `--prune` 時の最大削除件数（既定無制限、`0` で無制限）"),
         ("missing", "dry_run", UiLang::Ja) => Some("`--prune` 時に DB を変更せず対象レコードのみプレビュー"),
 
         // db backup

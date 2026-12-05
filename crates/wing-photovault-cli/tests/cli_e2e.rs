@@ -470,3 +470,95 @@ failure_domain = "nas-eagle"
     assert_eq!(stats["backed_up_contents"], 1);
     assert_eq!(stats["total_present_files"], 2);
 }
+
+#[test]
+fn import_and_backup_json_mode_emit_single_valid_json_document() {
+    let tmp = tempdir().unwrap();
+    let card_root = tmp.path().join("card");
+    let hot_root = tmp.path().join("hot");
+    let bak_root = tmp.path().join("bak");
+    let db_path = tmp.path().join("vault.db");
+    let cfg_path = tmp.path().join("wing-photovault.toml");
+
+    fs::create_dir_all(&card_root).unwrap();
+    fs::create_dir_all(&hot_root).unwrap();
+    fs::create_dir_all(&bak_root).unwrap();
+    fs::write(card_root.join("IMG_0001.JPG"), b"dummy-photo-payload-1").unwrap();
+    fs::write(card_root.join("IMG_0002.JPG"), b"dummy-photo-payload-2").unwrap();
+
+    let cfg = format!(
+        r#"[general]
+db_path = "{}"
+[host]
+id = "test-pc"
+name = "Test PC"
+[[storages]]
+id = "hot"
+root = "{}"
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-local"
+[[storages]]
+id = "bak"
+root = "{}"
+media = "hdd"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "ext-hdd"
+"#,
+        db_path.to_string_lossy().replace('\\', "/"),
+        hot_root.to_string_lossy().replace('\\', "/"),
+        bak_root.to_string_lossy().replace('\\', "/"),
+    );
+    fs::write(&cfg_path, cfg).unwrap();
+
+    // 1. `db init`
+    let out = Command::new(wingpv_bin())
+        .args(["--config", cfg_path.to_str().unwrap(), "db", "init"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "db init failed: {:?}", out);
+
+    // 2. `import --yes --format json` must output ONE valid JSON object
+    let out = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "import",
+            card_root.to_str().unwrap(),
+            "--to",
+            "hot",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "import failed: {:?}", out);
+    let import_json: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .expect("import --yes --format json stdout must be a single valid JSON document");
+    assert_eq!(import_json["dry_run"], false);
+    assert_eq!(import_json["copied"], 2);
+
+    // 3. `backup --yes --format json` must output ONE valid JSON object
+    let out = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "backup",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "backup failed: {:?}", out);
+    let backup_json: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .expect("backup --yes --format json stdout must be a single valid JSON document");
+    assert_eq!(backup_json["dry_run"], false);
+    assert_eq!(backup_json["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(backup_json["targets"][0]["copied"], 2);
+}

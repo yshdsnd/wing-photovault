@@ -263,7 +263,7 @@ enum Commands {
         list: bool,
 
         /// Filter by operation type (copy, ingest, move, quarantine, restore, verify, etc.)
-        #[arg(long)]
+        #[arg(long = "op", alias = "op-type")]
         op_type: Option<String>,
 
         /// Filter by state (planned, copied, verified, committed, failed, resolved, ignored, rolled_back)
@@ -355,9 +355,13 @@ enum Commands {
 
     /// Inspect or prune `presence = 'missing'` rows from the SQLite catalog (never touches disk)
     Missing {
-        /// Optional target in `<storage>` or `<storage>:<path_substring>` format (e.g. `hdd_archive_f:._`)
+        /// Optional target in `<storage>` or `<storage>:<rel_path_prefix>` format (e.g. `hdd_archive_f:2017/`)
         #[arg(value_name = "TARGET")]
         target: Option<String>,
+
+        /// Case-insensitive substring filter against relative path (works across all storages, e.g. `._`)
+        #[arg(long)]
+        path_contains: Option<String>,
 
         /// List `presence = 'missing'` catalog rows without modifying the database (default behavior)
         #[arg(short = 'l', long)]
@@ -367,9 +371,9 @@ enum Commands {
         #[arg(long)]
         prune: bool,
 
-        /// Maximum number of matching paths to display (`0` = show all without truncation)
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
+        /// Maximum number of rows to display (list mode, default 50) or prune (prune mode, default unlimited; `0` = unlimited)
+        #[arg(long)]
+        limit: Option<usize>,
 
         /// With `--prune`, preview matching missing records without modifying the database
         #[arg(short = 'n', long)]
@@ -634,9 +638,13 @@ struct MoveArgs {
 
 #[derive(Debug, Args)]
 struct DerivativesArgs {
-    /// Optional target in `<storage>` or `<storage>:<rel_path>` format (e.g. `hdd_archive_f:2017/`)
+    /// Optional target in `<storage>` or `<storage>:<rel_path_prefix>` format (e.g. `hdd_archive_f:2017/`)
     #[arg(value_name = "TARGET")]
     target: Option<String>,
+
+    /// Case-insensitive substring filter against relative path (works across all storages, e.g. `Export`)
+    #[arg(long)]
+    path_contains: Option<String>,
 
     /// List currently linked exported derivatives (default read-only behavior)
     #[arg(short = 'l', long)]
@@ -990,7 +998,7 @@ struct FindArgs {
     #[arg(long)]
     max_f: Option<f64>,
     /// Case-insensitive substring match against relative path (e.g. 2024_11_03)
-    #[arg(long)]
+    #[arg(long, alias = "path-contains")]
     path: Option<String>,
     /// Exact logical asset_id filter
     #[arg(long)]
@@ -1004,8 +1012,9 @@ struct FindArgs {
     /// Only show files whose content is NOT backed up on any backup-tier storage
     #[arg(long)]
     unbacked: bool,
+    /// Maximum number of results to return (`0` = unlimited)
     #[arg(long, default_value_t = 100)]
-    limit: i64,
+    limit: usize,
     /// Keyset pagination cursor returned by a previous page (`v1:<file_id>:<captured_at>`)
     #[arg(long)]
     cursor: Option<String>,
@@ -1255,11 +1264,11 @@ fn run_main() -> Result<()> {
                 name_prefix,
                 dry_run,
             } = *args;
-            let (resolved_storage, resolved_path) = resolve_storage_and_path_target(
+            let (resolved_storage, resolved_prefix) = resolve_storage_and_path_target(
                 &config_path,
                 target.as_deref(),
                 storage.as_deref(),
-                path.as_deref(),
+                None,
             )?;
             let from_date = since
                 .or_else(|| year.map(|y| format!("{y:04}")))
@@ -1289,12 +1298,13 @@ fn run_main() -> Result<()> {
                     max_iso,
                     min_f_number: min_f,
                     max_f_number: max_f,
-                    path_contains: resolved_path,
+                    path_prefix: resolved_prefix,
+                    path_contains: path,
                     asset_id,
                     role,
                     presence: Some(presence),
                     unbacked_only: unbacked,
-                    limit: Some(limit),
+                    limit: (limit > 0).then_some(limit as i64),
                     cursor: decoded_cursor,
                 },
                 FindExecOpts {
@@ -1364,11 +1374,17 @@ fn run_main() -> Result<()> {
                 );
             }
             if is_recover_action {
+                if op_type.is_some() || state.is_some() || incomplete {
+                    anyhow::bail!(
+                        "cannot combine list filters (`--op` / `--state` / `--incomplete`) with mutating journal actions (`--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp`); Fail Closed"
+                    );
+                }
                 let resolved_storage =
                     resolve_storage_only_target(&config_path, target.as_deref(), None)?;
                 cmd_recover(
                     &config_path,
                     RecoverOpts {
+                        reconcile_incomplete: recover,
                         cleanup_tmp,
                         storage_filter: resolved_storage.as_deref(),
                         min_age_mins,
@@ -1441,6 +1457,7 @@ fn run_main() -> Result<()> {
         }
         Commands::Missing {
             target,
+            path_contains,
             list,
             prune,
             limit,
@@ -1449,14 +1466,16 @@ fn run_main() -> Result<()> {
             if list && prune {
                 anyhow::bail!("cannot combine `--list` and `--prune`");
             }
-            let (resolved_storage, resolved_path) =
+            let (resolved_storage, resolved_prefix) =
                 resolve_storage_and_path_target(&config_path, target.as_deref(), None, None)?;
             if prune {
                 cmd_prune_missing(
                     &config_path,
                     resolved_storage,
-                    resolved_path,
-                    limit,
+                    resolved_prefix,
+                    path_contains,
+                    limit.filter(|&n| n > 0),
+                    limit.or(Some(50)).filter(|&n| n > 0),
                     dry_run,
                     false,
                     cli.format,
@@ -1465,8 +1484,10 @@ fn run_main() -> Result<()> {
                 cmd_prune_missing(
                     &config_path,
                     resolved_storage,
-                    resolved_path,
-                    limit,
+                    resolved_prefix,
+                    path_contains,
+                    None,
+                    limit.or(Some(50)).filter(|&n| n > 0),
                     true,
                     true,
                     cli.format,
@@ -2903,7 +2924,8 @@ fn cmd_derivatives(
             DerivativeLinkOptions {
                 dry_run: args.candidates || args.dry_run,
                 storage_id: resolved_storage,
-                path_contains: resolved_path,
+                path_prefix: resolved_path,
+                path_contains: args.path_contains.clone(),
                 include_jpeg_to_jpeg: !args.raw_only,
                 min_confidence: args.min_confidence.into(),
                 exact_confidence: args.confidence.map(Into::into),
@@ -2938,6 +2960,7 @@ fn cmd_derivatives(
         config_path,
         resolved_storage,
         resolved_path,
+        args.path_contains.clone(),
         from_date,
         to_date,
         args.limit,
@@ -2945,9 +2968,11 @@ fn cmd_derivatives(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_derivatives_list(
     config_path: &Path,
     storage_id: Option<String>,
+    path_prefix: Option<String>,
     path_contains: Option<String>,
     from_date: Option<String>,
     to_date: Option<String>,
@@ -2966,6 +2991,7 @@ fn cmd_derivatives_list(
         .collect();
     let rows = db.find(&FindFilter {
         storage_id,
+        path_prefix,
         path_contains,
         from_date,
         to_date,
@@ -4754,11 +4780,14 @@ fn cmd_find(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_prune_missing(
     config_path: &Path,
     storage_id: Option<String>,
+    path_prefix: Option<String>,
     path_contains: Option<String>,
-    show: usize,
+    max_delete: Option<usize>,
+    sample_limit: Option<usize>,
     dry_run: bool,
     list_mode: bool,
     format: OutputFormat,
@@ -4775,8 +4804,10 @@ fn cmd_prune_missing(
     let report = db.prune_missing(
         &PruneMissingFilter {
             storage_id,
+            path_prefix,
             path_contains,
-            sample_limit: (show > 0).then_some(show),
+            max_delete,
+            sample_limit,
         },
         dry_run,
     )?;
@@ -5619,6 +5650,7 @@ fn parse_journal_target_specs(db: &Database, specs: &[String]) -> Result<Vec<(i6
 }
 
 struct RecoverOpts<'a> {
+    reconcile_incomplete: bool,
     cleanup_tmp: bool,
     storage_filter: Option<&'a str>,
     min_age_mins: u64,
@@ -5686,14 +5718,18 @@ fn cmd_recover(
         Database::open(&cfg.general.db_path)?
     };
 
-    let sp = start_spinner(quiet, "未完了ジャーナルを確認中...");
+    let sp = start_spinner(quiet, "ジャーナルを確認中...");
     let mut pending_journal_updates: Vec<(i64, &'static str, String)> = Vec::new();
-    let incomplete = db.list_journal_entries(&JournalFilter {
-        op_type: None,
-        state: None,
-        incomplete_only: true,
-        limit: opts.limit,
-    })?;
+    let incomplete = if opts.reconcile_incomplete {
+        db.list_journal_entries(&JournalFilter {
+            op_type: None,
+            state: None,
+            incomplete_only: true,
+            limit: opts.limit,
+        })?
+    } else {
+        Vec::new()
+    };
 
     let mut summary = RecoverSummary {
         dry_run: opts.dry_run,
@@ -9386,6 +9422,7 @@ struct IngestOpts<'a> {
     workers_override: Option<usize>,
     dry_run: bool,
     quiet: bool,
+    emit_output: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -10180,43 +10217,45 @@ fn cmd_ingest(
 
     report.elapsed_ms = started.elapsed().as_millis();
 
-    match format {
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
+    if opts.emit_output {
+        match format {
+            OutputFormat::Json => {
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
-        }
-        OutputFormat::Text => {
-            let prefix = if report.dry_run { "[dry-run] " } else { "" };
-            println!(
-                "{prefix}Ingest {} -> [{}] ({:.2}s): discovered={} copied={} would_copy={} skipped_in_catalog={} skipped_identical={} conflicts={} errors={} bytes={} paired={}",
-                report.source,
-                report.dst_storage_id,
-                report.elapsed_ms as f64 / 1000.0,
-                report.discovered,
-                report.copied,
-                report.would_copy,
-                report.skipped_in_catalog,
-                report.skipped_identical,
-                report.conflicts,
-                report.errors,
-                human_bytes(report.bytes_copied),
-                report.raw_jpeg_merged
-            );
-            for item in report.items.iter().take(30) {
-                let dst = item.dst_rel_path.as_deref().unwrap_or("-");
-                let detail = item
-                    .detail
-                    .as_deref()
-                    .map(|d| format!(" ({d})"))
-                    .unwrap_or_default();
-                println!("  - [{:<18}] {} -> {}{}", item.status, item.src_path, dst, detail);
+            OutputFormat::Jsonl => {
+                for item in &report.items {
+                    println!("{}", serde_json::to_string(item)?);
+                }
             }
-            if report.items.len() > 30 {
-                println!("  ... and {} more item(s)", report.items.len() - 30);
+            OutputFormat::Text => {
+                let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                println!(
+                    "{prefix}Ingest {} -> [{}] ({:.2}s): discovered={} copied={} would_copy={} skipped_in_catalog={} skipped_identical={} conflicts={} errors={} bytes={} paired={}",
+                    report.source,
+                    report.dst_storage_id,
+                    report.elapsed_ms as f64 / 1000.0,
+                    report.discovered,
+                    report.copied,
+                    report.would_copy,
+                    report.skipped_in_catalog,
+                    report.skipped_identical,
+                    report.conflicts,
+                    report.errors,
+                    human_bytes(report.bytes_copied),
+                    report.raw_jpeg_merged
+                );
+                for item in report.items.iter().take(30) {
+                    let dst = item.dst_rel_path.as_deref().unwrap_or("-");
+                    let detail = item
+                        .detail
+                        .as_deref()
+                        .map(|d| format!(" ({d})"))
+                        .unwrap_or_default();
+                    println!("  - [{:<18}] {} -> {}{}", item.status, item.src_path, dst, detail);
+                }
+                if report.items.len() > 30 {
+                    println!("  ... and {} more item(s)", report.items.len() - 30);
+                }
             }
         }
     }
@@ -10926,6 +10965,7 @@ struct SyncBackupOpts<'a> {
     cooldown_secs: u64,
     dry_run: bool,
     quiet: bool,
+    emit_output: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -10959,7 +10999,7 @@ fn cmd_sync_backup(
     config_path: &Path,
     opts: SyncBackupOpts<'_>,
     format: OutputFormat,
-) -> Result<()> {
+) -> Result<SyncBackupReport> {
     let started = Instant::now();
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
@@ -11411,81 +11451,89 @@ fn cmd_sync_backup(
 
     report.elapsed_ms = started.elapsed().as_millis();
 
-    match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
+    if opts.emit_output {
+        match format {
+            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+            OutputFormat::Jsonl => {
+                for item in &report.items {
+                    println!("{}", serde_json::to_string(item)?);
+                }
             }
-        }
-        OutputFormat::Text => {
-            let prefix = if report.dry_run { "[dry-run] " } else { "" };
-            let secs = (report.elapsed_ms as f64 / 1000.0).max(0.001);
-            let avg_mbps = (report.bytes_copied as f64 / (1024.0 * 1024.0)) / secs;
-            println!(
-                "{prefix}Sync-Backup -> [{}] (domain={}, {:.2}s, {:.1} MB/s): candidates={} copied={} would_copy={} skipped_identical={} src_offline={} conflicts={} errors={} bytes={}",
-                report.dst_storage_id,
-                report.dst_failure_domain,
-                report.elapsed_ms as f64 / 1000.0,
-                avg_mbps,
-                report.candidates,
-                report.copied,
-                report.would_copy,
-                report.skipped_identical,
-                report.skipped_source_offline,
-                report.conflicts,
-                report.errors,
-                human_bytes(report.bytes_copied)
-            );
-            let issues: Vec<&SyncBackupItemResult> = report
-                .items
-                .iter()
-                .filter(|i| i.status == "conflict" || i.status == "error")
-                .collect();
-            if !issues.is_empty() {
-                println!("Conflicts / Errors ({}):", issues.len());
-                for item in &issues {
-                    println!(
-                        "  - [{}] {}:{} -> {}",
-                        item.status, item.src_storage_id, item.rel_path, report.dst_storage_id
-                    );
-                    if let Some(d) = item.detail.as_deref() {
-                        if let Some((reason, diff)) = d.split_once(" | ") {
-                            println!("      reason: {reason}");
-                            if let Some((src_info, dst_info)) = diff.split_once(" vs ") {
-                                println!("      src   : {}", src_info.trim_start_matches("src="));
-                                println!("      dst   : {}", dst_info.trim_start_matches("dst="));
+            OutputFormat::Text => {
+                let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                let secs = (report.elapsed_ms as f64 / 1000.0).max(0.001);
+                let avg_mbps = (report.bytes_copied as f64 / (1024.0 * 1024.0)) / secs;
+                println!(
+                    "{prefix}Sync-Backup -> [{}] (domain={}, {:.2}s, {:.1} MB/s): candidates={} copied={} would_copy={} skipped_identical={} src_offline={} conflicts={} errors={} bytes={}",
+                    report.dst_storage_id,
+                    report.dst_failure_domain,
+                    report.elapsed_ms as f64 / 1000.0,
+                    avg_mbps,
+                    report.candidates,
+                    report.copied,
+                    report.would_copy,
+                    report.skipped_identical,
+                    report.skipped_source_offline,
+                    report.conflicts,
+                    report.errors,
+                    human_bytes(report.bytes_copied)
+                );
+                let issues: Vec<&SyncBackupItemResult> = report
+                    .items
+                    .iter()
+                    .filter(|i| i.status == "conflict" || i.status == "error")
+                    .collect();
+                if !issues.is_empty() {
+                    println!("Conflicts / Errors ({}):", issues.len());
+                    for item in &issues {
+                        println!(
+                            "  - [{}] {}:{} -> {}",
+                            item.status, item.src_storage_id, item.rel_path, report.dst_storage_id
+                        );
+                        if let Some(d) = item.detail.as_deref() {
+                            if let Some((reason, diff)) = d.split_once(" | ") {
+                                println!("      reason: {reason}");
+                                if let Some((src_info, dst_info)) = diff.split_once(" vs ") {
+                                    println!("      src   : {}", src_info.trim_start_matches("src="));
+                                    println!("      dst   : {}", dst_info.trim_start_matches("dst="));
+                                } else {
+                                    println!("      detail: {diff}");
+                                }
                             } else {
-                                println!("      detail: {diff}");
+                                println!("      detail: {d}");
                             }
-                        } else {
-                            println!("      detail: {d}");
                         }
                     }
                 }
-            }
-            let others: Vec<&SyncBackupItemResult> = report
-                .items
-                .iter()
-                .filter(|i| i.status != "conflict" && i.status != "error")
-                .collect();
-            for item in others.iter().take(30) {
-                let detail = item
-                    .detail
-                    .as_deref()
-                    .map(|d| format!(" ({d})"))
-                    .unwrap_or_default();
-                println!(
-                    "  - [{:<17}] {}:{} -> {}{}",
-                    item.status, item.src_storage_id, item.rel_path, report.dst_storage_id, detail
-                );
-            }
-            if others.len() > 30 {
-                println!("  ... and {} more item(s)", others.len() - 30);
+                let others: Vec<&SyncBackupItemResult> = report
+                    .items
+                    .iter()
+                    .filter(|i| i.status != "conflict" && i.status != "error")
+                    .collect();
+                for item in others.iter().take(30) {
+                    let detail = item
+                        .detail
+                        .as_deref()
+                        .map(|d| format!(" ({d})"))
+                        .unwrap_or_default();
+                    println!(
+                        "  - [{:<17}] {}:{} -> {}{}",
+                        item.status, item.src_storage_id, item.rel_path, report.dst_storage_id, detail
+                    );
+                }
+                if others.len() > 30 {
+                    println!("  ... and {} more item(s)", others.len() - 30);
+                }
             }
         }
     }
-    Ok(())
+    Ok(report)
+}
+
+#[derive(Debug, Serialize)]
+struct BackupCommandReport {
+    dry_run: bool,
+    targets: Vec<SyncBackupReport>,
 }
 
 fn cmd_backup(
@@ -11541,12 +11589,15 @@ fn cmd_backup(
         anyhow::bail!("オンラインの Managed Backup ストレージが見つかりません。NAS や外付け HDD の接続を確認してください。");
     }
 
-    // 1. Preview (dry-run) for each online target
+    // 1. Preview (dry-run) for each online target (suppress stdout when JSON or when applying in JSONL)
+    let emit_preview_per_target = matches!(format, OutputFormat::Text)
+        || (matches!(format, OutputFormat::Jsonl) && args.dry_run);
+    let mut preview_reports: Vec<SyncBackupReport> = Vec::with_capacity(online_targets.len());
     for st in &online_targets {
         if matches!(format, OutputFormat::Text) {
             println!("=== バックアップ予定プレビュー -> [{}] ===", st.id);
         }
-        cmd_sync_backup(
+        let rep = cmd_sync_backup(
             config_path,
             SyncBackupOpts {
                 dst_storage_id: &st.id,
@@ -11558,12 +11609,21 @@ fn cmd_backup(
                 cooldown_secs: args.cooldown_secs,
                 dry_run: true,
                 quiet,
+                emit_output: emit_preview_per_target,
             },
             format,
         )?;
+        preview_reports.push(rep);
     }
 
     if args.dry_run {
+        if matches!(format, OutputFormat::Json) {
+            let out = BackupCommandReport {
+                dry_run: true,
+                targets: preview_reports,
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         return Ok(());
     }
 
@@ -11573,17 +11633,21 @@ fn cmd_backup(
             "上記の内容で [{}] へバックアップ同期を実行しますか？",
             names.join(", ")
         ))? {
-            println!("バックアップをキャンセルしました。");
+            if matches!(format, OutputFormat::Text) {
+                println!("バックアップをキャンセルしました。");
+            }
             return Ok(());
         }
     }
 
     // 2. Execute sync-backup for each online target
+    let emit_apply_per_target = !matches!(format, OutputFormat::Json);
+    let mut apply_reports: Vec<SyncBackupReport> = Vec::with_capacity(online_targets.len());
     for st in &online_targets {
         if matches!(format, OutputFormat::Text) {
             println!("\n=== バックアップ実行 -> [{}] ===", st.id);
         }
-        cmd_sync_backup(
+        let rep = cmd_sync_backup(
             config_path,
             SyncBackupOpts {
                 dst_storage_id: &st.id,
@@ -11595,9 +11659,19 @@ fn cmd_backup(
                 cooldown_secs: args.cooldown_secs,
                 dry_run: false,
                 quiet,
+                emit_output: emit_apply_per_target,
             },
             format,
         )?;
+        apply_reports.push(rep);
+    }
+
+    if matches!(format, OutputFormat::Json) {
+        let out = BackupCommandReport {
+            dry_run: false,
+            targets: apply_reports,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
     }
 
     Ok(())
@@ -11636,7 +11710,7 @@ fn cmd_import(
         auto.id.clone()
     };
 
-    // 1. Always preview first with recommended defaults
+    // 1. Preview first (suppress structured stdout during apply so `--format json` emits ONE valid JSON doc)
     if matches!(format, OutputFormat::Text) {
         println!(
             "=== 取り込みプレビュー: {} -> [{}] ===",
@@ -11644,6 +11718,7 @@ fn cmd_import(
             dst_id
         );
     }
+    let emit_preview = matches!(format, OutputFormat::Text) || args.dry_run;
     let preview = cmd_ingest(
         config_path,
         IngestOpts {
@@ -11656,6 +11731,7 @@ fn cmd_import(
             workers_override: args.workers,
             dry_run: true,
             quiet,
+            emit_output: emit_preview,
         },
         format,
     )?;
@@ -11665,13 +11741,25 @@ fn cmd_import(
     }
 
     if preview.would_copy == 0 {
-        if matches!(format, OutputFormat::Text) {
-            println!(
-                "新規取り込み対象はありません（発見={}件、取り込み済みスキップ={}件、衝突={}件）。",
-                preview.discovered,
-                preview.skipped_in_catalog + preview.skipped_identical,
-                preview.conflicts
-            );
+        match format {
+            OutputFormat::Json => {
+                let mut final_rep = preview;
+                final_rep.dry_run = false;
+                println!("{}", serde_json::to_string_pretty(&final_rep)?);
+            }
+            OutputFormat::Jsonl => {
+                for item in &preview.items {
+                    println!("{}", serde_json::to_string(item)?);
+                }
+            }
+            OutputFormat::Text => {
+                println!(
+                    "新規取り込み対象はありません（発見={}件、取り込み済みスキップ={}件、衝突={}件）。",
+                    preview.discovered,
+                    preview.skipped_in_catalog + preview.skipped_identical,
+                    preview.conflicts
+                );
+            }
         }
         return Ok(());
     }
@@ -11682,7 +11770,9 @@ fn cmd_import(
             preview.would_copy, dst_id
         ))?
     {
-        println!("取り込みをキャンセルしました。");
+        if matches!(format, OutputFormat::Text) {
+            println!("取り込みをキャンセルしました。");
+        }
         return Ok(());
     }
 
@@ -11701,6 +11791,7 @@ fn cmd_import(
             workers_override: args.workers,
             dry_run: false,
             quiet,
+            emit_output: true,
         },
         format,
     )?;
@@ -12974,6 +13065,7 @@ backup_mode = "external"
         cmd_recover(
             &cfg_path,
             RecoverOpts {
+                reconcile_incomplete: true,
                 cleanup_tmp: true,
                 storage_filter: None,
                 min_age_mins: 0,
@@ -13008,6 +13100,7 @@ backup_mode = "external"
         cmd_recover(
             &cfg_path,
             RecoverOpts {
+                reconcile_incomplete: true,
                 cleanup_tmp: true,
                 storage_filter: None,
                 min_age_mins: 0,
@@ -13094,6 +13187,7 @@ backup_mode = "external"
         cmd_recover(
             &cfg_path,
             RecoverOpts {
+                reconcile_incomplete: false,
                 cleanup_tmp: false,
                 storage_filter: None,
                 min_age_mins: 30,
@@ -13129,6 +13223,7 @@ backup_mode = "external"
         cmd_recover(
             &cfg_path,
             RecoverOpts {
+                reconcile_incomplete: false,
                 cleanup_tmp: false,
                 storage_filter: None,
                 min_age_mins: 30,
@@ -14684,5 +14779,196 @@ backup_mode = "none"
         // Disk files untouched
         assert!(p_raw.is_file());
         assert!(p_jpg.is_file());
+    }
+
+    #[test]
+    fn codex_review_regressions_prefix_limits_and_journal_isolation() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let hot_root = dir.path().join("hot");
+        std::fs::create_dir_all(hot_root.join("2017")).unwrap();
+        std::fs::create_dir_all(hot_root.join("old/2017")).unwrap();
+        std::fs::create_dir_all(hot_root.join("20170")).unwrap();
+
+        let p_in = hot_root.join("2017/a.jpg");
+        let p_nested = hot_root.join("old/2017/b.jpg");
+        let p_sibling = hot_root.join("20170/c.jpg");
+        std::fs::write(&p_in, b"file-a-2017").unwrap();
+        std::fs::write(&p_nested, b"file-b-old-2017").unwrap();
+        std::fs::write(&p_sibling, b"file-c-20170").unwrap();
+
+        let cfg_path = dir.path().join("wing-photovault.toml");
+        let toml_text = format!(
+            r#"[general]
+db_path = "{}"
+[host]
+id = "host1"
+name = "Host 1"
+[[storages]]
+id = "hot_test"
+root = "{}"
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+"#,
+            db_path.to_string_lossy().replace('\\', "/"),
+            hot_root.to_string_lossy().replace('\\', "/")
+        );
+        std::fs::write(&cfg_path, toml_text).unwrap();
+
+        cmd_scan(
+            &cfg_path,
+            ScanOpts {
+                storage_filter: None,
+                full: true,
+                export_jsonl: false,
+                cooldown_every: 0,
+                cooldown_secs: 0,
+                max_files: None,
+                quiet: true,
+                format: OutputFormat::Json,
+            },
+        )
+        .unwrap();
+
+        // Regression #3: `path_prefix` ("2017/") MUST only match `2017/a.jpg`,
+        // NEVER `old/2017/b.jpg` or `20170/c.jpg`.
+        let db = Database::open_read_only(&db_path).unwrap();
+        let prefix_rows = db
+            .find(&FindFilter {
+                storage_id: Some("hot_test".into()),
+                path_prefix: Some("2017/".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(prefix_rows.len(), 1);
+        assert_eq!(prefix_rows[0].rel_path, "2017/a.jpg");
+
+        // Regression #5: `find` with `limit: Some(0)` or `None` returns ALL 3 rows (not 1),
+        // and negative `--limit -1` is rejected by clap.
+        let all_zero = db
+            .find(&FindFilter {
+                limit: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all_zero.len(), 3);
+        assert!(Cli::try_parse_from(["wingpv", "find", "--limit", "-1"]).is_err());
+        drop(db);
+
+        // Regression #4: `missing --prune --limit 1` deletes at most 1 of 3 missing records
+        std::fs::remove_file(&p_in).unwrap();
+        std::fs::remove_file(&p_nested).unwrap();
+        std::fs::remove_file(&p_sibling).unwrap();
+        cmd_scan(
+            &cfg_path,
+            ScanOpts {
+                storage_filter: None,
+                full: false,
+                export_jsonl: false,
+                cooldown_every: 0,
+                cooldown_secs: 0,
+                max_files: None,
+                quiet: true,
+                format: OutputFormat::Json,
+            },
+        )
+        .unwrap();
+
+        cmd_prune_missing(
+            &cfg_path,
+            Some("hot_test".into()),
+            None,
+            None,
+            Some(1),
+            Some(1),
+            false,
+            false,
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let db = Database::open_read_only(&db_path).unwrap();
+        let remaining_missing = db
+            .find(&FindFilter {
+                presence: Some("missing".into()),
+                limit: None,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(remaining_missing.len(), 2);
+        drop(db);
+
+        // Regression #1: `journal --ack <ID>` MUST NOT reconcile unrelated `planned` entries
+        let db = Database::open(&db_path).unwrap();
+        let planned_id = db
+            .insert_journal_entry(&JournalEntryInput {
+                op_group_id: "g-planned".into(),
+                op_type: "backup".into(),
+                state: "planned".into(),
+                host_id: Some("host1".into()),
+                asset_id: None,
+                file_id: None,
+                src_storage_id: Some("hot_test".into()),
+                src_rel_path: Some("2017/a.jpg".into()),
+                dst_storage_id: None,
+                dst_rel_path: None,
+                expected_algo: None,
+                expected_hash: None,
+                actual_hash: None,
+                byte_size: None,
+                error_message: None,
+            })
+            .unwrap();
+        let failed_id = db
+            .insert_journal_entry(&JournalEntryInput {
+                op_group_id: "g-failed".into(),
+                op_type: "backup".into(),
+                state: "failed".into(),
+                host_id: Some("host1".into()),
+                asset_id: None,
+                file_id: None,
+                src_storage_id: Some("hot_test".into()),
+                src_rel_path: Some("2017/b.jpg".into()),
+                dst_storage_id: None,
+                dst_rel_path: None,
+                expected_algo: None,
+                expected_hash: None,
+                actual_hash: None,
+                byte_size: None,
+                error_message: Some("simulated error".into()),
+            })
+            .unwrap();
+        drop(db);
+
+        cmd_recover(
+            &cfg_path,
+            RecoverOpts {
+                reconcile_incomplete: false,
+                cleanup_tmp: false,
+                storage_filter: None,
+                min_age_mins: 30,
+                limit: None,
+                resolve_failed: false,
+                ack_ids: &[failed_id.to_string()],
+                ignore_ids: &[],
+                reason: Some("acked only failed_id"),
+                dry_run: false,
+            },
+            true,
+            OutputFormat::Json,
+        )
+        .unwrap();
+
+        let db = Database::open_read_only(&db_path).unwrap();
+        assert_eq!(
+            db.get_journal_entry(failed_id).unwrap().unwrap().state,
+            "resolved"
+        );
+        // Unrelated `planned` entry MUST remain untouched!
+        assert_eq!(
+            db.get_journal_entry(planned_id).unwrap().unwrap().state,
+            "planned"
+        );
     }
 }
