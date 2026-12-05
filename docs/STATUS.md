@@ -143,9 +143,9 @@
   - `quarantine`（既定 `-l/--list` で隔離ボックス一覧、`--restore <ID>` / `--restore-all` で復元、旧 `restore` 廃止）。
   - `journal`（既定 `-l/--list` / `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp`、旧 `recover` 廃止）。
   - `missing`（既定 `-l/--list` / `--prune`、`--limit` 統一、旧 `prune-missing` 廃止）。
-- [ ] **Step C-3: 日常コマンドの重複解消（`import` / `backup`）**
-  - `ingest` の詳細オプションを `import` へ統合し、`ingest` を廃止。
-  - `sync-backup` の詳細オプションを `backup` へ統合し、`sync-backup` を廃止。
+- [x] **Step C-3: 日常コマンドの重複解消（`import` / `backup`）**
+  - `ingest` の詳細オプション（`--layout`, `--event`, `--no-camera-dir`, `--no-sidecars`, `--workers`）を `import` へ統合し、`ingest` を廃止。
+  - `sync-backup` の詳細オプション（`--no-sidecars`, `--limit`, `--cooldown-every`, `--cooldown-secs`）を `backup` へ統合し、`sync-backup` を廃止。
 - [ ] **Step C-4: `stats` の 3 サブコマンド分割（`storage` / `gear` / `photos`）**
   - `stats`（全体サマリー）、`stats storage`（ドメイン・フォーマット・網羅・`--export-svg`）、`stats gear`（カメラ・レンズ・`--history`・`--cost`・`--split-extenders`・`--export-svg`）、`stats photos`（`--by-year`・`--focal`・`--35mm`）。
 - [ ] **Step C-5: 保守サブコマンド集約（`db` / `manifest`）＆ Mini UI・ドキュメント同期**

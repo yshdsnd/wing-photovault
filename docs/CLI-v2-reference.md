@@ -78,11 +78,11 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 - 共通グループ: `[G]` `[M]`
 - 固有オプション:
   - `--to <STORAGE_ID>`: 取り込み先の管理ストレージ ID（省略時は最優先の Hot SSD を自動選定）
-  - `--layout <LAYOUT>`: 日付フォルダ構成（既定: `YYYY/YYYY_MM_DD`、他に `YYYY/MM/YYYY_MM_DD`, `YYYY_MM_DD`）
-  - `--camera-dir`: 機種別サブフォルダを自動作成
-  - `--event <NAME>`: 日付フォルダ末尾へイベント名を付与（例: `2026_12_01_Tsuiki`）
+  - `--event <NAME>`: 日付フォルダ末尾へイベント名を付与（例: `2026_12_01_Tsuiki`、旧 `--subdir` もエイリアス対応）
+  - `--layout <LAYOUT>`: 日付フォルダ構成（既定: `YYYY/YYYY_MM_DD`、他に `YYYY/MM/YYYY_MM_DD`, `YYYY-MM-DD`, `flat`）
+  - `--no-camera-dir`: カメラ側サブフォルダ（`100EOSR5` 等）を維持せず日付フォルダ直下へ配置（既定: 維持して連番衝突を防止）
+  - `--no-sidecars`: カード内の `.xmp` / `.thm` サイドカーを除外（既定: 同梱）
   - `--workers <N>`: 並列コピー／ハッシュワーカー数を上書き
-  - `--no-auto-backup`: 取り込み後の自動バックアップ提案を抑制
 - 使用例:
   ```powershell
   wingpv import L:\DCIM -n
@@ -96,7 +96,8 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--from <STORAGE_ID>`: バックアップ元ストレージを 1 つに限定（省略時は全オンライン管理ストレージ）
   - `--to <STORAGE_ID>`: バックアップ先 Managed Backup を 1 つに限定（省略時は全オンライン Managed Backup）
   - `--skip-exported`: 親 Asset の原本が宛先障害ドメインにバックアップ済みの場合のみ、`role = 'exported'` 派生 JPEG を安全スキップ
-  - `--workers <N>`: 並列コピーワーカー数を上書き
+  - `--no-sidecars`: `.xmp` / `.thm` サイドカーを除外（既定: 同梱）
+  - `--cooldown-every <N>` / `--cooldown-secs <N>`: HDD 温度保護のクールダウン設定
 - 使用例:
   ```powershell
   wingpv backup -n

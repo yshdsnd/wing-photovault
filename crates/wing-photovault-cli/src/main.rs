@@ -387,40 +387,6 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Safely ingest new photos/videos from temporary removable media (SD / CFexpress card) into a managed storage (card is read-only and never registered in storages)
-    Ingest {
-        /// Source directory on the memory card (read-only; never mutated or deleted)
-        source: PathBuf,
-
-        /// Destination managed storage ID configured in the TOML file (e.g. ssd_hot_g)
-        #[arg(long)]
-        to: String,
-
-        /// Folder layout under destination root: YYYY/YYYY_MM_DD (default), YYYY/MM/YYYY_MM_DD, YYYY-MM-DD, or flat
-        #[arg(long, default_value = "YYYY/YYYY_MM_DD")]
-        date_layout: String,
-
-        /// Optional safe folder suffix appended to the date folder (e.g. vacation -> 2026/2026_08_15_vacation/)
-        #[arg(long)]
-        subdir: Option<String>,
-
-        /// Preserve the camera subfolder name from the card (e.g. 100EOSR5, 100EOSR6) under the date folder to avoid filename collisions across rollovers or multiple bodies
-        #[arg(long)]
-        preserve_camera_dir: bool,
-
-        /// Also ingest sidecar files (.xmp, .thm) from the card
-        #[arg(long)]
-        include_sidecars: bool,
-
-        /// Override parallel I/O worker count for this ingest run (e.g. 8 for CFexpress, 2-4 for SD)
-        #[arg(long)]
-        workers: Option<usize>,
-
-        /// Preview ingest plan without creating directories, copying files, or modifying DB/journal
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-    },
-
     /// Inspect quarantined files or restore them back to their original path with hash verification and preserved Asset ID
     Quarantine {
         /// List currently active quarantined files (default read-only behavior)
@@ -440,41 +406,6 @@ enum Commands {
         limit: usize,
 
         /// Preview restore plan without writing files or modifying DB/journal
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-    },
-
-    /// Push unbacked files to a configured Managed Backup storage (verified copy + journal + DB index; refuses read_only/external backups)
-    SyncBackup {
-        /// Destination Managed Backup storage ID (must have tier="backup", backup_mode="managed", access_mode="managed")
-        #[arg(long)]
-        to: String,
-
-        /// Restrict source files to a single storage ID (default: all online non-destination storages)
-        #[arg(long)]
-        from: Option<String>,
-
-        /// Also sync sidecar files (.xmp, .thm)
-        #[arg(long)]
-        include_sidecars: bool,
-
-        /// Skip `role=exported` derivative JPEGs when their parent Asset original is already backed up on the target domain
-        #[arg(long)]
-        skip_exported: bool,
-
-        /// Maximum number of unique contents to sync in this run (0 = unlimited)
-        #[arg(long, default_value_t = 0)]
-        limit: usize,
-
-        /// Pause for `--cooldown-secs` every N synced files
-        #[arg(long, default_value_t = 0)]
-        cooldown_every: usize,
-
-        /// Cooldown sleep duration in seconds
-        #[arg(long, default_value_t = 0)]
-        cooldown_secs: u64,
-
-        /// Preview backup sync plan without creating directories, copying files, or modifying DB/journal
         #[arg(short = 'n', long)]
         dry_run: bool,
     },
@@ -748,8 +679,20 @@ struct ImportArgs {
     to: Option<String>,
 
     /// 日付フォルダ末尾に付けるイベント名（例: vacation -> 2026_08_15_vacation）
+    #[arg(long = "event", alias = "subdir")]
+    event: Option<String>,
+
+    /// 日付フォルダ構成（YYYY/YYYY_MM_DD [既定], YYYY/MM/YYYY_MM_DD, YYYY-MM-DD, flat）
+    #[arg(long = "layout", alias = "date-layout", default_value = "YYYY/YYYY_MM_DD")]
+    layout: String,
+
+    /// カメラ側サブフォルダ（100EOSR5 等）を維持せず日付フォルダ直下へ配置（既定: 維持して連番衝突を防止）
     #[arg(long)]
-    subdir: Option<String>,
+    no_camera_dir: bool,
+
+    /// カード内のサイドカーファイル（.xmp, .thm）を除外（既定: 同梱）
+    #[arg(long)]
+    no_sidecars: bool,
 
     /// 並列処理ワーカー数を上書き（例: CFexpress なら 8、SD なら 2〜4）
     #[arg(long)]
@@ -766,17 +709,33 @@ struct ImportArgs {
 
 #[derive(Debug, Args)]
 struct BackupArgs {
-    /// 同期先を特定の Managed Backup ストレージ ID に限定
+    /// 同期先を特定の Managed Backup ストレージ ID に限定（省略時はオンラインの全 Managed Backup）
     #[arg(long)]
     to: Option<String>,
 
-    /// 同期元を特定のストレージ ID に限定
+    /// 同期元を特定のストレージ ID に限定（省略時はオンラインの全非バックアップストレージ）
     #[arg(long)]
     from: Option<String>,
 
     /// 親 Asset のオリジナルがバックアップ済みの派生 JPEG（role=exported）を除外
     #[arg(long)]
     skip_exported: bool,
+
+    /// サイドカーファイル（.xmp, .thm）を同期対象から除外（既定: 同梱）
+    #[arg(long)]
+    no_sidecars: bool,
+
+    /// 今回の実行で同期するユニークコンテンツの最大件数（0 = 無制限）
+    #[arg(long, default_value_t = 0)]
+    limit: usize,
+
+    /// N 件同期ごとに `--cooldown-secs` 秒休止（HDD 発熱対策）
+    #[arg(long, default_value_t = 0)]
+    cooldown_every: usize,
+
+    /// クールダウン休止の秒数
+    #[arg(long, default_value_t = 0)]
+    cooldown_secs: u64,
 
     /// 確認プロンプトを省略して実行（スケジュール実行向け）
     #[arg(long)]
@@ -1067,27 +1026,8 @@ fn run_main() -> Result<()> {
         Commands::Check { details, no_cache } => {
             ux::cmd_check(&config_path, details, no_cache, cli.quiet, boot.lang, cli.format)
         }
-        Commands::Import(args) => cmd_import(
-            &config_path,
-            &args.source,
-            args.to.as_deref(),
-            args.subdir.as_deref(),
-            args.workers,
-            args.yes,
-            args.dry_run,
-            cli.quiet,
-            cli.format,
-        ),
-        Commands::Backup(args) => cmd_backup(
-            &config_path,
-            args.to.as_deref(),
-            args.from.as_deref(),
-            args.skip_exported,
-            args.yes,
-            args.dry_run,
-            cli.quiet,
-            cli.format,
-        ),
+        Commands::Import(args) => cmd_import(&config_path, &args, cli.quiet, cli.format),
+        Commands::Backup(args) => cmd_backup(&config_path, &args, cli.quiet, cli.format),
         Commands::Init { write_config } => cmd_init(&config_path, write_config, cli.format),
         Commands::Scan {
             target,
@@ -1431,31 +1371,6 @@ fn run_main() -> Result<()> {
                 )
             }
         }
-        Commands::Ingest {
-            source,
-            to,
-            date_layout,
-            subdir,
-            preserve_camera_dir,
-            include_sidecars,
-            workers,
-            dry_run,
-        } => cmd_ingest(
-            &config_path,
-            IngestOpts {
-                source: &source,
-                dst_storage_id: &to,
-                date_layout_raw: &date_layout,
-                subdir: subdir.as_deref(),
-                preserve_camera_dir,
-                include_sidecars,
-                workers_override: workers,
-                dry_run,
-                quiet: cli.quiet,
-            },
-            cli.format,
-        )
-        .map(|_| ()),
         Commands::Quarantine {
             list,
             restore,
@@ -1484,30 +1399,6 @@ fn run_main() -> Result<()> {
                 )
             }
         }
-        Commands::SyncBackup {
-            to,
-            from,
-            include_sidecars,
-            skip_exported,
-            limit,
-            cooldown_every,
-            cooldown_secs,
-            dry_run,
-        } => cmd_sync_backup(
-            &config_path,
-            SyncBackupOpts {
-                dst_storage_id: &to,
-                from_storage_id: from.as_deref(),
-                include_sidecars,
-                skip_exported,
-                limit: (limit > 0).then_some(limit),
-                cooldown_every,
-                cooldown_secs,
-                dry_run,
-                quiet: cli.quiet,
-            },
-            cli.format,
-        ),
         Commands::Benchmark {
             path,
             limit,
@@ -5475,7 +5366,7 @@ fn diagnose_failed_journal_entry(
         || err_lower.contains("timed out")
         || err_lower.contains("network")
     {
-        "ストレージオフライン/一時I/Oエラー: 接続後に `wingpv backup`（または `sync-backup` / `import`）を再実行すると自動で resolved になります".to_string()
+        "ストレージオフライン/一時I/Oエラー: 接続後に `wingpv backup`（または `import`）を再実行すると自動で resolved になります".to_string()
     } else if row.op_type.eq_ignore_ascii_case("verify") {
         format!(
             "整合性検証エラー: 他ストレージの健全コピーから復元し `wingpv verify` で再確認後、`wingpv journal --ack {}`（意図的に無視する場合は `--ignore {}`）",
@@ -11529,17 +11420,17 @@ fn cmd_sync_backup(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cmd_backup(
     config_path: &Path,
-    to_filter: Option<&str>,
-    from_filter: Option<&str>,
-    skip_exported: bool,
-    yes: bool,
-    dry_run: bool,
+    args: &BackupArgs,
     quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    let to_filter = args.to.as_deref();
+    let from_filter = args.from.as_deref();
+    let include_sidecars = !args.no_sidecars;
+    let limit = (args.limit > 0).then_some(args.limit);
+
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
 
@@ -11592,11 +11483,11 @@ fn cmd_backup(
             SyncBackupOpts {
                 dst_storage_id: &st.id,
                 from_storage_id: from_filter,
-                include_sidecars: true,
-                skip_exported,
-                limit: None,
-                cooldown_every: 0,
-                cooldown_secs: 0,
+                include_sidecars,
+                skip_exported: args.skip_exported,
+                limit,
+                cooldown_every: args.cooldown_every,
+                cooldown_secs: args.cooldown_secs,
                 dry_run: true,
                 quiet,
             },
@@ -11604,11 +11495,11 @@ fn cmd_backup(
         )?;
     }
 
-    if dry_run {
+    if args.dry_run {
         return Ok(());
     }
 
-    if !yes {
+    if !args.yes {
         let names: Vec<&str> = online_targets.iter().map(|s| s.id.as_str()).collect();
         if !ux::confirm_yes_no(&format!(
             "上記の内容で [{}] へバックアップ同期を実行しますか？",
@@ -11629,11 +11520,11 @@ fn cmd_backup(
             SyncBackupOpts {
                 dst_storage_id: &st.id,
                 from_storage_id: from_filter,
-                include_sidecars: true,
-                skip_exported,
-                limit: None,
-                cooldown_every: 0,
-                cooldown_secs: 0,
+                include_sidecars,
+                skip_exported: args.skip_exported,
+                limit,
+                cooldown_every: args.cooldown_every,
+                cooldown_secs: args.cooldown_secs,
                 dry_run: false,
                 quiet,
             },
@@ -11644,18 +11535,18 @@ fn cmd_backup(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cmd_import(
     config_path: &Path,
-    source: &Path,
-    to_override: Option<&str>,
-    subdir: Option<&str>,
-    workers: Option<usize>,
-    yes: bool,
-    dry_run: bool,
+    args: &ImportArgs,
     quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    let source = &args.source;
+    let to_override = args.to.as_deref();
+    let subdir = args.event.as_deref();
+    let preserve_camera_dir = !args.no_camera_dir;
+    let include_sidecars = !args.no_sidecars;
+
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
 
@@ -11690,18 +11581,18 @@ fn cmd_import(
         IngestOpts {
             source,
             dst_storage_id: &dst_id,
-            date_layout_raw: "YYYY/YYYY_MM_DD",
+            date_layout_raw: &args.layout,
             subdir,
-            preserve_camera_dir: true,
-            include_sidecars: true,
-            workers_override: workers,
+            preserve_camera_dir,
+            include_sidecars,
+            workers_override: args.workers,
             dry_run: true,
             quiet,
         },
         format,
     )?;
 
-    if dry_run {
+    if args.dry_run {
         return Ok(());
     }
 
@@ -11717,7 +11608,7 @@ fn cmd_import(
         return Ok(());
     }
 
-    if !yes
+    if !args.yes
         && !ux::confirm_yes_no(&format!(
             "上記の内容（新規 {} 件）で [{}] へ取り込みを実行しますか？",
             preview.would_copy, dst_id
@@ -11735,11 +11626,11 @@ fn cmd_import(
         IngestOpts {
             source,
             dst_storage_id: &dst_id,
-            date_layout_raw: "YYYY/YYYY_MM_DD",
+            date_layout_raw: &args.layout,
             subdir,
-            preserve_camera_dir: true,
-            include_sidecars: true,
-            workers_override: workers,
+            preserve_camera_dir,
+            include_sidecars,
+            workers_override: args.workers,
             dry_run: false,
             quiet,
         },
@@ -14340,6 +14231,74 @@ failure_domain = "local"
             }
             other => panic!("expected Missing, got {other:?}"),
         }
+
+        // Step C-3: import & backup (`ba`) with merged ingest/sync-backup options
+        // (Note: `im` becomes unambiguous once Step C-5 moves `import-manifest` into `manifest import`.)
+        let im = Cli::try_parse_from([
+            "wingpv",
+            "import",
+            r"L:\DCIM",
+            "--to",
+            "ssd_hot_j",
+            "--event",
+            "Tsuiki",
+            "--layout",
+            "YYYY-MM-DD",
+            "--no-camera-dir",
+            "--no-sidecars",
+            "--workers",
+            "8",
+            "-n",
+        ])
+        .unwrap();
+        match im.command {
+            Commands::Import(args) => {
+                assert_eq!(args.to.as_deref(), Some("ssd_hot_j"));
+                assert_eq!(args.event.as_deref(), Some("Tsuiki"));
+                assert_eq!(args.layout, "YYYY-MM-DD");
+                assert!(args.no_camera_dir);
+                assert!(args.no_sidecars);
+                assert_eq!(args.workers, Some(8));
+                assert!(args.dry_run);
+            }
+            other => panic!("expected Import, got {other:?}"),
+        }
+
+        let ba = Cli::try_parse_from([
+            "wingpv",
+            "ba",
+            "--from",
+            "ssd_hot_j",
+            "--to",
+            "nas_backup",
+            "--skip-exported",
+            "--no-sidecars",
+            "--limit",
+            "100",
+            "--cooldown-every",
+            "50",
+            "--cooldown-secs",
+            "5",
+            "-n",
+        ])
+        .unwrap();
+        match ba.command {
+            Commands::Backup(args) => {
+                assert_eq!(args.from.as_deref(), Some("ssd_hot_j"));
+                assert_eq!(args.to.as_deref(), Some("nas_backup"));
+                assert!(args.skip_exported);
+                assert!(args.no_sidecars);
+                assert_eq!(args.limit, 100);
+                assert_eq!(args.cooldown_every, 50);
+                assert_eq!(args.cooldown_secs, 5);
+                assert!(args.dry_run);
+            }
+            other => panic!("expected Backup, got {other:?}"),
+        }
+
+        // Removed redundant commands must be rejected cleanly
+        assert!(Cli::try_parse_from(["wingpv", "ingest", r"L:\DCIM"]).is_err());
+        assert!(Cli::try_parse_from(["wingpv", "sync-backup", "--to", "nas"]).is_err());
     }
 
     #[test]
