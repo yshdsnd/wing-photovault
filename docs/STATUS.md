@@ -146,8 +146,9 @@
 - [x] **Step C-3: 日常コマンドの重複解消（`import` / `backup`）**
   - `ingest` の詳細オプション（`--layout`, `--event`, `--no-camera-dir`, `--no-sidecars`, `--workers`）を `import` へ統合し、`ingest` を廃止。
   - `sync-backup` の詳細オプション（`--no-sidecars`, `--limit`, `--cooldown-every`, `--cooldown-secs`）を `backup` へ統合し、`sync-backup` を廃止。
-- [ ] **Step C-4: `stats` の 3 サブコマンド分割（`storage` / `gear` / `photos`）**
-  - `stats`（全体サマリー）、`stats storage`（ドメイン・フォーマット・網羅・`--export-svg`）、`stats gear`（カメラ・レンズ・`--history`・`--cost`・`--split-extenders`・`--export-svg`）、`stats photos`（`--by-year`・`--focal`・`--35mm`）。
+- [x] **Step C-4: `stats` の 3 サブコマンド分割（`storage` / `gear` / `photos`）**
+  - `stats`（全体サマリー）、`stats storage`（ドメイン・フォーマット・網羅・`--coverage-metric`・`--export-svg`）、`stats gear`（カメラ・レンズ・`--history`・`--cost`・`--split-extenders`・`--export-svg`）、`stats photos`（`--by-year`・`--focal`・`--35mm`）。
+  - 共通フィルタ（`--percent`, `--year`, `--camera`, `--lens`, `--no-cache`）は `global = true` でサブコマンド前後どちらでも指定可能、かつ `stats s/g/p` の短縮推論およびネスト日本語ヘルプに対応。
 - [ ] **Step C-5: 保守サブコマンド集約（`db` / `manifest`）＆ Mini UI・ドキュメント同期**
   - `db`（`init`/`status`/`backup`/`restore`/`normalize-lenses`）と `manifest`（`export`/`emit`/`import`）へ集約し旧フラットコマンドを廃止。
   - `tools/wingpv-mini-ui` の CLI 呼び出し、`crates/wing-photovault-cli/src/ux.rs` 日本語ヘルプ、`tests/cli_e2e.rs`、`docs/AI_OPERATOR_GUIDE.md`、`docs/ARCHITECTURE_AND_GUIDE.md` を同期更新。

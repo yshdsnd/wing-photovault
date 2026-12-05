@@ -160,6 +160,25 @@ pub fn localize_cli_command(
                 arg
             }
         });
+        s = s.mut_subcommands(|nested| {
+            let nested_key = format!("{} {}", name, nested.get_name());
+            let mut ns = if let Some(text) = localized_subcommand_about(&nested_key, lang) {
+                nested.about(text)
+            } else {
+                nested
+            };
+            ns = ns.mut_args(|arg| {
+                let id = arg.get_id().as_str().to_string();
+                if let Some(h) = localized_subcommand_arg_help(&nested_key, &id, lang)
+                    .or_else(|| localized_subcommand_arg_help(&name, &id, lang))
+                {
+                    arg.help(h)
+                } else {
+                    arg
+                }
+            });
+            ns
+        });
         if !is_basic && !show_expert {
             s = s.hide(true);
         }
@@ -327,29 +346,32 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("derivatives", "limit", UiLang::Ja) => Some("表示する件数／サンプル件数（0 で全件）"),
         ("derivatives", "dry_run", UiLang::Ja) => Some("DB を変更せずに紐付け／解除予定のみプレビュー"),
 
-        // stats
+        // stats (common options shared across storage / gear / photos)
         ("stats", "percent", UiLang::Ja) => Some("バックアップ率・フォーマット・カメラ・レンズの割合（%）を表示"),
-        ("stats", "by_domain", UiLang::Ja) => Some("バックアップ障害ドメイン別の内訳を表示"),
-        ("stats", "by_format", UiLang::Ja) => Some("ファイル形式別（cr3 / jpeg / mp4 等）の内訳を表示"),
-        ("stats", "by_camera", UiLang::Ja) => Some("カメラ機種別の撮影アセット数を表示"),
-        ("stats", "by_lens", UiLang::Ja) => Some("レンズ別の撮影アセット数を表示"),
-        ("stats", "all", UiLang::Ja) => Some("基本内訳をまとめて表示（--by-domain / --by-format / --by-camera / --by-lens）"),
-        ("stats", "by_year", UiLang::Ja) => Some("年別の撮影枚数・撮影日数・最多カメラ／レンズを表示"),
-        ("stats", "gear_history", UiLang::Ja) => Some("カメラ・レンズ別の使用期間タイムラインを表示"),
-        ("stats", "cost_per_shot", UiLang::Ja) => Some("`[stats.camera_prices]` / `[stats.lens_prices]` から 1 ショット単価を算出"),
-        ("stats", "split_extenders", UiLang::Ja) => Some("レンズ＋テレコン表記を分離して親レンズ・テレコン双方を集計"),
-        ("stats", "focal_dist", UiLang::Ja) => Some("焦点距離分布ヒストグラムと頻出焦点距離（mm）を表示"),
-        ("stats", "focal_35mm", UiLang::Ja) => Some("35mm 換算焦点距離分布を表示"),
         ("stats", "year", UiLang::Ja) => Some("4 桁の撮影年で集計を絞り込み（例: 2025）"),
         ("stats", "camera", UiLang::Ja) => Some("カメラ機種名の部分一致で集計を絞り込み"),
         ("stats", "lens", UiLang::Ja) => Some("レンズ名の部分一致で集計を絞り込み"),
-        ("stats", "export_timeline_svg", UiLang::Ja) => Some("ダークテーマの機材タイムライン SVG を指定パスへ出力"),
-        ("stats", "min_shots", UiLang::Ja) => Some("`--export-timeline-svg` に含める最小ショット数"),
-        ("stats", "exclude_camera", UiLang::Ja) => Some("`--export-timeline-svg` から除外するカメラ機種名（複数指定可）"),
-        ("stats", "coverage", UiLang::Ja) => Some("ストレージ横断の分布・ローカル重複・未バックアップマトリクスを表示"),
-        ("stats", "export_coverage_svg", UiLang::Ja) => Some("ストレージ横断分布の帯グラフ（リボン図）SVG を指定パスへ出力"),
-        ("stats", "coverage_by_bytes", UiLang::Ja) => Some("`--export-coverage-svg` の帯幅をファイル数ではなく容量（バイト）基準にする"),
         ("stats", "no_cache", UiLang::Ja) => Some("集計キャッシュを使わず DB から再計算する"),
+
+        // stats storage
+        ("stats storage", "by_domain", UiLang::Ja) => Some("バックアップ障害ドメイン別の内訳を表示"),
+        ("stats storage", "by_format", UiLang::Ja) => Some("ファイル形式別（cr3 / jpeg / mp4 等）の内訳を表示"),
+        ("stats storage", "coverage", UiLang::Ja) => Some("ストレージ横断の分布・ローカル重複・未バックアップマトリクスを表示"),
+        ("stats storage", "coverage_metric", UiLang::Ja) => Some("`--export-svg` の帯幅基準を指定（`assets` [既定] または `bytes`）"),
+        ("stats storage", "export_svg", UiLang::Ja) => Some("ストレージ横断分布の帯グラフ（リボン図）SVG を指定パスへ出力"),
+
+        // stats gear
+        ("stats gear", "history", UiLang::Ja) => Some("カメラ・レンズ別の使用期間タイムラインを表示"),
+        ("stats gear", "cost", UiLang::Ja) => Some("`[stats.camera_prices]` / `[stats.lens_prices]` から 1 ショット単価を算出"),
+        ("stats gear", "split_extenders", UiLang::Ja) => Some("レンズ＋テレコン表記を分離して親レンズ・テレコン双方を集計"),
+        ("stats gear", "export_svg", UiLang::Ja) => Some("ダークテーマの機材タイムライン SVG を指定パスへ出力"),
+        ("stats gear", "min_shots", UiLang::Ja) => Some("`--export-svg` に含める最小ショット数"),
+        ("stats gear", "exclude_camera", UiLang::Ja) => Some("`--export-svg` から除外するカメラ機種名（複数指定可）"),
+
+        // stats photos
+        ("stats photos", "by_year", UiLang::Ja) => Some("年別の撮影枚数・撮影日数・最多カメラ／レンズを表示"),
+        ("stats photos", "focal", UiLang::Ja) => Some("焦点距離分布ヒストグラムと頻出焦点距離（mm）を表示"),
+        ("stats photos", "focal_35mm", UiLang::Ja) => Some("35mm 換算焦点距離分布を表示"),
 
         // duplicates
         ("duplicates", "target", UiLang::Ja) => Some("重複検索対象のストレージ ID（例: `hdd_archive_f`）"),
@@ -496,8 +518,14 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("derivatives", UiLang::En) => Some("[expert] List, preview, link, or unlink exported derivative JPEGs"),
         ("status", UiLang::Ja) => Some("[上級] DB スキーマ・件数・ストレージ一覧を表示"),
         ("status", UiLang::En) => Some("[expert] Show database schema, counts, and storage status"),
-        ("stats", UiLang::Ja) => Some("[上級] 詳細統計・機材年表・焦点距離分布・SVG グラフ出力"),
-        ("stats", UiLang::En) => Some("[expert] Detailed statistics, gear timeline, coverage matrix, and SVG export"),
+        ("stats", UiLang::Ja) => Some("[上級] 全体統計およびジャンル別集計（storage / gear / photos）"),
+        ("stats", UiLang::En) => Some("[expert] Overall statistics and grouped subcommands (storage / gear / photos)"),
+        ("stats storage", UiLang::Ja) => Some("ストレージ・障害ドメイン・形式・網羅マトリクス・リボン図 SVG"),
+        ("stats storage", UiLang::En) => Some("Storage, backup domain, file format, coverage matrix, and ribbon SVG"),
+        ("stats gear", UiLang::Ja) => Some("カメラ・レンズ・テレコン分離・機材年表・1 ショット単価・タイムライン SVG"),
+        ("stats gear", UiLang::En) => Some("Camera, lens, extender split, gear history, cost per shot, and timeline SVG"),
+        ("stats photos", UiLang::Ja) => Some("年別撮影枚数・活動日数・焦点距離分布（実測／35mm 換算）"),
+        ("stats photos", UiLang::En) => Some("Yearly counts, active shooting days, and focal-length (actual & 35mm) distributions"),
         ("duplicates", UiLang::Ja) => Some("[上級] 同一ハッシュの重複ファイル検出・安全な隔離移動"),
         ("duplicates", UiLang::En) => Some("[expert] Detect duplicate files sharing identical content hash and optionally quarantine redundant copies"),
         ("verify", UiLang::Ja) => Some("[上級] ディスク実体のハッシュ再計算によるビットロット・欠損検証"),

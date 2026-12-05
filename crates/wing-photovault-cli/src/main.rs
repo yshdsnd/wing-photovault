@@ -746,94 +746,105 @@ struct BackupArgs {
     dry_run: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CoverageMetric {
+    Assets,
+    Bytes,
+}
+
+#[derive(Debug, Subcommand)]
+enum StatsSubcommand {
+    /// Storage, backup failure-domain, file-format, and cross-storage coverage statistics
+    Storage {
+        /// Include breakdown by backup failure domain
+        #[arg(long)]
+        by_domain: bool,
+
+        /// Include breakdown by file format (cr3, jpeg, mp4, etc.)
+        #[arg(long)]
+        by_format: bool,
+
+        /// Show cross-storage content coverage, local overlaps, and unbacked breakdown
+        #[arg(long)]
+        coverage: bool,
+
+        /// Scale horizontal ribbon widths in `--export-svg` by `assets` (default) or `bytes`
+        #[arg(long, value_enum, default_value_t = CoverageMetric::Assets)]
+        coverage_metric: CoverageMetric,
+
+        /// Export a standalone SVG storage coverage & overlap ribbon diagram to this path
+        #[arg(long)]
+        export_svg: Option<PathBuf>,
+    },
+
+    /// Camera, lens, teleconverter, gear timeline, and cost-per-shot statistics
+    Gear {
+        /// Include chronological camera and lens usage timeline (first..last capture dates)
+        #[arg(long, alias = "gear-history")]
+        history: bool,
+
+        /// Show cost per shot for cameras/lenses configured in [stats.camera_prices] / [stats.lens_prices]
+        #[arg(long, alias = "cost-per-shot")]
+        cost: bool,
+
+        /// Split lens + teleconverter entries (e.g. "+ EXTENDER RF1.4x") so both parent lens and extender are counted
+        #[arg(long)]
+        split_extenders: bool,
+
+        /// Export a standalone dark-theme SVG camera/lens/extender timeline chart to this path
+        #[arg(long)]
+        export_svg: Option<PathBuf>,
+
+        /// Minimum shot count for cameras/lenses included in `--export-svg`
+        #[arg(long, default_value_t = 100)]
+        min_shots: i64,
+
+        /// Exclude camera models matching this substring from `--export-svg` (repeatable)
+        #[arg(long)]
+        exclude_camera: Vec<String>,
+    },
+
+    /// Shooting trends: yearly counts/active days and focal-length (actual & 35mm-equivalent) distributions
+    Photos {
+        /// Include yearly asset counts, active shooting days, and top camera/lens per year
+        #[arg(long)]
+        by_year: bool,
+
+        /// Show focal-length distribution histogram and top exact focal lengths (mm)
+        #[arg(long, alias = "focal-dist")]
+        focal: bool,
+
+        /// Show 35mm-equivalent focal-length distribution (using EXIF 35mm, built-in crop factors, and [stats.camera_crop_factors])
+        #[arg(long = "35mm", alias = "focal-35mm")]
+        focal_35mm: bool,
+    },
+}
+
 #[derive(Debug, Args)]
+#[command(infer_subcommands = true)]
 struct StatsArgs {
+    /// Subcommand (`storage`, `gear`, or `photos`; omit for overall summary)
+    #[command(subcommand)]
+    subcommand: Option<StatsSubcommand>,
+
     /// Also show percentage share for backup coverage, formats, cameras, and lenses
-    #[arg(long)]
+    #[arg(long, global = true)]
     percent: bool,
 
-    /// Include breakdown by backup failure domain
-    #[arg(long)]
-    by_domain: bool,
-
-    /// Include breakdown by file format (cr3, jpeg, mp4, etc.)
-    #[arg(long)]
-    by_format: bool,
-
-    /// Include asset counts by camera model
-    #[arg(long)]
-    by_camera: bool,
-
-    /// Include asset counts by lens model
-    #[arg(long)]
-    by_lens: bool,
-
-    /// Include all standard breakdowns (--by-domain, --by-format, --by-camera, --by-lens)
-    #[arg(long)]
-    all: bool,
-
-    /// Include yearly asset counts, active shooting days, and top camera/lens per year
-    #[arg(long)]
-    by_year: bool,
-
-    /// Include chronological camera and lens usage timeline (first..last capture dates)
-    #[arg(long)]
-    gear_history: bool,
-
-    /// Show cost per shot for cameras/lenses configured in [stats.camera_prices] / [stats.lens_prices]
-    #[arg(long)]
-    cost_per_shot: bool,
-
-    /// Split lens + teleconverter entries (e.g. "+ EXTENDER RF1.4x") so both parent lens and extender are counted
-    #[arg(long)]
-    split_extenders: bool,
-
-    /// Show focal-length distribution histogram and top exact focal lengths (mm); automatically adds 35mm equivalent when non-full-frame cameras are present
-    #[arg(long)]
-    focal_dist: bool,
-
-    /// Show 35mm-equivalent focal-length distribution (using EXIF 35mm, built-in crop factors, and [stats.camera_crop_factors])
-    #[arg(long)]
-    focal_35mm: bool,
-
     /// Filter statistics to a specific 4-digit capture year (e.g. 2025)
-    #[arg(long)]
+    #[arg(long, global = true)]
     year: Option<String>,
 
     /// Filter statistics by camera model substring (case-insensitive)
-    #[arg(long)]
+    #[arg(long, global = true)]
     camera: Option<String>,
 
     /// Filter statistics by lens model substring (case-insensitive)
-    #[arg(long)]
+    #[arg(long, global = true)]
     lens: Option<String>,
 
-    /// Export a standalone dark-theme SVG camera/lens/extender timeline chart to this path
-    #[arg(long)]
-    export_timeline_svg: Option<PathBuf>,
-
-    /// Minimum shot count for cameras/lenses included in `--export-timeline-svg`
-    #[arg(long, default_value_t = 100)]
-    min_shots: i64,
-
-    /// Exclude camera models matching this substring from `--export-timeline-svg` (repeatable)
-    #[arg(long)]
-    exclude_camera: Vec<String>,
-
-    /// Show cross-storage content coverage, local overlaps, and unbacked breakdown
-    #[arg(long)]
-    coverage: bool,
-
-    /// Export a standalone SVG storage coverage & overlap ribbon diagram to this path
-    #[arg(long)]
-    export_coverage_svg: Option<PathBuf>,
-
-    /// Scale horizontal ribbon widths in `--export-coverage-svg` by byte size instead of file count
-    #[arg(long)]
-    coverage_by_bytes: bool,
-
     /// Bypass summary cache and recompute directly from database
-    #[arg(long)]
+    #[arg(long, global = true)]
     no_cache: bool,
 }
 
@@ -1099,58 +1110,83 @@ fn run_main() -> Result<()> {
         Commands::Status => cmd_status(&config_path, cli.quiet, cli.format),
         Commands::Stats(args) => {
             let StatsArgs {
+                subcommand,
                 percent,
-                by_domain,
-                by_format,
-                by_camera,
-                by_lens,
-                all,
-                by_year,
-                gear_history,
-                cost_per_shot,
-                split_extenders,
-                focal_dist,
-                focal_35mm,
                 year,
                 camera,
                 lens,
-                export_timeline_svg,
-                min_shots,
-                exclude_camera,
-                coverage,
-                export_coverage_svg,
-                coverage_by_bytes,
                 no_cache,
             } = *args;
-            cmd_stats(
-                &config_path,
-                StatsOpts {
-                    show_percent: percent,
-                    show_by_domain: by_domain,
-                    show_by_format: by_format,
-                    show_by_camera: by_camera,
-                    show_by_lens: by_lens,
-                    show_all: all,
-                    show_by_year: by_year,
-                    show_gear_history: gear_history,
-                    show_cost_per_shot: cost_per_shot,
+            let mut opts = StatsOpts {
+                show_percent: percent,
+                show_by_domain: false,
+                show_by_format: false,
+                show_by_camera: false,
+                show_by_lens: false,
+                show_all: false,
+                show_by_year: false,
+                show_gear_history: false,
+                show_cost_per_shot: false,
+                split_extenders: false,
+                show_focal_dist: false,
+                show_focal_35mm: false,
+                year,
+                camera,
+                lens,
+                export_timeline_svg: None,
+                min_shots: 100,
+                exclude_camera: Vec::new(),
+                show_coverage: false,
+                export_coverage_svg: None,
+                coverage_by_bytes: false,
+                no_cache,
+                quiet: cli.quiet,
+            };
+            match subcommand {
+                None => {}
+                Some(StatsSubcommand::Storage {
+                    by_domain,
+                    by_format,
+                    coverage,
+                    coverage_metric,
+                    export_svg,
+                }) => {
+                    let any_selected = by_domain || by_format || coverage || export_svg.is_some();
+                    opts.show_by_domain = by_domain || !any_selected;
+                    opts.show_by_format = by_format || !any_selected;
+                    opts.show_coverage = coverage || !any_selected;
+                    opts.coverage_by_bytes = matches!(coverage_metric, CoverageMetric::Bytes);
+                    opts.export_coverage_svg = export_svg;
+                }
+                Some(StatsSubcommand::Gear {
+                    history,
+                    cost,
                     split_extenders,
-                    show_focal_dist: focal_dist,
-                    show_focal_35mm: focal_35mm,
-                    year,
-                    camera,
-                    lens,
-                    export_timeline_svg,
+                    export_svg,
                     min_shots,
                     exclude_camera,
-                    show_coverage: coverage,
-                    export_coverage_svg,
-                    coverage_by_bytes,
-                    no_cache,
-                    quiet: cli.quiet,
-                },
-                cli.format,
-            )
+                }) => {
+                    opts.show_by_camera = true;
+                    opts.show_by_lens = true;
+                    opts.show_gear_history = history;
+                    opts.show_cost_per_shot = cost;
+                    opts.split_extenders = split_extenders;
+                    opts.export_timeline_svg = export_svg;
+                    opts.min_shots = min_shots;
+                    opts.exclude_camera = exclude_camera;
+                }
+                Some(StatsSubcommand::Photos {
+                    by_year,
+                    focal,
+                    focal_35mm,
+                }) => {
+                    let any_selected = by_year || focal || focal_35mm;
+                    opts.show_by_year = by_year || !any_selected;
+                    opts.show_focal_dist = focal || !any_selected;
+                    opts.show_focal_35mm = focal_35mm;
+                }
+            }
+            cmd_stats(&config_path, opts, cli.format)
         }
         Commands::Duplicates {
             target,
@@ -12752,6 +12788,27 @@ backup_mode = "external"
                     h
                 );
             }
+            for nested in sub.get_subcommands() {
+                let n_about = nested.get_about().map(|s| s.to_string()).unwrap_or_default();
+                assert!(
+                    has_non_ascii(&n_about),
+                    "nested subcommand '{} {}' is missing Japanese about: {:?}",
+                    sub.get_name(),
+                    nested.get_name(),
+                    n_about
+                );
+                for arg in nested.get_arguments() {
+                    let h = arg.get_help().map(|s| s.to_string()).unwrap_or_default();
+                    assert!(
+                        has_non_ascii(&h),
+                        "nested subcommand '{} {}' option '{}' is missing Japanese help: {:?}",
+                        sub.get_name(),
+                        nested.get_name(),
+                        arg.get_id(),
+                        h
+                    );
+                }
+            }
         }
     }
 
@@ -14299,6 +14356,109 @@ failure_domain = "local"
         // Removed redundant commands must be rejected cleanly
         assert!(Cli::try_parse_from(["wingpv", "ingest", r"L:\DCIM"]).is_err());
         assert!(Cli::try_parse_from(["wingpv", "sync-backup", "--to", "nas"]).is_err());
+
+        // Step C-4: stats nested subcommands (`storage` / `gear` / `photos`) + abbreviations
+        let st_summary = Cli::try_parse_from(["wingpv", "stats", "--percent"]).unwrap();
+        match st_summary.command {
+            Commands::Stats(args) => {
+                assert!(args.subcommand.is_none());
+                assert!(args.percent);
+            }
+            other => panic!("expected Stats, got {other:?}"),
+        }
+
+        let st_storage = Cli::try_parse_from([
+            "wingpv",
+            "stats",
+            "s",
+            "--coverage",
+            "--coverage-metric",
+            "bytes",
+            "--export-svg",
+            "cov.svg",
+        ])
+        .unwrap();
+        match st_storage.command {
+            Commands::Stats(args) => match args.subcommand {
+                Some(StatsSubcommand::Storage {
+                    coverage,
+                    coverage_metric,
+                    export_svg,
+                    ..
+                }) => {
+                    assert!(coverage);
+                    assert_eq!(coverage_metric, CoverageMetric::Bytes);
+                    assert_eq!(export_svg.as_deref(), Some(Path::new("cov.svg")));
+                }
+                other => panic!("expected StatsSubcommand::Storage, got {other:?}"),
+            },
+            other => panic!("expected Stats, got {other:?}"),
+        }
+
+        let st_gear = Cli::try_parse_from([
+            "wingpv",
+            "stats",
+            "g",
+            "--history",
+            "--cost",
+            "--split-extenders",
+            "--year",
+            "2025",
+            "--export-svg",
+            "gear.svg",
+        ])
+        .unwrap();
+        match st_gear.command {
+            Commands::Stats(args) => {
+                assert_eq!(args.year.as_deref(), Some("2025"));
+                match args.subcommand {
+                    Some(StatsSubcommand::Gear {
+                        history,
+                        cost,
+                        split_extenders,
+                        export_svg,
+                        ..
+                    }) => {
+                        assert!(history);
+                        assert!(cost);
+                        assert!(split_extenders);
+                        assert_eq!(export_svg.as_deref(), Some(Path::new("gear.svg")));
+                    }
+                    other => panic!("expected StatsSubcommand::Gear, got {other:?}"),
+                }
+            }
+            other => panic!("expected Stats, got {other:?}"),
+        }
+
+        let st_photos = Cli::try_parse_from([
+            "wingpv",
+            "stats",
+            "p",
+            "--by-year",
+            "--focal",
+            "--35mm",
+            "--camera",
+            "R5",
+        ])
+        .unwrap();
+        match st_photos.command {
+            Commands::Stats(args) => {
+                assert_eq!(args.camera.as_deref(), Some("R5"));
+                match args.subcommand {
+                    Some(StatsSubcommand::Photos {
+                        by_year,
+                        focal,
+                        focal_35mm,
+                    }) => {
+                        assert!(by_year);
+                        assert!(focal);
+                        assert!(focal_35mm);
+                    }
+                    other => panic!("expected StatsSubcommand::Photos, got {other:?}"),
+                }
+            }
+            other => panic!("expected Stats, got {other:?}"),
+        }
     }
 
     #[test]
