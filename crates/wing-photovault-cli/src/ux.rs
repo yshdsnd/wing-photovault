@@ -94,7 +94,8 @@ pub fn localize_cli_command(
             )
             .arg(
                 clap::Arg::new("version")
-                    .short('V')
+                    .short('v')
+                    .short_alias('V')
                     .long("version")
                     .action(clap::ArgAction::Version)
                     .help("バージョンを表示"),
@@ -119,7 +120,8 @@ pub fn localize_cli_command(
             )
             .arg(
                 clap::Arg::new("version")
-                    .short('V')
+                    .short('v')
+                    .short_alias('V')
                     .long("version")
                     .action(clap::ArgAction::Version)
                     .help("Print version"),
@@ -169,6 +171,8 @@ pub fn localize_cli_command(
 
 fn localized_global_arg_help(arg_id: &str, lang: UiLang) -> Option<&'static str> {
     match (arg_id, lang) {
+        ("_version", UiLang::Ja) => Some("バージョンとビルド時の Git コミットハッシュを表示"),
+        ("_version", UiLang::En) => Some("Print version and build git commit hash"),
         ("config", UiLang::Ja) => Some("TOML 設定ファイルのパス"),
         ("config", UiLang::En) => Some("Path to TOML configuration file"),
         ("format", UiLang::Ja) => Some("出力形式（text / json / jsonl）"),
@@ -222,16 +226,20 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         // find
         ("find", "storage", UiLang::Ja) => Some("ストレージ ID で絞り込み"),
         ("find", "storage", UiLang::En) => Some("Filter by storage ID"),
-        ("find", "ext_format", UiLang::Ja) => Some("フォーマットで絞り込み（例: cr3, jpeg）"),
-        ("find", "ext_format", UiLang::En) => Some("Filter by file format (e.g. cr3, jpeg)"),
+        ("find", "target", UiLang::Ja) => Some("検索対象ターゲット（`<storage>` または `<storage>:<相対パス>`、例: `hdd_archive_f:2017/`）"),
+        ("find", "target", UiLang::En) => Some("Optional target in `<storage>` or `<storage>:<rel_path>` format (e.g. `hdd_archive_f:2017/`)"),
+        ("find", "ext", UiLang::Ja) => Some("フォーマット／拡張子で絞り込み（例: cr3, jpeg）"),
+        ("find", "ext", UiLang::En) => Some("Filter by file format / extension (e.g. cr3, jpeg)"),
         ("find", "camera", UiLang::Ja) => Some("カメラ機種名の部分一致"),
         ("find", "camera", UiLang::En) => Some("Case-insensitive substring match against camera model"),
         ("find", "lens", UiLang::Ja) => Some("レンズ名の部分一致"),
         ("find", "lens", UiLang::En) => Some("Case-insensitive substring match against lens model"),
-        ("find", "from", UiLang::Ja) => Some("撮影日時の下限（例: 2025-01-01）"),
-        ("find", "from", UiLang::En) => Some("Capture date lower bound (e.g. 2025-01-01)"),
-        ("find", "to", UiLang::Ja) => Some("撮影日時の上限（例: 2025-12-31）"),
-        ("find", "to", UiLang::En) => Some("Capture date upper bound (e.g. 2025-12-31)"),
+        ("find", "year", UiLang::Ja) => Some("撮影年（EXIF captured_at）で絞り込み（例: 2025）"),
+        ("find", "year", UiLang::En) => Some("Filter by capture year (e.g. 2025)"),
+        ("find", "since", UiLang::Ja) => Some("撮影日時の下限（YYYY / YYYY-MM / YYYY-MM-DD）"),
+        ("find", "since", UiLang::En) => Some("Capture date lower bound (YYYY / YYYY-MM / YYYY-MM-DD)"),
+        ("find", "until", UiLang::Ja) => Some("撮影日時の上限（YYYY / YYYY-MM / YYYY-MM-DD）"),
+        ("find", "until", UiLang::En) => Some("Capture date upper bound (YYYY / YYYY-MM / YYYY-MM-DD)"),
         ("find", "min_focal", UiLang::Ja) => Some("最小焦点距離（mm、例: 500）"),
         ("find", "max_focal", UiLang::Ja) => Some("最大焦点距離（mm）"),
         ("find", "min_iso", UiLang::Ja) => Some("最小 ISO 感度（例: 3200）"),
@@ -258,6 +266,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("init", "write_config", UiLang::Ja) => Some("設定ファイルが存在しない場合にサンプル設定を作成"),
 
         // scan
+        ("scan", "target", UiLang::Ja) => Some("スキャン対象のストレージ ID（例: `hdd_archive_f`、省略時は全ストレージ）"),
         ("scan", "storage", UiLang::Ja) => Some("特定のストレージ ID のみスキャン"),
         ("scan", "full", UiLang::Ja) => Some("未変更ファイルも含めて全件再ハッシュ・EXIF 再抽出"),
         ("scan", "export_jsonl", UiLang::Ja) => Some("スキャン結果を JSONL 形式で stdout に出力（NAS 連携向け）"),
@@ -325,6 +334,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("stats", "no_cache", UiLang::Ja) => Some("集計キャッシュを使わず DB から再計算する"),
 
         // duplicates
+        ("duplicates", "target", UiLang::Ja) => Some("重複検索対象のストレージ ID（例: `hdd_archive_f`）"),
+        ("duplicates", "list", UiLang::Ja) => Some("重複グループ一覧を表示（既定の読み取り専用動作）"),
         ("duplicates", "storage", UiLang::Ja) => Some("重複検索を特定のストレージ ID に限定"),
         ("duplicates", "include_backups", UiLang::Ja) => Some("読み取り専用／バックアップストレージ内の重複も含める（保護マーク付き）"),
         ("duplicates", "include_sidecars", UiLang::Ja) => Some("サイドカーファイル（.xmp, .thm）も含める"),
@@ -332,6 +343,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("duplicates", "limit", UiLang::Ja) => Some("表示する重複グループの最大数（0 で無制限）"),
 
         // verify
+        ("verify", "target", UiLang::Ja) => Some("検証対象のストレージ ID（例: `hdd_archive_f`、省略時はオンライン全ストレージ）"),
         ("verify", "storage", UiLang::Ja) => Some("検証対象を特定のストレージ ID に限定（省略時はオンライン全ストレージ）"),
         ("verify", "older_than_days", UiLang::Ja) => Some("未検証または最終検証から N 日以上経過したファイルのみ検証"),
         ("verify", "limit", UiLang::Ja) => Some("ストレージあたりの最大検証ファイル数（0 で無制限）"),
@@ -416,6 +428,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("db-restore", "dry_run", UiLang::Ja) => Some("整合性検証と復元予定のみ確認（既存 DB・設定は非変更）"),
 
         // delete
+        ("delete", "target", UiLang::Ja) => Some("削除対象ファイル（`<storage>:<相対パス>` 形式、例: `hdd_archive_f:2017/2017_12_24/IMG_1044.CR2`）"),
         ("delete", "file_ids", UiLang::Ja) => Some("削除対象のファイル ID（複数指定可）"),
         ("delete", "asset_ids", UiLang::Ja) => Some("削除対象のアセット ID（書き込み可能・非バックアップ上のファイルのみ対象、複数指定可）"),
         ("delete", "storage", UiLang::Ja) => Some("ストレージ ID（--path 指定時は必須、--asset-id 指定時は絞り込み用）"),
@@ -426,6 +439,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("delete", "dry_run", UiLang::Ja) => Some("実ファイルや DB を変更せず削除予定と最後の 1 コピー警告のみプレビュー"),
 
         // move
+        ("move", "src_target", UiLang::Ja) => Some("移動元ターゲット（`<storage>` または `<storage>:<フォルダ>`、例: `ssd_hot_j:2024/`）"),
+        ("move", "dst_storage", UiLang::Ja) => Some("移動先の書き込み可能ストレージ ID（例: `hdd_archive_f`、`--list-folders` 時は省略可）"),
         ("move", "from", UiLang::Ja) => Some("移動元の書き込み可能ストレージ ID（例: ssd_hot_j）"),
         ("move", "to", UiLang::Ja) => Some("移動先の書き込み可能ストレージ ID（例: ssd_warm_d / hdd_archive_f、`--list-folders` 時は省略可）"),
         ("move", "list_folders", UiLang::Ja) => Some("移動元ストレージのイベント／日付フォルダ一覧を古い順（容量・バックアップ率・Pin数付き）で表示"),

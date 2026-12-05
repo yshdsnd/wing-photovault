@@ -67,11 +67,12 @@ pub(crate) enum OutputFormat {
 #[command(
     name = "wingpv",
     version = env!("WINGPV_BUILD_VERSION"),
+    infer_subcommands = true,
     about = "WING PhotoVault CLI — fast, safe photo asset indexing and management"
 )]
 struct Cli {
     /// Path to TOML configuration file (default: WINGPV_CONFIG -> ./wing-photovault.toml -> OS standard app dir)
-    #[arg(long, global = true)]
+    #[arg(short = 'c', long, global = true)]
     config: Option<PathBuf>,
 
     /// Output format
@@ -87,11 +88,11 @@ struct Cli {
     help_expert: bool,
 
     /// Enable verbose logging on stderr
-    #[arg(short, long, global = true)]
+    #[arg(long, global = true)]
     verbose: bool,
 
     /// Suppress informational logs on stderr
-    #[arg(short, long, global = true)]
+    #[arg(short = 'q', long, global = true)]
     quiet: bool,
 
     #[command(subcommand)]
@@ -146,6 +147,10 @@ enum Commands {
 
     /// Non-destructively scan storages and update the index database
     Scan {
+        /// Optional target storage ID (e.g. `hdd_archive_f`)
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+
         /// Scan only a specific storage ID
         #[arg(long)]
         storage: Option<String>,
@@ -233,14 +238,14 @@ enum Commands {
     /// Re-apply [exif.lens_aliases] to existing DB records from lens_model_raw (no rescan required)
     NormalizeLenses {
         /// Preview changes without modifying the database
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
     },
 
     /// Link retouched/exported JPEG files to their original logical Asset using capture timestamp (+ subsec/stem/EXIF guards)
     LinkDerivatives {
         /// Preview derivative links without modifying the database
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
 
         /// Restrict candidate derivative JPEGs to a single storage ID (targets still searched across all storages)
@@ -292,6 +297,14 @@ enum Commands {
 
     /// Detect exact duplicate files (read-only; never flags intentional cross-tier backups)
     Duplicates {
+        /// Optional target storage ID (e.g. `hdd_archive_f`)
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+
+        /// List duplicate groups (default read-only behavior)
+        #[arg(short = 'l', long)]
+        list: bool,
+
         /// Restrict duplicate search to a single storage ID
         #[arg(long)]
         storage: Option<String>,
@@ -318,6 +331,10 @@ enum Commands {
 
     /// Verify on-disk file hashes against DB records to detect silent bit-rot or missing files (read-only on disk)
     Verify {
+        /// Optional target storage ID (e.g. `hdd_archive_f`)
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+
         /// Restrict verification to a single storage ID (default: all online configured storages)
         #[arg(long)]
         storage: Option<String>,
@@ -339,7 +356,7 @@ enum Commands {
         cooldown_secs: u64,
 
         /// Compute and check hashes without updating DB timestamps, presence, or operation journal
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
     },
 
@@ -392,14 +409,14 @@ enum Commands {
         workers: Option<usize>,
 
         /// Preview ingest plan without creating directories, copying files, or modifying DB/journal
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
     },
 
     /// Safely quarantine redundant managed duplicate files (copy -> hash verify -> journal -> remove source; never touches backups or last copy)
     Quarantine {
         /// List currently quarantined files instead of quarantining new ones
-        #[arg(long)]
+        #[arg(short = 'l', long)]
         list: bool,
 
         /// Target actionable duplicate files (requires at least one verified healthy 'keep' copy)
@@ -423,7 +440,7 @@ enum Commands {
         limit: usize,
 
         /// Preview quarantine plan without creating directories, moving files, or modifying DB/journal
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
     },
 
@@ -437,7 +454,7 @@ enum Commands {
         all: bool,
 
         /// Preview restore plan without writing files or modifying DB/journal
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
     },
 
@@ -472,7 +489,7 @@ enum Commands {
         cooldown_secs: u64,
 
         /// Preview backup sync plan without creating directories, copying files, or modifying DB/journal
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
     },
 
@@ -510,7 +527,7 @@ enum Commands {
         show: usize,
 
         /// Preview matching missing records without modifying the database
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
     },
 
@@ -551,7 +568,7 @@ struct DbBackupArgs {
     mirror_storage: Option<String>,
 
     /// Preview snapshot output, mirror target, and rotation plan without writing or deleting files
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     dry_run: bool,
 }
 
@@ -569,12 +586,16 @@ struct DbRestoreArgs {
     config_from: Option<PathBuf>,
 
     /// Verify snapshot integrity and preview restore plan without modifying existing DB or config
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     dry_run: bool,
 }
 
 #[derive(Debug, Args)]
 struct DeleteArgs {
+    /// Target file in `storage:rel_path` format (e.g. `hdd_archive_f:2017/2017_12_24/IMG_1044.CR2`)
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
+
     /// Target file ID(s) to delete (repeatable)
     #[arg(long = "file-id")]
     file_ids: Vec<i64>,
@@ -600,21 +621,29 @@ struct DeleteArgs {
     confirm_last_copy: Option<String>,
 
     /// Skip standard y/N prompt when other copies remain (never bypasses `--allow-last-copy`)
-    #[arg(short = 'y', long)]
+    #[arg(long)]
     yes: bool,
 
     /// Preview deletion plan without removing files or modifying the database
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     dry_run: bool,
 }
 
 #[derive(Debug, Args)]
 struct MoveArgs {
-    /// Source writable non-backup storage ID (e.g. ssd_hot_j)
-    #[arg(long)]
-    from: String,
+    /// Source target in `<src_storage>` or `<src_storage>:<path_prefix>` format (e.g. `ssd_hot_j:2024/`)
+    #[arg(value_name = "SRC_TARGET")]
+    src_target: Option<String>,
 
-    /// Destination writable non-backup storage ID (e.g. ssd_warm_d or hdd_archive_f; omit with `--list-folders`)
+    /// Destination writable non-backup storage ID (e.g. `hdd_archive_f`; omit with `--list-folders`)
+    #[arg(value_name = "DST_STORAGE")]
+    dst_storage: Option<String>,
+
+    /// Source writable non-backup storage ID (alternative to positional SRC_TARGET)
+    #[arg(long)]
+    from: Option<String>,
+
+    /// Destination writable non-backup storage ID (alternative to positional DST_STORAGE)
     #[arg(long)]
     to: Option<String>,
 
@@ -651,11 +680,11 @@ struct MoveArgs {
     workers: Option<usize>,
 
     /// Skip interactive confirmation prompt
-    #[arg(short = 'y', long)]
+    #[arg(long)]
     yes: bool,
 
     /// Preview folders, file counts, and space simulation without moving files or modifying DB
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     dry_run: bool,
 }
 
@@ -694,7 +723,7 @@ struct RecoverArgs {
     reason: Option<String>,
 
     /// Preview recovery plan without modifying the database or removing any temporary files
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     dry_run: bool,
 }
 
@@ -716,11 +745,11 @@ struct ImportArgs {
     workers: Option<usize>,
 
     /// 確認プロンプトを省略して実行
-    #[arg(short = 'y', long)]
+    #[arg(long)]
     yes: bool,
 
     /// プレビューのみ表示して終了（ファイル・DB 非変更）
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     dry_run: bool,
 }
 
@@ -739,11 +768,11 @@ struct BackupArgs {
     skip_exported: bool,
 
     /// 確認プロンプトを省略して実行（スケジュール実行向け）
-    #[arg(short = 'y', long)]
+    #[arg(long)]
     yes: bool,
 
     /// プレビューのみ表示して終了（ファイル・DB 非変更）
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     dry_run: bool,
 }
 
@@ -894,7 +923,7 @@ struct ResolveConflictArgs {
     limit: usize,
 
     /// Preview the conflict resolution plan without modifying disk or database
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     dry_run: bool,
 
     /// Skip interactive confirmation prompt
@@ -904,18 +933,27 @@ struct ResolveConflictArgs {
 
 #[derive(Debug, Args)]
 struct FindArgs {
+    /// Optional target in `<storage>` or `<storage>:<rel_path>` format (e.g. `hdd_archive_f:2017/`)
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
     #[arg(long)]
     storage: Option<String>,
-    #[arg(long = "ext-format")]
-    ext_format: Option<String>,
+    /// File extension / format filter (e.g. cr3, jpeg, mp4)
+    #[arg(long = "ext", alias = "ext-format")]
+    ext: Option<String>,
     #[arg(long)]
     camera: Option<String>,
     #[arg(long)]
     lens: Option<String>,
+    /// Filter by capture year (e.g. 2025; shorthand for `--since YYYY --until YYYY`)
     #[arg(long)]
-    from: Option<String>,
+    year: Option<u16>,
+    /// Capture date lower bound (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or ISO timestamp)
     #[arg(long)]
-    to: Option<String>,
+    since: Option<String>,
+    /// Capture date upper bound (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or ISO timestamp)
+    #[arg(long)]
+    until: Option<String>,
     /// Minimum focal length in mm (e.g. 500)
     #[arg(long)]
     min_focal: Option<f64>,
@@ -973,7 +1011,7 @@ struct FindArgs {
     #[arg(long)]
     name_prefix: Option<String>,
     /// With `--copy-to`, preview the copy plan without creating directories or writing files
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     dry_run: bool,
 }
 
@@ -1031,25 +1069,33 @@ fn run_main() -> Result<()> {
         ),
         Commands::Init { write_config } => cmd_init(&config_path, write_config, cli.format),
         Commands::Scan {
+            target,
             storage,
             full,
             export_jsonl,
             cooldown_every,
             cooldown_secs,
             max_files,
-        } => cmd_scan(
-            &config_path,
-            ScanOpts {
-                storage_filter: storage.as_deref(),
-                full,
-                export_jsonl,
-                cooldown_every,
-                cooldown_secs,
-                max_files,
-                quiet: cli.quiet,
-                format: cli.format,
-            },
-        ),
+        } => {
+            let resolved_storage = resolve_storage_only_target(
+                &config_path,
+                target.as_deref(),
+                storage.as_deref(),
+            )?;
+            cmd_scan(
+                &config_path,
+                ScanOpts {
+                    storage_filter: resolved_storage.as_deref(),
+                    full,
+                    export_jsonl,
+                    cooldown_every,
+                    cooldown_secs,
+                    max_files,
+                    quiet: cli.quiet,
+                    format: cli.format,
+                },
+            )
+        }
         Commands::ExportManifest { storage, output } => {
             cmd_export_manifest(&config_path, &storage, output.as_deref(), cli.format)
         }
@@ -1176,30 +1222,41 @@ fn run_main() -> Result<()> {
             )
         }
         Commands::Duplicates {
+            target,
+            list: _,
             storage,
             include_backups,
             include_sidecars,
             min_bytes,
             limit,
-        } => cmd_duplicates(
-            &config_path,
-            DuplicateFilter {
-                storage_id: storage,
-                include_backups,
-                include_sidecars,
-                min_bytes,
-                limit: (limit > 0).then_some(limit),
-            },
-            cli.format,
-        ),
+        } => {
+            let resolved_storage = resolve_storage_only_target(
+                &config_path,
+                target.as_deref(),
+                storage.as_deref(),
+            )?;
+            cmd_duplicates(
+                &config_path,
+                DuplicateFilter {
+                    storage_id: resolved_storage,
+                    include_backups,
+                    include_sidecars,
+                    min_bytes,
+                    limit: (limit > 0).then_some(limit),
+                },
+                cli.format,
+            )
+        }
         Commands::Find(args) => {
             let FindArgs {
+                target,
                 storage,
-                ext_format,
+                ext,
                 camera,
                 lens,
-                from,
-                to,
+                year,
+                since,
+                until,
                 min_focal,
                 max_focal,
                 min_iso,
@@ -1221,6 +1278,18 @@ fn run_main() -> Result<()> {
                 name_prefix,
                 dry_run,
             } = *args;
+            let (resolved_storage, resolved_path) = resolve_storage_and_path_target(
+                &config_path,
+                target.as_deref(),
+                storage.as_deref(),
+                path.as_deref(),
+            )?;
+            let from_date = since
+                .or_else(|| year.map(|y| format!("{y:04}")))
+                .map(|s| normalize_cli_date_from(&s));
+            let to_date = until
+                .or_else(|| year.map(|y| format!("{y:04}")))
+                .map(|s| normalize_cli_date_to(&s));
             let decoded_cursor = match cursor {
                 Some(raw) => Some(
                     FindCursor::decode(&raw)
@@ -1231,19 +1300,19 @@ fn run_main() -> Result<()> {
             cmd_find(
                 &config_path,
                 FindFilter {
-                    storage_id: storage,
-                    format: ext_format,
+                    storage_id: resolved_storage,
+                    format: ext,
                     camera,
                     lens,
-                    from_date: from,
-                    to_date: to,
+                    from_date,
+                    to_date,
                     min_focal_mm: min_focal,
                     max_focal_mm: max_focal,
                     min_iso,
                     max_iso,
                     min_f_number: min_f,
                     max_f_number: max_f,
-                    path_contains: path,
+                    path_contains: resolved_path,
                     asset_id,
                     role,
                     presence: Some(presence),
@@ -1264,25 +1333,33 @@ fn run_main() -> Result<()> {
             )
         }
         Commands::Verify {
+            target,
             storage,
             older_than_days,
             limit,
             cooldown_every,
             cooldown_secs,
             dry_run,
-        } => cmd_verify(
-            &config_path,
-            VerifyOpts {
-                storage_filter: storage.as_deref(),
-                older_than_days,
-                limit: (limit > 0).then_some(limit),
-                cooldown_every,
-                cooldown_secs,
-                dry_run,
-                quiet: cli.quiet,
-            },
-            cli.format,
-        ),
+        } => {
+            let resolved_storage = resolve_storage_only_target(
+                &config_path,
+                target.as_deref(),
+                storage.as_deref(),
+            )?;
+            cmd_verify(
+                &config_path,
+                VerifyOpts {
+                    storage_filter: resolved_storage.as_deref(),
+                    older_than_days,
+                    limit: (limit > 0).then_some(limit),
+                    cooldown_every,
+                    cooldown_secs,
+                    dry_run,
+                    quiet: cli.quiet,
+                },
+                cli.format,
+            )
+        }
         Commands::Journal {
             op_type,
             state,
@@ -1433,40 +1510,67 @@ fn run_main() -> Result<()> {
             },
             cli.format,
         ),
-        Commands::Delete(args) => cmd_delete(
-            &config_path,
-            DeleteOpts {
-                file_ids: &args.file_ids,
-                asset_ids: &args.asset_ids,
-                storage: args.storage.as_deref(),
-                path: args.path.as_deref(),
-                allow_last_copy: args.allow_last_copy,
-                confirm_last_copy: args.confirm_last_copy.as_deref(),
-                yes: args.yes,
-                dry_run: args.dry_run,
-                quiet: cli.quiet,
-            },
-            cli.format,
-        ),
-        Commands::Move(args) => cmd_move(
-            &config_path,
-            MoveOpts {
-                from_storage_id: &args.from,
-                to_storage_id: args.to.as_deref(),
-                list_folders: args.list_folders,
-                path_prefix: args.path_prefix.as_deref(),
-                year: args.year.as_deref(),
-                older_than_days: args.older_than_days,
-                free_gb: args.free_gb,
-                allow_unbacked: args.allow_unbacked,
-                include_pinned: args.include_pinned,
-                workers_override: args.workers,
-                yes: args.yes,
-                dry_run: args.dry_run,
-                quiet: cli.quiet,
-            },
-            cli.format,
-        ),
+        Commands::Delete(args) => {
+            let (resolved_storage, resolved_path) = resolve_storage_and_path_target(
+                &config_path,
+                args.target.as_deref(),
+                args.storage.as_deref(),
+                args.path.as_deref(),
+            )?;
+            cmd_delete(
+                &config_path,
+                DeleteOpts {
+                    file_ids: &args.file_ids,
+                    asset_ids: &args.asset_ids,
+                    storage: resolved_storage.as_deref(),
+                    path: resolved_path.as_deref(),
+                    allow_last_copy: args.allow_last_copy,
+                    confirm_last_copy: args.confirm_last_copy.as_deref(),
+                    yes: args.yes,
+                    dry_run: args.dry_run,
+                    quiet: cli.quiet,
+                },
+                cli.format,
+            )
+        }
+        Commands::Move(args) => {
+            let (resolved_from, resolved_prefix) = resolve_storage_and_path_target(
+                &config_path,
+                args.src_target.as_deref(),
+                args.from.as_deref(),
+                args.path_prefix.as_deref(),
+            )?;
+            let from_storage_id = resolved_from.context(
+                "move requires a source storage (pass `<src_storage[:path]>` or `--from <storage_id>`)",
+            )?;
+            let to_storage_id = match (args.dst_storage.as_deref(), args.to.as_deref()) {
+                (Some(a), Some(b)) if a != b => {
+                    anyhow::bail!("conflicting destination storages: '{}' vs '--to {}'", a, b);
+                }
+                (Some(a), _) => Some(a.to_string()),
+                (None, Some(b)) => Some(b.to_string()),
+                (None, None) => None,
+            };
+            cmd_move(
+                &config_path,
+                MoveOpts {
+                    from_storage_id: &from_storage_id,
+                    to_storage_id: to_storage_id.as_deref(),
+                    list_folders: args.list_folders,
+                    path_prefix: resolved_prefix.as_deref(),
+                    year: args.year.as_deref(),
+                    older_than_days: args.older_than_days,
+                    free_gb: args.free_gb,
+                    allow_unbacked: args.allow_unbacked,
+                    include_pinned: args.include_pinned,
+                    workers_override: args.workers,
+                    yes: args.yes,
+                    dry_run: args.dry_run,
+                    quiet: cli.quiet,
+                },
+                cli.format,
+            )
+        }
     }
 }
 
@@ -1483,6 +1587,148 @@ fn init_logging(verbose: bool, quiet: bool) {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+}
+
+/// Parse a CLI v2 target specifier `<storage_id>` or `<storage_id>:<rel_path>`.
+///
+/// - Rejects Windows drive-letter local paths such as `F:\Photos\...` (1-char prefix before `:`)
+///   so they are never misread as catalog storage IDs.
+/// - Normalizes `\` to `/` and strips leading `/` from the relative path part
+///   (so `hdd_archive_f:/2017/...` and `hdd_archive_f:2017/...` are equivalent).
+/// - When `storages` is non-empty, validates that the storage ID exists in config.
+fn parse_storage_target(
+    raw: &str,
+    storages: &[StorageConfig],
+) -> Result<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("storage target must not be empty");
+    }
+
+    let (storage_id, rel_opt) = match trimmed.find(':') {
+        Some(idx) => {
+            let head = &trimmed[..idx];
+            let tail = &trimmed[idx + 1..];
+            if head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic() {
+                anyhow::bail!(
+                    "'{}' looks like a local OS path, not a catalog storage target (use `<storage_id>` or `<storage_id>:<rel_path>`, e.g. `hdd_archive_f:2017/`)",
+                    trimmed
+                );
+            }
+            if head.is_empty() {
+                anyhow::bail!(
+                    "invalid storage target '{}': missing storage ID before ':'",
+                    trimmed
+                );
+            }
+            let norm = tail
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_string();
+            (
+                head.to_string(),
+                if norm.is_empty() { None } else { Some(norm) },
+            )
+        }
+        None => (trimmed.to_string(), None),
+    };
+
+    if !storages.is_empty() && !storages.iter().any(|s| s.id == storage_id) {
+        let known: Vec<&str> = storages.iter().map(|s| s.id.as_str()).collect();
+        anyhow::bail!(
+            "unknown storage ID '{}' (configured: {})",
+            storage_id,
+            known.join(", ")
+        );
+    }
+
+    Ok((storage_id, rel_opt))
+}
+
+fn resolve_storage_only_target(
+    config_path: &Path,
+    target: Option<&str>,
+    storage_flag: Option<&str>,
+) -> Result<Option<String>> {
+    match (target, storage_flag) {
+        (Some(raw), flag) => {
+            let storages = load_config_or_default(config_path)
+                .map(|c| c.storages)
+                .unwrap_or_default();
+            let (st, path_opt) = parse_storage_target(raw, &storages)?;
+            if let Some(p) = path_opt {
+                anyhow::bail!(
+                    "target '{}:{}' includes a relative path, but this command only accepts a storage ID (e.g. '{}')",
+                    st,
+                    p,
+                    st
+                );
+            }
+            if let Some(f) = flag {
+                if f != st {
+                    anyhow::bail!("conflicting storage targets: '{}' vs '--storage {}'", st, f);
+                }
+            }
+            Ok(Some(st))
+        }
+        (None, Some(f)) => Ok(Some(f.to_string())),
+        (None, None) => Ok(None),
+    }
+}
+
+fn resolve_storage_and_path_target(
+    config_path: &Path,
+    target: Option<&str>,
+    storage_flag: Option<&str>,
+    path_flag: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
+    let (t_storage, t_path) = match target {
+        Some(raw) => {
+            let storages = load_config_or_default(config_path)
+                .map(|c| c.storages)
+                .unwrap_or_default();
+            let (st, rel) = parse_storage_target(raw, &storages)?;
+            (Some(st), rel)
+        }
+        None => (None, None),
+    };
+    let final_storage = match (t_storage, storage_flag) {
+        (Some(a), Some(b)) if a != b => {
+            anyhow::bail!("conflicting storage targets: '{}' vs '--storage {}'", a, b);
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    };
+    let final_path = match (t_path, path_flag) {
+        (Some(a), Some(b)) if a != b => {
+            anyhow::bail!("conflicting path targets: '{}' vs '{}'", a, b);
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    };
+    Ok((final_storage, final_path))
+}
+
+fn normalize_cli_date_from(raw: &str) -> String {
+    let s = raw.trim();
+    match s.len() {
+        4 => format!("{s}-01-01T00:00:00"),
+        7 => format!("{s}-01T00:00:00"),
+        10 => format!("{s}T00:00:00"),
+        _ => s.to_string(),
+    }
+}
+
+fn normalize_cli_date_to(raw: &str) -> String {
+    let s = raw.trim();
+    match s.len() {
+        4 => format!("{s}-12-31T23:59:59"),
+        7 => format!("{s}-31T23:59:59"),
+        10 => format!("{s}T23:59:59"),
+        _ => s.to_string(),
+    }
 }
 
 pub(crate) fn load_config_or_default(path: &Path) -> Result<Config> {
@@ -13139,5 +13385,93 @@ failure_domain = "local"
             std::fs::read(&p_hot_bigger).unwrap(),
             b"larger-src-B-must-not-be-overwritten"
         );
+    }
+
+    #[test]
+    fn cli_v2_target_parser_and_subcommand_inference_work() {
+        let storages = vec![
+            StorageConfig {
+                id: "hdd_archive_f".into(),
+                root: PathBuf::from(r"F:\Photos"),
+                media: MediaType::Hdd,
+                tier: StorageTier::Archive,
+                access_mode: AccessMode::Managed,
+                backup_mode: BackupMode::None,
+                failure_domain: Some("local".into()),
+                volume_id: None,
+                priority: Some(20),
+                io_workers: None,
+                exclude_paths: vec![],
+            },
+            StorageConfig {
+                id: "ssd_hot_j".into(),
+                root: PathBuf::from(r"J:\Photos"),
+                media: MediaType::Ssd,
+                tier: StorageTier::Hot,
+                access_mode: AccessMode::Managed,
+                backup_mode: BackupMode::None,
+                failure_domain: Some("local".into()),
+                volume_id: None,
+                priority: Some(10),
+                io_workers: None,
+                exclude_paths: vec![],
+            },
+        ];
+
+        assert_eq!(
+            parse_storage_target("hdd_archive_f", &storages).unwrap(),
+            ("hdd_archive_f".to_string(), None)
+        );
+        assert_eq!(
+            parse_storage_target("hdd_archive_f:2017/2017_12_24/IMG_1044.CR2", &storages).unwrap(),
+            (
+                "hdd_archive_f".to_string(),
+                Some("2017/2017_12_24/IMG_1044.CR2".to_string())
+            )
+        );
+        assert_eq!(
+            parse_storage_target(r"hdd_archive_f:/2017\2017_12_24/", &storages).unwrap(),
+            (
+                "hdd_archive_f".to_string(),
+                Some("2017/2017_12_24/".to_string())
+            )
+        );
+        // Windows drive letter must be rejected cleanly (not misread as storage ID 'F')
+        assert!(parse_storage_target(r"F:\Photos\2017", &storages).is_err());
+        // Unknown storage ID must fail closed
+        assert!(parse_storage_target("unknown_st:2017/", &storages).is_err());
+
+        // Subcommand prefix inference + safe short options (`-n`, `-c`, `-q`)
+        let parsed = Cli::try_parse_from([
+            "wingpv",
+            "-q",
+            "f",
+            "hdd_archive_f:2017/",
+            "--since",
+            "2017-01-01",
+            "--until",
+            "2017-12-31",
+            "--ext",
+            "cr2",
+            "-n",
+        ])
+        .unwrap();
+        assert!(parsed.quiet);
+        match parsed.command {
+            Commands::Find(args) => {
+                assert_eq!(args.target.as_deref(), Some("hdd_archive_f:2017/"));
+                assert_eq!(args.since.as_deref(), Some("2017-01-01"));
+                assert_eq!(args.until.as_deref(), Some("2017-12-31"));
+                assert_eq!(args.ext.as_deref(), Some("cr2"));
+                assert!(args.dry_run);
+            }
+            other => panic!("expected Find, got {other:?}"),
+        }
+
+        // Ambiguous prefix (`d` -> delete / duplicates / db-backup / db-restore) must fail closed
+        assert!(Cli::try_parse_from(["wingpv", "d"]).is_err());
+
+        // `-y` must NOT be accepted on `--yes` (dangerous confirmation bypass stays long-only)
+        assert!(Cli::try_parse_from(["wingpv", "delete", "-y"]).is_err());
     }
 }

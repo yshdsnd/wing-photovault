@@ -132,7 +132,7 @@
 ### Phase 4.5: CLI v2 統一リファクタリング（設計確定・未着手／Phase 5 着手前に実施）
 > 正式仕様・全オプション定義は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)** および [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 8 節を参照。α/β 段階のため旧重複コマンドは互換維持せずクリーンに廃止・統合する。各ステップは独立して `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` を通過する単位で分割。
 
-- [ ] **Step C-1: `storage:path` 共通ターゲット記法・サブコマンド省略・共通オプション規約の整備**
+- [x] **Step C-1: `storage:path` 共通ターゲット記法・サブコマンド省略・共通オプション規約の整備**
   - `#[command(infer_subcommands = true)]` を有効化（`der`→`derivatives`, `co`→`conflict` 等、曖昧時は Fail Closed）し、安全なショートオプション（`-v`/`--version`, `-c`/`--config`, `-q`/`--quiet`, `-n`/`--dry-run`, `-l`/`--list`；`--yes` 等危険系はロングのみ）を統一。
   - `parse_storage_target` 共通ヘルパー（`hdd_archive_f:2017/...` / `hdd_archive_f:/2017/...` / `hdd_archive_f`、Windows ドライブレター衝突回避）を実装。
   - `find` の日付範囲を `--since` / `--until` へ変更＋位置引数 `[TARGET]` 対応。`scan` / `verify` / `duplicates` / `delete` / `move` に `[TARGET]` 対応を追加。
