@@ -16,11 +16,11 @@
 
 | Storage ID | Role / 役割 | Failure Domain | Notes / 備考 |
 |---|---|---|---|
-| `<pc_hot>` | Primary ingest & editing (SSD) | `pc-local` | Default `--to` for `ingest` |
+| `<pc_hot>` | Primary import & editing (SSD) | `pc-local` | Default `--to` for `import` |
 | `<ext_hdd_archive>` | Offline archive (External HDD) | `ext-hdd-01` | Protected by `.wing-volume-id` |
-| `<nas_backup_eagle>` | Managed Backup (FreeBSD NAS) | `nas-eagle` | Default `--to` for `sync-backup` |
-| `<nas_backup_saturn>` | External Backup (32-bit ARM NAS) | `nas-saturn` | **READ-ONLY**; scan via `wingpv-agent` + `import-manifest` |
-| `<local_quarantine>` | Duplicate quarantine folder | `pc-local` | Default `--to` for `quarantine` |
+| `<nas_backup_eagle>` | Managed Backup (FreeBSD NAS) | `nas-eagle` | Default `--to` for `backup` |
+| `<nas_backup_saturn>` | External Backup (32-bit ARM NAS) | `nas-saturn` | **READ-ONLY**; scan via `wingpv-agent` + `manifest import` |
+| `<local_quarantine>` | Duplicate/conflict quarantine folder | `pc-local` | Default `--quarantine-dir` for `duplicates --quarantine` / `conflict` |
 
 ---
 
@@ -28,11 +28,11 @@
 
 - **Language / 応答言語**: Respond concisely in Japanese (or English as requested).
 - **Confirmation Policy / 確認ルール**:
-  - Read-only commands (`status`, `stats`, `find`, `duplicates`, `journal`): Run immediately without asking.
-  - `ingest` & `sync-backup`: Run `--dry-run` first; show counts & total size before executing.
-  - `quarantine` & `restore`: **Always** run `--dry-run` first and wait for explicit confirmation.
-- **After Ingest / 取り込み後の提案**:
-  - After a successful `ingest` into `<pc_hot>`, check `find --unbacked` and offer to run `sync-backup --to <nas_backup_eagle>`.
+  - Read-only commands (`check`, `db status`, `stats`, `find`, `duplicates`, `conflict`, `derivatives`, `journal`, `missing`, `quarantine`): Run immediately without asking.
+  - `import` & `backup`: Run `-n` (`--dry-run`) first; show counts & total size before executing.
+  - `delete`, `move`, `conflict --resolve`, `duplicates --quarantine`, `quarantine --restore`: **Always** run `-n` (`--dry-run`) first and wait for explicit confirmation.
+- **After Import / 取り込み後の提案**:
+  - After a successful `import` into `<pc_hot>`, check `find --unbacked` and offer to run `backup --to <nas_backup_eagle>`.
 - **Never / 禁止事項**:
   - Never run raw `rm`/`del`/`mv` on photo folders.
   - Never modify the SQLite database directly.

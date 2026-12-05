@@ -27,7 +27,7 @@
 
 **開発中（Work in Progress）** です。CLI (`wingpv`) を中心に主要機能の実装・実データ検証を進めていますが、仕様・コマンド体系・UI は開発を進めながら見直し・調整を行っています。
 
-実装状況は [docs/STATUS.md](docs/STATUS.md)、仕様の詳細は [docs/WING-PhotoVault-spec.md](docs/WING-PhotoVault-spec.md) を参照してください。
+実装状況は [docs/STATUS.md](docs/STATUS.md)、導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](docs/ARCHITECTURE_AND_GUIDE.md)、CLI v2 リファレンスは [docs/CLI-v2-reference.md](docs/CLI-v2-reference.md)、仕様の詳細は [docs/WING-PhotoVault-spec.md](docs/WING-PhotoVault-spec.md) を参照してください。
 
 ## ライセンス
 

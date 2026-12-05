@@ -28,6 +28,6 @@ Rust コード・DB スキーマ・CLI・Mini UI・設計ドキュメントの *
 ## 2. Universal Non-Negotiable Safety Rules / 共通の絶対安全原則
 
 1. **Never lose originals / オリジナルを絶対に失わない**: Never run raw `rm`, `del`, or `mv` on user photo directories. Always use `wingpv` commands.
-2. **Dry-run before mutation / 変更前は必ず `--dry-run`**: Preview every mutating operation (`ingest`, `sync-backup`, `quarantine`, `restore`, `link-derivatives`, `normalize-lenses`, `find --copy-to`) with `--dry-run` first.
+2. **Dry-run before mutation / 変更前は必ず `--dry-run` (`-n`)**: Preview every mutating operation (`import`, `backup`, `move`, `delete`, `conflict --resolve`, `derivatives --link/--unlink`, `duplicates --quarantine`, `quarantine --restore`, `journal --recover/--resolve-failed/--cleanup-tmp`, `missing --prune`, `db backup/restore/normalize-lenses`, `find --copy-to`) with `-n` / `--dry-run` first.
 3. **Never touch `read_only` or `external` backups / 読み取り専用・外部バックアップに手を触れない**: Respect Fail-Closed refusals; never try to work around them.
 4. **Never edit SQLite DB directly / SQLite DB を直接書き換えない**: All state transitions must go through `wingpv` so `operation_journal` and invariants remain intact.

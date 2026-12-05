@@ -1,7 +1,7 @@
-# WING PhotoVault — アーキテクチャ & 導入ガイド（プロトタイプ）
+# WING PhotoVault — アーキテクチャ & 導入ガイド
 
 > **対象読者**: 数万〜数十万枚（数 TB 規模）の RAW / JPEG 写真を PC・外付け HDD・複数台の NAS にまたがって管理したい写真家・個人ユーザー
-> **ステータス**: Prototype v0.1（Phase 2 完了時点の実装に基づく）
+> **ステータス**: CLI v2（Phase 4.5 完了時点の実装に基づく）。全コマンド・全オプションの詳細は [CLI-v2-reference.md](CLI-v2-reference.md) を参照してください。
 
 ---
 
@@ -32,15 +32,15 @@ flowchart LR
     PC["Tier 1: 母艦 PC\nHot NVMe / Archive HDD\n(managed / domain: pc-local)"]
     Eagle["Tier 2: Managed Backup NAS\n例: FreeBSD NAS (eagle)\n(backup / managed / domain: nas-eagle)"]
     Saturn["Tier 3: External Backup NAS\n例: 32bit ARM NAS (saturn)\n(backup / external / read_only / domain: nas-saturn)"]
-    DB[("SQLite カタログ DB\n(Schema v5 / WAL)")]
+    DB[("SQLite カタログ DB\n(Schema v8 / WAL)")]
 
-    Card -- "wingpv ingest\n(重複スキップ + 日付整理 + ハッシュ検証)" --> PC
-    PC -- "wingpv sync-backup\n(未バックアップを検証付きコピー)" --> Eagle
+    Card -- "wingpv import\n(重複スキップ + 日付整理 + ハッシュ検証)" --> PC
+    PC -- "wingpv backup\n(未バックアップを検証付きコピー)" --> Eagle
     Eagle -. "外部ツール / rsync / NAS同期" .-> Saturn
 
     PC -- "wingpv scan" --> DB
-    Eagle -- "wingpv scan / export-manifest" --> DB
-    Saturn -- "wingpv-agent (SSH JSONL)\n→ wingpv import-manifest" --> DB
+    Eagle -- "wingpv scan / manifest export" --> DB
+    Saturn -- "wingpv-agent (SSH JSONL)\n→ wingpv manifest import -" --> DB
 ```
 
 | ストレージ役割 | `tier` | `access_mode` | `backup_mode` | 特徴・挙動 |
@@ -48,7 +48,7 @@ flowchart LR
 | **作業用 NVMe SSD（母艦 PC）** | `hot` | `managed` | `none` | SD カードからの取り込み先・直近の現像作業用（既定 `priority=100`、複数 NVMe 間で明示設定可） |
 | **準高速 SATA SSD（母艦 PC）** | `warm` | `managed` | `none` | NVMe より 1 段下・HDD より高速な中間層（既定 `priority=65`）。今年の過去撮影分などに最適 |
 | **保管用 HDD（内蔵 / 外付け）** | `archive` | `managed` | `none` | 長期保管用（既定 `priority=30`）。外付け HDD は `.wing-volume-id` で取り違え防止 |
-| **管理バックアップ NAS** | `backup` | `managed` | `managed` | `wingpv sync-backup` で自動同期・検証する第 1 バックアップ |
+| **管理バックアップ NAS** | `backup` | `managed` | `managed` | `wingpv backup` で自動同期・検証する第 1 バックアップ |
 | **外部バックアップ NAS** | `backup` | `read_only` | `external` | 別ツール同期や別筐体 NAS。WING からは**絶対に変更しない**（読み取り専用） |
 | **重複隔離領域** | `quarantine` | `managed` | `none` | 重複ファイルを即削除せず一時退避（いつでも元パス・元 Asset ID へ復元可） |
 
@@ -82,7 +82,7 @@ flowchart TD
     C1 --> F3
 ```
 
-- **Asset（論理アセット）**: 「その瞬間に撮った 1 枚」。RAW・同時記録 JPEG・Lightroom 現像書き出し（`link-derivatives`）・`.xmp` サイドカーを 1 つに束ねます。
+- **Asset（論理アセット）**: 「その瞬間に撮った 1 枚」。RAW・同時記録 JPEG・Lightroom 現像書き出し（`derivatives --link`）・`.xmp` サイドカーを 1 つに束ねます。
 - **Content（実体データ）**: BLAKE3 ハッシュで一意に識別。ファイル名やフォルダが変わっても同一データと判定します。
 - **File（物理ファイル）**: どのストレージのどのパスに存在するか。**「ストレージが未接続（`offline`）」と「ファイル消失（`missing`）」を厳密に分離**しているため、外付け HDD を繋ぎ忘れても誤って削除扱いされません。
 
@@ -112,8 +112,8 @@ flowchart LR
 2. **最小 `wing-photovault.toml` を作成**（`wingpv-mini-ui` の Tab 1 から GUI 作成も可）:
 
 ```toml
-[database]
-path = "./wing-photovault.db"
+[general]
+db_path = "./wing-photovault.db"
 
 [scan]
 hash_workers = 4
@@ -130,23 +130,22 @@ media = "nvme"
 access_mode = "managed"
 backup_mode = "none"
 failure_domain = "pc-local"
-enabled = true
 ```
 
 3. **初期化・初回スキャン・カード取り込み**:
 
 ```bash
 # DB 作成 & 既存フォルダをインデックス化
-wingpv --config wing-photovault.toml init
-wingpv --config wing-photovault.toml scan --storage pc_hot
+wingpv -c wing-photovault.toml db init
+wingpv -c wing-photovault.toml scan pc_hot
 
-# 撮影後: SD / CFexpress から重複スキップ＋日付整理で取り込み（Mini UI Tab 4 でも実行可）
-wingpv --config wing-photovault.toml ingest G:\DCIM --to pc_hot --dry-run
-wingpv --config wing-photovault.toml ingest G:\DCIM --to pc_hot
+# 撮影後: SD / CFexpress から重複スキップ＋日付整理で取り込み（Mini UI からも実行可）
+wingpv -c wing-photovault.toml import G:\DCIM --to pc_hot -n
+wingpv -c wing-photovault.toml import G:\DCIM --to pc_hot
 
 # これだけで使える機能: 状態確認・高速検索・機材統計
-wingpv --config wing-photovault.toml status
-wingpv --config wing-photovault.toml stats --percent --by-year --gear-history
+wingpv -c wing-photovault.toml check
+wingpv -c wing-photovault.toml stats gear --history --percent
 ```
 
 > **Stage 1 で得られるメリット**: 取り込みソフトとしての重複排除・日付整理、RAW+JPEG 自動統合、カメラ・レンズ・焦点距離の高速検索と統計。
@@ -193,14 +192,18 @@ E:\PhotoArchive\.wing-volume-id
 
 ```bash
 # HDD 温度保護付きで Archive をスキャン
-wingpv --config wing-photovault.toml scan --storage ext_hdd_archive --cooldown-every 1000 --cooldown-secs 2
+wingpv -c wing-photovault.toml scan ext_hdd_archive --cooldown-every 1000 --cooldown-secs 2
 
 # 普段は外付け HDD を外していても OK（offline 扱いになり、DB から全写真の検索・確認が可能）
-wingpv --config wing-photovault.toml find --camera "EOS R5" --lens "RF800"
+wingpv -c wing-photovault.toml find --camera "EOS R5" --lens "RF800"
+
+# Hot → Archive へ古いフォルダを安全移動（Asset ID・Pin・未バックアップ保護付き）
+wingpv -c wing-photovault.toml move pc_hot --list-folders
+wingpv -c wing-photovault.toml move pc_hot:2024/ ext_hdd_archive -n
 
 # Hot と Archive にまたがる重複を検出 → 安全隔離（元パス・Asset ID へいつでも復元可）
-wingpv --config wing-photovault.toml duplicates
-wingpv --config wing-photovault.toml quarantine --duplicates --to local_quarantine --dry-run
+wingpv -c wing-photovault.toml duplicates
+wingpv -c wing-photovault.toml duplicates --quarantine -n
 ```
 
 > **Stage 2 で得られるメリット**: SSD は直近の現像案件だけ残して軽く保ちつつ、過去の全写真をオフライン HDD ごと横断検索・重複整理できる。
@@ -211,7 +214,7 @@ wingpv --config wing-photovault.toml quarantine --duplicates --to local_quaranti
 
 本格的に **3-2-1 バックアップ** を組みたくなったら、NAS を 1 台（または 2 台）設定に追記します。
 
-- **Managed Backup**（例: FreeBSD NAS `eagle`）: WING が検証付きコピー（`sync-backup`）で責任を持って同期するバックアップ先。
+- **Managed Backup**（例: FreeBSD NAS `eagle`）: WING が検証付きコピー（`wingpv backup`）で責任を持って同期するバックアップ先。
 - **External Backup**（例: 32bit ARM NAS `saturn` 等）: 別ツール・NAS 独自機能で同期する読み取り専用バックアップ先。WING からは**絶対に変更しない**（`read_only` 必須）。
 
 1. **`wing-photovault.toml` に追記**:
@@ -223,9 +226,8 @@ root = "//eagle/Pictures"       # FreeBSD 上なら "/home/yoshi/Pictures"
 tier = "backup"
 media = "nas"
 access_mode = "managed"
-backup_mode = "managed"         # wingpv sync-backup の同期先
+backup_mode = "managed"         # wingpv backup の同期先
 failure_domain = "nas-eagle"
-enabled = true
 
 [[storages]]
 id = "nas_backup_saturn"
@@ -235,32 +237,28 @@ media = "nas"
 access_mode = "read_only"       # external の場合は read_only 必須（Fail Closed）
 backup_mode = "external"
 failure_domain = "nas-saturn"
-enabled = true
 ```
 
 2. **既存 NAS の初回取り込み（ネットワーク負荷を抑えるローカルハッシュ方式）**:
 
 ```bash
 # 例 A: FreeBSD NAS (eagle) でローカルスキャンしてマニフェスト出力
-wingpv --config eagle.toml scan --storage nas_backup_eagle
-wingpv --config eagle.toml export-manifest --storage nas_backup_eagle -o eagle.jsonl
+wingpv -c eagle.toml scan nas_backup_eagle
+wingpv -c eagle.toml manifest export --storage nas_backup_eagle -o eagle.jsonl
 
-# 例 B: 32bit ARM NAS (saturn / 512 MB RAM) で軽量 wingpv-agent を実行（SSH ストリーム）
-ssh -4 yoshi@saturn.local "~/bin/wingpv-agent --storage nas_backup_saturn --native-exif --cooldown-every 500 --cooldown-secs 1 /volume1/Public/Photo" > saturn.jsonl
-
-# 母艦 DB へ取り込み（BLAKE3 ハッシュ照合で既存 Asset と自動統合）
-wingpv --config wing-photovault.toml import-manifest saturn.jsonl
+# 例 B: 32bit ARM NAS (saturn / 512 MB RAM) で軽量 wingpv-agent を実行（SSH ストリーム → 直接 stdin 取り込みも可）
+ssh -4 yoshi@saturn.local "~/bin/wingpv-agent --storage nas_backup_saturn --native-exif --cooldown-every 500 --cooldown-secs 1 /volume1/Public/Photo" | wingpv -c wing-photovault.toml manifest import -
 ```
 
 3. **日々のバックアップ同期 & 3-2-1 達成率確認**:
 
 ```bash
 # 未バックアップ分だけを Managed Backup (eagle) へ検証付き同期
-wingpv --config wing-photovault.toml sync-backup --to nas_backup_eagle --dry-run
-wingpv --config wing-photovault.toml sync-backup --to nas_backup_eagle
+wingpv -c wing-photovault.toml backup --to nas_backup_eagle -n
+wingpv -c wing-photovault.toml backup --to nas_backup_eagle
 
 # 2 箇所以上の障害ドメインに保護されている割合（3-2-1 達成率）を確認
-wingpv --config wing-photovault.toml stats --percent
+wingpv -c wing-photovault.toml stats --percent
 ```
 
 ---
@@ -271,12 +269,12 @@ wingpv --config wing-photovault.toml stats --percent
 
 | バックアップ先パターン | 推奨 `backup_mode` / `access_mode` | 同期方法 | インデックス登録（スキャン）方法 | 備考・ポイント |
 |---|---|---|---|---|
-| **1. 外付け USB HDD**（コールド保管） | `managed` / `managed`<br>（または `external` / `read_only`） | `wingpv sync-backup`（接続時） | 母艦で `wingpv scan` | **`.wing-volume-id` 必須**。普段は外しておいて OK（`offline` 維持） |
-| **2. Windows PC / Windows NAS**（SMB 共有） | `managed` / `managed` または `external` / `read_only` | SMB（`//host/share`）へ `sync-backup`、または Robocopy 等（External） | NAS 側で `wingpv.exe` ローカル実行 → `export-manifest` → 母艦へ `import-manifest`（小規模なら SMB 越しスキャン可） | Windows 同士なら `wingpv.exe` をそのままコピーして動かせる |
-| **3. Linux NAS / 自作サーバー**<br>（Ubuntu / Debian / TrueNAS SCALE / Synology x86・ARM64 等） | `managed` / `managed` または `external` / `read_only` | SMB へ `sync-backup`、または `rsync` / ZFS send（External） | SSH で `wingpv` または軽量 `wingpv-agent`（`x86_64` / `aarch64` 静的バイナリ）をローカル実行 → `import-manifest` | ローカルハッシュ化によりネットワーク帯域をほぼ消費しない |
-| **4. FreeBSD NAS**<br>（TrueNAS CORE / 自作 ZFS 等） | `managed` / `managed` または `external` / `read_only` | SMB へ `sync-backup`、または `rsync` / ZFS send | FreeBSD ネイティブ `wingpv` でローカル `scan` → `export-manifest` → `import-manifest` | 実運用 40 万ファイル（8.9 TB）で実証済み |
-| **5. 低メモリ・古い商用 NAS**<br>（32bit ARM / 512MB RAM / ExifTool なし：ASUSTOR, 旧 Synology・QNAP 等） | `external` / `read_only` 推奨 | NAS 独自同期 / `rsync` / 外部ツール | **`wingpv-agent`**（`armv7` 静的バイナリ約 1.6 MB）を SSH ストリーム実行 → `import-manifest` | DB も ExifTool も不要。512 MB RAM で実測 ~90 MB/s 稼働 |
-| **6. SSH 不可の SMB 専用 NAS**<br>（家庭用簡易 NAS 等） | `managed` / `managed` または `external` / `read_only` | 母艦から SMB マウント経由で `sync-backup` | 母艦から SMB マウント経由で `wingpv scan --cooldown-every ...` | ネットワーク越しの全件ハッシュは時間がかかるため `--limit` / クールダウン併用を推奨 |
+| **1. 外付け USB HDD**（コールド保管） | `managed` / `managed`<br>（または `external` / `read_only`） | `wingpv backup`（接続時） | 母艦で `wingpv scan` | **`.wing-volume-id` 必須**。普段は外しておいて OK（`offline` 維持） |
+| **2. Windows PC / Windows NAS**（SMB 共有） | `managed` / `managed` または `external` / `read_only` | SMB（`//host/share`）へ `backup`、または Robocopy 等（External） | NAS 側で `wingpv.exe` ローカル実行 → `manifest export` → 母艦へ `manifest import`（小規模なら SMB 越しスキャン可） | Windows 同士なら `wingpv.exe` をそのままコピーして動かせる |
+| **3. Linux NAS / 自作サーバー**<br>（Ubuntu / Debian / TrueNAS SCALE / Synology x86・ARM64 等） | `managed` / `managed` または `external` / `read_only` | SMB へ `backup`、または `rsync` / ZFS send（External） | SSH で `wingpv` または軽量 `wingpv-agent`（`x86_64` / `aarch64` 静的バイナリ）をローカル実行 → `manifest import` | ローカルハッシュ化によりネットワーク帯域をほぼ消費しない |
+| **4. FreeBSD NAS**<br>（TrueNAS CORE / 自作 ZFS 等） | `managed` / `managed` または `external` / `read_only` | SMB へ `backup`、または `rsync` / ZFS send | FreeBSD ネイティブ `wingpv` でローカル `scan` → `manifest export` → `manifest import` | 実運用 40 万ファイル（8.9 TB）で実証済み |
+| **5. 低メモリ・古い商用 NAS**<br>（32bit ARM / 512MB RAM / ExifTool なし：ASUSTOR, 旧 Synology・QNAP 等） | `external` / `read_only` 推奨 | NAS 独自同期 / `rsync` / 外部ツール | **`wingpv-agent`**（`armv7` 静的バイナリ約 1.6 MB）を SSH ストリーム実行 → `manifest import -` | DB も ExifTool も不要。512 MB RAM で実測 ~90 MB/s 稼働 |
+| **6. SSH 不可の SMB 専用 NAS**<br>（家庭用簡易 NAS 等） | `managed` / `managed` または `external` / `read_only` | 母艦から SMB マウント経由で `backup` | 母艦から SMB マウント経由で `wingpv scan --cooldown-every ...` | ネットワーク越しの全件ハッシュは時間がかかるため `--max-files` / クールダウン併用を推奨 |
 | **7. クラウド同期 / オブジェクトストレージ**<br>（将来拡張・オフサイト保管） | `external` / `read_only` | `rclone` / クラウド同期クライアント | ローカルミラー参照、または将来的なリモートマニフェスト取り込みで `failure_domain = "cloud-*"` として集計 | 3-2-1 の「1（オフサイト）」を可視化する用途を想定 |
 
 > **将来的なマルチプラットフォーム配布ターゲット（計画）**:
@@ -289,12 +287,12 @@ wingpv --config wing-photovault.toml stats --percent
 
 ```bash
 # レンズ表記ゆれを再スキャンなしで一括正規化（[exif.lens_aliases] 定義後）
-wingpv --config wing-photovault.toml normalize-lenses --dry-run
-wingpv --config wing-photovault.toml normalize-lenses
+wingpv -c wing-photovault.toml db normalize-lenses -n
+wingpv -c wing-photovault.toml db normalize-lenses
 
-# Lightroom 等の現像書き出し JPEG を元の RAW アセットに紐付け
-wingpv --config wing-photovault.toml link-derivatives --dry-run
-wingpv --config wing-photovault.toml link-derivatives
+# Lightroom 等の現像書き出し JPEG の候補確認 → 確証度 high を元の RAW アセットに紐付け
+wingpv -c wing-photovault.toml derivatives --candidates
+wingpv -c wing-photovault.toml derivatives --link --min-confidence high
 ```
 
 ---
@@ -306,62 +304,73 @@ wingpv --config wing-photovault.toml link-derivatives
 
 ```bash
 # まずプレビュー（ファイルも DB も変更しない）
-wingpv --config wing-photovault.toml ingest G:\DCIM --to pc_hot --dry-run
+wingpv -c wing-photovault.toml import G:\DCIM --to pc_hot -n
 
 # 本番取り込み（撮影日ごとに YYYY/YYYY_MM_DD/ へ整理＋ハッシュ検証＋即時 DB 登録）
-wingpv --config wing-photovault.toml ingest G:\DCIM --to pc_hot
+wingpv -c wing-photovault.toml import G:\DCIM --to pc_hot
 ```
-> Windows では `wingpv-mini-ui` の **Tab 4「カード取り込み (Ingest)」** から GUI で実行できます。
+> Windows では `wingpv-mini-ui` の **「カード取り込み」** タブから GUI で実行できます。
 
 ### 4.2 バックアップ同期 & 3-2-1 達成率チェック
 ```bash
 # Managed Backup (eagle) へ未バックアップ分だけを検証付き同期
-wingpv --config wing-photovault.toml sync-backup --to nas_backup_eagle --dry-run
-wingpv --config wing-photovault.toml sync-backup --to nas_backup_eagle
+wingpv -c wing-photovault.toml backup --to nas_backup_eagle -n
+wingpv -c wing-photovault.toml backup --to nas_backup_eagle
 
 # 3-2-1 バックアップ状況を確認（2 箇所以上の障害ドメインに存在するか）
-wingpv --config wing-photovault.toml stats --percent
+wingpv -c wing-photovault.toml stats --percent
 
 # まだどこにもバックアップされていない写真を一覧
-wingpv --config wing-photovault.toml find --unbacked
+wingpv -c wing-photovault.toml find --unbacked
 ```
 
-### 4.3 定期メンテナンス（ビットロット検知 & 重複整理）
+### 4.3 定期メンテナンス（ビットロット検知・重複整理・衝突解消・DB 保護）
 ```bash
 # 90 日以上検証していないファイルをハッシュ再計算して破損チェック
-wingpv --config wing-photovault.toml verify --older-than-days 90 --limit 500
+wingpv -c wing-photovault.toml verify --older-than-days 90 --limit 500
 
-# 操作ジャーナル（取り込み・バックアップ・異常検知の履歴）を確認
-wingpv --config wing-photovault.toml journal --limit 30
+# 操作ジャーナル（取り込み・バックアップ・異常検知の履歴）の確認と解消
+wingpv -c wing-photovault.toml journal --limit 30
+wingpv -c wing-photovault.toml journal --resolve-failed -n
+
+# 同パス・内容違いの衝突を一覧確認 → 1 コマンドで安全解決
+wingpv -c wing-photovault.toml conflict
+wingpv -c wing-photovault.toml conflict pc_hot:2017/ --resolve use-backup -n
 
 # 管理領域内の重複を検出 → 安全隔離（最後の 1 コピーや Backup は絶対に触らない）
-wingpv --config wing-photovault.toml duplicates
-wingpv --config wing-photovault.toml quarantine --duplicates --to local_quarantine --dry-run
-wingpv --config wing-photovault.toml quarantine --duplicates --to local_quarantine
+wingpv -c wing-photovault.toml duplicates
+wingpv -c wing-photovault.toml duplicates --quarantine -n
+wingpv -c wing-photovault.toml duplicates --quarantine
 
 # 万一戻したくなったら元パス・元 Asset ID のまま復元
-wingpv --config wing-photovault.toml restore <QUARANTINE_ID>
+wingpv -c wing-photovault.toml quarantine
+wingpv -c wing-photovault.toml quarantine --restore <QUARANTINE_ID>
+
+# SQLite DB の WAL 整合スナップショット＋別障害ドメイン自動ミラー
+wingpv -c wing-photovault.toml db backup --mirror
 ```
 
 ### 4.4 写真の検索・機材データの振り返り
 ```bash
 # 条件検索＆RAW+JPEG まとめて安全コピー（提出用フォルダ作成など）
-wingpv --config wing-photovault.toml find --camera "EOS R5" --lens "RF800" --copy-to ./export --with-companions --dry-run
+wingpv -c wing-photovault.toml find --camera "EOS R5" --lens "RF800" --copy-to ./export --with-companions -n
 
-# 使用機材年表・焦点距離分布（35mm 換算）・SVG タイムライン出力
-wingpv --config wing-photovault.toml stats --percent --by-year --gear-history
-wingpv --config wing-photovault.toml stats --focal-dist --focal-35mm
-wingpv --config wing-photovault.toml stats --export-timeline-svg ./my-camera-history.svg
+# 使用機材年表・焦点距離分布（35mm 換算）・SVG タイムライン／網羅リボン図出力
+wingpv -c wing-photovault.toml stats gear --history --cost --percent
+wingpv -c wing-photovault.toml stats photos --by-year --focal --35mm
+wingpv -c wing-photovault.toml stats gear --export-svg ./my-camera-history.svg
+wingpv -c wing-photovault.toml stats storage --export-svg ./coverage.svg
 ```
 
 ---
 
 ## 5. AI エージェントに運用を任せる（AI-Native 運用）
 
-WING PhotoVault は人間向け GUI だけでなく、**AI エージェント（Antigravity / Claude Code / Codex / Gemini CLI 等）に自然言語で安全に運用を任せる**ことも前提に設計されています（全コマンド `--format json`・`--dry-run`・Fail Closed・`operation_journal` 対応）。
+WING PhotoVault は人間向け GUI だけでなく、**AI エージェント（Antigravity / Claude Code / Codex / Gemini CLI 等）に自然言語で安全に運用を任せる**ことも前提に設計されています（全コマンド `--format json`・`-n/--dry-run`・Fail Closed・`operation_journal` 対応）。
 
 - **リポジトリ共通入口**: [AGENTS.md](../AGENTS.md)
 - **AI オペレータ向け操作プレイブック（日英併記）**: [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)
+- **CLI v2 リファレンスマニュアル**: [docs/CLI-v2-reference.md](CLI-v2-reference.md)
 - **ユーザー環境配置用テンプレート**: [docs/templates/USER_VAULT_AGENTS.md](templates/USER_VAULT_AGENTS.md)（自分の `wing-photovault.toml` の横に `AGENTS.md` / `GEMINI.md` として配置するだけで、「SD カードから取り込んで eagle に同期しておいて」といった自然言語指示が安全に動きます）
 
 ---
@@ -370,9 +379,9 @@ WING PhotoVault は人間向け GUI だけでなく、**AI エージェント（
 
 - **Q. 外付け HDD を外した状態で `scan` や `verify` を実行したら、ファイルが消えた扱いになりますか？**
   - A. なりません。ルートディレクトリが存在しないストレージは `offline` としてスキップされ、登録済みファイルの `present` 状態は維持されます。
-- **Q. SD カード取り込み（`ingest`）や `sync-backup` の途中で PC が落ちたらどうなりますか？**
-  - A. 1 ファイルごとに一時ファイルへのコピー → ハッシュ検証 → アトミックリネーム → `operation_journal` 記録を行うため、壊れたファイルは残りません。再実行すれば完了済み分は自動スキップされ、続きから安全に再開できます。
-- **Q. `sync-backup` で間違えて読み取り専用 NAS（`saturn` 等）を指定してしまったら？**
+- **Q. SD カード取り込み（`import`）や `backup` の途中で PC が落ちたらどうなりますか？**
+  - A. 1 ファイルごとに一時ファイルへのコピー → ハッシュ検証 → アトミックリネーム → `operation_journal` 記録を行うため、壊れたファイルは残りません。再実行すれば完了済み分は自動スキップされ、`wingpv journal --recover --cleanup-tmp` で未完了記録や古い `.tmp` も安全に整理できます。
+- **Q. `backup` で間違えて読み取り専用 NAS（`saturn` 等）を指定してしまったら？**
   - A. `backup_mode = "managed"` かつ `access_mode = "managed"` でない限り、1 バイトも書き込まず即座にエラー終了（Fail Closed）します。
 - **Q. 2 台の NAS の実データでどれくらいの規模・速度で動きますか？**
   - A. 実運用データ **401,381 ファイル（8.94 TB / 206,381 アセット）** での検証において、FreeBSD NAS 上の統計・検索は 1 秒未満、512 MB RAM の 32bit ARM NAS 上の `wingpv-agent` は **約 90 MB/s** で安定稼働しています。
