@@ -136,12 +136,13 @@
   - `#[command(infer_subcommands = true)]` を有効化（`der`→`derivatives`, `co`→`conflict` 等、曖昧時は Fail Closed）し、安全なショートオプション（`-v`/`--version`, `-c`/`--config`, `-q`/`--quiet`, `-n`/`--dry-run`, `-l`/`--list`；`--yes` 等危険系はロングのみ）を統一。
   - `parse_storage_target` 共通ヘルパー（`hdd_archive_f:2017/...` / `hdd_archive_f:/2017/...` / `hdd_archive_f`、Windows ドライブレター衝突回避）を実装。
   - `find` の日付範囲を `--since` / `--until` へ変更＋位置引数 `[TARGET]` 対応。`scan` / `verify` / `duplicates` / `delete` / `move` に `[TARGET]` 対応を追加。
-- [ ] **Step C-2: 名詞ベース整理コマンド群の新設・統合（`conflict` / `derivatives` / `quarantine` / `journal` / `missing`）**
-  - `conflict`（既定 `--list` で全衝突のストレージ組・フォルダ別集計＆一覧、`--resolve use-backup|rename`、旧 `resolve-conflict` 廃止）。
-  - `derivatives`（`--list` / `--candidates` / `--link` / `--unlink`、`--since`/`--until`/`--year`/`--evidence`/`--min-confidence`、旧 `link-derivatives` 廃止）。
-  - `quarantine`（`--list` / `--candidates` / `--apply` / `--restore <ID|--all>`、旧 `restore` 廃止）。
-  - `journal`（`--list` / `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp`、旧 `recover` 廃止）。
-  - `missing`（`--list` / `--prune`、`--limit` 統一、旧 `prune-missing` 廃止）。
+- [x] **Step C-2: 名詞ベース整理コマンド群の新設・統合（`conflict` / `derivatives` / `duplicates` / `quarantine` / `journal` / `missing`）**
+  - `conflict`（既定 `-l/--list` で全衝突のストレージ組・フォルダ別集計＆一覧、`--resolve use-backup|rename`、一意ペア自動推定、旧 `resolve-conflict` 廃止）。
+  - `derivatives`（既定 `-l/--list` / `--candidates` / `--link` / `--unlink`、`--since`/`--until`/`--year`/`--evidence`/`--min-confidence`、旧 `link-derivatives` 廃止）。
+  - `duplicates`（既定 `-l/--list` で重複検出、`--quarantine` / `--quarantine-dir` で冗長コピーを安全に隔離ボックスへ移動）。
+  - `quarantine`（既定 `-l/--list` で隔離ボックス一覧、`--restore <ID>` / `--restore-all` で復元、旧 `restore` 廃止）。
+  - `journal`（既定 `-l/--list` / `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp`、旧 `recover` 廃止）。
+  - `missing`（既定 `-l/--list` / `--prune`、`--limit` 統一、旧 `prune-missing` 廃止）。
 - [ ] **Step C-3: 日常コマンドの重複解消（`import` / `backup`）**
   - `ingest` の詳細オプションを `import` へ統合し、`ingest` を廃止。
   - `sync-backup` の詳細オプションを `backup` へ統合し、`sync-backup` を廃止。

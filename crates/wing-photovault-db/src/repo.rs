@@ -2551,6 +2551,160 @@ impl Database {
         Ok(report)
     }
 
+    /// Unlink a previously linked derivative (`role = 'exported'`) back into its own independent
+    /// logical Asset (`role = 'original'`) without touching disk.
+    pub fn unlink_derivative_file(&mut self, file_id: i64) -> DbResult<(i64, i64, String, String)> {
+        struct UnlinkTargetRow {
+            old_asset_opt: Option<i64>,
+            content_id_opt: Option<i64>,
+            storage_id: String,
+            rel_path: String,
+            role: String,
+            presence: String,
+        }
+        struct SeedMetaRow {
+            captured_at: Option<String>,
+            captured_subsec: Option<String>,
+            camera_make: Option<String>,
+            camera_model: Option<String>,
+            camera_serial: Option<String>,
+            lens_model_raw: Option<String>,
+            lens_model: Option<String>,
+            focal_length_mm: Option<f64>,
+            focal_length_35mm: Option<f64>,
+            f_number: Option<f64>,
+            shutter_speed_str: Option<String>,
+            iso: Option<i64>,
+            width: Option<i64>,
+            height: Option<i64>,
+        }
+
+        let tx = self.conn.transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT asset_id, content_id, storage_id, rel_path, role, presence
+                 FROM files
+                 WHERE id = ?1",
+                params![file_id],
+                |r| {
+                    Ok(UnlinkTargetRow {
+                        old_asset_opt: r.get(0)?,
+                        content_id_opt: r.get(1)?,
+                        storage_id: r.get(2)?,
+                        rel_path: r.get(3)?,
+                        role: r.get(4)?,
+                        presence: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(UnlinkTargetRow {
+            old_asset_opt,
+            content_id_opt,
+            storage_id,
+            rel_path,
+            role,
+            presence,
+        }) = row
+        else {
+            return Err(DbError::InvalidInput(format!(
+                "file #{file_id} not found in catalog"
+            )));
+        };
+        if role != "exported" {
+            return Err(DbError::InvalidInput(format!(
+                "file #{file_id} ({storage_id}:{rel_path}) has role '{role}', not 'exported'"
+            )));
+        }
+        if presence != "present" {
+            return Err(DbError::InvalidInput(format!(
+                "file #{file_id} ({storage_id}:{rel_path}) is not present (presence={presence})"
+            )));
+        }
+        let old_asset_id = old_asset_opt.ok_or_else(|| {
+            DbError::InvalidInput(format!("file #{file_id} has no parent asset_id"))
+        })?;
+
+        let now = Utc::now().to_rfc3339();
+        let new_public_id = Uuid::now_v7().to_string();
+
+        // Seed the new independent asset from content_metadata when available
+        let meta_row = if let Some(cid) = content_id_opt {
+            tx.query_row(
+                "SELECT captured_at, captured_subsec, camera_make, camera_model, camera_serial,
+                        lens_model_raw, lens_model, focal_length_mm, focal_length_35mm, f_number,
+                        shutter_speed_str, iso, width, height
+                 FROM content_metadata
+                 WHERE content_id = ?1
+                 LIMIT 1",
+                params![cid],
+                |r| {
+                    Ok(SeedMetaRow {
+                        captured_at: r.get(0)?,
+                        captured_subsec: r.get(1)?,
+                        camera_make: r.get(2)?,
+                        camera_model: r.get(3)?,
+                        camera_serial: r.get(4)?,
+                        lens_model_raw: r.get(5)?,
+                        lens_model: r.get(6)?,
+                        focal_length_mm: r.get(7)?,
+                        focal_length_35mm: r.get(8)?,
+                        f_number: r.get(9)?,
+                        shutter_speed_str: r.get(10)?,
+                        iso: r.get(11)?,
+                        width: r.get(12)?,
+                        height: r.get(13)?,
+                    })
+                },
+            )
+            .optional()?
+        } else {
+            None
+        };
+
+        if let Some(m) = meta_row {
+            tx.execute(
+                "INSERT INTO assets (
+                    public_id, captured_at, captured_subsec, camera_make, camera_model, camera_serial,
+                    lens_model_raw, lens_model, focal_length_mm, focal_length_35mm, f_number,
+                    shutter_speed_str, iso, width, height, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+                params![
+                    new_public_id,
+                    m.captured_at,
+                    m.captured_subsec,
+                    m.camera_make,
+                    m.camera_model,
+                    m.camera_serial,
+                    m.lens_model_raw,
+                    m.lens_model,
+                    m.focal_length_mm,
+                    m.focal_length_35mm,
+                    m.f_number,
+                    m.shutter_speed_str,
+                    m.iso,
+                    m.width,
+                    m.height,
+                    now
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO assets (public_id, created_at, updated_at) VALUES (?1, ?2, ?2)",
+                params![new_public_id, now],
+            )?;
+        }
+        let new_asset_id = tx.last_insert_rowid();
+
+        tx.execute(
+            "UPDATE files SET asset_id = ?1, role = 'original', updated_at = ?2 WHERE id = ?3",
+            params![new_asset_id, now, file_id],
+        )?;
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok((old_asset_id, new_asset_id, storage_id, rel_path))
+    }
+
     /// Link retouched/exported JPEG derivatives to their parent original Assets in the DB.
     /// When `opts.dry_run` is `true`, no database writes are performed.
     /// Never modifies any file on disk; only updates logical `asset_id` and `files.role = 'exported'` in SQLite.
@@ -3224,6 +3378,99 @@ impl Database {
     // -------------------------------------------------------------------------
     // Phase 2-3: Quarantine & Restore Records (preserving Asset ID)
     // -------------------------------------------------------------------------
+
+    /// List all present same-path content conflicts across all distinct `(src_storage, dst_storage)`
+    /// pairs where `src_storage` is in `managed_src_ids` and `dst_storage` is a different storage.
+    pub fn list_all_managed_conflicts(
+        &self,
+        managed_src_ids: &[&str],
+        path_prefix: Option<&str>,
+    ) -> DbResult<Vec<(ConflictFileDetail, ConflictFileDetail)>> {
+        if managed_src_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let managed_set: HashSet<&str> = managed_src_ids.iter().copied().collect();
+        let norm_prefix = path_prefix
+            .map(|p| p.replace('\\', "/").trim_end_matches('*').to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
+
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                s.id, s.asset_id, s.content_id, s.storage_id, s.rel_path,
+                s.role, s.presence, s.byte_size, s.mtime_ns,
+                sc.hash_algo, sc.hash_hex, sa.width, sa.height, sa.captured_at, sa.camera_model,
+                d.id, d.asset_id, d.content_id, d.storage_id, d.rel_path,
+                d.role, d.presence, d.byte_size, d.mtime_ns,
+                dc.hash_algo, dc.hash_hex, da.width, da.height, da.captured_at, da.camera_model
+             FROM files s
+             JOIN files d
+               ON d.rel_path = s.rel_path
+              AND d.storage_id != s.storage_id
+              AND d.presence = 'present'
+             LEFT JOIN contents sc ON sc.id = s.content_id
+             LEFT JOIN assets sa ON sa.id = s.asset_id
+             LEFT JOIN contents dc ON dc.id = d.content_id
+             LEFT JOIN assets da ON da.id = d.asset_id
+             WHERE s.presence = 'present'
+               AND s.content_id IS NOT NULL
+               AND d.content_id IS NOT NULL
+               AND s.content_id != d.content_id
+             ORDER BY s.storage_id ASC, d.storage_id ASC, s.rel_path ASC",
+        )?;
+
+        let rows = stmt.query_map([], |r| {
+            let src = ConflictFileDetail {
+                file_id: r.get(0)?,
+                asset_id: r.get(1)?,
+                content_id: r.get(2)?,
+                storage_id: r.get(3)?,
+                rel_path: r.get(4)?,
+                role: r.get(5)?,
+                presence: r.get(6)?,
+                byte_size: r.get(7)?,
+                mtime_ns: r.get(8)?,
+                hash_algo: r.get(9)?,
+                hash_hex: r.get(10)?,
+                width: r.get(11)?,
+                height: r.get(12)?,
+                captured_at: r.get(13)?,
+                camera_model: r.get(14)?,
+            };
+            let dst = ConflictFileDetail {
+                file_id: r.get(15)?,
+                asset_id: r.get(16)?,
+                content_id: r.get(17)?,
+                storage_id: r.get(18)?,
+                rel_path: r.get(19)?,
+                role: r.get(20)?,
+                presence: r.get(21)?,
+                byte_size: r.get(22)?,
+                mtime_ns: r.get(23)?,
+                hash_algo: r.get(24)?,
+                hash_hex: r.get(25)?,
+                width: r.get(26)?,
+                height: r.get(27)?,
+                captured_at: r.get(28)?,
+                camera_model: r.get(29)?,
+            };
+            Ok((src, dst))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (src, dst) = row?;
+            if !managed_set.contains(src.storage_id.as_str()) {
+                continue;
+            }
+            if let Some(ref pfx) = norm_prefix {
+                if !src.rel_path.to_ascii_lowercase().starts_with(pfx.as_str()) {
+                    continue;
+                }
+            }
+            out.push((src, dst));
+        }
+        Ok(out)
+    }
 
     /// List all present same-path content conflicts between `src_storage_id` and `dst_storage_id`
     /// (where both storages have a present file at the exact same `rel_path` with differing `content_id`).

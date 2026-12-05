@@ -177,17 +177,19 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   wingpv derivatives --unlink hdd_archive_f:Export/IMG_1234_edit.jpg -n
   ```
 
-### `wingpv quarantine [TARGET]`（旧 `restore` を統合）
-管理対象ストレージ上の重複ファイルを安全に隔離（`quarantine_records` 記録）し、必要に応じて元パス・元 Asset ID のまま復元します（`read_only`/`external`/`backup` は絶対保護）。
+### `wingpv quarantine`（旧 `restore` を統合）
+隔離ボックス（`quarantine_records`）内のファイル一覧確認と、元パス・元 Asset ID への安全復元を行います。重複ファイルの隔離移動自体は `wingpv duplicates --quarantine` から行います。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
   - `-l`, `--list`: 現在隔離中のファイル一覧を表示（既定）
-  - `--candidates`: 重複の隔離候補を一覧表示（読み取り専用）
-  - `--apply`: 重複ファイルを隔離実行（`-n` でプレビュー）
-  - `--restore <RECORD_ID>`: 指定 ID の隔離ファイルを元パス・元 Asset ID へ復元
-  - `--restore-all`: 隔離中の全ファイルを復元
-- 固有オプション:
-  - `--quarantine-dir <DIR>`: 隔離先ディレクトリを明示指定（既定: 設定済み `tier = "quarantine"` ストレージ）
+  - `--restore <RECORD_ID>`: 指定 ID の隔離ファイルを元パス・元 Asset ID へ復元（`-n` でプレビュー）
+  - `--restore-all`: 隔離中の全ファイルを復元（`-n` でプレビュー）
+- 例:
+  ```powershell
+  wingpv quarantine
+  wingpv quarantine --restore 12 -n
+  wingpv quarantine --restore-all
+  ```
 
 ### `wingpv journal [TARGET]`（旧 `recover` を統合）
 操作ジャーナル（監査履歴・`failed` 原因診断）の確認と、未完了／失敗ジャーナルの解消・中断 `.tmp` 掃除を行います。
@@ -214,12 +216,22 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--prune`: 該当 `missing` レコードを DB から安全削除＆孤児 Asset/Content 掃除（`-n` でプレビュー）
 
 ### `wingpv duplicates [TARGET]`
-完全同一ハッシュの重複ファイルグループを検出・表示します（読み取り専用。意図的な階層間バックアップは重複扱いしません）。
-- 共通グループ: `[G]` `[P]`
+完全同一ハッシュの重複ファイルグループを検出・表示し、必要に応じて管理対象ストレージ上の冗長コピーを安全に隔離ボックスへ移動します（意図的な階層間バックアップ・最後の 1 コピーは絶対保護）。
+- 共通グループ: `[G]` `[M]` `[P]`
+- アクションオプション:
+  - `-l`, `--list`: 重複グループ一覧を表示（既定・読み取り専用）
+  - `--quarantine`: 冗長な管理対象重複コピーを隔離ボックスへ安全移動（`-n` でプレビュー）
 - 固有オプション:
-  - `-l`, `--list`: 重複グループ一覧を表示（既定）
-  - `--include-backups`: `read_only` / バックアップストレージ内の同一ストレージ重複も含める（保護マーク付き）
-  - `--include-sidecars`: `.xmp` / `.thm` サイドカーも含める
+  - `--quarantine-dir <DIR>`: `--quarantine` 時の隔離先ディレクトリを明示指定（既定: 設定済み `tier = "quarantine"` ストレージ）
+  - `--min-bytes <N>`: 対象とする単一ファイルの最小サイズ（バイト）
+  - `--include-backups`: `read_only` / バックアップストレージ内の同一ストレージ重複も含める（保護マーク付き・一覧のみ）
+  - `--include-sidecars`: `.xmp` / `.thm` サイドカーも含める（一覧のみ）
+- 例:
+  ```powershell
+  wingpv duplicates hdd_archive_f
+  wingpv duplicates hdd_archive_f --quarantine -n
+  wingpv duplicates hdd_archive_f --quarantine --quarantine-dir F:\Quarantine
+  ```
 
 ---
 

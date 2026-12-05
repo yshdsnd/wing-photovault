@@ -242,52 +242,8 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Link retouched/exported JPEG files to their original logical Asset using capture timestamp (+ subsec/stem/EXIF guards)
-    LinkDerivatives {
-        /// Preview derivative links without modifying the database
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-
-        /// Restrict candidate derivative JPEGs to a single storage ID (targets still searched across all storages)
-        #[arg(long)]
-        storage: Option<String>,
-
-        /// Case-insensitive substring filter against candidate derivative relative paths (targets still searched across all paths)
-        #[arg(long)]
-        path_contains: Option<String>,
-
-        /// Only link to RAW-backed original Assets (skip JPEG-only -> JPEG-only derivatives)
-        #[arg(long)]
-        raw_only: bool,
-
-        /// Minimum confidence level to include/apply (high = serial/WPV ID/ts+subsec+model+stem, medium = ts+model etc., low = all)
-        #[arg(long, value_enum, default_value_t = CliDerivativeConfidence::Low)]
-        min_confidence: CliDerivativeConfidence,
-
-        /// Restrict output/linking to a single exact confidence level (e.g. --dry-run --confidence low)
-        #[arg(long, value_enum)]
-        confidence: Option<CliDerivativeConfidence>,
-
-        /// Case-insensitive substring filter against match evidence (e.g. "j2j:", "ts+model+stem+exposure", "no-serial")
-        #[arg(long)]
-        evidence: Option<String>,
-
-        /// Restrict candidate derivatives by capture year (e.g. 2006; shorthand for --from YYYY --to YYYY)
-        #[arg(long)]
-        year: Option<u16>,
-
-        /// Restrict candidate derivatives by capture date lower bound (YYYY, YYYY-MM, YYYY-MM-DD, or ISO timestamp)
-        #[arg(long)]
-        from: Option<String>,
-
-        /// Restrict candidate derivatives by capture date upper bound (YYYY, YYYY-MM, YYYY-MM-DD, or ISO timestamp)
-        #[arg(long)]
-        to: Option<String>,
-
-        /// Maximum number of sample match rows to print in text output (0 = all)
-        #[arg(long, default_value_t = 30)]
-        limit: usize,
-    },
+    /// Inspect, preview, link, or unlink retouched/exported derivative JPEGs against their original logical Assets
+    Derivatives(Box<DerivativesArgs>),
 
     /// Show database and storage status
     Status,
@@ -295,7 +251,7 @@ enum Commands {
     /// Show asset, content, format, camera, lens, focal-length, and backup statistics
     Stats(Box<StatsArgs>),
 
-    /// Detect exact duplicate files (read-only; never flags intentional cross-tier backups)
+    /// Detect exact duplicate files (read-only by default; use `--quarantine` to safely move redundant copies)
     Duplicates {
         /// Optional target storage ID (e.g. `hdd_archive_f`)
         #[arg(value_name = "TARGET")]
@@ -305,15 +261,23 @@ enum Commands {
         #[arg(short = 'l', long)]
         list: bool,
 
-        /// Restrict duplicate search to a single storage ID
+        /// Safely move redundant managed duplicate copies to quarantine (copy -> hash verify -> journal -> remove source; never touches backups or last copy)
+        #[arg(long)]
+        quarantine: bool,
+
+        /// Override quarantine destination directory for `--quarantine` (defaults to configured writable `tier = "quarantine"` storage)
+        #[arg(long)]
+        quarantine_dir: Option<PathBuf>,
+
+        /// Restrict duplicate search to a single storage ID (alternative to positional TARGET)
         #[arg(long)]
         storage: Option<String>,
 
-        /// Also include within-storage duplicates inside read-only/backup storages (marked protected)
+        /// Also include within-storage duplicates inside read-only/backup storages (marked protected; list mode only)
         #[arg(long)]
         include_backups: bool,
 
-        /// Also include sidecar files (.xmp, .thm)
+        /// Also include sidecar files (.xmp, .thm; list mode only)
         #[arg(long)]
         include_sidecars: bool,
 
@@ -321,9 +285,13 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         min_bytes: u64,
 
-        /// Maximum number of duplicate groups to show (0 = unlimited)
+        /// Maximum number of duplicate groups to show or process (0 = unlimited)
         #[arg(long, default_value_t = 50)]
         limit: usize,
+
+        /// With `--quarantine`, preview plan without creating directories, moving files, or modifying DB/journal
+        #[arg(short = 'n', long)]
+        dry_run: bool,
     },
 
     /// Search indexed files (and optionally perform verified safe copy to a working directory)
@@ -360,23 +328,63 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Inspect the Phase 2 operation journal (audit log and crash-recovery state)
+    /// Inspect the operation journal, reconcile incomplete/failed entries, or clean stale `.wingpv-copy-*.tmp` files
     Journal {
-        /// Filter by operation type (copy, ingest, move, quarantine, restore, verify)
+        /// Optional target writable storage ID for `--cleanup-tmp` (e.g. `hdd_archive_f`)
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+
+        /// List journal entries and diagnose failed rows (default read-only behavior)
+        #[arg(short = 'l', long)]
+        list: bool,
+
+        /// Filter by operation type (copy, ingest, move, quarantine, restore, verify, etc.)
         #[arg(long)]
         op_type: Option<String>,
 
-        /// Filter by state (planned, copied, verified, committed, failed, rolled_back)
+        /// Filter by state (planned, copied, verified, committed, failed, resolved, ignored, rolled_back)
         #[arg(long)]
         state: Option<String>,
 
-        /// Show only incomplete entries (not committed, failed, or rolled_back)
+        /// Show only incomplete entries (not committed, failed, resolved, ignored, or rolled_back)
         #[arg(long)]
         incomplete: bool,
 
-        /// Maximum number of entries to display (0 = unlimited)
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
+        /// Reconcile incomplete operation journal entries safely
+        #[arg(long)]
+        recover: bool,
+
+        /// Auto-resolve `failed` journal entries already satisfied in the catalog (transitions to `resolved`, preserving audit history)
+        #[arg(long)]
+        resolve_failed: bool,
+
+        /// Manually acknowledge specific `failed` journal entries as `resolved` (single ID, range `10-20`, comma list, or `group:<op_group_id>`)
+        #[arg(long = "ack")]
+        ack_ids: Vec<String>,
+
+        /// Intentionally mark specific `failed` journal entries as `ignored` (single ID, range `10-20`, comma list, or `group:<op_group_id>`)
+        #[arg(long = "ignore")]
+        ignore_ids: Vec<String>,
+
+        /// Optional reason/note recorded in the journal when using `--ack` or `--ignore`
+        #[arg(long)]
+        reason: Option<String>,
+
+        /// Scan online writable managed storages and remove stale `.wingpv-copy-<pid>-<seq>.tmp` files (never touches read_only/external backups)
+        #[arg(long)]
+        cleanup_tmp: bool,
+
+        /// Minimum age in minutes before a `.wingpv-copy-*.tmp` file is eligible for cleanup (active-process guard)
+        #[arg(long, default_value_t = 30)]
+        min_age_mins: u64,
+
+        /// Maximum number of entries to display or reconcile (default: 50 for list, unlimited for recover; 0 = unlimited)
+        #[arg(long)]
+        limit: Option<usize>,
+
+        /// Preview recovery/ack/ignore/cleanup plan without modifying the database or removing temporary files
+        #[arg(short = 'n', long)]
+        dry_run: bool,
     },
 
     /// Safely ingest new photos/videos from temporary removable media (SD / CFexpress card) into a managed storage (card is read-only and never registered in storages)
@@ -413,45 +421,23 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Safely quarantine redundant managed duplicate files (copy -> hash verify -> journal -> remove source; never touches backups or last copy)
+    /// Inspect quarantined files or restore them back to their original path with hash verification and preserved Asset ID
     Quarantine {
-        /// List currently quarantined files instead of quarantining new ones
+        /// List currently active quarantined files (default read-only behavior)
         #[arg(short = 'l', long)]
         list: bool,
 
-        /// Target actionable duplicate files (requires at least one verified healthy 'keep' copy)
-        #[arg(long)]
-        duplicates: bool,
-
-        /// Destination quarantine directory (optional if a tier="quarantine" managed storage is configured)
-        #[arg(long)]
-        to: Option<PathBuf>,
-
-        /// Restrict duplicate search to a single managed storage ID
-        #[arg(long)]
-        storage: Option<String>,
-
-        /// Minimum single-file size in bytes
-        #[arg(long, default_value_t = 0)]
-        min_bytes: u64,
-
-        /// Maximum number of duplicate groups / records to process (0 = unlimited)
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-
-        /// Preview quarantine plan without creating directories, moving files, or modifying DB/journal
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-    },
-
-    /// Restore quarantined file(s) back to their original path with hash verification and preserved Asset ID
-    Restore {
-        /// Quarantine record ID to restore (omit when using `--all`)
-        id: Option<i64>,
+        /// Restore a specific quarantine record ID back to its original path
+        #[arg(long, value_name = "RECORD_ID", conflicts_with = "restore_all")]
+        restore: Option<i64>,
 
         /// Restore all active quarantined records
-        #[arg(long)]
-        all: bool,
+        #[arg(long, conflicts_with = "restore")]
+        restore_all: bool,
+
+        /// Maximum number of quarantined records to list (0 = unlimited)
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
 
         /// Preview restore plan without writing files or modifying DB/journal
         #[arg(short = 'n', long)]
@@ -512,30 +498,31 @@ enum Commands {
         db_scale: Option<usize>,
     },
 
-    /// Remove confirmed-unwanted `presence = 'missing'` rows from the SQLite catalog (never touches disk)
-    PruneMissing {
-        /// Restrict pruning to a single storage ID
-        #[arg(long)]
-        storage: Option<String>,
+    /// Inspect or prune `presence = 'missing'` rows from the SQLite catalog (never touches disk)
+    Missing {
+        /// Optional target in `<storage>` or `<storage>:<path_substring>` format (e.g. `hdd_archive_f:._`)
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
 
-        /// Case-insensitive substring match against relative path (e.g. `._`)
+        /// List `presence = 'missing'` catalog rows without modifying the database (default behavior)
+        #[arg(short = 'l', long)]
+        list: bool,
+
+        /// Remove confirmed-unwanted `presence = 'missing'` rows from the SQLite catalog (never touches disk)
         #[arg(long)]
-        path_contains: Option<String>,
+        prune: bool,
 
         /// Maximum number of matching paths to display (`0` = show all without truncation)
         #[arg(long, default_value_t = 50)]
-        show: usize,
+        limit: usize,
 
-        /// Preview matching missing records without modifying the database
+        /// With `--prune`, preview matching missing records without modifying the database
         #[arg(short = 'n', long)]
         dry_run: bool,
     },
 
-    /// Safely reconcile incomplete operation journal entries and optionally clean stale interrupted `.wingpv-copy-*.tmp` files
-    Recover(Box<RecoverArgs>),
-
-    /// Resolve a same-path content conflict in 1 command (replace from backup with quarantine, or safely rename source) without manual Explorer/rescan
-    ResolveConflict(Box<ResolveConflictArgs>),
+    /// Detect and resolve same-path differing-content conflicts across managed storages
+    Conflict(Box<ConflictArgs>),
 
     /// Create a WAL-consistent SQLite database snapshot via `VACUUM INTO` (with optional separate-failure-domain mirror)
     DbBackup(Box<DbBackupArgs>),
@@ -689,40 +676,64 @@ struct MoveArgs {
 }
 
 #[derive(Debug, Args)]
-struct RecoverArgs {
-    /// Also scan online writable managed storages and remove stale `.wingpv-copy-<pid>-<seq>.tmp` files (never touches read_only/external backups)
-    #[arg(long)]
-    cleanup_tmp: bool,
+struct DerivativesArgs {
+    /// Optional target in `<storage>` or `<storage>:<rel_path>` format (e.g. `hdd_archive_f:2017/`)
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
 
-    /// Restrict `--cleanup-tmp` scan to a single writable storage ID
-    #[arg(long)]
-    storage: Option<String>,
+    /// List currently linked exported derivatives (default read-only behavior)
+    #[arg(short = 'l', long)]
+    list: bool,
 
-    /// Minimum age in minutes before a `.wingpv-copy-*.tmp` file is eligible for cleanup (active-process guard)
+    /// Preview unlinked derivative JPEG candidates without modifying the database
+    #[arg(long)]
+    candidates: bool,
+
+    /// Link candidate derivative JPEGs to their original logical Assets (use `-n/--dry-run` to preview)
+    #[arg(long)]
+    link: bool,
+
+    /// Unlink a linked derivative (`role=exported`) back into an independent original Asset (DB-only; requires `<storage>:<rel_path>` or `--file-id`)
+    #[arg(long)]
+    unlink: bool,
+
+    /// Specific file ID to unlink (alternative to positional `<storage>:<rel_path>` with `--unlink`)
+    #[arg(long)]
+    file_id: Option<i64>,
+
+    /// Only link/preview RAW-backed original Assets (skip JPEG-only -> JPEG-only derivatives)
+    #[arg(long)]
+    raw_only: bool,
+
+    /// Minimum confidence level to include/apply (high = serial/WPV ID/ts+subsec+model+stem, medium = ts+model etc., low = all)
+    #[arg(long, value_enum, default_value_t = CliDerivativeConfidence::Low)]
+    min_confidence: CliDerivativeConfidence,
+
+    /// Restrict candidates/linking to a single exact confidence level (e.g. `--candidates --confidence low`)
+    #[arg(long, value_enum)]
+    confidence: Option<CliDerivativeConfidence>,
+
+    /// Case-insensitive substring filter against match evidence (e.g. "j2j:", "ts+model+stem+exposure", "no-serial")
+    #[arg(long)]
+    evidence: Option<String>,
+
+    /// Filter by capture year (e.g. 2006; shorthand for `--since YYYY --until YYYY`)
+    #[arg(long)]
+    year: Option<u16>,
+
+    /// Capture date lower bound (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or ISO timestamp)
+    #[arg(long)]
+    since: Option<String>,
+
+    /// Capture date upper bound (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or ISO timestamp)
+    #[arg(long)]
+    until: Option<String>,
+
+    /// Maximum number of rows/samples to display (0 = all)
     #[arg(long, default_value_t = 30)]
-    min_age_mins: u64,
-
-    /// Maximum number of incomplete journal entries to reconcile (0 = unlimited)
-    #[arg(long, default_value_t = 0)]
     limit: usize,
 
-    /// Auto-resolve `failed` journal entries that are already satisfied in the catalog (transitions to `resolved`, preserving audit history)
-    #[arg(long)]
-    resolve_failed: bool,
-
-    /// Manually acknowledge specific `failed` journal entries as `resolved` (supports single ID, range `10-20`, comma list `10,12,15-18`, or `group:<op_group_id>`)
-    #[arg(long = "ack")]
-    ack_ids: Vec<String>,
-
-    /// Intentionally mark specific `failed` journal entries as `ignored` (supports single ID, range `10-20`, comma list, or `group:<op_group_id>`)
-    #[arg(long = "ignore")]
-    ignore_ids: Vec<String>,
-
-    /// Optional reason/note recorded in the journal when using `--ack` or `--ignore`
-    #[arg(long)]
-    reason: Option<String>,
-
-    /// Preview recovery plan without modifying the database or removing any temporary files
+    /// Preview linking/unlinking without modifying the database
     #[arg(short = 'n', long)]
     dry_run: bool,
 }
@@ -873,61 +884,71 @@ enum ResolveConflictMode {
     /// Quarantine the managed source file and replace it with a hash-verified copy from the backup storage
     UseBackup,
     /// Safely rename the managed source file in place (e.g. IMG_1047.JPG -> IMG_1047_picasa.JPG) and update the catalog immediately
-    RenameSrc,
+    #[value(alias = "rename-src")]
+    Rename,
 }
 
 #[derive(Debug, Args)]
-struct ResolveConflictArgs {
-    /// Operation journal entry ID of the failed conflict (auto-fills --storage, --path, and --from)
+struct ConflictArgs {
+    /// Optional target in `<storage>` or `<storage>:<rel_path>` format (e.g. `hdd_archive_f:2017/` or `hdd_archive_f:2017/2017_12_24/IMG_1044.JPG`)
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
+
+    /// List same-path differing-content conflicts across managed storages (default read-only behavior)
+    #[arg(short = 'l', long)]
+    list: bool,
+
+    /// Resolve matching conflict(s): `use-backup` (quarantine src + restore from backup) or `rename` (rename src in place)
+    #[arg(long, value_enum)]
+    resolve: Option<ResolveConflictMode>,
+
+    /// Operation journal entry ID of a failed conflict (auto-fills target storage, path, and backup storage)
     #[arg(long)]
     journal_id: Option<i64>,
 
-    /// Managed source storage ID containing the conflicting file (alternative to --journal-id)
+    /// Backup/source-of-truth storage ID holding the original file (auto-inferred when unambiguous)
     #[arg(long)]
-    storage: Option<String>,
+    backup: Option<String>,
 
-    /// Relative path of the conflicting file inside --storage (trailing `*` or `/` automatically runs batch prefix mode)
-    #[arg(long)]
-    path: Option<String>,
-
-    /// Batch mode: resolve all same-path conflicts between --storage and --from under this relative path prefix (e.g. `2017/`)
-    #[arg(long)]
-    path_prefix: Option<String>,
-
-    /// Batch mode: resolve all same-path conflicts between --storage and --from across all folders
-    #[arg(long)]
-    all: bool,
-
-    /// Backup/source-of-truth storage ID holding the original file (required for --mode use-backup or batch mode)
-    #[arg(long)]
-    from: Option<String>,
-
-    /// Resolution strategy: `use-backup` (quarantine src + restore original from backup) or `rename-src` (rename src in place)
-    #[arg(long, value_enum)]
-    mode: ResolveConflictMode,
-
-    /// Filename suffix appended before the extension when using `--mode rename-src` (default: `_conflict`)
+    /// Filename suffix appended before the extension when using `--resolve rename` (default: `_conflict`)
     #[arg(long, default_value = "_conflict")]
     suffix: String,
 
-    /// Override quarantine directory for `--mode use-backup` (defaults to configured writable `tier = "quarantine"` storage)
+    /// Override quarantine directory for `--resolve use-backup` (defaults to configured writable `tier = "quarantine"` storage)
     #[arg(long)]
-    quarantine_to: Option<PathBuf>,
+    quarantine_dir: Option<PathBuf>,
 
-    /// Batch `--mode use-backup` only: allow replacing even when `src_byte_size >= dst_byte_size` (default: Fail Closed skips non-smaller src)
+    /// Batch `--resolve use-backup` only: allow replacing even when `src_byte_size >= dst_byte_size` (default: Fail Closed skips non-smaller src)
     #[arg(long)]
     allow_larger_src: bool,
 
-    /// Maximum number of sample rows to print in batch text output (0 = all)
+    /// Maximum number of sample rows to print in list or batch output (0 = all)
     #[arg(long, default_value_t = 30)]
     limit: usize,
 
-    /// Preview the conflict resolution plan without modifying disk or database
+    /// Preview conflict resolution plan without modifying disk or database
     #[arg(short = 'n', long)]
     dry_run: bool,
 
     /// Skip interactive confirmation prompt
     #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Debug)]
+struct ResolveConflictArgs {
+    journal_id: Option<i64>,
+    storage: Option<String>,
+    path: Option<String>,
+    path_prefix: Option<String>,
+    all: bool,
+    from: Option<String>,
+    mode: ResolveConflictMode,
+    suffix: String,
+    quarantine_to: Option<PathBuf>,
+    allow_larger_src: bool,
+    limit: usize,
+    dry_run: bool,
     yes: bool,
 }
 
@@ -1132,38 +1153,8 @@ fn run_main() -> Result<()> {
         Commands::NormalizeLenses { dry_run } => {
             cmd_normalize_lenses(&config_path, dry_run, cli.format)
         }
-        Commands::LinkDerivatives {
-            dry_run,
-            storage,
-            path_contains,
-            raw_only,
-            min_confidence,
-            confidence,
-            evidence,
-            year,
-            from,
-            to,
-            limit,
-        } => {
-            let captured_from = from.or_else(|| year.map(|y| format!("{y:04}")));
-            let captured_to = to.or_else(|| year.map(|y| format!("{y:04}")));
-            cmd_link_derivatives(
-                &config_path,
-                DerivativeLinkOptions {
-                    dry_run,
-                    storage_id: storage,
-                    path_contains,
-                    include_jpeg_to_jpeg: !raw_only,
-                    min_confidence: min_confidence.into(),
-                    exact_confidence: confidence.map(Into::into),
-                    evidence_contains: evidence,
-                    captured_from,
-                    captured_to,
-                },
-                limit,
-                cli.quiet,
-                cli.format,
-            )
+        Commands::Derivatives(args) => {
+            cmd_derivatives(&config_path, &args, cli.quiet, cli.format)
         }
         Commands::Status => cmd_status(&config_path, cli.quiet, cli.format),
         Commands::Stats(args) => {
@@ -1223,29 +1214,51 @@ fn run_main() -> Result<()> {
         }
         Commands::Duplicates {
             target,
-            list: _,
+            list,
+            quarantine,
+            quarantine_dir,
             storage,
             include_backups,
             include_sidecars,
             min_bytes,
             limit,
+            dry_run,
         } => {
+            if list && quarantine {
+                anyhow::bail!("cannot combine `--list` and `--quarantine`");
+            }
             let resolved_storage = resolve_storage_only_target(
                 &config_path,
                 target.as_deref(),
                 storage.as_deref(),
             )?;
-            cmd_duplicates(
-                &config_path,
-                DuplicateFilter {
-                    storage_id: resolved_storage,
-                    include_backups,
-                    include_sidecars,
-                    min_bytes,
-                    limit: (limit > 0).then_some(limit),
-                },
-                cli.format,
-            )
+            if quarantine {
+                cmd_quarantine(
+                    &config_path,
+                    QuarantineOpts {
+                        list_only: false,
+                        duplicates: true,
+                        to_dir: quarantine_dir.as_deref(),
+                        storage_id: resolved_storage,
+                        min_bytes,
+                        limit: (limit > 0).then_some(limit),
+                        dry_run,
+                    },
+                    cli.format,
+                )
+            } else {
+                cmd_duplicates(
+                    &config_path,
+                    DuplicateFilter {
+                        storage_id: resolved_storage,
+                        include_backups,
+                        include_sidecars,
+                        min_bytes,
+                        limit: (limit > 0).then_some(limit),
+                    },
+                    cli.format,
+                )
+            }
         }
         Commands::Find(args) => {
             let FindArgs {
@@ -1361,20 +1374,63 @@ fn run_main() -> Result<()> {
             )
         }
         Commands::Journal {
+            target,
+            list,
             op_type,
             state,
             incomplete,
+            recover,
+            resolve_failed,
+            ack_ids,
+            ignore_ids,
+            reason,
+            cleanup_tmp,
+            min_age_mins,
             limit,
-        } => cmd_journal(
-            &config_path,
-            JournalFilter {
-                op_type,
-                state,
-                incomplete_only: incomplete,
-                limit: (limit > 0).then_some(limit),
-            },
-            cli.format,
-        ),
+            dry_run,
+        } => {
+            let is_recover_action = recover
+                || resolve_failed
+                || !ack_ids.is_empty()
+                || !ignore_ids.is_empty()
+                || cleanup_tmp;
+            if list && is_recover_action {
+                anyhow::bail!(
+                    "cannot combine `--list` with `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp`"
+                );
+            }
+            if is_recover_action {
+                let resolved_storage =
+                    resolve_storage_only_target(&config_path, target.as_deref(), None)?;
+                cmd_recover(
+                    &config_path,
+                    RecoverOpts {
+                        cleanup_tmp,
+                        storage_filter: resolved_storage.as_deref(),
+                        min_age_mins,
+                        limit: limit.filter(|&n| n > 0),
+                        resolve_failed,
+                        ack_ids: &ack_ids,
+                        ignore_ids: &ignore_ids,
+                        reason: reason.as_deref(),
+                        dry_run,
+                    },
+                    cli.quiet,
+                    cli.format,
+                )
+            } else {
+                cmd_journal(
+                    &config_path,
+                    JournalFilter {
+                        op_type,
+                        state,
+                        incomplete_only: incomplete,
+                        limit: limit.or(Some(50)).filter(|&n| n > 0),
+                    },
+                    cli.format,
+                )
+            }
+        }
         Commands::Ingest {
             source,
             to,
@@ -1402,27 +1458,31 @@ fn run_main() -> Result<()> {
         .map(|_| ()),
         Commands::Quarantine {
             list,
-            duplicates,
-            to,
-            storage,
-            min_bytes,
+            restore,
+            restore_all,
             limit,
             dry_run,
-        } => cmd_quarantine(
-            &config_path,
-            QuarantineOpts {
-                list_only: list,
-                duplicates,
-                to_dir: to.as_deref(),
-                storage_id: storage,
-                min_bytes,
-                limit: (limit > 0).then_some(limit),
-                dry_run,
-            },
-            cli.format,
-        ),
-        Commands::Restore { id, all, dry_run } => {
-            cmd_restore(&config_path, id, all, dry_run, cli.format)
+        } => {
+            if list && (restore.is_some() || restore_all) {
+                anyhow::bail!("cannot combine `--list` with `--restore` or `--restore-all`");
+            }
+            if restore.is_some() || restore_all {
+                cmd_restore(&config_path, restore, restore_all, dry_run, cli.format)
+            } else {
+                cmd_quarantine(
+                    &config_path,
+                    QuarantineOpts {
+                        list_only: true,
+                        duplicates: false,
+                        to_dir: None,
+                        storage_id: None,
+                        min_bytes: 0,
+                        limit: (limit > 0).then_some(limit),
+                        dry_run: false,
+                    },
+                    cli.format,
+                )
+            }
         }
         Commands::SyncBackup {
             to,
@@ -1464,31 +1524,41 @@ fn run_main() -> Result<()> {
                 );
             }
         }
-        Commands::PruneMissing {
-            storage,
-            path_contains,
-            show,
+        Commands::Missing {
+            target,
+            list,
+            prune,
+            limit,
             dry_run,
-        } => cmd_prune_missing(&config_path, storage, path_contains, show, dry_run, cli.format),
-        Commands::Recover(args) => cmd_recover(
-            &config_path,
-            RecoverOpts {
-                cleanup_tmp: args.cleanup_tmp,
-                storage_filter: args.storage.as_deref(),
-                min_age_mins: args.min_age_mins,
-                limit: (args.limit > 0).then_some(args.limit),
-                resolve_failed: args.resolve_failed,
-                ack_ids: &args.ack_ids,
-                ignore_ids: &args.ignore_ids,
-                reason: args.reason.as_deref(),
-                dry_run: args.dry_run,
-            },
-            cli.quiet,
-            cli.format,
-        ),
-        Commands::ResolveConflict(args) => {
-            cmd_resolve_conflict(&config_path, &args, cli.quiet, cli.format)
+        } => {
+            if list && prune {
+                anyhow::bail!("cannot combine `--list` and `--prune`");
+            }
+            let (resolved_storage, resolved_path) =
+                resolve_storage_and_path_target(&config_path, target.as_deref(), None, None)?;
+            if prune {
+                cmd_prune_missing(
+                    &config_path,
+                    resolved_storage,
+                    resolved_path,
+                    limit,
+                    dry_run,
+                    false,
+                    cli.format,
+                )
+            } else {
+                cmd_prune_missing(
+                    &config_path,
+                    resolved_storage,
+                    resolved_path,
+                    limit,
+                    true,
+                    true,
+                    cli.format,
+                )
+            }
         }
+        Commands::Conflict(args) => cmd_conflict(&config_path, &args, cli.quiet, cli.format),
         Commands::DbBackup(args) => cmd_db_backup(
             &config_path,
             DbBackupOpts {
@@ -2808,6 +2878,314 @@ fn cmd_normalize_lenses(config_path: &Path, dry_run: bool, format: OutputFormat)
                     ch.normalized_lens.as_deref().unwrap_or("(null)"),
                     ch.assets_affected,
                     ch.contents_affected
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct DerivativeUnlinkReport {
+    dry_run: bool,
+    file_id: i64,
+    storage_id: String,
+    rel_path: String,
+    old_asset_id: i64,
+    new_asset_id: Option<i64>,
+}
+
+fn cmd_derivatives(
+    config_path: &Path,
+    args: &DerivativesArgs,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let action_count = usize::from(args.list)
+        + usize::from(args.candidates)
+        + usize::from(args.link)
+        + usize::from(args.unlink);
+    if action_count > 1 {
+        anyhow::bail!(
+            "specify at most one of `--list`, `--candidates`, `--link`, or `--unlink`"
+        );
+    }
+
+    let (resolved_storage, resolved_path) = resolve_storage_and_path_target(
+        config_path,
+        args.target.as_deref(),
+        None,
+        None,
+    )?;
+
+    if args.unlink {
+        return cmd_derivatives_unlink(
+            config_path,
+            resolved_storage.as_deref(),
+            resolved_path.as_deref(),
+            args.file_id,
+            args.dry_run,
+            quiet,
+            format,
+        );
+    }
+
+    if args.candidates || args.link {
+        let captured_from = args
+            .since
+            .clone()
+            .or_else(|| args.year.map(|y| format!("{y:04}")));
+        let captured_to = args
+            .until
+            .clone()
+            .or_else(|| args.year.map(|y| format!("{y:04}")));
+        return cmd_link_derivatives(
+            config_path,
+            DerivativeLinkOptions {
+                dry_run: args.candidates || args.dry_run,
+                storage_id: resolved_storage,
+                path_contains: resolved_path,
+                include_jpeg_to_jpeg: !args.raw_only,
+                min_confidence: args.min_confidence.into(),
+                exact_confidence: args.confidence.map(Into::into),
+                evidence_contains: args.evidence.clone(),
+                captured_from,
+                captured_to,
+            },
+            args.limit,
+            quiet,
+            format,
+        );
+    }
+
+    // Default or `-l/--list`: list currently linked exported derivatives
+    let from_date = args
+        .since
+        .as_deref()
+        .or_else(|| args.year.map(|_| ""))
+        .and_then(|_| {
+            args.since
+                .clone()
+                .or_else(|| args.year.map(|y| format!("{y:04}")))
+                .map(|s| normalize_cli_date_from(&s))
+        });
+    let to_date = args
+        .until
+        .clone()
+        .or_else(|| args.year.map(|y| format!("{y:04}")))
+        .map(|s| normalize_cli_date_to(&s));
+
+    cmd_derivatives_list(
+        config_path,
+        resolved_storage,
+        resolved_path,
+        from_date,
+        to_date,
+        args.limit,
+        format,
+    )
+}
+
+fn cmd_derivatives_list(
+    config_path: &Path,
+    storage_id: Option<String>,
+    path_contains: Option<String>,
+    from_date: Option<String>,
+    to_date: Option<String>,
+    limit: usize,
+    format: OutputFormat,
+) -> Result<()> {
+    let cfg = load_config_or_default(config_path)?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+    let db = Database::open_read_only(&cfg.general.db_path)?;
+    let storage_roots: std::collections::HashMap<&str, &Path> = cfg
+        .storages
+        .iter()
+        .map(|s| (s.id.as_str(), s.root.as_path()))
+        .collect();
+    let rows = db.find(&FindFilter {
+        storage_id,
+        path_contains,
+        from_date,
+        to_date,
+        role: Some("exported".to_string()),
+        presence: Some("present".to_string()),
+        limit: if limit == 0 { None } else { Some(limit as i64) },
+        ..Default::default()
+    })?;
+
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        }
+        OutputFormat::Jsonl => {
+            for r in &rows {
+                println!("{}", serde_json::to_string(r)?);
+            }
+        }
+        OutputFormat::Text => {
+            if rows.is_empty() {
+                println!("No linked derivative files (`role = exported`) found.");
+                println!("Tip: Run `wingpv derivatives --candidates` to preview linkable JPEG derivatives.");
+            } else {
+                println!("Linked Derivatives ({} shown):", rows.len());
+                for r in &rows {
+                    let full_path = storage_roots
+                        .get(r.storage_id.as_str())
+                        .map(|root| root.join(r.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)).display().to_string())
+                        .unwrap_or_else(|| format!("{}:{}", r.storage_id, r.rel_path));
+                    println!(
+                        "  - [file #{} -> asset #{}] {}  ({}  {})",
+                        r.file_id,
+                        r.asset_id
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        full_path,
+                        r.captured_at.as_deref().unwrap_or("-"),
+                        human_bytes(r.byte_size.max(0) as u64),
+                    );
+                }
+                println!(
+                    "\nTip: Use `wingpv derivatives <storage>:<rel_path> --unlink -n` (or `--file-id <ID>`) to unlink a mis-linked derivative."
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_derivatives_unlink(
+    config_path: &Path,
+    storage_id: Option<&str>,
+    rel_path: Option<&str>,
+    file_id: Option<i64>,
+    dry_run: bool,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let cfg = load_config_or_default(config_path)?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+    let mut db = if dry_run {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        Database::open(&cfg.general.db_path)?
+    };
+
+    let (target_file_id, st_id, rel, old_asset_id) = if let Some(fid) = file_id {
+        let row = db
+            .find(&FindFilter {
+                role: Some("exported".to_string()),
+                presence: Some("present".to_string()),
+                limit: None,
+                ..Default::default()
+            })?
+            .into_iter()
+            .find(|r| r.file_id == fid)
+            .with_context(|| {
+                format!(
+                    "present exported derivative file #{fid} not found (only `role = 'exported'` present files can be unlinked)"
+                )
+            })?;
+        (
+            row.file_id,
+            row.storage_id,
+            row.rel_path,
+            row.asset_id
+                .with_context(|| format!("file #{} has no parent asset_id", row.file_id))?,
+        )
+    } else {
+        let st = storage_id.context(
+            "`derivatives --unlink` requires `<storage>:<rel_path>` or `--file-id <ID>`",
+        )?;
+        let rp = rel_path.context(
+            "`derivatives --unlink` requires `<storage>:<rel_path>` or `--file-id <ID>`",
+        )?;
+        let detail = db
+            .get_file_conflict_detail(st, rp)?
+            .with_context(|| format!("file '{st}:{rp}' not found in catalog"))?;
+        if detail.presence != "present" {
+            anyhow::bail!(
+                "file '{st}:{rp}' is not present (presence={})",
+                detail.presence
+            );
+        }
+        if detail.role != "exported" {
+            anyhow::bail!(
+                "file '{st}:{rp}' is not a linked derivative (role={}); only `role = 'exported'` files can be unlinked",
+                detail.role
+            );
+        }
+        let aid = detail
+            .asset_id
+            .with_context(|| format!("file '{st}:{rp}' has no parent asset_id"))?;
+        (detail.file_id, detail.storage_id, detail.rel_path, aid)
+    };
+
+    let report = if dry_run {
+        DerivativeUnlinkReport {
+            dry_run: true,
+            file_id: target_file_id,
+            storage_id: st_id,
+            rel_path: rel,
+            old_asset_id,
+            new_asset_id: None,
+        }
+    } else {
+        let (old_aid, new_aid, unlinked_st, unlinked_rel) =
+            db.unlink_derivative_file(target_file_id)?;
+        let op_group_id = format!("unlink-derivative-{}", chrono::Utc::now().timestamp_millis());
+        let jid = db.insert_journal_entry(&JournalEntryInput {
+            op_group_id,
+            op_type: "unlink_derivative".to_string(),
+            state: "committed".to_string(),
+            host_id: Some(cfg.host.id.clone()),
+            asset_id: Some(new_aid),
+            file_id: Some(target_file_id),
+            src_storage_id: Some(unlinked_st.clone()),
+            src_rel_path: Some(unlinked_rel.clone()),
+            dst_storage_id: None,
+            dst_rel_path: None,
+            expected_algo: None,
+            expected_hash: None,
+            actual_hash: None,
+            byte_size: None,
+            error_message: Some(format!(
+                "unlinked file #{target_file_id} from asset #{old_aid} -> new asset #{new_aid}"
+            )),
+        })?;
+        let _ = jid;
+        refresh_summaries_with_spinner(&db, quiet);
+        DerivativeUnlinkReport {
+            dry_run: false,
+            file_id: target_file_id,
+            storage_id: unlinked_st,
+            rel_path: unlinked_rel,
+            old_asset_id: old_aid,
+            new_asset_id: Some(new_aid),
+        }
+    };
+
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Jsonl => println!("{}", serde_json::to_string(&report)?),
+        OutputFormat::Text => {
+            if report.dry_run {
+                println!(
+                    "[dry-run] Would unlink derivative file #{} ({}:{}) from asset #{} into a new independent original Asset (DB-only).",
+                    report.file_id, report.storage_id, report.rel_path, report.old_asset_id
+                );
+            } else {
+                println!(
+                    "Unlinked derivative file #{} ({}:{}) from asset #{} -> new independent Asset #{} (role=original, DB-only).",
+                    report.file_id,
+                    report.storage_id,
+                    report.rel_path,
+                    report.old_asset_id,
+                    report.new_asset_id.unwrap_or_default()
                 );
             }
         }
@@ -4423,6 +4801,7 @@ fn cmd_prune_missing(
     path_contains: Option<String>,
     show: usize,
     dry_run: bool,
+    list_mode: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
@@ -4454,7 +4833,12 @@ fn cmd_prune_missing(
             println!("{}", serde_json::to_string(&report)?);
         }
         OutputFormat::Text => {
-            if report.dry_run {
+            if list_mode {
+                println!(
+                    "Missing file records: {} (skipped_quarantined={}).",
+                    report.matched_files, report.skipped_quarantined
+                );
+            } else if report.dry_run {
                 println!(
                     "[dry-run] Matched {} missing file record(s) eligible to prune (skipped_quarantined={}).",
                     report.matched_files, report.skipped_quarantined
@@ -4469,7 +4853,7 @@ fn cmd_prune_missing(
                 );
             }
             if !report.sample_paths.is_empty() {
-                let heading = if report.dry_run {
+                let heading = if list_mode || report.dry_run {
                     "Sample matching paths:"
                 } else {
                     "Sample pruned paths:"
@@ -4484,6 +4868,11 @@ fn cmd_prune_missing(
                         report.matched_files - report.sample_paths.len() as u64
                     );
                 }
+            }
+            if list_mode && report.matched_files > 0 {
+                println!(
+                    "\nTip: Run `wingpv missing --prune -n` to preview pruning, or `wingpv missing --prune` to remove these catalog entries (never touches disk)."
+                );
             }
         }
     }
@@ -4964,7 +5353,7 @@ fn diagnose_failed_journal_entry(
                 auto_resolve_reason: Some(
                     "destination already present in catalog with matching hash".to_string(),
                 ),
-                hint: "解消済み（宛先に同一ファイル存在）: `wingpv recover --resolve-failed` でクローズできます".to_string(),
+                hint: "解消済み（宛先に同一ファイル存在）: `wingpv journal --resolve-failed` でクローズできます".to_string(),
             });
         }
         // 2. Matching content hash already exists elsewhere on the destination storage (e.g. renamed)
@@ -4975,7 +5364,7 @@ fn diagnose_failed_journal_entry(
                     auto_resolve_reason: Some(
                         "matching content hash already present on destination storage".to_string(),
                     ),
-                    hint: "解消済み（宛先ストレージの別パスに同一ハッシュ存在）: `wingpv recover --resolve-failed` でクローズできます".to_string(),
+                    hint: "解消済み（宛先ストレージの別パスに同一ハッシュ存在）: `wingpv journal --resolve-failed` でクローズできます".to_string(),
                 });
             }
         }
@@ -4993,7 +5382,7 @@ fn diagnose_failed_journal_entry(
                         auto_resolve_reason: Some(
                             "source file was linked as derivative (role=exported)".to_string(),
                         ),
-                        hint: "解消済み（派生JPEGとして統合済み）: `wingpv recover --resolve-failed` でクローズできます".to_string(),
+                        hint: "解消済み（派生JPEGとして統合済み）: `wingpv journal --resolve-failed` でクローズできます".to_string(),
                     });
                 }
                 Some((_, presence)) if presence != "present" => {
@@ -5002,7 +5391,7 @@ fn diagnose_failed_journal_entry(
                         auto_resolve_reason: Some(format!(
                             "source file is no longer present in catalog (presence={presence})"
                         )),
-                        hint: "解消済み（元ファイルは隔離/削除済み）: `wingpv recover --resolve-failed` でクローズできます".to_string(),
+                        hint: "解消済み（元ファイルは隔離/削除済み）: `wingpv journal --resolve-failed` でクローズできます".to_string(),
                     });
                 }
                 None => {
@@ -5011,7 +5400,7 @@ fn diagnose_failed_journal_entry(
                         auto_resolve_reason: Some(
                             "source file record no longer exists in catalog".to_string(),
                         ),
-                        hint: "解消済み（元ファイルはカタログから削除済み）: `wingpv recover --resolve-failed` でクローズできます".to_string(),
+                        hint: "解消済み（元ファイルはカタログから削除済み）: `wingpv journal --resolve-failed` でクローズできます".to_string(),
                     });
                 }
                 _ => {}
@@ -5037,12 +5426,12 @@ fn diagnose_failed_journal_entry(
 
     let hint = if row.op_type.eq_ignore_ascii_case("quarantine") {
         format!(
-            "隔離失敗（元ファイルは安全に保持されています）: 隔離先の空き容量・権限を確認して再実行、または不要なら `wingpv recover --ignore {}` で無視してください",
+            "隔離失敗（元ファイルは安全に保持されています）: 隔離先の空き容量・権限を確認して再実行、または不要なら `wingpv journal --ignore {}` で無視してください",
             row.id
         )
     } else if row.op_type.eq_ignore_ascii_case("restore") {
         format!(
-            "復元失敗: 元パスに別ファイルが既に存在する場合は退避してから `wingpv restore` を再実行、不要なら `wingpv recover --ignore {}` で無視してください",
+            "復元失敗: 元パスに別ファイルが既に存在する場合は退避してから `wingpv quarantine --restore` を再実行、不要なら `wingpv journal --ignore {}` で無視してください",
             row.id
         )
     } else if err_lower.contains("different size/content")
@@ -5052,12 +5441,12 @@ fn diagnose_failed_journal_entry(
     {
         if is_jpeg {
             format!(
-                "同名・内容違いの衝突: 宛先原本で差し替え(元は隔離)→ `wingpv resolve-conflict --journal-id {} --mode use-backup --dry-run` / 元を別名で残す→ `--mode rename-src --suffix _picasa --dry-run`（派生物統合: `link-derivatives` / 無視: `recover --ignore {}`）",
+                "同名・内容違いの衝突: 宛先原本で差し替え(元は隔離)→ `wingpv conflict --journal-id {} --resolve use-backup -n` / 元を別名で残す→ `--resolve rename --suffix _picasa -n`（派生物統合: `derivatives --candidates` / 無視: `journal --ignore {}`）",
                 row.id, row.id
             )
         } else {
             format!(
-                "同名・別内容の衝突: 宛先原本で差し替え(元は隔離)→ `wingpv resolve-conflict --journal-id {} --mode use-backup --dry-run` / 元を別名で残す→ `--mode rename-src --dry-run`（無視: `recover --ignore {}`）",
+                "同名・別内容の衝突: 宛先原本で差し替え(元は隔離)→ `wingpv conflict --journal-id {} --resolve use-backup -n` / 元を別名で残す→ `--resolve rename -n`（無視: `journal --ignore {}`）",
                 row.id, row.id
             )
         }
@@ -5076,7 +5465,7 @@ fn diagnose_failed_journal_entry(
         || err_lower.contains("being used by another process")
     {
         format!(
-            "権限エラーまたはファイルロック: 他アプリ（現像ソフト等）を閉じて権限を確認後に再実行してください（無視: `wingpv recover --ignore {}`）",
+            "権限エラーまたはファイルロック: 他アプリ（現像ソフト等）を閉じて権限を確認後に再実行してください（無視: `wingpv journal --ignore {}`）",
             row.id
         )
     } else if err_lower.contains("offline")
@@ -5089,12 +5478,12 @@ fn diagnose_failed_journal_entry(
         "ストレージオフライン/一時I/Oエラー: 接続後に `wingpv backup`（または `sync-backup` / `import`）を再実行すると自動で resolved になります".to_string()
     } else if row.op_type.eq_ignore_ascii_case("verify") {
         format!(
-            "整合性検証エラー: 他ストレージの健全コピーから復元し `wingpv verify` で再確認後、`wingpv recover --ack {}`（意図的に無視する場合は `--ignore {}`）",
+            "整合性検証エラー: 他ストレージの健全コピーから復元し `wingpv verify` で再確認後、`wingpv journal --ack {}`（意図的に無視する場合は `--ignore {}`）",
             row.id, row.id
         )
     } else {
         format!(
-            "原因に対処して再実行するか、確認済みなら `wingpv recover --ack {}`（無視する場合は `--ignore {}`）",
+            "原因に対処して再実行するか、確認済みなら `wingpv journal --ack {}`（無視する場合は `--ignore {}`）",
             row.id, row.id
         )
     };
@@ -5809,6 +6198,415 @@ fn hash_algo_from_str(s: Option<&str>, fallback: HashAlgorithm) -> HashAlgorithm
     }
 }
 
+#[derive(Debug, Serialize)]
+struct ConflictListPairSummary {
+    src_storage_id: String,
+    dst_storage_id: String,
+    total_conflicts: usize,
+    smaller_src_count: usize,
+    non_smaller_src_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ConflictListFolderSummary {
+    src_storage_id: String,
+    dst_storage_id: String,
+    folder: String,
+    total_conflicts: usize,
+    smaller_src_count: usize,
+    non_smaller_src_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ConflictListItem {
+    src_storage_id: String,
+    dst_storage_id: String,
+    rel_path: String,
+    src_byte_size: i64,
+    dst_byte_size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    src_resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dst_resolution: Option<String>,
+    src_smaller_than_dst: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ConflictListReport {
+    total_conflicts: usize,
+    smaller_src_count: usize,
+    non_smaller_src_count: usize,
+    by_pair: Vec<ConflictListPairSummary>,
+    by_folder: Vec<ConflictListFolderSummary>,
+    items: Vec<ConflictListItem>,
+}
+
+fn managed_non_backup_storage_ids(cfg: &Config) -> Vec<&str> {
+    cfg.storages
+        .iter()
+        .filter(|s| {
+            s.allows_mutation()
+                && s.tier != StorageTier::Backup
+                && s.tier != StorageTier::Quarantine
+                && s.backup_mode == BackupMode::None
+        })
+        .map(|s| s.id.as_str())
+        .collect()
+}
+
+fn cmd_conflict(
+    config_path: &Path,
+    args: &ConflictArgs,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    if args.list && args.resolve.is_some() {
+        anyhow::bail!("cannot combine `--list` and `--resolve`");
+    }
+
+    let (resolved_storage, resolved_path) = resolve_storage_and_path_target(
+        config_path,
+        args.target.as_deref(),
+        None,
+        None,
+    )?;
+
+    let Some(mode) = args.resolve else {
+        return cmd_conflict_list(
+            config_path,
+            resolved_storage.as_deref(),
+            resolved_path.as_deref(),
+            args.backup.as_deref(),
+            args.limit,
+            format,
+        );
+    };
+
+    // Resolve mode: decide single-file vs batch mode
+    let path_is_prefix = resolved_path
+        .as_deref()
+        .map(|p| {
+            let norm = p.replace('\\', "/");
+            norm.ends_with('/') || norm.ends_with('*')
+        })
+        .unwrap_or(false);
+    let is_single =
+        args.journal_id.is_some() || (resolved_path.is_some() && !path_is_prefix);
+
+    if is_single {
+        let req = ResolveConflictArgs {
+            journal_id: args.journal_id,
+            storage: resolved_storage,
+            path: resolved_path,
+            path_prefix: None,
+            all: false,
+            from: args.backup.clone(),
+            mode,
+            suffix: args.suffix.clone(),
+            quarantine_to: args.quarantine_dir.clone(),
+            allow_larger_src: args.allow_larger_src,
+            limit: args.limit,
+            dry_run: args.dry_run,
+            yes: args.yes,
+        };
+        return cmd_resolve_conflict(config_path, &req, quiet, format);
+    }
+
+    // Batch mode: auto-infer (src_storage, backup_storage) if unambiguous
+    let mut src_st = resolved_storage;
+    let mut dst_st = args.backup.clone();
+    let effective_prefix = resolved_path.as_deref().map(|p| {
+        p.replace('\\', "/")
+            .trim_end_matches('*')
+            .to_string()
+    });
+
+    if src_st.is_none() || dst_st.is_none() {
+        let cfg = load_config_or_default(config_path)?;
+        if !cfg.general.db_path.exists() {
+            anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+        }
+        let db = Database::open_read_only(&cfg.general.db_path)?;
+        let managed_ids: Vec<&str> = match src_st.as_deref() {
+            Some(s) => vec![s],
+            None => managed_non_backup_storage_ids(&cfg),
+        };
+        let pairs = db.list_all_managed_conflicts(&managed_ids, effective_prefix.as_deref())?;
+        let mut distinct_pairs: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        for (s, d) in &pairs {
+            if let Some(ref b) = dst_st {
+                if &d.storage_id != b {
+                    continue;
+                }
+            }
+            distinct_pairs.insert((s.storage_id.clone(), d.storage_id.clone()));
+        }
+        if distinct_pairs.is_empty() {
+            if matches!(format, OutputFormat::Text) {
+                println!("No same-path conflicts found matching the specified target.");
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "total_conflicts": 0,
+                        "message": "no same-path conflicts found"
+                    }))?
+                );
+            }
+            return Ok(());
+        }
+        if distinct_pairs.len() > 1 {
+            let pair_list: Vec<String> = distinct_pairs
+                .iter()
+                .map(|(s, d)| format!("{s} <- {d}"))
+                .collect();
+            anyhow::bail!(
+                "multiple storage pairs have conflicts ({}); specify `<storage>` and/or `--backup <backup_storage_id>` to disambiguate (Fail Closed)",
+                pair_list.join(", ")
+            );
+        }
+        let (inferred_src, inferred_dst) = distinct_pairs.into_iter().next().unwrap();
+        if src_st.is_none() {
+            src_st = Some(inferred_src);
+        }
+        if dst_st.is_none() {
+            dst_st = Some(inferred_dst);
+        }
+    }
+
+    let req = ResolveConflictArgs {
+        journal_id: None,
+        storage: src_st,
+        path: None,
+        path_prefix: effective_prefix.clone(),
+        all: effective_prefix.is_none(),
+        from: dst_st,
+        mode,
+        suffix: args.suffix.clone(),
+        quarantine_to: args.quarantine_dir.clone(),
+        allow_larger_src: args.allow_larger_src,
+        limit: args.limit,
+        dry_run: args.dry_run,
+        yes: args.yes,
+    };
+    cmd_resolve_conflict(config_path, &req, quiet, format)
+}
+
+fn cmd_conflict_list(
+    config_path: &Path,
+    storage_filter: Option<&str>,
+    path_prefix: Option<&str>,
+    backup_filter: Option<&str>,
+    limit: usize,
+    format: OutputFormat,
+) -> Result<()> {
+    let cfg = load_config_or_default(config_path)?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+    let db = Database::open_read_only(&cfg.general.db_path)?;
+    let managed_ids: Vec<&str> = match storage_filter {
+        Some(s) => vec![s],
+        None => managed_non_backup_storage_ids(&cfg),
+    };
+    let clean_prefix = path_prefix.map(|p| p.replace('\\', "/").trim_end_matches('*').to_string());
+    let raw_pairs = db.list_all_managed_conflicts(&managed_ids, clean_prefix.as_deref())?;
+
+    let filtered: Vec<_> = raw_pairs
+        .into_iter()
+        .filter(|(_, d)| {
+            backup_filter
+                .map(|b| d.storage_id == b)
+                .unwrap_or(true)
+        })
+        .collect();
+
+    let mut pair_map: std::collections::BTreeMap<(String, String), (usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+    let mut folder_map: std::collections::BTreeMap<(String, String, String), (usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+    let mut smaller_src_count = 0usize;
+    let mut non_smaller_src_count = 0usize;
+    let mut items = Vec::with_capacity(filtered.len());
+
+    for (s, d) in &filtered {
+        let smaller = s.byte_size < d.byte_size;
+        if smaller {
+            smaller_src_count += 1;
+        } else {
+            non_smaller_src_count += 1;
+        }
+        let pe = pair_map
+            .entry((s.storage_id.clone(), d.storage_id.clone()))
+            .or_insert((0, 0, 0));
+        pe.0 += 1;
+        if smaller {
+            pe.1 += 1;
+        } else {
+            pe.2 += 1;
+        }
+        let folder = s
+            .rel_path
+            .rfind('/')
+            .map(|i| format!("{}/", &s.rel_path[..i]))
+            .unwrap_or_else(|| "/".to_string());
+        let fe = folder_map
+            .entry((s.storage_id.clone(), d.storage_id.clone(), folder))
+            .or_insert((0, 0, 0));
+        fe.0 += 1;
+        if smaller {
+            fe.1 += 1;
+        } else {
+            fe.2 += 1;
+        }
+        items.push(ConflictListItem {
+            src_storage_id: s.storage_id.clone(),
+            dst_storage_id: d.storage_id.clone(),
+            rel_path: s.rel_path.clone(),
+            src_byte_size: s.byte_size,
+            dst_byte_size: d.byte_size,
+            src_resolution: format_resolution(s.width, s.height),
+            dst_resolution: format_resolution(d.width, d.height),
+            src_smaller_than_dst: smaller,
+        });
+    }
+
+    let by_pair: Vec<ConflictListPairSummary> = pair_map
+        .into_iter()
+        .map(|((src_storage_id, dst_storage_id), (total, sm, nsm))| ConflictListPairSummary {
+            src_storage_id,
+            dst_storage_id,
+            total_conflicts: total,
+            smaller_src_count: sm,
+            non_smaller_src_count: nsm,
+        })
+        .collect();
+
+    let by_folder: Vec<ConflictListFolderSummary> = folder_map
+        .into_iter()
+        .map(|((src_storage_id, dst_storage_id, folder), (total, sm, nsm))| {
+            ConflictListFolderSummary {
+                src_storage_id,
+                dst_storage_id,
+                folder,
+                total_conflicts: total,
+                smaller_src_count: sm,
+                non_smaller_src_count: nsm,
+            }
+        })
+        .collect();
+
+    let report = ConflictListReport {
+        total_conflicts: items.len(),
+        smaller_src_count,
+        non_smaller_src_count,
+        by_pair,
+        by_folder,
+        items,
+    };
+
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Jsonl => {
+            for item in &report.items {
+                println!("{}", serde_json::to_string(item)?);
+            }
+        }
+        OutputFormat::Text => {
+            if report.total_conflicts == 0 {
+                println!("No same-path differing-content conflicts found.");
+                return Ok(());
+            }
+            println!(
+                "Same-Path Conflicts: total={}  (src < backup: {}, src >= backup: {})",
+                report.total_conflicts, report.smaller_src_count, report.non_smaller_src_count
+            );
+            println!("\nBy Storage Pair:");
+            for p in &report.by_pair {
+                println!(
+                    "  - {} <- {} : {} conflict(s) (src < backup: {}, src >= backup: {})",
+                    p.src_storage_id,
+                    p.dst_storage_id,
+                    p.total_conflicts,
+                    p.smaller_src_count,
+                    p.non_smaller_src_count
+                );
+            }
+            if !report.by_folder.is_empty() {
+                println!("\nBy Folder (top 15):");
+                let mut sorted_folders: Vec<&ConflictListFolderSummary> =
+                    report.by_folder.iter().collect();
+                sorted_folders.sort_by(|a, b| {
+                    b.total_conflicts
+                        .cmp(&a.total_conflicts)
+                        .then_with(|| a.folder.cmp(&b.folder))
+                });
+                for f in sorted_folders.iter().take(15) {
+                    println!(
+                        "  - {:>5}  {}:{}  (backup: {}, src<bak={}, src>=bak={})",
+                        f.total_conflicts,
+                        f.src_storage_id,
+                        f.folder,
+                        f.dst_storage_id,
+                        f.smaller_src_count,
+                        f.non_smaller_src_count
+                    );
+                }
+                if sorted_folders.len() > 15 {
+                    println!("  ... and {} more folder(s)", sorted_folders.len() - 15);
+                }
+            }
+            let show_n = if limit == 0 {
+                report.items.len()
+            } else {
+                limit.min(report.items.len())
+            };
+            if show_n > 0 {
+                println!("\nSample Conflicts ({show_n} of {}):", report.items.len());
+                for item in report.items.iter().take(show_n) {
+                    let s_res = item.src_resolution.as_deref().unwrap_or("-");
+                    let d_res = item.dst_resolution.as_deref().unwrap_or("-");
+                    let marker = if item.src_smaller_than_dst {
+                        "src<bak"
+                    } else {
+                        "src>=bak"
+                    };
+                    println!(
+                        "  - [{}] {}:{}  src={} ({})  vs  {}={} ({})",
+                        marker,
+                        item.src_storage_id,
+                        item.rel_path,
+                        human_bytes(item.src_byte_size.max(0) as u64),
+                        s_res,
+                        item.dst_storage_id,
+                        human_bytes(item.dst_byte_size.max(0) as u64),
+                        d_res
+                    );
+                }
+                if report.items.len() > show_n {
+                    println!(
+                        "  ... and {} more (use `--limit 0` to show all)",
+                        report.items.len() - show_n
+                    );
+                }
+            }
+            if let Some(first_pair) = report.by_pair.first() {
+                println!("\nNext steps (preview with `-n`):");
+                println!(
+                    "  wingpv conflict {} --backup {} --resolve use-backup -n",
+                    first_pair.src_storage_id, first_pair.dst_storage_id
+                );
+                println!(
+                    "  wingpv conflict {}:<folder>/ --backup {} --resolve rename --suffix _edited -n",
+                    first_pair.src_storage_id, first_pair.dst_storage_id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cmd_resolve_conflict(
     config_path: &Path,
     args: &ResolveConflictArgs,
@@ -5997,7 +6795,7 @@ fn cmd_resolve_conflict(
             };
             if !args.dry_run && quarantine_root.is_none() {
                 anyhow::bail!(
-                    "no quarantine destination available: pass `--quarantine-to <DIR>` or configure a writable `tier = \"quarantine\"` storage (Fail Closed: old source file is always quarantined before replacement)"
+                    "no quarantine destination available: pass `--quarantine-dir <DIR>` or configure a writable `tier = \"quarantine\"` storage (Fail Closed: old source file is always quarantined before replacement)"
                 );
             }
             let op_group_id = format!("resolve-conflict-{}", chrono::Utc::now().timestamp_millis());
@@ -6234,7 +7032,7 @@ fn cmd_resolve_conflict(
             };
             print_resolve_conflict_report(&report, format)?;
         }
-        ResolveConflictMode::RenameSrc => {
+        ResolveConflictMode::Rename => {
             let (new_rel_path, new_file_name, new_file_stem) =
                 build_renamed_rel_path(&src_rel_path, &args.suffix)?;
             let new_abs = safe_join_rel_path(&src_storage.root, &new_rel_path, false)
@@ -6256,7 +7054,7 @@ fn cmd_resolve_conflict(
             if args.dry_run {
                 let report = ResolveConflictReport {
                     dry_run: true,
-                    mode: ResolveConflictMode::RenameSrc,
+                    mode: ResolveConflictMode::Rename,
                     src_storage_id,
                     src_rel_path,
                     src_byte_size: src_detail.byte_size,
@@ -6275,7 +7073,7 @@ fn cmd_resolve_conflict(
             }
 
             if !args.yes && matches!(format, OutputFormat::Text) {
-                println!("=== Resolve Conflict (rename-src) ===");
+                println!("=== Resolve Conflict (rename) ===");
                 println!("  リネーム元: {}:{}", src_storage_id, src_rel_path);
                 println!("  リネーム先: {}:{}", src_storage_id, new_rel_path);
                 print!("\n元ファイルをリネームして DB を更新しますか？ [y/N]: ");
@@ -6338,7 +7136,7 @@ fn cmd_resolve_conflict(
 
             let report = ResolveConflictReport {
                 dry_run: false,
-                mode: ResolveConflictMode::RenameSrc,
+                mode: ResolveConflictMode::Rename,
                 src_storage_id,
                 src_rel_path,
                 src_byte_size: src_detail.byte_size,
@@ -6404,8 +7202,8 @@ fn print_resolve_conflict_report(
                         }
                     }
                 }
-                ResolveConflictMode::RenameSrc => {
-                    println!("{prefix}Resolve conflict (rename-src):");
+                ResolveConflictMode::Rename => {
+                    println!("{prefix}Resolve conflict (rename):");
                     println!("  from: {}:{}", report.src_storage_id, report.src_rel_path);
                     if let Some(ref new_rel) = report.renamed_rel_path {
                         println!("  to  : {}:{}", report.src_storage_id, new_rel);
@@ -6423,7 +7221,7 @@ fn print_resolve_conflict_report(
                 if report.mode == ResolveConflictMode::UseBackup && report.quarantine_path.is_none()
                 {
                     println!(
-                        "\nRun without `--dry-run` and pass `--quarantine-to <DIR>` (or configure a `tier = \"quarantine\"` storage) to apply."
+                        "\nRun without `--dry-run` and pass `--quarantine-dir <DIR>` (or configure a `tier = \"quarantine\"` storage) to apply."
                     );
                 } else {
                     println!("\nRun without `--dry-run` to apply.");
@@ -6581,12 +7379,12 @@ fn cmd_resolve_conflict_batch(
             };
             if !args.dry_run && found.is_none() {
                 anyhow::bail!(
-                    "no quarantine destination available: pass `--quarantine-to <DIR>` or configure a writable `tier = \"quarantine\"` storage (Fail Closed)"
+                    "no quarantine destination available: pass `--quarantine-dir <DIR>` or configure a writable `tier = \"quarantine\"` storage (Fail Closed)"
                 );
             }
             found
         }
-        ResolveConflictMode::RenameSrc => None,
+        ResolveConflictMode::Rename => None,
     };
 
     let mut db = if args.dry_run {
@@ -6649,7 +7447,7 @@ fn cmd_resolve_conflict_batch(
             .map(|(s, d)| {
                 let detail = match args.mode {
                     ResolveConflictMode::UseBackup => None,
-                    ResolveConflictMode::RenameSrc => build_renamed_rel_path(&s.rel_path, &args.suffix)
+                    ResolveConflictMode::Rename => build_renamed_rel_path(&s.rel_path, &args.suffix)
                         .ok()
                         .map(|(nr, _, _)| format!("-> {nr}")),
                 };
@@ -6899,7 +7697,7 @@ fn cmd_resolve_conflict_batch(
                     )?;
                     Ok(Some(format!("quarantine #{qrec_id}")))
                 }
-                ResolveConflictMode::RenameSrc => {
+                ResolveConflictMode::Rename => {
                     let (new_rel_path, new_file_name, new_file_stem) =
                         build_renamed_rel_path(&src_detail.rel_path, &args.suffix)?;
                     let new_abs = safe_join_rel_path(&src_storage.root, &new_rel_path, false)
@@ -7066,7 +7864,7 @@ fn print_resolve_conflict_batch_report(
             if report.dry_run && report.eligible > 0 {
                 if report.mode == ResolveConflictMode::UseBackup && !has_quarantine_dest {
                     println!(
-                        "\nRun without `--dry-run` and pass `--quarantine-to <DIR>` (or configure a `tier = \"quarantine\"` storage) to apply."
+                        "\nRun without `--dry-run` and pass `--quarantine-dir <DIR>` (or configure a `tier = \"quarantine\"` storage) to apply."
                     );
                 } else {
                     println!("\nRun without `--dry-run` to apply.");
@@ -13302,7 +14100,7 @@ failure_domain = "local"
                 path_prefix: None,
                 all: false,
                 from: None,
-                mode: ResolveConflictMode::RenameSrc,
+                mode: ResolveConflictMode::Rename,
                 suffix: "_picasa".into(),
                 quarantine_to: None,
                 allow_larger_src: false,
@@ -13473,5 +14271,231 @@ failure_domain = "local"
 
         // `-y` must NOT be accepted on `--yes` (dangerous confirmation bypass stays long-only)
         assert!(Cli::try_parse_from(["wingpv", "delete", "-y"]).is_err());
+    }
+
+    #[test]
+    fn step_c2_cli_commands_parse_and_abbreviate_cleanly() {
+        // conflict (`co`)
+        let c = Cli::try_parse_from(["wingpv", "co", "hdd_archive_f:2017/", "--resolve", "use-backup", "-n"])
+            .unwrap();
+        match c.command {
+            Commands::Conflict(args) => {
+                assert_eq!(args.target.as_deref(), Some("hdd_archive_f:2017/"));
+                assert_eq!(args.resolve, Some(ResolveConflictMode::UseBackup));
+                assert!(args.dry_run);
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // derivatives (`der`)
+        let d = Cli::try_parse_from(["wingpv", "der", "hdd_archive_f:2017/", "--candidates", "--year", "2017"])
+            .unwrap();
+        match d.command {
+            Commands::Derivatives(args) => {
+                assert_eq!(args.target.as_deref(), Some("hdd_archive_f:2017/"));
+                assert!(args.candidates);
+                assert_eq!(args.year, Some(2017));
+            }
+            other => panic!("expected Derivatives, got {other:?}"),
+        }
+
+        // duplicates (`dup`) with `--quarantine -n`
+        let dup = Cli::try_parse_from(["wingpv", "dup", "hdd_archive_f", "--quarantine", "-n"]).unwrap();
+        match dup.command {
+            Commands::Duplicates { target, quarantine, dry_run, .. } => {
+                assert_eq!(target.as_deref(), Some("hdd_archive_f"));
+                assert!(quarantine);
+                assert!(dry_run);
+            }
+            other => panic!("expected Duplicates, got {other:?}"),
+        }
+
+        // quarantine (`q`) with `--restore`
+        let q = Cli::try_parse_from(["wingpv", "q", "--restore", "42", "-n"]).unwrap();
+        match q.command {
+            Commands::Quarantine { restore, dry_run, .. } => {
+                assert_eq!(restore, Some(42));
+                assert!(dry_run);
+            }
+            other => panic!("expected Quarantine, got {other:?}"),
+        }
+
+        // journal (`j`) with `--resolve-failed -n`
+        let j = Cli::try_parse_from(["wingpv", "j", "--resolve-failed", "-n"]).unwrap();
+        match j.command {
+            Commands::Journal { resolve_failed, dry_run, .. } => {
+                assert!(resolve_failed);
+                assert!(dry_run);
+            }
+            other => panic!("expected Journal, got {other:?}"),
+        }
+
+        // missing (`mi`) with `--prune -n`
+        let m = Cli::try_parse_from(["wingpv", "mi", "hdd_archive_f:._", "--prune", "-n"]).unwrap();
+        match m.command {
+            Commands::Missing { target, prune, dry_run, .. } => {
+                assert_eq!(target.as_deref(), Some("hdd_archive_f:._"));
+                assert!(prune);
+                assert!(dry_run);
+            }
+            other => panic!("expected Missing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn derivatives_unlink_restores_independent_original_asset() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let root = dir.path().join("hot");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let cfg_path = dir.path().join("wing-photovault.toml");
+        let toml_text = format!(
+            r#"[general]
+db_path = "{}"
+[host]
+id = "host1"
+name = "Host 1"
+[[storages]]
+id = "hot"
+root = "{}"
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+"#,
+            db_path.to_string_lossy().replace('\\', "/"),
+            root.to_string_lossy().replace('\\', "/")
+        );
+        std::fs::write(&cfg_path, toml_text).unwrap();
+
+        let p_raw = root.join("IMG_0001.CR3");
+        std::fs::write(&p_raw, b"raw-bytes-original").unwrap();
+
+        // Seed RAW with captured_at via manifest import so link_derivative_jpegs sees it
+        let manifest1 = dir.path().join("m1.jsonl");
+        let rec_raw = ScanManifestRecord {
+            storage_id: "hot".into(),
+            rel_path: "IMG_0001.CR3".into(),
+            file_name: "IMG_0001.CR3".into(),
+            file_stem: "IMG_0001".into(),
+            ext: ".cr3".into(),
+            byte_size: 18,
+            mtime_ns: 1_700_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Raw,
+            format: "cr3".into(),
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: "a".repeat(64),
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                extractor: "native-exif".into(),
+                captured_at: Some("2025-05-01T10:00:00".into()),
+                camera_model: Some("Canon EOS R5".into()),
+                ..Default::default()
+            }),
+        };
+        std::fs::write(&manifest1, format!("{}\n", serde_json::to_string(&rec_raw).unwrap()))
+            .unwrap();
+        cmd_import_manifest(&cfg_path, &manifest1, Some("hot"), true, OutputFormat::Json).unwrap();
+
+        let db = Database::open_read_only(&db_path).unwrap();
+        let raw_asset_id = db
+            .get_file_conflict_detail("hot", "IMG_0001.CR3")
+            .unwrap()
+            .unwrap()
+            .asset_id
+            .unwrap();
+        drop(db);
+
+        // Add a WPV_<ASSETID>_ derivative JPEG with matching captured_at and link it
+        let jpg_name = format!("WPV_{raw_asset_id:06}_IMG_0001.JPG");
+        let jpg_stem = format!("WPV_{raw_asset_id:06}_IMG_0001");
+        let p_jpg = root.join(&jpg_name);
+        std::fs::write(&p_jpg, b"exported-jpeg-bytes").unwrap();
+        let rec_jpg = ScanManifestRecord {
+            storage_id: "hot".into(),
+            rel_path: jpg_name.clone(),
+            file_name: jpg_name.clone(),
+            file_stem: jpg_stem,
+            ext: ".jpg".into(),
+            byte_size: 19,
+            mtime_ns: 1_700_000_001,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: "b".repeat(64),
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                extractor: "native-exif".into(),
+                captured_at: Some("2025-05-01T10:00:00".into()),
+                camera_model: Some("Canon EOS R5".into()),
+                ..Default::default()
+            }),
+        };
+        let manifest2 = dir.path().join("m2.jsonl");
+        std::fs::write(&manifest2, format!("{}\n", serde_json::to_string(&rec_jpg).unwrap()))
+            .unwrap();
+        cmd_import_manifest(&cfg_path, &manifest2, Some("hot"), true, OutputFormat::Json).unwrap();
+
+        let mut db = Database::open(&db_path).unwrap();
+        let link_rep = db
+            .link_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(link_rep.linked_files, 1);
+        let linked = db
+            .get_file_conflict_detail("hot", &jpg_name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.role, "exported");
+        assert_eq!(linked.asset_id, Some(raw_asset_id));
+        drop(db);
+
+        // 1. Dry-run unlink must not mutate DB
+        cmd_derivatives_unlink(
+            &cfg_path,
+            Some("hot"),
+            Some(&jpg_name),
+            None,
+            true,
+            true,
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let db = Database::open_read_only(&db_path).unwrap();
+        let after_dry = db
+            .get_file_conflict_detail("hot", &jpg_name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_dry.role, "exported");
+        assert_eq!(after_dry.asset_id, Some(raw_asset_id));
+        drop(db);
+
+        // 2. Apply unlink: role becomes 'original' under a new independent asset_id
+        cmd_derivatives_unlink(
+            &cfg_path,
+            Some("hot"),
+            Some(&jpg_name),
+            None,
+            false,
+            true,
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let db = Database::open_read_only(&db_path).unwrap();
+        let after_unlink = db
+            .get_file_conflict_detail("hot", &jpg_name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_unlink.role, "original");
+        assert!(after_unlink.asset_id.is_some());
+        assert_ne!(after_unlink.asset_id, Some(raw_asset_id));
+        // Disk files untouched
+        assert!(p_raw.is_file());
+        assert!(p_jpg.is_file());
     }
 }

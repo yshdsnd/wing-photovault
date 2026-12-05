@@ -258,7 +258,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("find", "copy_to", UiLang::Ja) => Some("該当ファイルを指定フォルダへハッシュ検証付きで非破壊コピー"),
         ("find", "with_companions", UiLang::Ja) => Some("`--copy-to` 時にペアの RAW/JPEG と .xmp/.thm サイドカーも同梱コピー"),
         ("find", "flat", UiLang::Ja) => Some("`--copy-to` 時にサブフォルダを作らず `<copy-to>/<ファイル名>` に直接配置"),
-        ("find", "unique_names", UiLang::Ja) => Some("`--copy-to` 時に `<PREFIX>_<ASSETID>_<元ファイル名>` 形式で連番衝突を防ぎ、RAW/JPEG/XMP ペア維持＆現像後 `link-derivatives` 100% 逆引きに対応"),
+        ("find", "unique_names", UiLang::Ja) => Some("`--copy-to` 時に `<PREFIX>_<ASSETID>_<元ファイル名>` 形式で連番衝突を防ぎ、RAW/JPEG/XMP ペア維持＆現像後 `derivatives --link` 100% 逆引きに対応"),
         ("find", "name_prefix", UiLang::Ja) => Some("`--unique-names` のファイル名プレフィックスを指定（既定: `WPV`、単体指定時は自動でユニーク命名を有効化）"),
         ("find", "dry_run", UiLang::Ja) => Some("`--copy-to` のコピー予定のみプレビュー（ファイル非作成）"),
 
@@ -296,18 +296,22 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         // normalize-lenses
         ("normalize-lenses", "dry_run", UiLang::Ja) => Some("DB を変更せずに変更予定のみプレビュー"),
 
-        // link-derivatives
-        ("link-derivatives", "dry_run", UiLang::Ja) => Some("DB を変更せずに紐付け予定のみプレビュー"),
-        ("link-derivatives", "storage", UiLang::Ja) => Some("派生物候補の JPEG を特定ストレージ ID に限定（元写真は全ストレージから検索）"),
-        ("link-derivatives", "path_contains", UiLang::Ja) => Some("派生物候補の相対パス部分一致フィルタ（大文字小文字無視）"),
-        ("link-derivatives", "raw_only", UiLang::Ja) => Some("RAW を持つ元アセットへの紐付けのみ行う（JPEG 同士はスキップ）"),
-        ("link-derivatives", "min_confidence", UiLang::Ja) => Some("紐付け対象とする最小確証度（high=シリアル/WPV ID/時刻+サブ秒+機種+ファイル名, medium=時刻+機種等, low=全件）"),
-        ("link-derivatives", "confidence", UiLang::Ja) => Some("特定の確証度ランクのみ抽出・適用（例: --dry-run --confidence low）"),
-        ("link-derivatives", "evidence", UiLang::Ja) => Some("一致根拠（By Evidence 表記）の部分一致フィルタ（例: \"j2j:\", \"no-serial\"）"),
-        ("link-derivatives", "year", UiLang::Ja) => Some("撮影年（EXIF captured_at）で派生物候補を絞り込み（例: 2006）"),
-        ("link-derivatives", "from", UiLang::Ja) => Some("撮影日時の下限で派生物候補を絞り込み（YYYY / YYYY-MM / YYYY-MM-DD）"),
-        ("link-derivatives", "to", UiLang::Ja) => Some("撮影日時の上限で派生物候補を絞り込み（YYYY / YYYY-MM / YYYY-MM-DD）"),
-        ("link-derivatives", "limit", UiLang::Ja) => Some("テキスト出力に表示する一致サンプル件数（0 で全件）"),
+        // derivatives
+        ("derivatives", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<相対パス>`、例: `hdd_archive_f:2017/`）"),
+        ("derivatives", "list", UiLang::Ja) => Some("現在紐付け済みの派生 JPEG（role=exported）一覧を表示（既定の読み取り専用動作）"),
+        ("derivatives", "candidates", UiLang::Ja) => Some("未紐付けの派生 JPEG 一致候補をプレビュー（DB 非変更）"),
+        ("derivatives", "link", UiLang::Ja) => Some("派生 JPEG を元アセットへ紐付け適用（`-n/--dry-run` で事前確認可）"),
+        ("derivatives", "unlink", UiLang::Ja) => Some("紐付け済みの派生 JPEG を独立した original アセットへ戻す（DB のみ変更、`<storage>:<パス>` または `--file-id` 必須）"),
+        ("derivatives", "file_id", UiLang::Ja) => Some("`--unlink` 対象のファイル ID（位置引数 `<storage>:<パス>` の代替）"),
+        ("derivatives", "raw_only", UiLang::Ja) => Some("RAW を持つ元アセットへの紐付けのみ行う（JPEG 同士はスキップ）"),
+        ("derivatives", "min_confidence", UiLang::Ja) => Some("紐付け対象とする最小確証度（high / medium / low）"),
+        ("derivatives", "confidence", UiLang::Ja) => Some("特定の確証度ランクのみ抽出・適用（例: `--candidates --confidence low`）"),
+        ("derivatives", "evidence", UiLang::Ja) => Some("一致根拠（By Evidence 表記）の部分一致フィルタ（例: \"j2j:\", \"no-serial\"）"),
+        ("derivatives", "year", UiLang::Ja) => Some("撮影年（EXIF captured_at）で絞り込み（例: 2006）"),
+        ("derivatives", "since", UiLang::Ja) => Some("撮影日時の下限（YYYY / YYYY-MM / YYYY-MM-DD）"),
+        ("derivatives", "until", UiLang::Ja) => Some("撮影日時の上限（YYYY / YYYY-MM / YYYY-MM-DD）"),
+        ("derivatives", "limit", UiLang::Ja) => Some("表示する件数／サンプル件数（0 で全件）"),
+        ("derivatives", "dry_run", UiLang::Ja) => Some("DB を変更せずに紐付け／解除予定のみプレビュー"),
 
         // stats
         ("stats", "percent", UiLang::Ja) => Some("バックアップ率・フォーマット・カメラ・レンズの割合（%）を表示"),
@@ -336,11 +340,14 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         // duplicates
         ("duplicates", "target", UiLang::Ja) => Some("重複検索対象のストレージ ID（例: `hdd_archive_f`）"),
         ("duplicates", "list", UiLang::Ja) => Some("重複グループ一覧を表示（既定の読み取り専用動作）"),
+        ("duplicates", "quarantine", UiLang::Ja) => Some("冗長な管理対象重複コピーを安全に隔離ボックスへ移動（バックアップ・最後の 1 コピーは絶対保護）"),
+        ("duplicates", "quarantine_dir", UiLang::Ja) => Some("`--quarantine` 時の隔離先ディレクトリを上書き（省略時は設定済みの `tier = \"quarantine\"` を使用）"),
         ("duplicates", "storage", UiLang::Ja) => Some("重複検索を特定のストレージ ID に限定"),
-        ("duplicates", "include_backups", UiLang::Ja) => Some("読み取り専用／バックアップストレージ内の重複も含める（保護マーク付き）"),
-        ("duplicates", "include_sidecars", UiLang::Ja) => Some("サイドカーファイル（.xmp, .thm）も含める"),
+        ("duplicates", "include_backups", UiLang::Ja) => Some("読み取り専用／バックアップストレージ内の重複も含める（保護マーク付き・一覧表示のみ）"),
+        ("duplicates", "include_sidecars", UiLang::Ja) => Some("サイドカーファイル（.xmp, .thm）も含める（一覧表示のみ）"),
         ("duplicates", "min_bytes", UiLang::Ja) => Some("対象とする単一ファイルの最小サイズ（バイト、例: 1048576 = 1 MB）"),
-        ("duplicates", "limit", UiLang::Ja) => Some("表示する重複グループの最大数（0 で無制限）"),
+        ("duplicates", "limit", UiLang::Ja) => Some("表示または隔離処理する重複グループの最大数（0 で無制限）"),
+        ("duplicates", "dry_run", UiLang::Ja) => Some("`--quarantine` 時にファイル移動や DB 更新を行わず予定のみプレビュー"),
 
         // verify
         ("verify", "target", UiLang::Ja) => Some("検証対象のストレージ ID（例: `hdd_archive_f`、省略時はオンライン全ストレージ）"),
@@ -352,10 +359,20 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("verify", "dry_run", UiLang::Ja) => Some("ハッシュ検証のみ行い DB・ジャーナルは更新しない"),
 
         // journal
-        ("journal", "op_type", UiLang::Ja) => Some("操作種別で絞り込み（copy / ingest / backup / quarantine / restore / verify）"),
-        ("journal", "state", UiLang::Ja) => Some("状態で絞り込み（planned / copied / verified / committed / failed / rolled_back）"),
-        ("journal", "incomplete", UiLang::Ja) => Some("未完了エントリのみ表示（committed / failed / rolled_back 以外）"),
-        ("journal", "limit", UiLang::Ja) => Some("表示する最大エントリ数（0 で無制限）"),
+        ("journal", "target", UiLang::Ja) => Some("`--cleanup-tmp` 対象の書き込み可能ストレージ ID（例: `hdd_archive_f`）"),
+        ("journal", "list", UiLang::Ja) => Some("操作ジャーナル一覧と failed 診断を表示（既定の読み取り専用動作）"),
+        ("journal", "op_type", UiLang::Ja) => Some("操作種別で絞り込み（copy / ingest / backup / quarantine / restore / verify 等）"),
+        ("journal", "state", UiLang::Ja) => Some("状態で絞り込み（planned / copied / verified / committed / failed / resolved / ignored / rolled_back）"),
+        ("journal", "incomplete", UiLang::Ja) => Some("未完了エントリのみ表示（committed / failed / resolved / ignored / rolled_back 以外）"),
+        ("journal", "recover", UiLang::Ja) => Some("未完了ジャーナルエントリを安全に整合解消"),
+        ("journal", "resolve_failed", UiLang::Ja) => Some("すでに DB 上で解消済みの failed ジャーナルを自動で resolved へ遷移（履歴は保持）"),
+        ("journal", "ack_ids", UiLang::Ja) => Some("対処済みの failed ジャーナルを resolved へ遷移（例: 12 / 10-20 / 10,12,15-18 / group:<op_group_id>）"),
+        ("journal", "ignore_ids", UiLang::Ja) => Some("解消不要の failed ジャーナルを ignored へ遷移（例: 12 / 10-20 / group:<op_group_id>・履歴は保持）"),
+        ("journal", "reason", UiLang::Ja) => Some("`--ack` / `--ignore` 時にジャーナルへ記録するメモ・理由"),
+        ("journal", "cleanup_tmp", UiLang::Ja) => Some("オンライン管理ストレージ上の古い中断一時ファイル（.wingpv-copy-*.tmp）を安全に掃除"),
+        ("journal", "min_age_mins", UiLang::Ja) => Some("中断一時ファイルを削除対象とする最小経過分数（実行中ジョブ保護）"),
+        ("journal", "limit", UiLang::Ja) => Some("表示または解消する最大エントリ数（一覧は既定 50、解消は既定無制限・0 で無制限）"),
+        ("journal", "dry_run", UiLang::Ja) => Some("DB 更新や一時ファイル削除を行わず解消予定のみプレビュー"),
 
         // ingest
         ("ingest", "source", UiLang::Ja) => Some("メモリーカード上の取り込み元フォルダ（読み取り専用・削除や変更は一切しない）"),
@@ -368,18 +385,11 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("ingest", "dry_run", UiLang::Ja) => Some("フォルダ作成・コピー・DB 更新を行わず取り込み予定のみプレビュー"),
 
         // quarantine
-        ("quarantine", "list", UiLang::Ja) => Some("現在隔離中のファイル一覧を表示"),
-        ("quarantine", "duplicates", UiLang::Ja) => Some("隔離可能な重複ファイルを対象にする（健全な keep コピー必須）"),
-        ("quarantine", "to", UiLang::Ja) => Some("隔離先ディレクトリ（tier=\"quarantine\" 設定済みの場合は省略可）"),
-        ("quarantine", "storage", UiLang::Ja) => Some("重複検索を特定の管理対象ストレージ ID に限定"),
-        ("quarantine", "min_bytes", UiLang::Ja) => Some("対象とする最小ファイルサイズ（バイト）"),
-        ("quarantine", "limit", UiLang::Ja) => Some("処理する最大重複グループ／レコード数（0 で無制限）"),
-        ("quarantine", "dry_run", UiLang::Ja) => Some("ファイル移動や DB 更新を行わず隔離予定のみプレビュー"),
-
-        // restore
-        ("restore", "id", UiLang::Ja) => Some("復元する隔離レコード ID（`--all` 指定時は省略）"),
-        ("restore", "all", UiLang::Ja) => Some("現在隔離中の全レコードを復元"),
-        ("restore", "dry_run", UiLang::Ja) => Some("ファイル書き込みや DB 更新を行わず復元予定のみプレビュー"),
+        ("quarantine", "list", UiLang::Ja) => Some("現在隔離中のファイル一覧を表示（既定の読み取り専用動作）"),
+        ("quarantine", "restore", UiLang::Ja) => Some("指定した隔離レコード ID のファイルを元パス・元 Asset ID で復元"),
+        ("quarantine", "restore_all", UiLang::Ja) => Some("現在隔離中の全レコードを元パスへ復元"),
+        ("quarantine", "limit", UiLang::Ja) => Some("一覧表示する最大隔離レコード数（0 で無制限）"),
+        ("quarantine", "dry_run", UiLang::Ja) => Some("ファイル書き込みや DB 更新を行わず復元予定のみプレビュー"),
 
         // sync-backup
         ("sync-backup", "to", UiLang::Ja) => Some("同期先の Managed Backup ストレージ ID（backup + managed 必須）"),
@@ -397,22 +407,12 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("benchmark", "with_exiftool", UiLang::Ja) => Some("比較用に ExifTool CLI も測定する"),
         ("benchmark", "db_scale", UiLang::Ja) => Some("一時合成 DB（N 件、例: 100000）でクエリ・集計性能を測定"),
 
-        // prune-missing
-        ("prune-missing", "storage", UiLang::Ja) => Some("削除対象を特定のストレージ ID に限定"),
-        ("prune-missing", "path_contains", UiLang::Ja) => Some("相対パスの部分一致フィルタ（大文字小文字無視、例: `._`）"),
-        ("prune-missing", "show", UiLang::Ja) => Some("表示する対象パスの最大件数（`0` で省略なし全件表示）"),
-        ("prune-missing", "dry_run", UiLang::Ja) => Some("DB を変更せず対象レコードのみプレビュー"),
-
-        // recover
-        ("recover", "cleanup_tmp", UiLang::Ja) => Some("オンライン管理ストレージ上の古い中断一時ファイル（.wingpv-copy-*.tmp）も安全に掃除"),
-        ("recover", "storage", UiLang::Ja) => Some("`--cleanup-tmp` の対象を特定の書き込み可能ストレージ ID に限定"),
-        ("recover", "min_age_mins", UiLang::Ja) => Some("中断一時ファイルを削除対象とする最小経過分数（実行中ジョブ保護）"),
-        ("recover", "limit", UiLang::Ja) => Some("解消する未完了ジャーナルの最大件数（0 で無制限）"),
-        ("recover", "resolve_failed", UiLang::Ja) => Some("すでに DB 上で解消済みの failed ジャーナルを自動で resolved へ遷移（履歴は保持）"),
-        ("recover", "ack_ids", UiLang::Ja) => Some("対処済みの failed ジャーナルを resolved へ遷移（例: 12 / 10-20 / 10,12,15-18 / group:<op_group_id>）"),
-        ("recover", "ignore_ids", UiLang::Ja) => Some("解消不要の failed ジャーナルを ignored へ遷移（例: 12 / 10-20 / group:<op_group_id>・履歴は保持）"),
-        ("recover", "reason", UiLang::Ja) => Some("`--ack` / `--ignore` 時にジャーナルへ記録するメモ・理由"),
-        ("recover", "dry_run", UiLang::Ja) => Some("DB 更新や一時ファイル削除を行わず解消予定のみプレビュー"),
+        // missing
+        ("missing", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<パス部分一致>`、例: `hdd_archive_f:._`）"),
+        ("missing", "list", UiLang::Ja) => Some("`presence = 'missing'` レコード一覧を表示（既定の読み取り専用動作）"),
+        ("missing", "prune", UiLang::Ja) => Some("確認済みの不要な `missing` レコードを DB から安全削除（実ファイル非操作）"),
+        ("missing", "limit", UiLang::Ja) => Some("表示する対象パスの最大件数（`0` で省略なし全件表示）"),
+        ("missing", "dry_run", UiLang::Ja) => Some("`--prune` 時に DB を変更せず対象レコードのみプレビュー"),
 
         // db-backup
         ("db-backup", "output", UiLang::Ja) => Some("スナップショット出力先の .db パス（省略時は標準バックアップフォルダへ日時付きで保存）"),
@@ -454,20 +454,18 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("move", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行"),
         ("move", "dry_run", UiLang::Ja) => Some("実ファイル移動や DB 更新を行わず対象フォルダと容量シミュレーションのみプレビュー"),
 
-        // resolve-conflict
-        ("resolve-conflict", "journal_id", UiLang::Ja) => Some("対象とする失敗ジャーナル ID（--storage / --path / --from を自動補完）"),
-        ("resolve-conflict", "storage", UiLang::Ja) => Some("衝突している管理対象ストレージ ID（--journal-id の代替）"),
-        ("resolve-conflict", "path", UiLang::Ja) => Some("衝突しているファイルの相対パス（末尾 `*` や `/` でフォルダ一括モード）"),
-        ("resolve-conflict", "path_prefix", UiLang::Ja) => Some("一括モード: 指定プレフィックス配下の同パス衝突をまとめて対象化（例: `2017/`）"),
-        ("resolve-conflict", "all", UiLang::Ja) => Some("一括モード: --storage と --from 間の全同パス衝突を対象化"),
-        ("resolve-conflict", "from", UiLang::Ja) => Some("原本を保持しているバックアップ先ストレージ ID（--mode use-backup / 一括モード時に指定）"),
-        ("resolve-conflict", "mode", UiLang::Ja) => Some("解決方式（use-backup=元を隔離退避して原本で差し替え / rename-src=元を別名リネーム）"),
-        ("resolve-conflict", "suffix", UiLang::Ja) => Some("`--mode rename-src` 時に拡張子直前へ付与する接尾辞（既定: `_conflict`）"),
-        ("resolve-conflict", "quarantine_to", UiLang::Ja) => Some("`--mode use-backup` 時の元ファイル退避先ディレクトリ（既定: 設定済みの `tier = \"quarantine\"` ストレージ）"),
-        ("resolve-conflict", "allow_larger_src", UiLang::Ja) => Some("一括 `use-backup` 時に `src >= dst` のファイルも置換対象に含める（既定: 安全のためスキップ）"),
-        ("resolve-conflict", "limit", UiLang::Ja) => Some("一括モードのテキスト出力に表示するサンプル件数（0 で全件）"),
-        ("resolve-conflict", "dry_run", UiLang::Ja) => Some("実ファイルや DB を変更せずに解決プランのみプレビュー"),
-        ("resolve-conflict", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行"),
+        // conflict
+        ("conflict", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<相対パス/フォルダ/>`、例: `hdd_archive_f:2017/`）"),
+        ("conflict", "list", UiLang::Ja) => Some("管理対象ストレージ間の同パス・内容違い衝突一覧を表示（既定の読み取り専用動作）"),
+        ("conflict", "resolve", UiLang::Ja) => Some("衝突を解決（`use-backup`=元を隔離退避して原本で差し替え / `rename`=元を別名リネーム）"),
+        ("conflict", "journal_id", UiLang::Ja) => Some("対象とする失敗ジャーナル ID（対象ストレージ・パス・バックアップ先を自動補完）"),
+        ("conflict", "backup", UiLang::Ja) => Some("原本を保持しているバックアップ先ストレージ ID（一意に決まる場合は省略可）"),
+        ("conflict", "suffix", UiLang::Ja) => Some("`--resolve rename` 時に拡張子直前へ付与する接尾辞（既定: `_conflict`）"),
+        ("conflict", "quarantine_dir", UiLang::Ja) => Some("`--resolve use-backup` 時の元ファイル退避先ディレクトリ（既定: 設定済みの `tier = \"quarantine\"`）"),
+        ("conflict", "allow_larger_src", UiLang::Ja) => Some("一括 `use-backup` 時に `src >= dst` のファイルも置換対象に含める（既定: 安全のためスキップ）"),
+        ("conflict", "limit", UiLang::Ja) => Some("一覧または一括モードのテキスト出力に表示するサンプル件数（0 で全件）"),
+        ("conflict", "dry_run", UiLang::Ja) => Some("実ファイルや DB を変更せずに解決プランのみプレビュー"),
+        ("conflict", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行"),
 
         _ => None,
     }
@@ -500,32 +498,28 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("import-manifest", UiLang::En) => Some("[expert] Import JSONL manifest from remote NAS scan or wingpv-agent"),
         ("normalize-lenses", UiLang::Ja) => Some("[上級] 既存 DB のレンズ表記へ [exif.lens_aliases] を再適用"),
         ("normalize-lenses", UiLang::En) => Some("[expert] Re-apply [exif.lens_aliases] to existing database records"),
-        ("link-derivatives", UiLang::Ja) => Some("[上級] レタッチ・縮小 JPEG を元 RAW/JPEG の論理 Asset へ紐付け"),
-        ("link-derivatives", UiLang::En) => Some("[expert] Link retouched/resized JPEGs to original logical Assets"),
+        ("derivatives", UiLang::Ja) => Some("[上級] 派生 JPEG の一覧・候補確認・紐付け・紐付け解除"),
+        ("derivatives", UiLang::En) => Some("[expert] List, preview, link, or unlink exported derivative JPEGs"),
         ("status", UiLang::Ja) => Some("[上級] DB スキーマ・件数・ストレージ一覧を表示"),
         ("status", UiLang::En) => Some("[expert] Show database schema, counts, and storage status"),
         ("stats", UiLang::Ja) => Some("[上級] 詳細統計・機材年表・焦点距離分布・SVG グラフ出力"),
         ("stats", UiLang::En) => Some("[expert] Detailed statistics, gear timeline, coverage matrix, and SVG export"),
-        ("duplicates", UiLang::Ja) => Some("[上級] 同一ハッシュの重複ファイルグループを検出"),
-        ("duplicates", UiLang::En) => Some("[expert] Detect duplicate files sharing identical content hash"),
+        ("duplicates", UiLang::Ja) => Some("[上級] 同一ハッシュの重複ファイル検出・安全な隔離移動"),
+        ("duplicates", UiLang::En) => Some("[expert] Detect duplicate files sharing identical content hash and optionally quarantine redundant copies"),
         ("verify", UiLang::Ja) => Some("[上級] ディスク実体のハッシュ再計算によるビットロット・欠損検証"),
         ("verify", UiLang::En) => Some("[expert] Verify file integrity on disk by recomputing content hashes"),
-        ("journal", UiLang::Ja) => Some("[上級] 操作ジャーナル（監査履歴・failed・未完了ジョブ）を表示"),
-        ("journal", UiLang::En) => Some("[expert] Inspect operation journal history, failures, and incomplete jobs"),
+        ("journal", UiLang::Ja) => Some("[上級] 操作ジャーナルの閲覧・failed 解消・未完了ジョブ整合・中断 .tmp 掃除"),
+        ("journal", UiLang::En) => Some("[expert] Inspect operation journal, reconcile incomplete/failed entries, and clean stale .tmp files"),
         ("ingest", UiLang::Ja) => Some("[上級] 詳細オプション指定でのカード取り込み（import の低レベル版）"),
         ("ingest", UiLang::En) => Some("[expert] Low-level media ingest with full layout and option control"),
-        ("quarantine", UiLang::Ja) => Some("[上級] 管理対象ストレージの重複ファイルを安全に隔離"),
-        ("quarantine", UiLang::En) => Some("[expert] Safely quarantine duplicate copies on managed storages"),
-        ("restore", UiLang::Ja) => Some("[上級] 隔離済みファイルを元パス・元 Asset ID のまま復元"),
-        ("restore", UiLang::En) => Some("[expert] Restore quarantined file(s) preserving original path and Asset ID"),
+        ("quarantine", UiLang::Ja) => Some("[上級] 隔離ボックス内ファイルの一覧表示および元パス・元 Asset ID での安全復元"),
+        ("quarantine", UiLang::En) => Some("[expert] List quarantined files and restore them preserving original path and Asset ID"),
         ("sync-backup", UiLang::Ja) => Some("[上級] 単一 Managed Backup 宛ての詳細オプション指定バックアップ同期"),
         ("sync-backup", UiLang::En) => Some("[expert] Low-level backup sync to a single Managed Backup storage"),
-        ("prune-missing", UiLang::Ja) => Some("[上級] 確認済みの不要な missing レコードを DB から安全削除（実ファイル非操作）"),
-        ("prune-missing", UiLang::En) => Some("[expert] Safely prune confirmed-unwanted missing rows from DB (never touches disk)"),
-        ("recover", UiLang::Ja) => Some("[上級] 未完了ジャーナルを安全に解消し、必要に応じ中断一時ファイル（.tmp）を掃除"),
-        ("recover", UiLang::En) => Some("[expert] Safely reconcile incomplete journal entries and clean stale interrupted .tmp files"),
-        ("resolve-conflict", UiLang::Ja) => Some("[上級] 同パス内容衝突を 1 コマンド解決（元を隔離退避してバックアップ原本で差し替え／元を安全リネーム）"),
-        ("resolve-conflict", UiLang::En) => Some("[expert] Resolve same-path content conflicts in 1 command (quarantine+replace from backup, or safe rename)"),
+        ("missing", UiLang::Ja) => Some("[上級] `presence = 'missing'` レコードの一覧確認および DB からの安全削除（実ファイル非操作）"),
+        ("missing", UiLang::En) => Some("[expert] List or safely prune confirmed-unwanted missing rows from DB (never touches disk)"),
+        ("conflict", UiLang::Ja) => Some("[上級] 同パス・内容違い衝突の一覧確認および 1 コマンド解決（原本差し替え／安全リネーム）"),
+        ("conflict", UiLang::En) => Some("[expert] List and resolve same-path content conflicts in 1 command (use-backup or safe rename)"),
         ("db-backup", UiLang::Ja) => Some("[上級] SQLite VACUUM INTO で WAL 整合スナップショットを作成（別障害ドメイン自動ミラー対応）"),
         ("db-backup", UiLang::En) => Some("[expert] Create a WAL-consistent SQLite snapshot via VACUUM INTO (with optional separate-domain mirror)"),
         ("db-restore", UiLang::Ja) => Some("[上級] スナップショット DB（および任意で設定ファイル）を整合性検証付きで安全復元"),
@@ -1202,7 +1196,7 @@ pub fn build_check_report_with_options(
         recommendations.push(RecommendedAction {
             command: "wingpv find --presence missing".to_string(),
             reason: format!(
-                "missing {} 件を確認（不要なら wingpv prune-missing --dry-run）",
+                "missing {} 件を確認（不要なら wingpv missing --prune -n）",
                 status.total_missing_files
             ),
         });
@@ -1211,14 +1205,14 @@ pub fn build_check_report_with_options(
         recommendations.push(RecommendedAction {
             command: "wingpv journal --state failed".to_string(),
             reason: format!(
-                "直近の conflict / エラー {} 件の対処ヒントを確認（解消済み整理: wingpv recover --resolve-failed --dry-run）",
+                "直近の conflict / エラー {} 件の対処ヒントを確認（解消済み整理: wingpv journal --resolve-failed -n）",
                 failed_journal.len()
             ),
         });
     }
     if !incomplete_journal.is_empty() {
         recommendations.push(RecommendedAction {
-            command: "wingpv recover --dry-run".to_string(),
+            command: "wingpv journal --recover -n".to_string(),
             reason: format!(
                 "未完了ジャーナル {} 件を確認・安全解消（一覧: wingpv journal --incomplete）",
                 incomplete_journal.len()
