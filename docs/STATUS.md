@@ -151,7 +151,18 @@
   - 共通フィルタ（`--percent`, `--year`, `--camera`, `--lens`, `--no-cache`）は `global = true` でサブコマンド前後どちらでも指定可能、かつ `stats s/g/p` の短縮推論およびネスト日本語ヘルプに対応。
 - [x] **Step C-5: 保守サブコマンド集約（`db` / `manifest`）＆ Mini UI・ドキュメント同期**
   - `db`（`init`/`status`/`backup`/`restore`/`normalize-lenses`）と `manifest`（`export`/`emit`/`import`）へ集約し旧フラットコマンドを廃止（`wingpv im` 短縮も一意化）。
-  - `tools/wingpv-mini-ui` の CLI 呼び出し、`crates/wing-photovault-cli/src/ux.rs` ネスト日本語ヘルプ、`tests/cli_e2e.rs` を同期更新。
+  - `tools/wingpv-mini-ui` の CLI 呼び出し、`crates/wing-photovault-cli/src/ux.rs` ネスト日本語ヘルプ、`tests/cli_e2e.rs`、全ドキュメント・インストーラー（`v0.2.0`）を同期更新。
+  - Codex レビュー P1/P2 全 6 件（`journal` 個別アクション分離、`storage:path` 境界付き前方一致統一、`missing --prune --limit` 実削除上限、`find --limit 0` 無制限化、`import`/`backup --format json` 単一 JSON 出力、Mini UI ストレージ未指定時 `--path-contains` 保持）を回帰テスト付きで修正済み。
+
+### v0.2.1 向け UX・性能ブラッシュアップ（実データ試用フィードバック・未着手）
+- [ ] **`conflict` の高速化＋`stderr` スピナー追加**:
+  - 1.06 GB 規模の本番 DB で `wingpv conflict` が無表示のまま長時間応答しない問題を解消する。
+  - `list_all_managed_conflicts` の `EXPLAIN QUERY PLAN` を確認し、`files(rel_path, presence, storage_id, content_id)` 等の適切なインデックス追加またはクエリ最適化＋`stderr` スピナー表示を実装する。
+- [ ] **`duplicates` の集計中 `stderr` スピナー追加＋クエリ計画確認**:
+  - 大規模 DB での待ち時間中にだんまりにならないよう `stderr` スピナーを追加し、`find_duplicates` の実行計画も確認・最適化する。
+- [ ] **`derivatives --list` の 2 段グループ表示化（親原本パス＋派生パスの可視化）**:
+  - 現状は親が `asset #ID` のみで原本ファイル名が分からず、同一派生 JPEG のバックアップコピー（ローカル＋eagle＋saturn）が別行で出て `--limit` を圧迫している。
+  - `duplicates` と同様の 2 段グループ形式（`[original]` 原本パス＋`[exported]` 派生パス、バックアップコピー数は `[+N backups]` 集約、`--limit` はグループ数基準）に刷新し、誤紐付けの発見・`--unlink` を直感化する。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:
