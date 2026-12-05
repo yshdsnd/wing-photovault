@@ -345,43 +345,49 @@ pub fn build_import_or_ingest_args(
 }
 
 pub fn build_ingest_args(config_path: &Path, params: &IngestParams, dry_run: bool) -> Vec<String> {
-    let mut args = build_simple_args(config_path, false, "ingest");
-    args.push("--to".to_string());
-    args.push(params.dst_storage_id.trim().to_string());
+    let mut args = build_simple_args(config_path, false, "import");
+    if !params.dst_storage_id.trim().is_empty() {
+        args.push("--to".to_string());
+        args.push(params.dst_storage_id.trim().to_string());
+    }
     if !params.date_layout.trim().is_empty() {
-        args.push("--date-layout".to_string());
+        args.push("--layout".to_string());
         args.push(params.date_layout.trim().to_string());
     }
     if !params.subdir.trim().is_empty() {
-        args.push("--subdir".to_string());
+        args.push("--event".to_string());
         args.push(params.subdir.trim().to_string());
     }
-    if params.preserve_camera_dir {
-        args.push("--preserve-camera-dir".to_string());
+    if !params.preserve_camera_dir {
+        args.push("--no-camera-dir".to_string());
     }
-    if params.include_sidecars {
-        args.push("--include-sidecars".to_string());
+    if !params.include_sidecars {
+        args.push("--no-sidecars".to_string());
     }
     if dry_run {
         args.push("--dry-run".to_string());
+    } else {
+        args.push("--yes".to_string());
     }
     args.push("--".to_string());
     args.push(params.source_dir.trim().to_string());
     args
 }
 
-/// Build arguments for backup (`wingpv backup` in standard mode, or `wingpv sync-backup` in advanced mode).
+/// Build arguments for backup (`wingpv backup` in standard or advanced mode).
 pub fn build_backup_args(config_path: &Path, params: &BackupParams, dry_run: bool) -> Vec<String> {
-    if params.advanced_mode {
-        let mut args = build_simple_args(config_path, false, "sync-backup");
+    let mut args = build_simple_args(config_path, false, "backup");
+    if !params.to_storage.trim().is_empty() {
         args.push("--to".to_string());
         args.push(params.to_storage.trim().to_string());
-        if !params.from_storage.trim().is_empty() {
-            args.push("--from".to_string());
-            args.push(params.from_storage.trim().to_string());
-        }
-        if params.include_sidecars {
-            args.push("--include-sidecars".to_string());
+    }
+    if !params.from_storage.trim().is_empty() {
+        args.push("--from".to_string());
+        args.push(params.from_storage.trim().to_string());
+    }
+    if params.advanced_mode {
+        if !params.include_sidecars {
+            args.push("--no-sidecars".to_string());
         }
         if let Ok(n) = params.limit.trim().parse::<usize>() {
             if n > 0 {
@@ -395,31 +401,18 @@ pub fn build_backup_args(config_path: &Path, params: &BackupParams, dry_run: boo
             args.push("--cooldown-secs".to_string());
             args.push(params.cooldown_secs.to_string());
         }
-        if dry_run {
-            args.push("--dry-run".to_string());
-        }
-        args
-    } else {
-        let mut args = build_simple_args(config_path, false, "backup");
-        if !params.to_storage.trim().is_empty() {
-            args.push("--to".to_string());
-            args.push(params.to_storage.trim().to_string());
-        }
-        if !params.from_storage.trim().is_empty() {
-            args.push("--from".to_string());
-            args.push(params.from_storage.trim().to_string());
-        }
-        if dry_run {
-            args.push("--dry-run".to_string());
-        } else {
-            args.push("--yes".to_string());
-        }
-        args
     }
+    if dry_run {
+        args.push("--dry-run".to_string());
+    } else {
+        args.push("--yes".to_string());
+    }
+    args
 }
 
 pub fn build_normalize_lenses_args(config_path: &Path, json: bool, dry_run: bool) -> Vec<String> {
-    let mut args = build_simple_args(config_path, json, "normalize-lenses");
+    let mut args = build_simple_args(config_path, json, "db");
+    args.push("normalize-lenses".to_string());
     if dry_run {
         args.push("--dry-run".to_string());
     }
@@ -431,14 +424,14 @@ pub fn build_link_derivatives_args(
     params: &LinkDerivativesParams,
     dry_run: bool,
 ) -> Vec<String> {
-    let mut args = build_simple_args(config_path, false, "link-derivatives");
-    if !params.storage.trim().is_empty() {
-        args.push("--storage".to_string());
-        args.push(params.storage.trim().to_string());
-    }
-    if !params.path_contains.trim().is_empty() {
-        args.push("--path-contains".to_string());
-        args.push(params.path_contains.trim().to_string());
+    let mut args = build_simple_args(config_path, false, "derivatives");
+    args.push("--link".to_string());
+    let st = params.storage.trim();
+    let path = params.path_contains.trim();
+    if !st.is_empty() && !path.is_empty() {
+        args.push(format!("{st}:{path}"));
+    } else if !st.is_empty() {
+        args.push(st.to_string());
     }
     if params.raw_only {
         args.push("--raw-only".to_string());
@@ -458,17 +451,17 @@ pub fn build_prune_missing_args(
     params: &PruneMissingParams,
     dry_run: bool,
 ) -> Vec<String> {
-    let mut args = build_simple_args(config_path, false, "prune-missing");
-    if !params.storage.trim().is_empty() {
-        args.push("--storage".to_string());
-        args.push(params.storage.trim().to_string());
-    }
-    if !params.path_contains.trim().is_empty() {
-        args.push("--path-contains".to_string());
-        args.push(params.path_contains.trim().to_string());
+    let mut args = build_simple_args(config_path, false, "missing");
+    args.push("--prune".to_string());
+    let st = params.storage.trim();
+    let path = params.path_contains.trim();
+    if !st.is_empty() && !path.is_empty() {
+        args.push(format!("{st}:{path}"));
+    } else if !st.is_empty() {
+        args.push(st.to_string());
     }
     if let Ok(n) = params.show.trim().parse::<usize>() {
-        args.push("--show".to_string());
+        args.push("--limit".to_string());
         args.push(n.to_string());
     }
     if dry_run {
@@ -482,10 +475,10 @@ pub fn build_quarantine_duplicates_args(
     params: &QuarantineParams,
     dry_run: bool,
 ) -> Vec<String> {
-    let mut args = build_simple_args(config_path, false, "quarantine");
-    args.push("--duplicates".to_string());
+    let mut args = build_simple_args(config_path, false, "duplicates");
+    args.push("--quarantine".to_string());
     if !params.to_dir.trim().is_empty() {
-        args.push("--to".to_string());
+        args.push("--quarantine-dir".to_string());
         args.push(params.to_dir.trim().to_string());
     }
     if !params.storage.trim().is_empty() {
@@ -519,10 +512,11 @@ pub fn build_restore_args(
     params: &QuarantineParams,
     dry_run: bool,
 ) -> Vec<String> {
-    let mut args = build_simple_args(config_path, false, "restore");
+    let mut args = build_simple_args(config_path, false, "quarantine");
     if params.restore_all {
-        args.push("--all".to_string());
+        args.push("--restore-all".to_string());
     } else if !params.restore_id.trim().is_empty() {
+        args.push("--restore".to_string());
         args.push(params.restore_id.trim().to_string());
     }
     if dry_run {
@@ -586,11 +580,11 @@ pub fn build_recover_args(
     params: &RecoverParams,
     dry_run: bool,
 ) -> Vec<String> {
-    let mut args = build_simple_args(config_path, false, "recover");
+    let mut args = build_simple_args(config_path, false, "journal");
+    args.push("--recover".to_string());
     if params.cleanup_tmp {
         args.push("--cleanup-tmp".to_string());
         if !params.storage.trim().is_empty() {
-            args.push("--storage".to_string());
             args.push(params.storage.trim().to_string());
         }
         args.push("--min-age-mins".to_string());
@@ -613,41 +607,47 @@ pub fn build_stats_args(config_path: &Path, json: bool, params: &StatsUiParams) 
     if params.percent {
         args.push("--percent".to_string());
     }
-    if params.by_domain {
-        args.push("--by-domain".to_string());
-    }
-    if params.by_format {
-        args.push("--by-format".to_string());
-    }
-    if params.by_camera {
-        args.push("--by-camera".to_string());
-    }
-    if params.by_lens {
-        args.push("--by-lens".to_string());
-    }
-    if params.all {
-        args.push("--all".to_string());
-    }
-    if params.by_year {
-        args.push("--by-year".to_string());
-    }
-    if params.gear_history {
-        args.push("--gear-history".to_string());
-    }
-    if params.cost_per_shot {
-        args.push("--cost-per-shot".to_string());
-    }
-    if params.split_extenders {
-        args.push("--split-extenders".to_string());
-    }
-    if params.focal_dist {
-        args.push("--focal-dist".to_string());
-    }
-    if params.focal_35mm {
-        args.push("--focal-35mm".to_string());
-    }
-    if params.coverage {
-        args.push("--coverage".to_string());
+    let wants_photos = params.by_year || params.focal_dist || params.focal_35mm;
+    let wants_gear = params.by_camera
+        || params.by_lens
+        || params.gear_history
+        || params.cost_per_shot
+        || params.split_extenders;
+    let wants_storage = params.by_domain || params.by_format || params.coverage || params.all;
+
+    if wants_photos {
+        args.push("photos".to_string());
+        if params.by_year {
+            args.push("--by-year".to_string());
+        }
+        if params.focal_dist {
+            args.push("--focal".to_string());
+        }
+        if params.focal_35mm {
+            args.push("--35mm".to_string());
+        }
+    } else if wants_gear && !wants_storage {
+        args.push("gear".to_string());
+        if params.gear_history {
+            args.push("--history".to_string());
+        }
+        if params.cost_per_shot {
+            args.push("--cost".to_string());
+        }
+        if params.split_extenders {
+            args.push("--split-extenders".to_string());
+        }
+    } else if wants_storage {
+        args.push("storage".to_string());
+        if params.by_domain || params.all {
+            args.push("--by-domain".to_string());
+        }
+        if params.by_format || params.all {
+            args.push("--by-format".to_string());
+        }
+        if params.coverage {
+            args.push("--coverage".to_string());
+        }
     }
     args
 }
@@ -795,7 +795,8 @@ pub fn build_export_manifest_args(
     storage_id: &str,
     output_path: &Path,
 ) -> Vec<String> {
-    let mut args = build_simple_args(config_path, false, "export-manifest");
+    let mut args = build_simple_args(config_path, false, "manifest");
+    args.push("export".to_string());
     args.push("--storage".to_string());
     args.push(storage_id.trim().to_string());
     args.push("--output".to_string());
@@ -808,7 +809,8 @@ pub fn build_import_manifest_args(
     input_path: &Path,
     storage_override: &str,
 ) -> Vec<String> {
-    let mut args = build_simple_args(config_path, false, "import-manifest");
+    let mut args = build_simple_args(config_path, false, "manifest");
+    args.push("import".to_string());
     if !storage_override.trim().is_empty() {
         args.push("--storage".to_string());
         args.push(storage_override.trim().to_string());
@@ -1114,7 +1116,8 @@ mod tests {
             vec![
                 "--config",
                 r"C:\test\wing-photovault.toml",
-                "import-manifest",
+                "manifest",
+                "import",
                 "--storage",
                 "nas_1",
                 "--",
@@ -1202,12 +1205,10 @@ mod tests {
             vec![
                 "--config",
                 r"C:\test\wing-photovault.toml",
-                "prune-missing",
-                "--storage",
-                "nas_eagle",
-                "--path-contains",
-                "._",
-                "--show",
+                "missing",
+                "--prune",
+                "nas_eagle:._",
+                "--limit",
                 "25",
                 "--dry-run",
             ]
@@ -1224,11 +1225,9 @@ mod tests {
             vec![
                 "--config",
                 r"C:\test\wing-photovault.toml",
-                "link-derivatives",
-                "--storage",
-                "ssd_hot_j",
-                "--path-contains",
-                "Export",
+                "derivatives",
+                "--link",
+                "ssd_hot_j:Export",
                 "--raw-only",
                 "--limit",
                 "30",
@@ -1249,8 +1248,8 @@ mod tests {
             vec![
                 "--config",
                 r"C:\test\wing-photovault.toml",
-                "quarantine",
-                "--duplicates",
+                "duplicates",
+                "--quarantine",
                 "--storage",
                 "ssd_hot_j",
                 "--min-bytes",
@@ -1265,7 +1264,8 @@ mod tests {
             vec![
                 "--config",
                 r"C:\test\wing-photovault.toml",
-                "restore",
+                "quarantine",
+                "--restore",
                 "42",
                 "--dry-run",
             ]
@@ -1282,9 +1282,9 @@ mod tests {
             vec![
                 "--config",
                 r"C:\test\wing-photovault.toml",
-                "recover",
+                "journal",
+                "--recover",
                 "--cleanup-tmp",
-                "--storage",
                 "ssd_hot_j",
                 "--min-age-mins",
                 "45",
@@ -1298,8 +1298,8 @@ mod tests {
             percent: true,
             by_domain: true,
             by_format: true,
-            by_camera: true,
-            by_lens: true,
+            by_camera: false,
+            by_lens: false,
             all: false,
             coverage: true,
             ..Default::default()
@@ -1311,10 +1311,9 @@ mod tests {
                 r"C:\test\wing-photovault.toml",
                 "stats",
                 "--percent",
+                "storage",
                 "--by-domain",
                 "--by-format",
-                "--by-camera",
-                "--by-lens",
                 "--coverage",
             ]
         );

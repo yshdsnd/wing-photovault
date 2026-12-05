@@ -295,8 +295,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("find", "name_prefix", UiLang::Ja) => Some("`--unique-names` のファイル名プレフィックスを指定（既定: `WPV`、単体指定時は自動でユニーク命名を有効化）"),
         ("find", "dry_run", UiLang::Ja) => Some("`--copy-to` のコピー予定のみプレビュー（ファイル非作成）"),
 
-        // init
-        ("init", "write_config", UiLang::Ja) => Some("設定ファイルが存在しない場合にサンプル設定を作成"),
+        // db init
+        ("db init", "write_config", UiLang::Ja) => Some("設定ファイルが存在しない場合にサンプル設定を作成"),
 
         // scan
         ("scan", "target", UiLang::Ja) => Some("スキャン対象のストレージ ID（例: `hdd_archive_f`、省略時は全ストレージ）"),
@@ -307,27 +307,27 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("scan", "cooldown_secs", UiLang::Ja) => Some("`--cooldown-every` 発火時の休止秒数"),
         ("scan", "max_files", UiLang::Ja) => Some("今回の実行で処理する新規・変更ファイルの最大件数"),
 
-        // export-manifest
-        ("export-manifest", "storage", UiLang::Ja) => Some("エクスポート対象のストレージ ID"),
-        ("export-manifest", "output", UiLang::Ja) => Some("出力 JSONL ファイルパス（省略時は stdout）"),
+        // manifest export
+        ("manifest export", "storage", UiLang::Ja) => Some("エクスポート対象のストレージ ID"),
+        ("manifest export", "output", UiLang::Ja) => Some("出力 JSONL ファイルパス（省略時は stdout）"),
 
-        // emit-manifest
-        ("emit-manifest", "source", UiLang::Ja) => Some("スキャン対象ディレクトリ（読み取り専用）"),
-        ("emit-manifest", "storage", UiLang::Ja) => Some("JSONL に書き込むストレージ ID（例: nas_backup_1）"),
-        ("emit-manifest", "output", UiLang::Ja) => Some("出力 JSONL ファイルパス（省略時は stdout）"),
-        ("emit-manifest", "native_exif", UiLang::Ja) => Some("純 Rust ネイティブ EXIF 抽出（JPEG/CR2/CR3/CRW-THM）も行う"),
-        ("emit-manifest", "cooldown_every", UiLang::Ja) => Some("N 件処理ごとに `--cooldown-secs` 秒休止"),
-        ("emit-manifest", "cooldown_secs", UiLang::Ja) => Some("クールダウン休止の秒数"),
-        ("emit-manifest", "max_files", UiLang::Ja) => Some("指定件数出力したら停止"),
-        ("emit-manifest", "state_cache", UiLang::Ja) => Some("未変更ファイルをスキップするための軽量 TSV 状態キャッシュファイル"),
-        ("emit-manifest", "changed_since", UiLang::Ja) => Some("`max(ctime, mtime)` が指定時刻より古いファイルをスキップ（O(1) RAM、例: `24h` / `7d` / `2026-12-01`）"),
+        // manifest emit
+        ("manifest emit", "source", UiLang::Ja) => Some("スキャン対象ディレクトリ（読み取り専用）"),
+        ("manifest emit", "storage", UiLang::Ja) => Some("JSONL に書き込むストレージ ID（例: nas_backup_1）"),
+        ("manifest emit", "output", UiLang::Ja) => Some("出力 JSONL ファイルパス（省略時は stdout）"),
+        ("manifest emit", "native_exif", UiLang::Ja) => Some("純 Rust ネイティブ EXIF 抽出（JPEG/CR2/CR3/CRW-THM）も行う"),
+        ("manifest emit", "cooldown_every", UiLang::Ja) => Some("N 件処理ごとに `--cooldown-secs` 秒休止"),
+        ("manifest emit", "cooldown_secs", UiLang::Ja) => Some("クールダウン休止の秒数"),
+        ("manifest emit", "max_files", UiLang::Ja) => Some("指定件数出力したら停止"),
+        ("manifest emit", "state_cache", UiLang::Ja) => Some("未変更ファイルをスキップするための軽量 TSV 状態キャッシュファイル"),
+        ("manifest emit", "changed_since", UiLang::Ja) => Some("`max(ctime, mtime)` が指定時刻より古いファイルをスキップ（O(1) RAM、例: `24h` / `7d` / `2026-12-01`）"),
 
-        // import-manifest
-        ("import-manifest", "input", UiLang::Ja) => Some("取り込む JSONL マニフェストファイルのパス"),
-        ("import-manifest", "storage", UiLang::Ja) => Some("マニフェスト内の storage_id を設定済みストレージ ID で上書き"),
+        // manifest import
+        ("manifest import", "input", UiLang::Ja) => Some("取り込む JSONL マニフェストファイルのパス（`-` で標準入力）"),
+        ("manifest import", "storage", UiLang::Ja) => Some("マニフェスト内の storage_id を設定済みストレージ ID で上書き"),
 
-        // normalize-lenses
-        ("normalize-lenses", "dry_run", UiLang::Ja) => Some("DB を変更せずに変更予定のみプレビュー"),
+        // db normalize-lenses
+        ("db normalize-lenses", "dry_run", UiLang::Ja) => Some("DB を変更せずに変更予定のみプレビュー"),
 
         // derivatives
         ("derivatives", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<相対パス>`、例: `hdd_archive_f:2017/`）"),
@@ -430,18 +430,18 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("missing", "limit", UiLang::Ja) => Some("表示する対象パスの最大件数（`0` で省略なし全件表示）"),
         ("missing", "dry_run", UiLang::Ja) => Some("`--prune` 時に DB を変更せず対象レコードのみプレビュー"),
 
-        // db-backup
-        ("db-backup", "output", UiLang::Ja) => Some("スナップショット出力先の .db パス（省略時は標準バックアップフォルダへ日時付きで保存）"),
-        ("db-backup", "keep", UiLang::Ja) => Some("同一フォルダ内に残す最新世代数（0 で自動ローテーション無効）"),
-        ("db-backup", "mirror", UiLang::Ja) => Some("別障害ドメインの管理対象ストレージ（.wing-photovault-meta/）へ DB＋設定を自動ミラー"),
-        ("db-backup", "mirror_storage", UiLang::Ja) => Some("ミラー先の管理対象ストレージ ID を明示指定（read_only/external は拒否）"),
-        ("db-backup", "dry_run", UiLang::Ja) => Some("ファイルを作成・削除せず出力先・ミラー先・ローテーション予定のみプレビュー"),
+        // db backup
+        ("db backup", "output", UiLang::Ja) => Some("スナップショット出力先の .db パス（省略時は標準バックアップフォルダへ日時付きで保存）"),
+        ("db backup", "keep", UiLang::Ja) => Some("同一フォルダ内に残す最新世代数（0 で自動ローテーション無効）"),
+        ("db backup", "mirror", UiLang::Ja) => Some("別障害ドメインの管理対象ストレージ（.wing-photovault-meta/）へ DB＋設定を自動ミラー"),
+        ("db backup", "mirror_storage", UiLang::Ja) => Some("ミラー先の管理対象ストレージ ID を明示指定（read_only/external は拒否）"),
+        ("db backup", "dry_run", UiLang::Ja) => Some("ファイルを作成・削除せず出力先・ミラー先・ローテーション予定のみプレビュー"),
 
-        // db-restore
-        ("db-restore", "backup_db", UiLang::Ja) => Some("復元元となる SQLite スナップショット .db ファイルのパス"),
-        ("db-restore", "to", UiLang::Ja) => Some("復元先の DB パス（省略時は設定ファイルの general.db_path）"),
-        ("db-restore", "config_from", UiLang::Ja) => Some("同時に復元する wing-photovault.toml のパス（任意）"),
-        ("db-restore", "dry_run", UiLang::Ja) => Some("整合性検証と復元予定のみ確認（既存 DB・設定は非変更）"),
+        // db restore
+        ("db restore", "backup_db", UiLang::Ja) => Some("復元元となる SQLite スナップショット .db ファイルのパス"),
+        ("db restore", "to", UiLang::Ja) => Some("復元先の DB パス（省略時は設定ファイルの general.db_path）"),
+        ("db restore", "config_from", UiLang::Ja) => Some("同時に復元する wing-photovault.toml のパス（任意）"),
+        ("db restore", "dry_run", UiLang::Ja) => Some("整合性検証と復元予定のみ確認（既存 DB・設定は非変更）"),
 
         // delete
         ("delete", "target", UiLang::Ja) => Some("削除対象ファイル（`<storage>:<相対パス>` 形式、例: `hdd_archive_f:2017/2017_12_24/IMG_1044.CR2`）"),
@@ -502,22 +502,30 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("find", UiLang::En) => Some("Search and filter cataloged photos (camera, lens, dates, unbacked, presence)"),
 
         // Expert / scripting commands
-        ("init", UiLang::Ja) => Some("[上級] SQLite DB を初期化し設定済みストレージを登録"),
-        ("init", UiLang::En) => Some("[expert] Initialize SQLite database and register configured storages"),
         ("scan", UiLang::Ja) => Some("[上級] ストレージを非破壊スキャンしてインデックス DB を更新"),
         ("scan", UiLang::En) => Some("[expert] Non-destructively scan storages and update the index database"),
-        ("export-manifest", UiLang::Ja) => Some("[上級] 既存 DB から指定ストレージの JSONL マニフェストを書き出す"),
-        ("export-manifest", UiLang::En) => Some("[expert] Export cataloged records of a storage as JSONL manifest"),
-        ("emit-manifest", UiLang::Ja) => Some("[上級] DB を使わずディレクトリを直接スキャンして JSONL マニフェスト出力"),
-        ("emit-manifest", UiLang::En) => Some("[expert] Emit JSONL manifest directly from a directory without SQLite"),
-        ("import-manifest", UiLang::Ja) => Some("[上級] リモート NAS / wingpv-agent 由来の JSONL マニフェストを取り込む"),
-        ("import-manifest", UiLang::En) => Some("[expert] Import JSONL manifest from remote NAS scan or wingpv-agent"),
-        ("normalize-lenses", UiLang::Ja) => Some("[上級] 既存 DB のレンズ表記へ [exif.lens_aliases] を再適用"),
-        ("normalize-lenses", UiLang::En) => Some("[expert] Re-apply [exif.lens_aliases] to existing database records"),
+        ("db", UiLang::Ja) => Some("[上級] SQLite DB 保守サブコマンド（init / status / backup / restore / normalize-lenses）"),
+        ("db", UiLang::En) => Some("[expert] SQLite database maintenance (init / status / backup / restore / normalize-lenses)"),
+        ("db init", UiLang::Ja) => Some("SQLite DB を初期化し設定済みストレージを登録"),
+        ("db init", UiLang::En) => Some("Initialize SQLite database and register configured storages"),
+        ("db status", UiLang::Ja) => Some("DB スキーマ・件数・ストレージ一覧を表示"),
+        ("db status", UiLang::En) => Some("Show database schema, counts, and storage status"),
+        ("db backup", UiLang::Ja) => Some("SQLite VACUUM INTO で WAL 整合スナップショットを作成（別障害ドメイン自動ミラー対応）"),
+        ("db backup", UiLang::En) => Some("Create a WAL-consistent SQLite snapshot via VACUUM INTO (with optional separate-domain mirror)"),
+        ("db restore", UiLang::Ja) => Some("スナップショット DB（および任意で設定ファイル）を整合性検証付きで安全復元"),
+        ("db restore", UiLang::En) => Some("Safely restore SQLite database (and optional config) from a verified snapshot"),
+        ("db normalize-lenses", UiLang::Ja) => Some("既存 DB のレンズ表記へ [exif.lens_aliases] を再適用"),
+        ("db normalize-lenses", UiLang::En) => Some("Re-apply [exif.lens_aliases] to existing database records"),
+        ("manifest", UiLang::Ja) => Some("[上級] JSONL マニフェスト連携（export / emit / import）"),
+        ("manifest", UiLang::En) => Some("[expert] Portable JSONL manifest operations (export / emit / import)"),
+        ("manifest export", UiLang::Ja) => Some("既存 DB から指定ストレージの JSONL マニフェストを書き出す"),
+        ("manifest export", UiLang::En) => Some("Export cataloged records of a storage as JSONL manifest"),
+        ("manifest emit", UiLang::Ja) => Some("DB を使わずディレクトリを直接スキャンして JSONL マニフェスト出力"),
+        ("manifest emit", UiLang::En) => Some("Emit JSONL manifest directly from a directory without SQLite"),
+        ("manifest import", UiLang::Ja) => Some("リモート NAS / wingpv-agent 由来の JSONL マニフェストを取り込む"),
+        ("manifest import", UiLang::En) => Some("Import JSONL manifest from remote NAS scan or wingpv-agent"),
         ("derivatives", UiLang::Ja) => Some("[上級] 派生 JPEG の一覧・候補確認・紐付け・紐付け解除"),
         ("derivatives", UiLang::En) => Some("[expert] List, preview, link, or unlink exported derivative JPEGs"),
-        ("status", UiLang::Ja) => Some("[上級] DB スキーマ・件数・ストレージ一覧を表示"),
-        ("status", UiLang::En) => Some("[expert] Show database schema, counts, and storage status"),
         ("stats", UiLang::Ja) => Some("[上級] 全体統計およびジャンル別集計（storage / gear / photos）"),
         ("stats", UiLang::En) => Some("[expert] Overall statistics and grouped subcommands (storage / gear / photos)"),
         ("stats storage", UiLang::Ja) => Some("ストレージ・障害ドメイン・形式・網羅マトリクス・リボン図 SVG"),
@@ -538,10 +546,6 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("missing", UiLang::En) => Some("[expert] List or safely prune confirmed-unwanted missing rows from DB (never touches disk)"),
         ("conflict", UiLang::Ja) => Some("[上級] 同パス・内容違い衝突の一覧確認および 1 コマンド解決（原本差し替え／安全リネーム）"),
         ("conflict", UiLang::En) => Some("[expert] List and resolve same-path content conflicts in 1 command (use-backup or safe rename)"),
-        ("db-backup", UiLang::Ja) => Some("[上級] SQLite VACUUM INTO で WAL 整合スナップショットを作成（別障害ドメイン自動ミラー対応）"),
-        ("db-backup", UiLang::En) => Some("[expert] Create a WAL-consistent SQLite snapshot via VACUUM INTO (with optional separate-domain mirror)"),
-        ("db-restore", UiLang::Ja) => Some("[上級] スナップショット DB（および任意で設定ファイル）を整合性検証付きで安全復元"),
-        ("db-restore", UiLang::En) => Some("[expert] Safely restore SQLite database (and optional config) from a verified snapshot"),
         ("delete", UiLang::Ja) => Some("[上級] 不要な管理対象ファイルを安全に 1 コマンド削除（backup/read_only 保護・最後の 1 コピー確認付き）"),
         ("delete", UiLang::En) => Some("[expert] Safely delete unwanted managed files with backup/read_only protection and last-copy guard"),
         ("move", UiLang::Ja) => Some("[上級] イベント／フォルダ単位で Hot ↔ Warm ↔ Archive 階層移動・古いデータ自動退避（Asset ID 維持・検証付き）"),

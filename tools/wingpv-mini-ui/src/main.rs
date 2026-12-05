@@ -1907,7 +1907,8 @@ impl WingUiApp {
                 let target = self.config_path.clone();
                 if self.save_to_path(target) {
                     self.probe_configured_storages(ctx, true);
-                    let args = build_simple_args(&self.config_path, false, "init");
+                    let mut args = build_simple_args(&self.config_path, false, "db");
+                    args.push("init".to_string());
                     self.view = ActiveView::Expert;
                     self.run_cli(ctx, args, None);
                 }
@@ -1926,16 +1927,20 @@ impl WingUiApp {
                 ui.checkbox(&mut self.query_json, "JSON (--format json)");
                 ui.separator();
                 ui.add_enabled_ui(!running, |ui| {
-                    if ui.button("init (DB 初期化)").clicked() {
-                        let args = build_simple_args(&self.config_path, self.query_json, "init");
+                    if ui.button("db init (DB 初期化)").clicked() {
+                        let mut args =
+                            build_simple_args(&self.config_path, self.query_json, "db");
+                        args.push("init".to_string());
                         self.run_cli(ctx, args, None);
                     }
                     if ui.button("check").clicked() {
                         let args = build_simple_args(&self.config_path, self.query_json, "check");
                         self.run_cli(ctx, args, None);
                     }
-                    if ui.button("status").clicked() {
-                        let args = build_simple_args(&self.config_path, self.query_json, "status");
+                    if ui.button("db status").clicked() {
+                        let mut args =
+                            build_simple_args(&self.config_path, self.query_json, "db");
+                        args.push("status".to_string());
                         self.run_cli(ctx, args, None);
                     }
                     if ui.button("stats").clicked() {

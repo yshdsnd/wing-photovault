@@ -69,7 +69,7 @@ failure_domain = "nas-eagle"
 
     // 1. init
     let out = Command::new(wingpv_bin())
-        .args(["--config", config_path.to_str().unwrap(), "init"])
+        .args(["--config", config_path.to_str().unwrap(), "db", "init"])
         .output()
         .unwrap();
     assert!(out.status.success(), "init failed: {:?}", out);
@@ -235,6 +235,7 @@ failure_domain = "nas-eagle"
             config_path.to_str().unwrap(),
             "--format",
             "json",
+            "db",
             "status",
         ])
         .output()
@@ -358,7 +359,8 @@ failure_domain = "nas-eagle"
             nas_cfg_path.to_str().unwrap(),
             "--format",
             "json",
-            "export-manifest",
+            "manifest",
+            "export",
             "--storage",
             "nas_backup_eagle",
             "--output",
@@ -438,7 +440,8 @@ failure_domain = "nas-eagle"
             win_cfg_path.to_str().unwrap(),
             "--format",
             "json",
-            "import-manifest",
+            "manifest",
+            "import",
             manifest_path.to_str().unwrap(),
         ])
         .output()
