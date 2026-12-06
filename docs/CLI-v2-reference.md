@@ -132,7 +132,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 
 ---
 
-## 4. B. 状態確認＋整理（名詞ベース・既定＝読み取り専用一覧：6 コマンド）
+## 4. B. 状態確認＋整理（名詞ベース・既定＝読み取り専用一覧：7 コマンド）
 
 すべて **引数なし（または `-l` / `--list`）で読み取り専用の一覧表示** になり、同じコマンドのアクションオプションで解決・適用します。
 
@@ -185,11 +185,40 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `-l`, `--list`: 現在隔離中のファイル一覧を表示（既定）
   - `--restore <RECORD_ID>`: 指定 ID の隔離ファイルを元パス・元 Asset ID へ復元（`-n` でプレビュー）
   - `--restore-all`: 隔離中の全ファイルを復元（`-n` でプレビュー）
+  - `--to-trash <SPEC | --all>` *(実装予定)*: 確認済みの不要な隔離ファイルをゴミ箱（`trash`）へまとめて移動（単一・範囲 `10-20`・カンマ・`--all` 指定可、`-n` でプレビュー）
 - 例:
   ```powershell
   wingpv quarantine
   wingpv quarantine --restore 12 -n
   wingpv quarantine --restore-all
+  wingpv quarantine --to-trash --all -n
+  ```
+
+### `wingpv trash [TARGET]` *(実装予定・旧 `delete` を置換・廃止)*
+本当に不要と判断した管理対象ファイルを、同一ストレージ内の隠しフォルダ（`<storage_root>/.wing-photovault-trash/`）へ O(1) リネーム移動して安全に一時保管し、保持期限や明示操作で完全削除します（`read_only`/`external`/`backup` は絶対拒否）。
+- 共通グループ: `[G]` `[M]` `[P]`
+- アクションオプション:
+  - `-l`, `--list`: ゴミ箱内のファイル一覧を表示（既定・読み取り専用。保持期限超過分がある場合は件数・容量を強調通知し、`EXPIRED` / `LAST COPY` を表示）
+  - `--put`: 指定ファイル／Asset をゴミ箱へ移動（確認付き、`-n` でプレビュー。`[TARGET]` / `--file-id` / `--asset-id` と併用）
+  - `--restore <SPEC>`: 指定 ID（単一・範囲 `10-20`・カンマ可）のファイルを元パス・元 Asset ID へ復元（`-n` でプレビュー）
+  - `--restore-all`: ゴミ箱内の全ファイルを復元（`-n` でプレビュー）
+  - `--delete <SPEC>`: 指定 ID（単一・範囲 `10-20`・カンマ可）をゴミ箱から個別に完全削除（実ファイル＋DB・孤児掃除、`-n` でプレビュー）
+  - `--clean`: ゴミ箱を空にする（完全削除＋DB・孤児掃除、`-n` でプレビュー）
+- 絞り込み・安全ガードオプション:
+  - `--expired`: `--list` / `--clean` を保持期限（`[trash].retention_days`、既定 90 日）超過分のみに限定
+  - `--file-id <ID>` / `--asset-id <ID>`: `--put` 対象を ID 指定（複数指定可、`--asset-id` は RAW+JPEG+サイドカー一括）
+  - `--allow-last-copy`: 他ストレージにコピーがない「最後の 1 コピー」を `--put` でゴミ箱へ入れる際の安全ガード解除（警告＋確認付き・ショートなし）
+- 設定（`wing-photovault.toml` の `[trash]`）:
+  - `retention_days = 90`（`0` で期限なし）
+  - `auto_clean = false`（`false` 時は `--list`/`check` で期限切れを通知するのみで自動削除しない、`true` で期限超過分の自動削除を有効化）
+- 使用例:
+  ```powershell
+  wingpv trash
+  wingpv trash --put ssd_hot_j:2026/2026_12_01/IMG_0099.CR3 -n
+  wingpv trash --restore 5 -n
+  wingpv trash --delete 1-3,7 -n
+  wingpv trash --clean --expired -n
+  wingpv trash --clean
   ```
 
 ### `wingpv journal [TARGET]`（旧 `recover` を統合）
@@ -273,8 +302,8 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   wingpv move ssd_hot_j hdd_archive_f --free-gb 200 -n
   ```
 
-### `wingpv delete [TARGET]`
-失敗写真などの不要な管理対象ファイルを、実ファイル＋DB＋孤児レコード込みで安全に 1 コマンド削除します（`read_only`/`external`/`backup` は絶対拒否）。
+### `wingpv delete [TARGET]` *(⚠️ 廃止予定 → `wingpv trash` へ移行)*
+失敗写真などの不要な管理対象ファイルを、実ファイル＋DB＋孤児レコード込みで安全に 1 コマンド削除します（`read_only`/`external`/`backup` は絶対拒否）。可逆なゴミ箱方式（`wingpv trash`）へ置換・廃止予定です。
 - 共通グループ: `[G]` `[M]`
 - 固有オプション:
   - `--file-id <ID>`: 削除対象を `file_id` で指定（複数指定可）
@@ -332,6 +361,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 | `wingpv prune-missing ...` | `wingpv missing --prune ...` |
 | `wingpv init` / `status` / `db-backup` / `db-restore` / `normalize-lenses` | `wingpv db init` / `status` / `backup` / `restore` / `normalize-lenses` |
 | `wingpv export-manifest` / `emit-manifest` / `import-manifest` | `wingpv manifest export` / `emit` / `import` |
+| `wingpv delete ...` *(廃止予定)* | `wingpv trash --put ...` / `wingpv trash --clean` / `--delete <SPEC>` |
 | `wingpv stats --by-camera --gear-history --export-timeline-svg ...` | `wingpv stats gear --history --export-svg ...` |
 | `wingpv stats --focal-dist --focal-35mm --by-year` | `wingpv stats photos --focal --35mm --by-year` |
 | `wingpv stats --coverage --export-coverage-svg ...` | `wingpv stats storage --coverage --export-svg ...` |

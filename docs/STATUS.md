@@ -129,7 +129,7 @@
    - **`wingpv resolve-conflict`（単一＆一括解決）**: 同パス内容衝突（Picasa 縮小版 vs NAS 原本等）をエクスプローラー操作・再スキャン不要の 1 コマンドで安全解決。`--mode use-backup`（元を隔離退避して原本を検証コピー復元、一括時は既定で `src >= dst` を自動スキップ保護、`--dry-run` は隔離先未指定でもプレビュー可能）および `--mode rename-src --suffix ...`（上書き拒否付きリネーム＋DB・失敗ジャーナル即時更新）に対応（`--journal-id` / `--path` / `--path-prefix` / `--all`）。
    - **`wingpv-agent` 5 秒進捗表示＆`import-manifest -` 標準入力対応**: `wingpv-agent` の進捗を 5 秒ごとの時間ベース（`scanned`/`emitted`/`skipped`/`MB/s`）に改善し、`wingpv import-manifest -` で標準入力パイプ取り込みに対応。
 
-### Phase 4.5: CLI v2 統一リファクタリング（設計確定・未着手／Phase 5 着手前に実施）
+### Phase 4.5: CLI v2 統一リファクタリング（Step C-1〜C-5 完了・整理継続中）
 > 正式仕様・全オプション定義は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)** および [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 8 節を参照。α/β 段階のため旧重複コマンドは互換維持せずクリーンに廃止・統合する。各ステップは独立して `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` を通過する単位で分割。
 
 - [x] **Step C-1: `storage:path` 共通ターゲット記法・サブコマンド省略・共通オプション規約の整備**
@@ -154,7 +154,7 @@
   - `tools/wingpv-mini-ui` の CLI 呼び出し、`crates/wing-photovault-cli/src/ux.rs` ネスト日本語ヘルプ、`tests/cli_e2e.rs`、全ドキュメント・インストーラー（`v0.2.0`）を同期更新。
   - Codex レビュー P1/P2 全 6 件（`journal` 個別アクション分離、`storage:path` 境界付き前方一致統一、`missing --prune --limit` 実削除上限、`find --limit 0` 無制限化、`import`/`backup --format json` 単一 JSON 出力、Mini UI ストレージ未指定時 `--path-contains` 保持）を回帰テスト付きで修正済み。
 
-### v0.2.1 向け UX・性能ブラッシュアップ（実データ試用フィードバック・未着手）
+### Phase 4.5 続き: CLI v2 整理・UX・性能ブラッシュアップ（実データ試用フィードバック・未着手）
 - [ ] **`conflict` の高速化＋`stderr` スピナー追加**:
   - 1.06 GB 規模の本番 DB で `wingpv conflict` が無表示のまま長時間応答しない問題を解消する。
   - `list_all_managed_conflicts` の `EXPLAIN QUERY PLAN` を確認し、`files(rel_path, presence, storage_id, content_id)` 等の適切なインデックス追加またはクエリ最適化＋`stderr` スピナー表示を実装する。
@@ -163,6 +163,11 @@
 - [ ] **`derivatives --list` の 2 段グループ表示化（親原本パス＋派生パスの可視化）**:
   - 現状は親が `asset #ID` のみで原本ファイル名が分からず、同一派生 JPEG のバックアップコピー（ローカル＋eagle＋saturn）が別行で出て `--limit` を圧迫している。
   - `duplicates` と同様の 2 段グループ形式（`[original]` 原本パス＋`[exported]` 派生パス、バックアップコピー数は `[+N backups]` 集約、`--limit` はグループ数基準）に刷新し、誤紐付けの発見・`--unlink` を直感化する。
+- [ ] **`trash` サブコマンド新設・`delete` 廃止・`quarantine --to-trash` 追加（仕様確定・未実装）**:
+  - **2 箱分離方針**: `quarantine` は重複・衝突を気楽に一時退避する確認待ち領域、`trash` は不要確定ファイルを入れるゴミ箱（確認付き）とし、直接物理削除する `delete` は廃止する。
+  - **実体配置**: 各管理ストレージ直下の隠しフォルダ `<storage_root>/.wing-photovault-trash/` へ同一ボリューム内 O(1) リネーム移動（スキャナ自動除外、別ストレージへのコピー負荷ゼロ）。
+  - **保持期限・自動削除**: `[trash].retention_days = 90`（`0` で期限なし）・`auto_clean = false`（on/off 設定可）。`off` 時は自動削除せず `trash` (`-l`) / `check` で期限切れ件数・容量を通知し、明示的な `trash --clean` / `--clean --expired` で削除。
+  - **安全ガード＆操作**: 最後の 1 コピーはゴミ箱投入時（`--put` / `quarantine --to-trash`）に警告＋ガード（確認後に入ったものはゾンビ化せず `--clean` / `--delete <SPEC>` で素直に削除可）。`--list` / `--put` / `--restore` / `--restore-all` / `--delete <SPEC>` / `--clean [--expired]`、DB `trash_records`（Schema v8）＋ `operation_journal` 監査記録。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:

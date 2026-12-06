@@ -224,23 +224,23 @@ flowchart TD
 | `backup` | [基本] バックアップ同期（既定＝全 Managed Backup、`--to <ID>` で単一宛先指定） | `sync-backup` を統合・廃止 |
 | `find` | [基本] 検索・抽出・作業コピー（`[storage:path]`、`--since`/`--until`/`--year`/`--copy-to`） | `--from`/`--to` → `--since`/`--until` |
 
-#### 状態確認＋整理（名詞ベース・既定＝読み取り専用一覧：6 コマンド）
+#### 状態確認＋整理（名詞ベース・既定＝読み取り専用一覧：7 コマンド）
 | コマンド | 確認系（読み取り専用） | 実行系 | 旧コマンドからの移行 |
 |---|---|---|---|
 | `conflict` | `[--list]`（全同パス衝突をストレージ組・フォルダ別に一覧） | `--resolve use-backup\|rename` | `resolve-conflict` を置換 |
 | `derivatives` | `[--list]`（リンク済み一覧） / `--candidates`（確証度・根拠付き候補一覧） | `--link` / `--unlink` | `link-derivatives` を置換＋`--unlink` 追加 |
-| `quarantine` | `[--list]`（隔離中一覧） / `--candidates`（重複隔離候補） | `--apply` / `--restore <ID\|--all>` | `restore` を統合・廃止 |
+| `quarantine` | `[--list]`（隔離中一覧） | `--restore <ID\|--all>` / `--to-trash <SPEC\|--all>`（予定） | `restore` を統合・廃止 |
+| `trash` | `[--list]`（ゴミ箱一覧・期限切れ通知・`LAST COPY` 表示・実装予定） | `--put` / `--restore` / `--delete <SPEC>` / `--clean [--expired]` | `delete` を置換・廃止 |
 | `journal` | `[--list]`（操作履歴・`failed` 原因診断） | `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp` | `recover` を統合・廃止 |
 | `missing` | `[--list]`（`missing` レコード一覧） | `--prune`（DB から安全削除・孤児掃除） | `prune-missing` を置換 |
-| `duplicates` | `[--list]`（完全一致ハッシュ重複の検出） | （隔離は `quarantine` へ案内） | — |
+| `duplicates` | `[--list]`（完全一致ハッシュ重複の検出） | `--quarantine`（冗長コピーを安全隔離） | — |
 
-#### ストレージ操作・統計（5 コマンド）
+#### ストレージ操作・統計（4 コマンド）
 | コマンド | 機能 | 主な記法 |
 |---|---|---|
 | `scan` | ストレージ非破壊スキャン・DB 更新 | `wingpv scan [storage]` |
 | `verify` | ハッシュ再計算によるビットロット・欠損検証 | `wingpv verify [storage]` |
 | `move` | Hot ↔ Warm ↔ Archive 階層移動（Asset ID 維持・`--list-folders` / `--free-gb`） | `wingpv move <src[:path]> <dst>` |
-| `delete` | 管理対象ファイルの安全削除（`backup`/`read_only` 保護・最後 1 コピー確認） | `wingpv delete <storage:path>` |
 | `stats` | 統計・可視化（引数なし＝全体サマリー、`storage` / `gear` / `photos` サブコマンド） | `wingpv stats [storage\|gear\|photos]` |
 
 - `stats storage`: ドメイン別・フォーマット別・網羅マトリクス・`--export-svg <FILE>`
@@ -346,6 +346,9 @@ enabled = true
 max_interval_ms = 500
 [quarantine]
 auto_purge = false
+[trash]
+retention_days = 90   # 保持期限（日）。0 で期限なし
+auto_clean = false    # false（既定）: 明示的 --clean のみ削除（list で期限切れ通知） / true: 期限超過分を自動削除可
 [gphotos]
 client_secret_path = "./client_secret.json"
 token_cache_path = "./gphotos_token.json"
@@ -422,9 +425,21 @@ flowchart TD
 - `ingest` / `sync-backup` / `quarantine` 等のコピー中に `Ctrl+C` や電源断で残った孤立一時ファイル（`.wingpv-copy-<PID>-<連番>.tmp`）を、書き込み可能な管理対象ストレージ配下から安全に検出・削除する。
 - 安全条件: `--dry-run` プレビュー対応、`read_only` / `external` ストレージおよび管理ルート外は対象外、現在実行中プロセスの PID または一定時間未満の新しい `.tmp` は保護する。
 
-不要写真の厳重確認付き削除（`delete`、将来実装）:
-- 失敗写真などユーザーが明示的に削除したいファイルを、`--asset-id`（RAW+JPEG+サイドカー一括）または `--file-id` / `--storage`＋`--path` で指定し、実ファイル削除（または隔離先移動）と DB・孤児 asset/content 掃除を 1 コマンドで完結させる。
-- 安全条件: `--dry-run` プレビュー対応、`read_only` / `external` / `backup` ストレージは Fail-Closed 拒否。他ストレージに健全コピーが存在しない「最後の 1 コピー」を含む場合は警告を表示し、対話プロンプトで指定確認語（例: `削除` / `DELETE`）の完全一致入力を必須とする（非対話実行時は安全側で拒否）。実行結果は `operation_journal` に記録する。
+不要ファイルの 2 箱分離設計（`quarantine` ＋ `trash`、旧 `delete` は廃止予定）:
+- **役割分離（2 箱方針）**:
+  - `quarantine`（隔離ボックス）: 重複コピーや衝突時の旧ファイルなどを**気楽に一時退避**するための確認待ち領域。確認後、`--restore` で復元するか、`--to-trash` で不要確定分をまとめてゴミ箱へ送る。
+  - `trash`（ゴミ箱）: ユーザーが「本当に不要」と判断したファイルを投入する削除待ち領域。直接物理削除する旧 `delete` を廃止し、可逆なゴミ箱経由へ一本化する。
+- **実体の配置場所**:
+  - 各管理対象ストレージ直下の隠しフォルダ **`<storage_root>/.wing-photovault-trash/`** へ同一ボリューム内 `rename` で即時移動する（別ストレージへの重いコピーや追加容量消費を発生させない）。スキャナは `.wing-photovault-trash/` を `.wing-photovault-meta/` と同様に自動除外する。
+- **投入時の安全ガード（`--put` / `quarantine --to-trash`）**:
+  - `--dry-run`（`-n`）プレビュー対応、`read_only` / `external` / `backup` ストレージは Fail Closed 拒否、`volume_id`・シンボリックリンク検証を行う。
+  - ゴミ箱への投入時は確認プロンプトを挟む。他ストレージに健全コピーが存在しない**「最後の 1 コピー」を含む場合は投入時に強い警告と明示ガード（`--allow-last-copy` 等の確認）**を行う。
+  - 一度ユーザーが確認してゴミ箱へ入れた後は、不要ファイルがゾンビのように残ったり復活したりしないよう、`--clean` / `--delete` で素直に物理削除できる（プレビュー・一覧には `LAST COPY` 件数・警告を明示する）。
+- **保持期限・自動削除・一覧・復元・完全削除**:
+  - `[trash].retention_days`（既定 `90` 日、`0` で期限なし）と `[trash].auto_clean`（既定 `false`、on/off 設定可能）を提供する。
+  - `auto_clean = false` の場合は自動削除を行わず、`wingpv trash`（`-l/--list`）や `wingpv check` で「保持期限超過のファイルあり（N 件 / XX GB）」を通知し、明示的な `wingpv trash --clean`（全削除）または `--clean --expired`（期限超過分のみ削除）で物理削除する。
+  - 個別操作として `wingpv trash --restore <SPEC>` / `--restore-all`（元パス＆元 Asset ID 維持復元）および `wingpv trash --delete <SPEC>`（単一・範囲 `10-20`・カンマ指定で個別完全削除）を提供する。
+  - DB（`trash_records` テーブル・Schema v8 予定）で元ストレージ・元パス・Asset ID・投入日時・期限・理由・`is_last_copy` を管理し、投入・復元・完全削除のすべてを `operation_journal` に監査記録する。完全削除時に DB の孤児 `assets` / `contents` 掃除とキャッシュ更新を行う。
 
 ### 12.2 Security by Design（信頼境界・入力検証・Core不変条件）
 個人用であっても家庭内LAN・外部ファイル・外部カタログを無条件に信頼しない。
