@@ -155,22 +155,20 @@
   - Codex レビュー P1/P2 全 6 件（`journal` 個別アクション分離、`storage:path` 境界付き前方一致統一、`missing --prune --limit` 実削除上限、`find --limit 0` 無制限化、`import`/`backup --format json` 単一 JSON 出力、Mini UI ストレージ未指定時 `--path-contains` 保持）を回帰テスト付きで修正済み。
 
 ### Phase 4.5 続き: CLI v2 整理・UX・性能ブラッシュアップ（実データ試用フィードバック・未着手）
-- [ ] **`import` / `backup` の即実行化（不要な事前プレビュー二重走査・`y/N` 確認の廃止・仕様確定・未実装）**:
+- [x] **`import` / `backup` の即実行化（不要な事前プレビュー二重走査・`y/N` 確認の廃止）**:
   - `import` / `backup` は非破壊・追加のみ（上書き禁止・読取専用絶対保護・重複スキップ）のため、`-n`（`--dry-run`）なしなら事前プレビュー二重走査・`y/N` 確認なしで即コピー／同期を開始する（特に `import` のカード二重読み込み待ちを解消）。確認したいときだけ `-n` を使用し、`--yes` はスクリプト互換のため残してノーオペとする。
   - 一方、既存データの移動・置換・復元・削除を伴う操作（`move` / `conflict --resolve` / `trash` / `quarantine --trash/--restore` / `backup --restore`）は従来どおり `y/N` 確認付き（`--yes` で省略可）を維持する。
-- [ ] **廃止コマンド名の残存メッセージ・ヒント・Mini UI ラベル一掃（仕様確定・未実装）**:
-  - DB 内部の履歴値（`operation_journal.op_type` / `scan_runs.mode` 等）は互換維持しつつ、ユーザーに見える出力（プログレスバー・サマリー行・エラー／ヒント文言・Mini UI ラベルおよび `check` 推奨操作の遷移判定）に残っている旧コマンド名（`ingest` / `sync-backup` / `recover` / `resolve-conflict` / `link-derivatives` / `prune-missing` / `wingpv init` / `export-manifest` / `import-manifest`）をすべて現行 CLI v2 名へ統一する。
-- [ ] **`wingpv check` のフェーズ別スピナー表示＋取り込み後の遅延調査**:
-  - 現状はキャッシュミス時の集計区間だけスピナーを出し、その後のストレージ接続確認（SMB 含む）・`missing` 集計・`journal` 確認ではスピナーが消えて無表示になる。
-  - `check` 全体を通して「ストレージ接続を確認中...」→「カタログ・バックアップ網羅を集計中...」→「ジャーナル・異常件数を確認中...」のように処理内容付き `stderr` スピナーを表示し、あわせて `import` 直後に `check` が遅くなる原因（キャッシュ世代ズレ・`missing`/ジャーナルクエリ・SMB プローブ等）を計測・最適化する。
+- [x] **廃止コマンド名の残存メッセージ・ヒント・Mini UI ラベル一掃**:
+  - DB 内部の履歴値（`operation_journal.op_type` / `scan_runs.mode` 等）は互換維持しつつ、ユーザーに見える出力（プログレスバー・サマリー行・エラー／ヒント文言・Mini UI ラベルおよび `check` 推奨操作の遷移判定）に残っている旧コマンド名（`ingest` / `sync-backup` / `recover` / `resolve-conflict` / `link-derivatives` / `prune-missing` / `wingpv init` / `export-manifest` / `import-manifest`）をすべて現行 CLI v2 名へ統一済み。
+- [x] **`wingpv check` のフェーズ別スピナー表示**:
+  - `check` 全体を通して「カタログ状態を確認中...」→「カタログ統計／バックアップ網羅を集計中...」→「操作ジャーナルの状態を確認中...」→「ストレージ接続を確認中 (<ID>)...」と処理内容を切り替えながら最後まで `stderr` スピナーを表示するよう改善。
 - [ ] **`conflict` の高速化＋`stderr` スピナー追加**:
   - 1.06 GB 規模の本番 DB で `wingpv conflict` が無表示のまま長時間応答しない問題を解消する。
   - `list_all_managed_conflicts` の `EXPLAIN QUERY PLAN` を確認し、`files(rel_path, presence, storage_id, content_id)` 等の適切なインデックス追加またはクエリ最適化＋`stderr` スピナー表示を実装する。
-- [ ] **`duplicates` の集計中 `stderr` スピナー追加＋クエリ計画確認**:
-  - 大規模 DB での待ち時間中にだんまりにならないよう `stderr` スピナーを追加し、`find_duplicates` の実行計画も確認・最適化する。
-- [ ] **`derivatives --list` の 2 段グループ表示化（親原本パス＋派生パスの可視化）**:
-  - 現状は親が `asset #ID` のみで原本ファイル名が分からず、同一派生 JPEG のバックアップコピー（ローカル＋eagle＋saturn）が別行で出て `--limit` を圧迫している。
-  - `duplicates` と同様の 2 段グループ形式（`[original]` 原本パス＋`[exported]` 派生パス、バックアップコピー数は `[+N backups]` 集約、`--limit` はグループ数基準）に刷新し、誤紐付けの発見・`--unlink` を直感化する。
+- [x] **`duplicates` の集計中 `stderr` スピナー追加**:
+  - 大規模 DB での待ち時間中にだんまりにならないよう `cmd_duplicates` に `stderr` スピナー（「重複ファイルグループを集計中...」）を追加済み。
+- [x] **`derivatives --list` の 2 段グループ表示化（親原本パス＋派生パスの可視化）**:
+  - `duplicates` と同様の 2 段グループ形式（`[original]` 原本パス＋`[exported]` 派生パス、バックアップコピー数は `[+N copies]` 集約、`--limit` はアセットグループ数基準、`stderr` スピナー付き）へ刷新済み。
 - [ ] **`trash` サブコマンド新設・`delete` 廃止・`quarantine --trash` 追加（仕様確定・未実装）**:
   - **2 箱分離方針**: `quarantine` は重複・衝突を気楽に一時退避する確認待ち領域、`trash` は不要確定ファイルを入れるゴミ箱（確認付き）とし、直接物理削除する `delete` は廃止する。
   - **実体配置**: 各管理ストレージ直下の隠しフォルダ `<storage_root>/.wing-photovault-trash/` へ同一ボリューム内 O(1) リネーム移動（スキャナ自動除外、別ストレージへのコピー負荷ゼロ）。

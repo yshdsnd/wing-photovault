@@ -705,7 +705,7 @@ pub fn cmd_setup(config_path: &Path) -> Result<()> {
                         println!("バックアップ作成: {}", bak_path.display());
                     }
                     println!("\n次のステップ:");
-                    println!("  - 初回またはストレージ追加後: wingpv init && wingpv scan");
+                    println!("  - 初回またはストレージ追加後: wingpv db init && wingpv scan");
                     println!("  - 全体状況の確認          : wingpv check");
                     return Ok(());
                 }
@@ -1066,6 +1066,15 @@ pub fn build_check_report_with_options(
     quiet: bool,
     lang: UiLang,
 ) -> Result<CheckReport> {
+    let sp = crate::start_spinner(
+        quiet,
+        if lang == UiLang::Ja {
+            "カタログ状態を確認中..."
+        } else {
+            "Checking catalog status..."
+        },
+    );
+
     let db_gen = db.catalog_generation().unwrap_or(0);
     let cached_status = if no_cache {
         None
@@ -1078,20 +1087,14 @@ pub fn build_check_report_with_options(
         db.read_summary_cache::<wing_photovault_db::StorageCoverageReport>("coverage")?
     };
 
-    let spinner = if cached_status.is_none() || cached_coverage.is_none() {
-        let msg = if lang == UiLang::Ja {
-            "ヘルスチェックを集計中..."
-        } else {
-            "Computing health check..."
-        };
-        Some(crate::start_spinner(quiet, msg))
-    } else {
-        None
-    };
-
     let status = match cached_status {
         Some(s) => s,
         None => {
+            sp.set_message(if lang == UiLang::Ja {
+                "カタログ統計を集計中..."
+            } else {
+                "Computing catalog status..."
+            });
             let s = db.status_uncached()?;
             if !no_cache {
                 Database::try_cache_summary_at_path(&cfg.general.db_path, "status", db_gen, &s);
@@ -1102,6 +1105,11 @@ pub fn build_check_report_with_options(
     let coverage = match cached_coverage {
         Some(c) => c,
         None => {
+            sp.set_message(if lang == UiLang::Ja {
+                "バックアップ網羅を集計中..."
+            } else {
+                "Computing backup coverage..."
+            });
             let c = db.storage_coverage_matrix_uncached()?;
             if !no_cache {
                 Database::try_cache_summary_at_path(&cfg.general.db_path, "coverage", db_gen, &c);
@@ -1109,9 +1117,12 @@ pub fn build_check_report_with_options(
             c
         }
     };
-    if let Some(sp) = spinner {
-        sp.finish_and_clear();
-    }
+
+    sp.set_message(if lang == UiLang::Ja {
+        "操作ジャーナルの状態を確認中..."
+    } else {
+        "Checking operation journal..."
+    });
     let failed_journal = db.list_journal_entries(&JournalFilter {
         op_type: None,
         state: Some("failed".to_string()),
@@ -1150,6 +1161,11 @@ pub fn build_check_report_with_options(
         .storages
         .iter()
         .map(|row| {
+            sp.set_message(if lang == UiLang::Ja {
+                format!("ストレージ接続を確認中 ({})...", row.storage_id)
+            } else {
+                format!("Probing storage ({})...", row.storage_id)
+            });
             let cfg_st = cfg.storages.iter().find(|s| s.id == row.storage_id);
             let live_online = cfg_st
                 .map(|s| s.root.is_dir())
@@ -1168,6 +1184,7 @@ pub fn build_check_report_with_options(
             }
         })
         .collect();
+    sp.finish_and_clear();
 
     let total = coverage.total_contents.max(1) as f64;
     let backed_up_percent = if coverage.total_contents == 0 {
@@ -1282,12 +1299,12 @@ pub fn cmd_check(
     if !cfg.general.db_path.exists() {
         if lang == UiLang::Ja {
             anyhow::bail!(
-                "データベースが見つかりません: {}（まず `wingpv setup` または `wingpv init` を実行してください）",
+                "データベースが見つかりません: {}（まず `wingpv setup` または `wingpv db init` を実行してください）",
                 cfg.general.db_path.display()
             );
         } else {
             anyhow::bail!(
-                "Database does not exist: {} (run `wingpv setup` or `wingpv init` first)",
+                "Database does not exist: {} (run `wingpv setup` or `wingpv db init` first)",
                 cfg.general.db_path.display()
             );
         }

@@ -1229,6 +1229,7 @@ fn run_main() -> Result<()> {
                         min_bytes,
                         limit: (limit > 0).then_some(limit),
                     },
+                    cli.quiet,
                     cli.format,
                 )
             }
@@ -2964,8 +2965,36 @@ fn cmd_derivatives(
         from_date,
         to_date,
         args.limit,
+        quiet,
         format,
     )
+}
+
+#[derive(Debug, Serialize)]
+struct LinkedDerivativeFileItem {
+    file_id: i64,
+    storage_id: String,
+    rel_path: String,
+    full_path: String,
+    format: String,
+    byte_size: i64,
+    extra_copies: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct LinkedDerivativeGroup {
+    asset_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    captured_at: Option<String>,
+    originals: Vec<LinkedDerivativeFileItem>,
+    derivatives: Vec<LinkedDerivativeFileItem>,
+}
+
+#[derive(Debug, Serialize)]
+struct LinkedDerivativesReport {
+    total_assets: usize,
+    returned_assets: usize,
+    groups: Vec<LinkedDerivativeGroup>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2977,6 +3006,7 @@ fn cmd_derivatives_list(
     from_date: Option<String>,
     to_date: Option<String>,
     limit: usize,
+    quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
@@ -2984,12 +3014,14 @@ fn cmd_derivatives_list(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
     let db = Database::open_read_only(&cfg.general.db_path)?;
-    let storage_roots: std::collections::HashMap<&str, &Path> = cfg
+    let storage_map: std::collections::HashMap<&str, &StorageConfig> = cfg
         .storages
         .iter()
-        .map(|s| (s.id.as_str(), s.root.as_path()))
+        .map(|s| (s.id.as_str(), s))
         .collect();
-    let rows = db.find(&FindFilter {
+
+    let sp = start_spinner(quiet, "紐付け済み派生物一覧を集計中...");
+    let exported_rows = db.find(&FindFilter {
         storage_id,
         path_prefix,
         path_contains,
@@ -2997,40 +3029,184 @@ fn cmd_derivatives_list(
         to_date,
         role: Some("exported".to_string()),
         presence: Some("present".to_string()),
-        limit: if limit == 0 { None } else { Some(limit as i64) },
+        limit: None,
         ..Default::default()
     })?;
 
+    // Preserve newest-first asset order while deduplicating across backup storages
+    let mut ordered_assets: Vec<(i64, Option<String>)> = Vec::new();
+    let mut seen_assets: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for r in &exported_rows {
+        if let Some(aid) = r.asset_id {
+            if seen_assets.insert(aid) {
+                ordered_assets.push((aid, r.captured_at.clone()));
+            }
+        }
+    }
+
+    let total_assets = ordered_assets.len();
+    let show_count = if limit == 0 {
+        total_assets
+    } else {
+        limit.min(total_assets)
+    };
+
+    let storage_rank = |sid: &str| -> (u8, i32) {
+        match storage_map.get(sid) {
+            Some(st) => {
+                let is_backup = u8::from(
+                    st.tier == StorageTier::Backup || st.backup_mode != BackupMode::None,
+                );
+                let prio = st.effective_priority();
+                (is_backup, -prio)
+            }
+            None => (2, 0),
+        }
+    };
+    let resolve_full_path = |sid: &str, rel_path: &str| -> String {
+        storage_map
+            .get(sid)
+            .map(|st| {
+                st.root
+                    .join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR))
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_else(|| format!("{sid}:{rel_path}"))
+    };
+
+    let collapse_copies = |mut files: Vec<wing_photovault_db::FindRow>| -> Vec<LinkedDerivativeFileItem> {
+        files.sort_by(|a, b| {
+            storage_rank(&a.storage_id)
+                .cmp(&storage_rank(&b.storage_id))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+                .then_with(|| a.file_id.cmp(&b.file_id))
+        });
+        // Group identical copies across storages (same filename + format + byte_size within the same asset & role)
+        // so backup replicas collapse into `[+N copies]`.
+        let mut by_key: Vec<(String, Vec<wing_photovault_db::FindRow>)> = Vec::new();
+        for f in files {
+            let fname = f
+                .rel_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&f.rel_path)
+                .to_ascii_lowercase();
+            let key = format!("{fname}|{}|{}", f.format, f.byte_size);
+            if let Some((_, bucket)) = by_key.iter_mut().find(|(k, _)| *k == key) {
+                bucket.push(f);
+            } else {
+                by_key.push((key, vec![f]));
+            }
+        }
+        by_key
+            .into_iter()
+            .map(|(_, bucket)| {
+                let extra_copies = bucket.len().saturating_sub(1);
+                let rep = &bucket[0];
+                LinkedDerivativeFileItem {
+                    file_id: rep.file_id,
+                    storage_id: rep.storage_id.clone(),
+                    rel_path: rep.rel_path.clone(),
+                    full_path: resolve_full_path(&rep.storage_id, &rep.rel_path),
+                    format: rep.format.clone(),
+                    byte_size: rep.byte_size,
+                    extra_copies,
+                }
+            })
+            .collect()
+    };
+
+    let mut groups: Vec<LinkedDerivativeGroup> = Vec::with_capacity(show_count);
+    for (aid, captured_at) in ordered_assets.into_iter().take(show_count) {
+        let asset_files = db.find(&FindFilter {
+            asset_id: Some(aid),
+            presence: Some("present".to_string()),
+            limit: None,
+            ..Default::default()
+        })?;
+        let mut orig_rows = Vec::new();
+        let mut exp_rows = Vec::new();
+        for f in asset_files {
+            if f.role.eq_ignore_ascii_case("exported") {
+                exp_rows.push(f);
+            } else if !f.role.eq_ignore_ascii_case("sidecar") {
+                orig_rows.push(f);
+            }
+        }
+        groups.push(LinkedDerivativeGroup {
+            asset_id: aid,
+            captured_at,
+            originals: collapse_copies(orig_rows),
+            derivatives: collapse_copies(exp_rows),
+        });
+    }
+    sp.finish_and_clear();
+
+    let report = LinkedDerivativesReport {
+        total_assets,
+        returned_assets: groups.len(),
+        groups,
+    };
+
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&rows)?);
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         OutputFormat::Jsonl => {
-            for r in &rows {
-                println!("{}", serde_json::to_string(r)?);
+            for g in &report.groups {
+                println!("{}", serde_json::to_string(g)?);
             }
         }
         OutputFormat::Text => {
-            if rows.is_empty() {
+            if report.groups.is_empty() {
                 println!("No linked derivative files (`role = exported`) found.");
                 println!("Tip: Run `wingpv derivatives --candidates` to preview linkable JPEG derivatives.");
             } else {
-                println!("Linked Derivatives ({} shown):", rows.len());
-                for r in &rows {
-                    let full_path = storage_roots
-                        .get(r.storage_id.as_str())
-                        .map(|root| root.join(r.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)).display().to_string())
-                        .unwrap_or_else(|| format!("{}:{}", r.storage_id, r.rel_path));
+                println!(
+                    "Linked Derivatives: {} assets (showing {})",
+                    report.total_assets, report.returned_assets
+                );
+                for (idx, g) in report.groups.iter().enumerate() {
                     println!(
-                        "  - [file #{} -> asset #{}] {}  ({}  {})",
-                        r.file_id,
-                        r.asset_id
-                            .map(|id| id.to_string())
-                            .unwrap_or_else(|| "-".to_string()),
-                        full_path,
-                        r.captured_at.as_deref().unwrap_or("-"),
-                        human_bytes(r.byte_size.max(0) as u64),
+                        "\n[{}] asset #{} ({})",
+                        idx + 1,
+                        g.asset_id,
+                        g.captured_at.as_deref().unwrap_or("-")
                     );
+                    if g.originals.is_empty() {
+                        println!("  - [original] (no present original file found)");
+                    } else {
+                        for o in &g.originals {
+                            let copies = if o.extra_copies > 0 {
+                                format!("  [+{} copies]", o.extra_copies)
+                            } else {
+                                String::new()
+                            };
+                            println!(
+                                "  - [original] {:<16} {} ({}){}",
+                                o.storage_id,
+                                o.full_path,
+                                human_bytes(o.byte_size.max(0) as u64),
+                                copies
+                            );
+                        }
+                    }
+                    for d in &g.derivatives {
+                        let copies = if d.extra_copies > 0 {
+                            format!("  [+{} copies]", d.extra_copies)
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "  - [exported] {:<16} {} ({}, file #{}){}",
+                            d.storage_id,
+                            d.full_path,
+                            human_bytes(d.byte_size.max(0) as u64),
+                            d.file_id,
+                            copies
+                        );
+                    }
                 }
                 println!(
                     "\nTip: Use `wingpv derivatives <storage>:<rel_path> --unlink -n` (or `--file-id <ID>`) to unlink a mis-linked derivative."
@@ -4574,6 +4750,7 @@ fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Resul
 fn cmd_duplicates(
     config_path: &Path,
     filter: DuplicateFilter,
+    quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
@@ -4581,7 +4758,10 @@ fn cmd_duplicates(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
     let db = Database::open_read_only(&cfg.general.db_path)?;
-    let report = db.find_duplicates(&filter)?;
+    let sp = start_spinner(quiet, "重複ファイルグループを集計中...");
+    let report = db.find_duplicates(&filter);
+    sp.finish_and_clear();
+    let report = report?;
 
     match format {
         OutputFormat::Json => {
@@ -5553,14 +5733,14 @@ fn cmd_journal(config_path: &Path, filter: JournalFilter, format: OutputFormat) 
                     println!("\nFailed entries grouped by operation:");
                     for (gid, (cnt, min_id, max_id)) in multi_groups {
                         println!(
-                            "  - group={} ({} failed, #{}..#{}) -> `wingpv recover --ack group:{} --dry-run` or `--ignore group:{} --dry-run`",
+                            "  - group={} ({} failed, #{}..#{}) -> `wingpv journal --ack group:{} -n` or `--ignore group:{} -n`",
                             gid, cnt, min_id, max_id, gid, gid
                         );
                     }
                 }
                 if auto_resolvable_count > 0 {
                     println!(
-                        "\nHint: {} failed entry/entries are already resolved in catalog -> run `wingpv recover --resolve-failed --dry-run`",
+                        "\nHint: {} failed entry/entries are already resolved in catalog -> run `wingpv journal --resolve-failed -n`",
                         auto_resolvable_count
                     );
                 }
@@ -5775,7 +5955,7 @@ fn cmd_recover(
             (
                 "interrupted_uncommitted".to_string(),
                 format!(
-                    "recovered: interrupted in state '{}' before DB commit (re-run scan/backup/ingest if needed)",
+                    "recovered: interrupted in state '{}' before DB commit (re-run scan/backup/import if needed)",
                     row.state
                 ),
             )
@@ -5879,7 +6059,7 @@ fn cmd_recover(
         }
         let reason = match opts.reason.map(str::trim).filter(|s| !s.is_empty()) {
             Some(r) => format!("acknowledged by user: {r}"),
-            None => "acknowledged by user via `wingpv recover --ack`".to_string(),
+            None => "acknowledged by user via `wingpv journal --ack`".to_string(),
         };
         let merged_msg = match row.error_message.as_deref() {
             Some(prev) if !prev.is_empty() => format!("{prev} | resolved: {reason}"),
@@ -5929,7 +6109,7 @@ fn cmd_recover(
         }
         let reason = match opts.reason.map(str::trim).filter(|s| !s.is_empty()) {
             Some(r) => format!("ignored by user: {r}"),
-            None => "ignored by user via `wingpv recover --ignore`".to_string(),
+            None => "ignored by user via `wingpv journal --ignore`".to_string(),
         };
         let merged_msg = match row.error_message.as_deref() {
             Some(prev) if !prev.is_empty() => format!("{prev} | ignored: {reason}"),
@@ -7272,11 +7452,11 @@ fn cmd_resolve_conflict_batch(
     let src_storage_id = args
         .storage
         .clone()
-        .context("batch resolve-conflict requires --storage <managed_storage_id>")?;
+        .context("batch conflict resolution requires `<storage>` target")?;
     let dst_storage_id = args
         .from
         .clone()
-        .context("batch resolve-conflict requires --from <backup_storage_id>")?;
+        .context("batch conflict resolution requires `--backup <backup_storage_id>`")?;
 
     let effective_prefix: Option<String> = if args.all {
         args.path_prefix.clone()
@@ -7532,7 +7712,7 @@ fn cmd_resolve_conflict_batch(
         );
         p.set_style(
             ProgressStyle::with_template(
-                "[{elapsed_precise}] resolve-conflict {pos}/{len} ({percent}%) {msg}",
+                "[{elapsed_precise}] conflict {pos}/{len} ({percent}%) {msg}",
             )
             .unwrap_or_else(|_| ProgressStyle::default_bar()),
         );
@@ -7813,7 +7993,7 @@ fn print_resolve_conflict_batch_report(
                 .map(|p| format!("  prefix={p}"))
                 .unwrap_or_default();
             println!(
-                "{prefix}Batch resolve-conflict ({:?}): {} <- {}{}",
+                "{prefix}Batch conflict ({:?}): {} <- {}{}",
                 report.mode, report.src_storage_id, report.dst_storage_id, pfx_note
             );
             println!(
@@ -8510,7 +8690,7 @@ fn cmd_delete(config_path: &Path, opts: DeleteOpts<'_>, format: OutputFormat) ->
                 is_last_copy: false,
                 status: "skipped_not_present".into(),
                 detail: Some(format!(
-                    "presence='{}' (use `wingpv prune-missing` for DB-only cleanup)",
+                    "presence='{}' (use `wingpv missing --prune` for DB-only cleanup)",
                     cand.presence
                 )),
             });
@@ -8570,7 +8750,7 @@ fn cmd_delete(config_path: &Path, opts: DeleteOpts<'_>, format: OutputFormat) ->
             }
             Err(err) => {
                 anyhow::bail!(
-                    "target file does not exist on disk ({}): {err} (run `wingpv scan` / `prune-missing` instead)",
+                    "target file does not exist on disk ({}): {err} (run `wingpv scan` / `wingpv missing --prune` instead)",
                     abs_path.display()
                 );
             }
@@ -9475,7 +9655,7 @@ fn cmd_ingest(
     };
 
     if !opts.source.is_dir() {
-        anyhow::bail!("ingest source directory does not exist: {}", opts.source.display());
+        anyhow::bail!("import source directory does not exist: {}", opts.source.display());
     }
 
     let Some(dst_storage) = cfg.storages.iter().find(|s| s.id == opts.dst_storage_id) else {
@@ -9489,7 +9669,7 @@ fn cmd_ingest(
     // Fail Closed: never ingest into read_only, backup tier, or external backup storages.
     if !dst_storage.allows_mutation() || dst_storage.tier == StorageTier::Backup {
         anyhow::bail!(
-            "refusing to ingest into storage '{}' (tier={}, access_mode={}, backup_mode={}): destination must be a writable non-backup storage",
+            "refusing to import into storage '{}' (tier={}, access_mode={}, backup_mode={}): destination must be a writable non-backup storage",
             dst_storage.id,
             dst_storage.tier,
             dst_storage.access_mode,
@@ -9524,14 +9704,14 @@ fn cmd_ingest(
         VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
         VolumeCheck::MissingMarker { expected } => {
             anyhow::bail!(
-                "destination storage '{}' is missing .wing-volume-id marker (expected '{}'); refusing ingest (Fail Closed)",
+                "destination storage '{}' is missing .wing-volume-id marker (expected '{}'); refusing import (Fail Closed)",
                 dst_storage.id,
                 expected
             );
         }
         VolumeCheck::Mismatch { expected, found } => {
             anyhow::bail!(
-                "destination storage '{}' has wrong volume mounted (expected '{}', found '{}'); refusing ingest (Fail Closed)",
+                "destination storage '{}' has wrong volume mounted (expected '{}', found '{}'); refusing import (Fail Closed)",
                 dst_storage.id,
                 expected,
                 found
@@ -9573,7 +9753,7 @@ fn cmd_ingest(
         let p = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr());
         p.set_style(
             ProgressStyle::with_template(
-                "[{elapsed_precise}] ingest {pos}/{len} ({percent}%) {msg} ETA {eta}",
+                "[{elapsed_precise}] import {pos}/{len} ({percent}%) {msg} ETA {eta}",
             )
             .unwrap_or_else(|_| ProgressStyle::default_bar()),
         );
@@ -10230,7 +10410,7 @@ fn cmd_ingest(
             OutputFormat::Text => {
                 let prefix = if report.dry_run { "[dry-run] " } else { "" };
                 println!(
-                    "{prefix}Ingest {} -> [{}] ({:.2}s): discovered={} copied={} would_copy={} skipped_in_catalog={} skipped_identical={} conflicts={} errors={} bytes={} paired={}",
+                    "{prefix}Import {} -> [{}] ({:.2}s): discovered={} copied={} would_copy={} skipped_in_catalog={} skipped_identical={} conflicts={} errors={} bytes={} paired={}",
                     report.source,
                     report.dst_storage_id,
                     report.elapsed_ms as f64 / 1000.0,
@@ -11022,7 +11202,7 @@ fn cmd_sync_backup(
         || !dst_storage.allows_mutation()
     {
         anyhow::bail!(
-            "refusing to sync-backup into '{}' (tier={}, backup_mode={}, access_mode={}): destination must be a Managed Backup (tier='backup', backup_mode='managed', access_mode='managed')",
+            "refusing to backup into '{}' (tier={}, backup_mode={}, access_mode={}): destination must be a Managed Backup (tier='backup', backup_mode='managed', access_mode='managed')",
             dst_storage.id,
             dst_storage.tier,
             dst_storage.backup_mode,
@@ -11090,7 +11270,7 @@ fn cmd_sync_backup(
         let p = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr());
         p.set_style(
             ProgressStyle::with_template(
-                "[{elapsed_precise}] sync-backup {pos}/{len} ({percent}%) {msg} ETA {eta}",
+                "[{elapsed_precise}] backup {pos}/{len} ({percent}%) {msg} ETA {eta}",
             )
             .unwrap_or_else(|_| ProgressStyle::default_bar()),
         );
@@ -11464,7 +11644,7 @@ fn cmd_sync_backup(
                 let secs = (report.elapsed_ms as f64 / 1000.0).max(0.001);
                 let avg_mbps = (report.bytes_copied as f64 / (1024.0 * 1024.0)) / secs;
                 println!(
-                    "{prefix}Sync-Backup -> [{}] (domain={}, {:.2}s, {:.1} MB/s): candidates={} copied={} would_copy={} skipped_identical={} src_offline={} conflicts={} errors={} bytes={}",
+                    "{prefix}Backup -> [{}] (domain={}, {:.2}s, {:.1} MB/s): candidates={} copied={} would_copy={} skipped_identical={} src_offline={} conflicts={} errors={} bytes={}",
                     report.dst_storage_id,
                     report.dst_failure_domain,
                     report.elapsed_ms as f64 / 1000.0,
@@ -11589,63 +11769,17 @@ fn cmd_backup(
         anyhow::bail!("オンラインの Managed Backup ストレージが見つかりません。NAS や外付け HDD の接続を確認してください。");
     }
 
-    // 1. Preview (dry-run) for each online target (suppress stdout when JSON or when applying in JSONL)
-    let emit_preview_per_target = matches!(format, OutputFormat::Text)
-        || (matches!(format, OutputFormat::Jsonl) && args.dry_run);
-    let mut preview_reports: Vec<SyncBackupReport> = Vec::with_capacity(online_targets.len());
+    // Non-destructive append-only backup: run directly (preview only when `-n/--dry-run` is specified)
+    let _ = args.yes;
+    let emit_per_target = !matches!(format, OutputFormat::Json);
+    let mut reports: Vec<SyncBackupReport> = Vec::with_capacity(online_targets.len());
     for st in &online_targets {
         if matches!(format, OutputFormat::Text) {
-            println!("=== バックアップ予定プレビュー -> [{}] ===", st.id);
-        }
-        let rep = cmd_sync_backup(
-            config_path,
-            SyncBackupOpts {
-                dst_storage_id: &st.id,
-                from_storage_id: from_filter,
-                include_sidecars,
-                skip_exported: args.skip_exported,
-                limit,
-                cooldown_every: args.cooldown_every,
-                cooldown_secs: args.cooldown_secs,
-                dry_run: true,
-                quiet,
-                emit_output: emit_preview_per_target,
-            },
-            format,
-        )?;
-        preview_reports.push(rep);
-    }
-
-    if args.dry_run {
-        if matches!(format, OutputFormat::Json) {
-            let out = BackupCommandReport {
-                dry_run: true,
-                targets: preview_reports,
-            };
-            println!("{}", serde_json::to_string_pretty(&out)?);
-        }
-        return Ok(());
-    }
-
-    if !args.yes {
-        let names: Vec<&str> = online_targets.iter().map(|s| s.id.as_str()).collect();
-        if !ux::confirm_yes_no(&format!(
-            "上記の内容で [{}] へバックアップ同期を実行しますか？",
-            names.join(", ")
-        ))? {
-            if matches!(format, OutputFormat::Text) {
-                println!("バックアップをキャンセルしました。");
+            if args.dry_run {
+                println!("=== バックアップ予定プレビュー -> [{}] ===", st.id);
+            } else {
+                println!("=== バックアップ実行 -> [{}] ===", st.id);
             }
-            return Ok(());
-        }
-    }
-
-    // 2. Execute sync-backup for each online target
-    let emit_apply_per_target = !matches!(format, OutputFormat::Json);
-    let mut apply_reports: Vec<SyncBackupReport> = Vec::with_capacity(online_targets.len());
-    for st in &online_targets {
-        if matches!(format, OutputFormat::Text) {
-            println!("\n=== バックアップ実行 -> [{}] ===", st.id);
         }
         let rep = cmd_sync_backup(
             config_path,
@@ -11657,19 +11791,19 @@ fn cmd_backup(
                 limit,
                 cooldown_every: args.cooldown_every,
                 cooldown_secs: args.cooldown_secs,
-                dry_run: false,
+                dry_run: args.dry_run,
                 quiet,
-                emit_output: emit_apply_per_target,
+                emit_output: emit_per_target,
             },
             format,
         )?;
-        apply_reports.push(rep);
+        reports.push(rep);
     }
 
     if matches!(format, OutputFormat::Json) {
         let out = BackupCommandReport {
-            dry_run: false,
-            targets: apply_reports,
+            dry_run: args.dry_run,
+            targets: reports,
         };
         println!("{}", serde_json::to_string_pretty(&out)?);
     }
@@ -11688,6 +11822,7 @@ fn cmd_import(
     let subdir = args.event.as_deref();
     let preserve_camera_dir = !args.no_camera_dir;
     let include_sidecars = !args.no_sidecars;
+    let _ = args.yes;
 
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
@@ -11710,74 +11845,21 @@ fn cmd_import(
         auto.id.clone()
     };
 
-    // 1. Preview first (suppress structured stdout during apply so `--format json` emits ONE valid JSON doc)
+    // Non-destructive append-only import: start immediately (preview only when `-n/--dry-run` is specified)
     if matches!(format, OutputFormat::Text) {
-        println!(
-            "=== 取り込みプレビュー: {} -> [{}] ===",
-            source.display(),
-            dst_id
-        );
-    }
-    let emit_preview = matches!(format, OutputFormat::Text) || args.dry_run;
-    let preview = cmd_ingest(
-        config_path,
-        IngestOpts {
-            source,
-            dst_storage_id: &dst_id,
-            date_layout_raw: &args.layout,
-            subdir,
-            preserve_camera_dir,
-            include_sidecars,
-            workers_override: args.workers,
-            dry_run: true,
-            quiet,
-            emit_output: emit_preview,
-        },
-        format,
-    )?;
-
-    if args.dry_run {
-        return Ok(());
-    }
-
-    if preview.would_copy == 0 {
-        match format {
-            OutputFormat::Json => {
-                let mut final_rep = preview;
-                final_rep.dry_run = false;
-                println!("{}", serde_json::to_string_pretty(&final_rep)?);
-            }
-            OutputFormat::Jsonl => {
-                for item in &preview.items {
-                    println!("{}", serde_json::to_string(item)?);
-                }
-            }
-            OutputFormat::Text => {
-                println!(
-                    "新規取り込み対象はありません（発見={}件、取り込み済みスキップ={}件、衝突={}件）。",
-                    preview.discovered,
-                    preview.skipped_in_catalog + preview.skipped_identical,
-                    preview.conflicts
-                );
-            }
+        if args.dry_run {
+            println!(
+                "=== 取り込みプレビュー: {} -> [{}] ===",
+                source.display(),
+                dst_id
+            );
+        } else {
+            println!(
+                "=== 取り込み実行: {} -> [{}] ===",
+                source.display(),
+                dst_id
+            );
         }
-        return Ok(());
-    }
-
-    if !args.yes
-        && !ux::confirm_yes_no(&format!(
-            "上記の内容（新規 {} 件）で [{}] へ取り込みを実行しますか？",
-            preview.would_copy, dst_id
-        ))?
-    {
-        if matches!(format, OutputFormat::Text) {
-            println!("取り込みをキャンセルしました。");
-        }
-        return Ok(());
-    }
-
-    if matches!(format, OutputFormat::Text) {
-        println!("\n=== 取り込み実行: {} -> [{}] ===", source.display(), dst_id);
     }
     cmd_ingest(
         config_path,
@@ -11789,7 +11871,7 @@ fn cmd_import(
             preserve_camera_dir,
             include_sidecars,
             workers_override: args.workers,
-            dry_run: false,
+            dry_run: args.dry_run,
             quiet,
             emit_output: true,
         },

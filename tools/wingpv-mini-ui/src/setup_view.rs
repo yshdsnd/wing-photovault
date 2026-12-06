@@ -102,7 +102,7 @@ pub fn render_setup_screen(
                 if ui.button(save_label).clicked() {
                     action = SetupAction::Save;
                 }
-                if ui.button("保存して DB 初期化 (wingpv init)").clicked() {
+                if ui.button("保存して DB 初期化 (wingpv db init)").clicked() {
                     action = SetupAction::SaveAndInit;
                 }
             });

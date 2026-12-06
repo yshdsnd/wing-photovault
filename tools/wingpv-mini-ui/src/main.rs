@@ -881,7 +881,9 @@ impl WingUiApp {
             };
             let args = build_journal_args(&self.config_path, false, &self.journal_params);
             self.run_cli(ctx, args, None);
-        } else if cmd.starts_with("wingpv recover") {
+        } else if cmd.starts_with("wingpv journal --recover")
+            || cmd.starts_with("wingpv recover")
+        {
             self.view = ActiveView::Organize;
             self.organize_section = OrganizeSection::RecoverJournal;
             let args = build_recover_args(&self.config_path, &self.recover_params, true);
@@ -990,10 +992,10 @@ impl WingUiApp {
                 });
 
             ui.add_space(4.0);
-            ui.collapsing("詳細オプション（ingest モードに切替）", |ui| {
+            ui.collapsing("詳細オプション（日付レイアウト・カメラフォルダ・サイドカー）", |ui| {
                 ui.checkbox(
                     &mut self.ingest_params.advanced_mode,
-                    "詳細モード (wingpv ingest) を使用する",
+                    "詳細オプションを有効にする (--layout / --no-camera-dir / --no-sidecars)",
                 );
                 ui.add_enabled_ui(self.ingest_params.advanced_mode, |ui| {
                     ui.horizontal(|ui| {
@@ -1213,10 +1215,10 @@ impl WingUiApp {
                 });
 
             ui.add_space(4.0);
-            ui.collapsing("詳細オプション（sync-backup モードに切替）", |ui| {
+            ui.collapsing("詳細オプション（単一同期先・件数制限・クールダウン・サイドカー）", |ui| {
                 ui.checkbox(
                     &mut self.backup_params.advanced_mode,
-                    "詳細モード (wingpv sync-backup) を使用する（単一同期先・件数制限・クールダウン）",
+                    "詳細オプションを有効にする (--limit / --cooldown / --no-sidecars)",
                 );
                 ui.add_enabled_ui(self.backup_params.advanced_mode, |ui| {
                     ui.horizontal(|ui| {
@@ -1634,7 +1636,7 @@ impl WingUiApp {
 
             OrganizeSection::LinkDerivatives => {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.strong("レタッチ・縮小 JPEG を元アセットへ安全紐付け (link-derivatives)");
+                    ui.strong("レタッチ・縮小 JPEG を元アセットへ安全紐付け (derivatives --link)");
                     ui.small("※ 撮影日時・ファイル名・EXIF ガードを満たす候補のみを role='exported' として元 Asset へ統合します（実ファイルは変更しません）。");
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
@@ -1678,7 +1680,7 @@ impl WingUiApp {
 
             OrganizeSection::PruneMissing => {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.strong("不要な missing レコードの DB 掃除 (prune-missing)");
+                    ui.strong("不要な missing レコードの DB 掃除 (missing --prune)");
                     ui.small("※ 確認済みの presence='missing' 行だけを SQLite カタログから削除します。ディスク上の実ファイルには一切触れません。");
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
@@ -2037,7 +2039,7 @@ impl WingUiApp {
         ui.add_space(4.0);
 
         // Manifest import / export
-        ui.collapsing("マニフェスト連携 (export-manifest / import-manifest)", |ui| {
+        ui.collapsing("マニフェスト連携 (manifest export / manifest import)", |ui| {
             ui.horizontal(|ui| {
                 ui.label("import JSONL:");
                 ui.add(
@@ -2057,7 +2059,7 @@ impl WingUiApp {
                         .hint_text("--storage (任意)"),
                 );
                 ui.add_enabled_ui(!running && !self.import_manifest_path.trim().is_empty(), |ui| {
-                    if ui.button("import-manifest").clicked() {
+                    if ui.button("manifest import").clicked() {
                         let args = build_import_manifest_args(
                             &self.config_path,
                             Path::new(self.import_manifest_path.trim()),
@@ -2091,7 +2093,7 @@ impl WingUiApp {
                         && !self.export_storage_id.trim().is_empty()
                         && !self.export_output_path.trim().is_empty(),
                     |ui| {
-                        if ui.button("export-manifest").clicked() {
+                        if ui.button("manifest export").clicked() {
                             let args = build_export_manifest_args(
                                 &self.config_path,
                                 &self.export_storage_id,
