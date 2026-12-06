@@ -8084,21 +8084,21 @@ fn cmd_resolve_conflict(
             if !args.yes && matches!(format, OutputFormat::Text) {
                 println!("=== Resolve Conflict (use-backup) ===");
                 println!(
-                    "  置換対象 (src): {}:{} ({}, {})",
-                    src_storage_id,
-                    src_rel_path,
-                    human_bytes(src_detail.byte_size.max(0) as u64),
-                    src_res.as_deref().unwrap_or("-")
-                );
-                println!(
-                    "  原本取得 (dst): {}:{} ({}, {})",
+                    "  コピー元 (バックアップ): {}:{} ({}, {})",
                     dst_st_id,
                     dst_rel,
                     human_bytes(dst_detail.byte_size.max(0) as u64),
                     dst_res.as_deref().unwrap_or("-")
                 );
-                println!("  元ファイル退避先: {}", quarantine_abs.display());
-                print!("\n元のファイルを隔離退避し、バックアップ原本で差し替えますか？ [y/N]: ");
+                println!(
+                    "  置換対象 (上書き先)    : {}:{} ({}, {})",
+                    src_storage_id,
+                    src_rel_path,
+                    human_bytes(src_detail.byte_size.max(0) as u64),
+                    src_res.as_deref().unwrap_or("-")
+                );
+                println!("  旧ファイル退避先       : {}", quarantine_abs.display());
+                print!("\n旧ファイルを隔離退避し、バックアップ原本で差し替えますか？ [y/N]: ");
                 io::stdout().flush()?;
                 let mut line = String::new();
                 io::stdin().read_line(&mut line)?;
@@ -8420,29 +8420,29 @@ fn print_resolve_conflict_report(
             match report.mode {
                 ResolveConflictMode::UseBackup => {
                     println!("{prefix}Resolve conflict (use-backup):");
-                    println!(
-                        "  src : {}:{} ({}, {})",
-                        report.src_storage_id,
-                        report.src_rel_path,
-                        human_bytes(report.src_byte_size.max(0) as u64),
-                        report.src_resolution.as_deref().unwrap_or("-")
-                    );
                     if let (Some(dst_st), Some(dst_rel)) =
                         (&report.dst_storage_id, &report.dst_rel_path)
                     {
                         println!(
-                            "  dst : {}:{} ({}, {})",
+                            "  from (backup)  : {}:{} ({}, {})",
                             dst_st,
                             dst_rel,
                             human_bytes(report.dst_byte_size.unwrap_or(0).max(0) as u64),
                             report.dst_resolution.as_deref().unwrap_or("-")
                         );
                     }
+                    println!(
+                        "  to   (replace) : {}:{} ({}, {})",
+                        report.src_storage_id,
+                        report.src_rel_path,
+                        human_bytes(report.src_byte_size.max(0) as u64),
+                        report.src_resolution.as_deref().unwrap_or("-")
+                    );
                     if let Some(ref qp) = report.quarantine_path {
                         if let Some(qid) = report.quarantine_record_id {
-                            println!("  quarantined old src: #{qid} -> {qp}");
+                            println!("  quarantined old: #{qid} -> {qp}");
                         } else {
-                            println!("  quarantine plan    : {qp}");
+                            println!("  quarantine plan: {qp}");
                         }
                     }
                     if let Some(jid) = report.resolved_journal_id {
@@ -9117,7 +9117,7 @@ fn print_resolve_conflict_batch_report(
                         .map(|d| format!("  ({d})"))
                         .unwrap_or_default();
                     println!(
-                        "  - [{}] {}  src={} ({}) -> dst={} ({}){}",
+                        "  - [{}] {}  target={} ({}) <- backup={} ({}){}",
                         it.status,
                         it.rel_path,
                         human_bytes(it.src_byte_size.max(0) as u64),
