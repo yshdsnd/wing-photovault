@@ -7867,11 +7867,11 @@ fn cmd_resolve_conflict(
             let src_st = args
                 .storage
                 .clone()
-                .context("either --journal-id or both --storage and --path must be provided")?;
+                .context("either --journal-id or <storage:path> target must be provided")?;
             let src_rel = args
                 .path
                 .clone()
-                .context("either --journal-id or both --storage and --path must be provided")?;
+                .context("either --journal-id or <storage:path> target must be provided")?;
             let dst_st = args.from.clone();
             let dst_rel = Some(src_rel.clone());
             (src_st, src_rel, dst_st, dst_rel, None)
@@ -7942,9 +7942,46 @@ fn cmd_resolve_conflict(
 
     match args.mode {
         ResolveConflictMode::UseBackup => {
-            let dst_st_id = dst_storage_id.context(
-                "--mode use-backup requires --from <backup_storage_id> (or --journal-id with dst_storage_id)",
-            )?;
+            let dst_st_id = match dst_storage_id {
+                Some(id) => id,
+                None => {
+                    let mut candidates: Vec<String> = Vec::new();
+                    for s in &cfg.storages {
+                        if s.id == src_storage_id
+                            || (s.tier != StorageTier::Backup && s.backup_mode == BackupMode::None)
+                        {
+                            continue;
+                        }
+                        if let Some(d) = db.get_file_conflict_detail(&s.id, &src_rel_path)? {
+                            if d.presence == "present"
+                                && d.content_id.is_some()
+                                && d.content_id != src_detail.content_id
+                            {
+                                candidates.push(s.id.clone());
+                            }
+                        }
+                    }
+                    candidates.sort();
+                    candidates.dedup();
+                    match candidates.len() {
+                        1 => candidates.remove(0),
+                        0 => anyhow::bail!(
+                            "--resolve use-backup requires --backup <backup_storage_id> (no conflicting backup copy found for '{src_storage_id}:{src_rel_path}')"
+                        ),
+                        _ => anyhow::bail!(
+                            "multiple conflicting backup storages found for '{src_storage_id}:{src_rel_path}': {}; specify `--backup <backup_storage_id>`",
+                            candidates.join(", ")
+                        ),
+                    }
+                }
+            };
+            if dst_st_id == src_storage_id {
+                anyhow::bail!(
+                    "--backup storage '{}' must differ from source storage '{}' (Fail Closed)",
+                    dst_st_id,
+                    src_storage_id
+                );
+            }
             let dst_rel = dst_rel_path.unwrap_or_else(|| src_rel_path.clone());
             let dst_storage = cfg
                 .storages
@@ -7985,6 +8022,11 @@ fn cmd_resolve_conflict(
                 anyhow::bail!(
                     "backup file '{dst_st_id}:{dst_rel}' is not present in catalog (presence={})",
                     dst_detail.presence
+                );
+            }
+            if src_detail.content_id.is_some() && src_detail.content_id == dst_detail.content_id {
+                anyhow::bail!(
+                    "source '{src_storage_id}:{src_rel_path}' and backup '{dst_st_id}:{dst_rel}' already have identical content; nothing to resolve"
                 );
             }
             let dst_abs = safe_join_rel_path(&dst_storage.root, &dst_rel, false)
@@ -8076,7 +8118,7 @@ fn cmd_resolve_conflict(
                 if !expected.eq_ignore_ascii_case(&src_disk_hash) {
                     sp.finish_and_clear();
                     anyhow::bail!(
-                        "source file hash mismatch on disk vs catalog ({} != {}); run `wingpv scan --storage {}` first (Fail Closed)",
+                        "source file hash mismatch on disk vs catalog ({} != {}); run `wingpv scan {}` first (Fail Closed)",
                         src_disk_hash,
                         expected,
                         src_storage_id
@@ -8494,6 +8536,13 @@ fn cmd_resolve_conflict_batch(
         .from
         .clone()
         .context("batch conflict resolution requires `--backup <backup_storage_id>`")?;
+    if dst_storage_id == src_storage_id {
+        anyhow::bail!(
+            "--backup storage '{}' must differ from source storage '{}' (Fail Closed)",
+            dst_storage_id,
+            src_storage_id
+        );
+    }
 
     let effective_prefix: Option<String> = if args.all {
         args.path_prefix.clone()
@@ -9708,7 +9757,7 @@ fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFormat) -> Res
         anyhow::bail!("--to <DEST_STORAGE_ID> is required unless --list-folders is specified");
     };
     if dst_id == opts.from_storage_id {
-        anyhow::bail!("--from and --to must be different storages");
+        anyhow::bail!("source and destination storages must be different");
     }
     let Some(dst_storage) = cfg.storages.iter().find(|s| s.id == dst_id) else {
         anyhow::bail!(
@@ -16621,6 +16670,32 @@ failure_domain = "nas-1"
         let jpg_diag = diagnose_conflict_pair(&cfg, &jpg_pair.0, &jpg_pair.1);
         assert_eq!(jpg_diag.verdict, "BOTH VALID (DIFF)");
         drop(db);
+
+        // 1b. `--resolve use-backup` rejects same storage (`--backup ssd_hot`) Fail Closed,
+        //     and auto-infers unique conflicting backup (`nas_bak`) when `--backup` is omitted.
+        let same_storage_use_backup = ConflictArgs {
+            target: Some("ssd_hot:2011/09/_MG_3822.CR2".into()),
+            list: false,
+            backup: Some("ssd_hot".into()),
+            diagnose: false,
+            only_corrupt: false,
+            allow_last_copy: false,
+            resolve: Some(ResolveConflictMode::UseBackup),
+            journal_id: None,
+            quarantine_dir: None,
+            allow_larger_src: false,
+            suffix: "local".into(),
+            yes: true,
+            dry_run: true,
+            limit: 100,
+        };
+        assert!(cmd_conflict(&cfg_path, &same_storage_use_backup, true, OutputFormat::Json).is_err());
+
+        let auto_backup_dry_run = ConflictArgs {
+            backup: None,
+            ..same_storage_use_backup
+        };
+        cmd_conflict(&cfg_path, &auto_backup_dry_run, true, OutputFormat::Json).unwrap();
 
         // 2. `--resolve trash --only-corrupt` fails closed without `--allow-last-copy`
         let trash_no_flag = ConflictArgs {
