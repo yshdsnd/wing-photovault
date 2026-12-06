@@ -229,7 +229,7 @@ flowchart TD
 |---|---|---|---|
 | `conflict` | `[--list]`（全同パス衝突をストレージ組・フォルダ別に一覧） | `--resolve use-backup\|rename` | `resolve-conflict` を置換 |
 | `derivatives` | `[--list]`（リンク済み一覧） / `--candidates`（確証度・根拠付き候補一覧） | `--link` / `--unlink` | `link-derivatives` を置換＋`--unlink` 追加 |
-| `quarantine` | `[--list]`（隔離中一覧） | `--restore <ID\|--all>` / `--to-trash <SPEC\|--all>`（予定） | `restore` を統合・廃止 |
+| `quarantine` | `[--list]`（隔離中一覧） | `--restore <ID\|--all>` / `--trash <SPEC>`・`--trash-all`（予定） | `restore` を統合・廃止 |
 | `trash` | `[--list]`（ゴミ箱一覧・期限切れ通知・`LAST COPY` 表示・実装予定） | `--put` / `--restore` / `--delete <SPEC>` / `--clean [--expired]` | `delete` を置換・廃止 |
 | `journal` | `[--list]`（操作履歴・`failed` 原因診断） | `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp` | `recover` を統合・廃止 |
 | `missing` | `[--list]`（`missing` レコード一覧） | `--prune`（DB から安全削除・孤児掃除） | `prune-missing` を置換 |
@@ -427,11 +427,11 @@ flowchart TD
 
 不要ファイルの 2 箱分離設計（`quarantine` ＋ `trash`、旧 `delete` は廃止予定）:
 - **役割分離（2 箱方針）**:
-  - `quarantine`（隔離ボックス）: 重複コピーや衝突時の旧ファイルなどを**気楽に一時退避**するための確認待ち領域。確認後、`--restore` で復元するか、`--to-trash` で不要確定分をまとめてゴミ箱へ送る。
+  - `quarantine`（隔離ボックス）: 重複コピーや衝突時の旧ファイルなどを**気楽に一時退避**するための確認待ち領域。確認後、`--restore` で復元するか、`--trash` / `--trash-all` で不要確定分をまとめてゴミ箱へ送る。
   - `trash`（ゴミ箱）: ユーザーが「本当に不要」と判断したファイルを投入する削除待ち領域。直接物理削除する旧 `delete` を廃止し、可逆なゴミ箱経由へ一本化する。
 - **実体の配置場所**:
   - 各管理対象ストレージ直下の隠しフォルダ **`<storage_root>/.wing-photovault-trash/`** へ同一ボリューム内 `rename` で即時移動する（別ストレージへの重いコピーや追加容量消費を発生させない）。スキャナは `.wing-photovault-trash/` を `.wing-photovault-meta/` と同様に自動除外する。
-- **投入時の安全ガード（`--put` / `quarantine --to-trash`）**:
+- **投入時の安全ガード（`--put` / `quarantine --trash`）**:
   - `--dry-run`（`-n`）プレビュー対応、`read_only` / `external` / `backup` ストレージは Fail Closed 拒否、`volume_id`・シンボリックリンク検証を行う。
   - ゴミ箱への投入時は確認プロンプトを挟む。他ストレージに健全コピーが存在しない**「最後の 1 コピー」を含む場合は投入時に強い警告と明示ガード（`--allow-last-copy` 等の確認）**を行う。
   - 一度ユーザーが確認してゴミ箱へ入れた後は、不要ファイルがゾンビのように残ったり復活したりしないよう、`--clean` / `--delete` で素直に物理削除できる（プレビュー・一覧には `LAST COPY` 件数・警告を明示する）。

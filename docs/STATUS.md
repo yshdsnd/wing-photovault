@@ -163,11 +163,11 @@
 - [ ] **`derivatives --list` の 2 段グループ表示化（親原本パス＋派生パスの可視化）**:
   - 現状は親が `asset #ID` のみで原本ファイル名が分からず、同一派生 JPEG のバックアップコピー（ローカル＋eagle＋saturn）が別行で出て `--limit` を圧迫している。
   - `duplicates` と同様の 2 段グループ形式（`[original]` 原本パス＋`[exported]` 派生パス、バックアップコピー数は `[+N backups]` 集約、`--limit` はグループ数基準）に刷新し、誤紐付けの発見・`--unlink` を直感化する。
-- [ ] **`trash` サブコマンド新設・`delete` 廃止・`quarantine --to-trash` 追加（仕様確定・未実装）**:
+- [ ] **`trash` サブコマンド新設・`delete` 廃止・`quarantine --trash` 追加（仕様確定・未実装）**:
   - **2 箱分離方針**: `quarantine` は重複・衝突を気楽に一時退避する確認待ち領域、`trash` は不要確定ファイルを入れるゴミ箱（確認付き）とし、直接物理削除する `delete` は廃止する。
   - **実体配置**: 各管理ストレージ直下の隠しフォルダ `<storage_root>/.wing-photovault-trash/` へ同一ボリューム内 O(1) リネーム移動（スキャナ自動除外、別ストレージへのコピー負荷ゼロ）。
   - **保持期限・自動削除**: `[trash].retention_days = 90`（`0` で期限なし）・`auto_clean = false`（on/off 設定可）。`off` 時は自動削除せず `trash` (`-l`) / `check` で期限切れ件数・容量を通知し、明示的な `trash --clean` / `--clean --expired` で削除。
-  - **安全ガード＆操作**: 最後の 1 コピーはゴミ箱投入時（`--put` / `quarantine --to-trash`）に警告＋ガード（確認後に入ったものはゾンビ化せず `--clean` / `--delete <SPEC>` で素直に削除可）。`--list` / `--put` / `--restore` / `--restore-all` / `--delete <SPEC>` / `--clean [--expired]`、DB `trash_records`（Schema v8）＋ `operation_journal` 監査記録。
+  - **安全ガード＆操作**: 最後の 1 コピーはゴミ箱投入時（`--put` / `quarantine --trash`）に警告＋ガード（確認後に入ったものはゾンビ化せず `--clean` / `--delete <SPEC>` で素直に削除可）。`--list` / `--put` / `--restore` / `--restore-all` / `--delete <SPEC>` / `--clean [--expired]`、DB `trash_records`（Schema v8）＋ `operation_journal` 監査記録。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:

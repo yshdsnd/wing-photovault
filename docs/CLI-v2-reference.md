@@ -185,13 +185,15 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `-l`, `--list`: 現在隔離中のファイル一覧を表示（既定）
   - `--restore <RECORD_ID>`: 指定 ID の隔離ファイルを元パス・元 Asset ID へ復元（`-n` でプレビュー）
   - `--restore-all`: 隔離中の全ファイルを復元（`-n` でプレビュー）
-  - `--to-trash <SPEC | --all>` *(実装予定)*: 確認済みの不要な隔離ファイルをゴミ箱（`trash`）へまとめて移動（単一・範囲 `10-20`・カンマ・`--all` 指定可、`-n` でプレビュー）
+  - `--trash <SPEC>` *(実装予定)*: 確認済みの不要な隔離ファイルをゴミ箱（`trash`）へ移動（単一・範囲 `10-20`・カンマ指定可、`-n` でプレビュー）
+  - `--trash-all` *(実装予定)*: 隔離中の全ファイルをまとめてゴミ箱（`trash`）へ移動（`-n` でプレビュー）
 - 例:
   ```powershell
   wingpv quarantine
   wingpv quarantine --restore 12 -n
   wingpv quarantine --restore-all
-  wingpv quarantine --to-trash --all -n
+  wingpv quarantine --trash 1-5 -n
+  wingpv quarantine --trash-all -n
   ```
 
 ### `wingpv trash [TARGET]` *(実装予定・旧 `delete` を置換・廃止)*
