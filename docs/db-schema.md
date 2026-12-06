@@ -40,6 +40,7 @@ erDiagram
 > - **Migration v3〜v5**（実装済み）: `idx_files_storage_presence_stem` 複合インデックス（v3）、`operation_journal`（v4）、`quarantine_records`（v5）。
 > - **Migration v6**（実装済み）: `storages.priority`（複数 NVMe / SATA SSD `warm` / HDD `archive` 間の優先度スコア）を追加。
 > - **Migration v7**（実装済み）: `catalog_meta`（`catalog_generation` 世代カウンタ）、`summary_cache`（書き込み時事前集計スナップショット＆オンデマンド集計キャッシュ）、および `idx_files_presence_content_storage(presence, content_id, storage_id)` カバリングインデックスを追加。
+> - **Migration v8**（実装済み）: 同パス内容衝突検出（`wingpv conflict`）高速化用のカバリングインデックス `idx_files_presence_rel_path_storage_content(presence, rel_path, storage_id, content_id)` を追加。
 
 ### 3.1 `schema_migrations`
 適用済みマイグレーションのバージョン履歴を管理する。

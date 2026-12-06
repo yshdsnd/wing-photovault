@@ -162,9 +162,9 @@
   - DB 内部の履歴値（`operation_journal.op_type` / `scan_runs.mode` 等）は互換維持しつつ、ユーザーに見える出力（プログレスバー・サマリー行・エラー／ヒント文言・Mini UI ラベルおよび `check` 推奨操作の遷移判定）に残っている旧コマンド名（`ingest` / `sync-backup` / `recover` / `resolve-conflict` / `link-derivatives` / `prune-missing` / `wingpv init` / `export-manifest` / `import-manifest`）をすべて現行 CLI v2 名へ統一済み。
 - [x] **`wingpv check` のフェーズ別スピナー表示**:
   - `check` 全体を通して「カタログ状態を確認中...」→「カタログ統計／バックアップ網羅を集計中...」→「操作ジャーナルの状態を確認中...」→「ストレージ接続を確認中 (<ID>)...」と処理内容を切り替えながら最後まで `stderr` スピナーを表示するよう改善。
-- [ ] **`conflict` の高速化＋`stderr` スピナー追加**:
-  - 1.06 GB 規模の本番 DB で `wingpv conflict` が無表示のまま長時間応答しない問題を解消する。
-  - `list_all_managed_conflicts` の `EXPLAIN QUERY PLAN` を確認し、`files(rel_path, presence, storage_id, content_id)` 等の適切なインデックス追加またはクエリ最適化＋`stderr` スピナー表示を実装する。
+- [x] **`conflict` の高速化＋`stderr` スピナー追加**:
+  - 1.06 GB 規模の本番 DB で `wingpv conflict` が無表示のまま長時間応答しない問題を解消。
+  - Migration v8 にてカバリングインデックス `idx_files_presence_rel_path_storage_content(presence, rel_path, storage_id, content_id)` を追加し、`list_all_managed_conflicts` / `list_same_path_conflicts` を `GROUP BY rel_path HAVING MIN(content_id) != MAX(content_id)` の単一スキャン CTE へ最適化（`EXPLAIN QUERY PLAN` で一時 B-tree なしの Covering Index スキャンを回帰テストで検証）＋ `stderr` スピナー表示を追加済み。
 - [x] **`duplicates` の集計中 `stderr` スピナー追加**:
   - 大規模 DB での待ち時間中にだんまりにならないよう `cmd_duplicates` に `stderr` スピナー（「重複ファイルグループを集計中...」）を追加済み。
 - [x] **`derivatives --list` の 2 段グループ表示化（親原本パス＋派生パスの可視化）**:
@@ -173,7 +173,7 @@
   - **2 箱分離方針**: `quarantine` は重複・衝突を気楽に一時退避する確認待ち領域、`trash` は不要確定ファイルを入れるゴミ箱（確認付き）とし、直接物理削除する `delete` は廃止する。
   - **実体配置**: 各管理ストレージ直下の隠しフォルダ `<storage_root>/.wing-photovault-trash/` へ同一ボリューム内 O(1) リネーム移動（スキャナ自動除外、別ストレージへのコピー負荷ゼロ）。
   - **保持期限・自動削除**: `[trash].retention_days = 90`（`0` で期限なし）・`auto_clean = false`（on/off 設定可）。`off` 時は自動削除せず `trash` (`-l`) / `check` で期限切れ件数・容量を通知し、明示的な `trash --clean` / `--clean --expired` で削除。
-  - **安全ガード＆操作**: 最後の 1 コピーはゴミ箱投入時（`--put` / `quarantine --trash`）に警告＋ガード（確認後に入ったものはゾンビ化せず `--clean` / `--delete <SPEC>` で素直に削除可）。`--list` / `--put` / `--restore` / `--restore-all` / `--delete <SPEC>` / `--clean [--expired]`、DB `trash_records`（Schema v8）＋ `operation_journal` 監査記録。
+  - **安全ガード＆操作**: 最後の 1 コピーはゴミ箱投入時（`--put` / `quarantine --trash`）に警告＋ガード（確認後に入ったものはゾンビ化せず `--clean` / `--delete <SPEC>` で素直に削除可）。`--list` / `--put` / `--restore` / `--restore-all` / `--delete <SPEC>` / `--clean [--expired]`、DB `trash_records`（Schema v9）＋ `operation_journal` 監査記録。
 - [ ] **`quarantine` の統一感向上（`trash` と合わせて整備・未実装）**:
   - `quarantine --restore <SPEC>` を `--trash <SPEC>` と同じく範囲・カンマ指定（`1-5,10`）に対応。
   - `tier = "quarantine"` ストレージ未設定時は、各管理ストレージ直下の隠しフォルダ `.wing-photovault-quarantine/` へ同一ボリューム内 O(1) リネーム退避するフォールバックを追加（スキャナ自動除外）。

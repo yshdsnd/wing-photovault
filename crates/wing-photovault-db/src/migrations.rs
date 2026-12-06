@@ -23,6 +23,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "v7_summary_cache_and_perf_indexes",
         V7_SUMMARY_CACHE_AND_PERF_INDEXES,
     ),
+    (
+        8,
+        "v8_conflict_rel_path_index",
+        V8_CONFLICT_REL_PATH_INDEX,
+    ),
 ];
 
 const V1_INITIAL_SCHEMA: &str = r#"
@@ -277,6 +282,14 @@ CREATE TABLE IF NOT EXISTS summary_cache (
 -- Covering index for storage_coverage_matrix and backup-domain aggregation queries.
 CREATE INDEX IF NOT EXISTS idx_files_presence_content_storage
     ON files(presence, content_id, storage_id);
+"#;
+
+const V8_CONFLICT_REL_PATH_INDEX: &str = r#"
+-- Covering index for same-path content conflict detection (`wingpv conflict`).
+-- Enables a single linear covering-index scan (`WHERE presence = 'present' GROUP BY rel_path HAVING MIN(content_id) != MAX(content_id)`)
+-- without a temp B-tree or self-join over all 400k+ rows.
+CREATE INDEX IF NOT EXISTS idx_files_presence_rel_path_storage_content
+    ON files(presence, rel_path, storage_id, content_id);
 "#;
 
 pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {

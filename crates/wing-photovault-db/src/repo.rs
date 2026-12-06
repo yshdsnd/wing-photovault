@@ -3454,26 +3454,36 @@ impl Database {
             .filter(|p| !p.is_empty());
 
         let mut stmt = self.conn.prepare(
-            "SELECT
+            "WITH conflict_paths AS (
+                 SELECT rel_path
+                 FROM files
+                 WHERE presence = 'present'
+                   AND content_id IS NOT NULL
+                 GROUP BY rel_path
+                 HAVING MIN(content_id) != MAX(content_id)
+             )
+             SELECT
                 s.id, s.asset_id, s.content_id, s.storage_id, s.rel_path,
                 s.role, s.presence, s.byte_size, s.mtime_ns,
                 sc.hash_algo, sc.hash_hex, sa.width, sa.height, sa.captured_at, sa.camera_model,
                 d.id, d.asset_id, d.content_id, d.storage_id, d.rel_path,
                 d.role, d.presence, d.byte_size, d.mtime_ns,
                 dc.hash_algo, dc.hash_hex, da.width, da.height, da.captured_at, da.camera_model
-             FROM files s
+             FROM conflict_paths cp
+             JOIN files s
+               ON s.rel_path = cp.rel_path
+              AND s.presence = 'present'
+              AND s.content_id IS NOT NULL
              JOIN files d
-               ON d.rel_path = s.rel_path
+               ON d.rel_path = cp.rel_path
               AND d.storage_id != s.storage_id
               AND d.presence = 'present'
+              AND d.content_id IS NOT NULL
+              AND d.content_id != s.content_id
              LEFT JOIN contents sc ON sc.id = s.content_id
              LEFT JOIN assets sa ON sa.id = s.asset_id
              LEFT JOIN contents dc ON dc.id = d.content_id
              LEFT JOIN assets da ON da.id = d.asset_id
-             WHERE s.presence = 'present'
-               AND s.content_id IS NOT NULL
-               AND d.content_id IS NOT NULL
-               AND s.content_id != d.content_id
              ORDER BY s.storage_id ASC, d.storage_id ASC, s.rel_path ASC",
         )?;
 
@@ -3545,25 +3555,36 @@ impl Database {
             .filter(|p| !p.is_empty());
 
         let mut stmt = self.conn.prepare(
-            "SELECT
+            "WITH conflict_paths AS (
+                 SELECT rel_path
+                 FROM files
+                 WHERE presence = 'present'
+                   AND content_id IS NOT NULL
+                   AND storage_id IN (?1, ?2)
+                 GROUP BY rel_path
+                 HAVING MIN(content_id) != MAX(content_id)
+             )
+             SELECT
                 s.id, s.asset_id, s.content_id, s.storage_id, s.rel_path,
                 s.role, s.presence, s.byte_size, s.mtime_ns,
                 sc.hash_algo, sc.hash_hex, sa.width, sa.height, sa.captured_at, sa.camera_model,
                 d.id, d.asset_id, d.content_id, d.storage_id, d.rel_path,
                 d.role, d.presence, d.byte_size, d.mtime_ns,
                 dc.hash_algo, dc.hash_hex, da.width, da.height, da.captured_at, da.camera_model
-             FROM files s
+             FROM conflict_paths cp
+             JOIN files s
+               ON s.storage_id = ?1
+              AND s.rel_path = cp.rel_path
+              AND s.presence = 'present'
              JOIN files d
                ON d.storage_id = ?2
-              AND d.rel_path = s.rel_path
+              AND d.rel_path = cp.rel_path
               AND d.presence = 'present'
              LEFT JOIN contents sc ON sc.id = s.content_id
              LEFT JOIN assets sa ON sa.id = s.asset_id
              LEFT JOIN contents dc ON dc.id = d.content_id
              LEFT JOIN assets da ON da.id = d.asset_id
-             WHERE s.storage_id = ?1
-               AND s.presence = 'present'
-               AND s.content_id IS NOT NULL
+             WHERE s.content_id IS NOT NULL
                AND d.content_id IS NOT NULL
                AND s.content_id != d.content_id
              ORDER BY s.rel_path ASC",
@@ -9006,7 +9027,7 @@ mod tests {
     #[test]
     fn operation_journal_lifecycle_and_verify_candidates_work() {
         let mut db = Database::open_in_memory().unwrap();
-        assert_eq!(db.status().unwrap().schema_version, 7);
+        assert_eq!(db.status().unwrap().schema_version, 8);
 
         db.upsert_host("h1", "Host", "windows").unwrap();
         let hot = StorageConfig {
@@ -10225,6 +10246,156 @@ mod tests {
                 && plan_joined.contains("idx_files_presence_content_storage")
                 && !plan_joined.contains("SCAN "),
             "unexpected query plan: {plan_joined}"
+        );
+    }
+
+    #[test]
+    fn conflict_queries_use_covering_index_and_detect_same_path_mismatches() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("h1", "host1", "windows").unwrap();
+        let s_hot = StorageConfig {
+            id: "ssd_hot".into(),
+            root: PathBuf::from("C:/photos"),
+            media: MediaType::Nvme,
+            tier: StorageTier::Hot,
+            priority: Some(100),
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc".into()),
+            volume_id: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        let s_bak1 = StorageConfig {
+            id: "nas_bak1".into(),
+            root: PathBuf::from("Z:/bak1"),
+            media: MediaType::Nas,
+            tier: StorageTier::Backup,
+            priority: Some(10),
+            access_mode: AccessMode::ReadOnly,
+            backup_mode: BackupMode::External,
+            failure_domain: Some("nas1".into()),
+            volume_id: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        let s_bak2 = StorageConfig {
+            id: "nas_bak2".into(),
+            root: PathBuf::from("Y:/bak2"),
+            media: MediaType::Nas,
+            tier: StorageTier::Backup,
+            priority: Some(10),
+            access_mode: AccessMode::ReadOnly,
+            backup_mode: BackupMode::External,
+            failure_domain: Some("nas2".into()),
+            volume_id: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&s_hot, "h1", StorageStatus::Online).unwrap();
+        db.upsert_storage(&s_bak1, "h1", StorageStatus::Online).unwrap();
+        db.upsert_storage(&s_bak2, "h1", StorageStatus::Online).unwrap();
+
+        let mk_file = |storage_id: &str, rel_path: &str, hash: &str, size: u64| UpsertFileInput {
+            storage_id: storage_id.into(),
+            rel_path: rel_path.into(),
+            file_name: rel_path.rsplit('/').next().unwrap_or(rel_path).into(),
+            file_stem: "IMG_0001".into(),
+            ext: "jpg".into(),
+            byte_size: size,
+            mtime_ns: 1_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: None,
+        };
+
+        // 1. Conflicting same-path file between ssd_hot and nas_bak1
+        // 2. Identical same-path file between ssd_hot and nas_bak1 (NOT a conflict)
+        // 3. Backup-only conflict between nas_bak1 and nas_bak2 (excluded when managed_src_ids = ["ssd_hot"])
+        let run1 = db.start_scan_run("ssd_hot", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[
+                mk_file("ssd_hot", "2026/A/IMG_0001.JPG", "hash_hot_v1", 1000),
+                mk_file("ssd_hot", "2026/B/IMG_0002.JPG", "hash_same", 2000),
+            ],
+            run1,
+        )
+        .unwrap();
+        let run2 = db.start_scan_run("nas_bak1", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[
+                mk_file("nas_bak1", "2026/A/IMG_0001.JPG", "hash_bak_v2", 5000),
+                mk_file("nas_bak1", "2026/B/IMG_0002.JPG", "hash_same", 2000),
+                mk_file("nas_bak1", "2025/C/IMG_0003.JPG", "hash_bak1_only", 3000),
+            ],
+            run2,
+        )
+        .unwrap();
+        let run3 = db.start_scan_run("nas_bak2", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[mk_file("nas_bak2", "2025/C/IMG_0003.JPG", "hash_bak2_only", 3500)],
+            run3,
+        )
+        .unwrap();
+
+        // Verify list_all_managed_conflicts
+        let all = db
+            .list_all_managed_conflicts(&["ssd_hot"], None)
+            .unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0.storage_id, "ssd_hot");
+        assert_eq!(all[0].1.storage_id, "nas_bak1");
+        assert_eq!(all[0].0.rel_path, "2026/A/IMG_0001.JPG");
+
+        // Case-insensitive path_prefix filter
+        let pfx_hit = db
+            .list_all_managed_conflicts(&["ssd_hot"], Some("2026/a/"))
+            .unwrap();
+        assert_eq!(pfx_hit.len(), 1);
+        let pfx_miss = db
+            .list_all_managed_conflicts(&["ssd_hot"], Some("2026/b/"))
+            .unwrap();
+        assert_eq!(pfx_miss.len(), 0);
+
+        // Verify list_same_path_conflicts
+        let same = db
+            .list_same_path_conflicts("ssd_hot", "nas_bak1", None)
+            .unwrap();
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].0.byte_size, 1000);
+        assert_eq!(same[0].1.byte_size, 5000);
+
+        // Verify EXPLAIN QUERY PLAN uses the v8 covering index without temp B-tree for GROUP BY
+        let mut plan_stmt = db
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 WITH conflict_paths AS (
+                     SELECT rel_path
+                     FROM files
+                     WHERE presence = 'present'
+                       AND content_id IS NOT NULL
+                     GROUP BY rel_path
+                     HAVING MIN(content_id) != MAX(content_id)
+                 )
+                 SELECT cp.rel_path FROM conflict_paths cp",
+            )
+            .unwrap();
+        let plan_lines: Vec<String> = plan_stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let plan_joined = plan_lines.join(" | ");
+        assert!(
+            plan_joined.contains("COVERING INDEX idx_files_presence_rel_path_storage_content")
+                && !plan_joined.contains("USE TEMP B-TREE FOR GROUP BY"),
+            "expected covering index scan without temp B-tree, got: {plan_joined}"
         );
     }
 }

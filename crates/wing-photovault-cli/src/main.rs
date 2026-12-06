@@ -6453,6 +6453,7 @@ fn cmd_conflict(
             resolved_path.as_deref(),
             args.backup.as_deref(),
             args.limit,
+            quiet,
             format,
         );
     };
@@ -6506,7 +6507,12 @@ fn cmd_conflict(
             Some(s) => vec![s],
             None => managed_non_backup_storage_ids(&cfg),
         };
+        let sp = start_spinner(
+            quiet || !matches!(format, OutputFormat::Text),
+            "同パス内容衝突をカタログから検索中...",
+        );
         let pairs = db.list_all_managed_conflicts(&managed_ids, effective_prefix.as_deref())?;
+        sp.finish_and_clear();
         let mut distinct_pairs: std::collections::BTreeSet<(String, String)> =
             std::collections::BTreeSet::new();
         for (s, d) in &pairs {
@@ -6574,6 +6580,7 @@ fn cmd_conflict_list(
     path_prefix: Option<&str>,
     backup_filter: Option<&str>,
     limit: usize,
+    quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
@@ -6586,16 +6593,23 @@ fn cmd_conflict_list(
         None => managed_non_backup_storage_ids(&cfg),
     };
     let clean_prefix = path_prefix.map(|p| p.replace('\\', "/").trim_end_matches('*').to_string());
-    let raw_pairs = db.list_all_managed_conflicts(&managed_ids, clean_prefix.as_deref())?;
-
-    let filtered: Vec<_> = raw_pairs
-        .into_iter()
-        .filter(|(_, d)| {
-            backup_filter
-                .map(|b| d.storage_id == b)
-                .unwrap_or(true)
-        })
-        .collect();
+    let sp = start_spinner(
+        quiet || !matches!(format, OutputFormat::Text),
+        "同パス内容衝突をカタログから検索中...",
+    );
+    let filtered = match (storage_filter, backup_filter) {
+        (Some(src), Some(dst)) => {
+            db.list_same_path_conflicts(src, dst, clean_prefix.as_deref())?
+        }
+        _ => {
+            let raw_pairs = db.list_all_managed_conflicts(&managed_ids, clean_prefix.as_deref())?;
+            raw_pairs
+                .into_iter()
+                .filter(|(_, d)| backup_filter.map(|b| d.storage_id == b).unwrap_or(true))
+                .collect()
+        }
+    };
+    sp.finish_and_clear();
 
     let mut pair_map: std::collections::BTreeMap<(String, String), (usize, usize, usize)> =
         std::collections::BTreeMap::new();
