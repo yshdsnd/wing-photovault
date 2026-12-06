@@ -168,6 +168,15 @@
   - **実体配置**: 各管理ストレージ直下の隠しフォルダ `<storage_root>/.wing-photovault-trash/` へ同一ボリューム内 O(1) リネーム移動（スキャナ自動除外、別ストレージへのコピー負荷ゼロ）。
   - **保持期限・自動削除**: `[trash].retention_days = 90`（`0` で期限なし）・`auto_clean = false`（on/off 設定可）。`off` 時は自動削除せず `trash` (`-l`) / `check` で期限切れ件数・容量を通知し、明示的な `trash --clean` / `--clean --expired` で削除。
   - **安全ガード＆操作**: 最後の 1 コピーはゴミ箱投入時（`--put` / `quarantine --trash`）に警告＋ガード（確認後に入ったものはゾンビ化せず `--clean` / `--delete <SPEC>` で素直に削除可）。`--list` / `--put` / `--restore` / `--restore-all` / `--delete <SPEC>` / `--clean [--expired]`、DB `trash_records`（Schema v8）＋ `operation_journal` 監査記録。
+- [ ] **`quarantine` の統一感向上（`trash` と合わせて整備・未実装）**:
+  - `quarantine --restore <SPEC>` を `--trash <SPEC>` と同じく範囲・カンマ指定（`1-5,10`）に対応。
+  - `tier = "quarantine"` ストレージ未設定時は、各管理ストレージ直下の隠しフォルダ `.wing-photovault-quarantine/` へ同一ボリューム内 O(1) リネーム退避するフォールバックを追加（スキャナ自動除外）。
+- [ ] **複数 NAS 容量分割バックアップ（`backup_set`）・満杯凍結（`sealed`）・空き容量下限ガード（`min_free_gb`）（仕様確定・未実装）**:
+  - `[[storages]]` に `backup_set`（論理バックアップセット、`failure_domain` とは独立・省略時は従来互換）・`sealed`（満杯凍結）・`min_free_gb`（空き容量下限ガード＆同セット内次ストレージへの自動切替）を追加。
+  - 同一 `backup_set` 内のいずれかにコピーがあればバックアップ済みと判定し、`NAS1`（過去分・凍結）＋`NAS2`（新着分）のように複数 NAS へ容量分割しても重複コピーせず、`check` / `stats` も正確に集計。
+- [ ] **`backup [TARGET]`（フォルダ単位優先バックアップ）＆ `backup --restore <BACKUP[:path]> --to <DST>`（災害・故障時の本復元）（仕様確定・未実装）**:
+  - `backup` で `storage:path` による特定イベントフォルダの優先バックアップに対応。
+  - 媒体故障・誤削除時に、バックアップストレージから管理ストレージへ元パス構造・Asset ID 維持のままハッシュ検証コピー復元＆DB 登録する `--restore` を追加（バックアップ側は非破壊、`-n` プレビュー対応）。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:

@@ -89,19 +89,26 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   wingpv import L:\DCIM --to ssd_hot_j --event Tsuiki
   ```
 
-### `wingpv backup`（旧 `sync-backup` を統合）
-未バックアップのファイルを Managed Backup ストレージへハッシュ検証付きで同期します（`read_only` / `external` ストレージには絶対書き込みません）。
+### `wingpv backup [TARGET]`（旧 `sync-backup` を統合）
+未バックアップのファイルを Managed Backup ストレージへハッシュ検証付きで同期します（`read_only` / `external` ストレージには絶対書き込みません）。`[TARGET]`（`storage:path`、実装予定）を指定すると特定フォルダだけ優先バックアップできます。
 - 共通グループ: `[G]` `[M]` `[P]`
 - 固有オプション:
   - `--from <STORAGE_ID>`: バックアップ元ストレージを 1 つに限定（省略時は全オンライン管理ストレージ）
-  - `--to <STORAGE_ID>`: バックアップ先 Managed Backup を 1 つに限定（省略時は全オンライン Managed Backup）
+  - `--to <STORAGE_ID>`: バックアップ先 Managed Backup（または `--restore` 時の復元先管理ストレージ）を 1 つに限定（省略時は各 `backup_set` のオンライン書込可能 Managed Backup）
+  - `--restore <BACKUP_STORAGE[:path]>` *(実装予定)*: 媒体故障・誤削除時に、バックアップストレージから `--to <DST_STORAGE>` へ元パス構造・Asset ID を維持したままハッシュ検証コピー復元＆DB 登録を実行（バックアップ側は非破壊、`-n` でプレビュー）
   - `--skip-exported`: 親 Asset の原本が宛先障害ドメインにバックアップ済みの場合のみ、`role = 'exported'` 派生 JPEG を安全スキップ
   - `--no-sidecars`: `.xmp` / `.thm` サイドカーを除外（既定: 同梱）
   - `--cooldown-every <N>` / `--cooldown-secs <N>`: HDD 温度保護のクールダウン設定
+- 複数 NAS 容量分割・安全ガード（`[[storages]]` 設定・実装予定）:
+  - `backup_set = "<NAME>"`: 複数 NAS で 1 セットのバックアップを容量分割構成（同一セット内のいずれかにコピーがあればバックアップ済みと判定し、過去分の重複コピーを防ぐ。`failure_domain` とは独立）
+  - `sealed = true`: 満杯になった Managed Backup の新規書き込みを凍結（既存バックアップの参照・`--restore` 元・集計対象としては有効）
+  - `min_free_gb = <GB>`: 空き容量下限ガード（下限到達時は同セット内の次の空き Managed Backup へ自動切替、無ければ Fail Closed で安全停止）
 - 使用例:
   ```powershell
   wingpv backup -n
   wingpv backup --to nas_backup_eagle --skip-exported
+  wingpv backup ssd_hot_j:2026/2026_12_01_Tsuiki -n
+  wingpv backup --restore nas_backup_eagle:2024/ --to hdd_archive_f -n
   ```
 
 ### `wingpv find [TARGET]`
@@ -179,11 +186,11 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   ```
 
 ### `wingpv quarantine`（旧 `restore` を統合）
-隔離ボックス（`quarantine_records`）内のファイル一覧確認と、元パス・元 Asset ID への安全復元を行います。重複ファイルの隔離移動自体は `wingpv duplicates --quarantine` から行います。
+隔離ボックス（`quarantine_records`）内のファイル一覧確認と、元パス・元 Asset ID への安全復元、不要確定分のゴミ箱送りを行います。重複ファイルの隔離移動自体は `wingpv duplicates --quarantine` から行います（`tier = "quarantine"` ストレージ未設定時は、実装予定として各管理ストレージ直下の隠しフォルダ `.wing-photovault-quarantine/` へ同一ボリューム内 O(1) リネーム退避）。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
   - `-l`, `--list`: 現在隔離中のファイル一覧を表示（既定）
-  - `--restore <RECORD_ID>`: 指定 ID の隔離ファイルを元パス・元 Asset ID へ復元（`-n` でプレビュー）
+  - `--restore <SPEC>`: 指定 ID の隔離ファイルを元パス・元 Asset ID へ復元（単一・範囲 `10-20`・カンマ指定対応予定、`-n` でプレビュー）
   - `--restore-all`: 隔離中の全ファイルを復元（`-n` でプレビュー）
   - `--trash <SPEC>` *(実装予定)*: 確認済みの不要な隔離ファイルをゴミ箱（`trash`）へ移動（単一・範囲 `10-20`・カンマ指定可、`-n` でプレビュー）
   - `--trash-all` *(実装予定)*: 隔離中の全ファイルをまとめてゴミ箱（`trash`）へ移動（`-n` でプレビュー）
