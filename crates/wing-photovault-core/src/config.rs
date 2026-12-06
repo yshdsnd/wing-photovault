@@ -24,7 +24,34 @@ pub struct Config {
     #[serde(default)]
     pub stats: StatsConfig,
     #[serde(default)]
+    pub trash: TrashConfig,
+    #[serde(default)]
     pub storages: Vec<StorageConfig>,
+}
+
+/// `[trash]` configuration controlling reversible trash retention and cleanup policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrashConfig {
+    /// Retention period in days before a trashed file is considered expired (`0` = never expires).
+    #[serde(default = "default_trash_retention_days")]
+    pub retention_days: u32,
+    /// When `false` (default), expired items are only surfaced as notifications in `trash` / `check`.
+    /// When `true`, explicit or automated cleanup policies may purge expired items.
+    #[serde(default)]
+    pub auto_clean: bool,
+}
+
+impl Default for TrashConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: default_trash_retention_days(),
+            auto_clean: false,
+        }
+    }
+}
+
+fn default_trash_retention_days() -> u32 {
+    90
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,6 +537,7 @@ mod tests {
             performance: PerformanceConfig::default(),
             exif: ExifConfig::default(),
             stats: StatsConfig::default(),
+            trash: TrashConfig::default(),
             storages: vec![StorageConfig {
                 id: "nas_ext".into(),
                 root: PathBuf::from(r"\\eagle\photos"),
@@ -574,6 +602,7 @@ mod tests {
             performance: PerformanceConfig::default(),
             exif: ExifConfig::default(),
             stats,
+            trash: TrashConfig::default(),
             storages: vec![],
         };
         assert!(cfg.validate().is_err());
@@ -591,6 +620,7 @@ mod tests {
             performance: PerformanceConfig::default(),
             exif: ExifConfig::default(),
             stats,
+            trash: TrashConfig::default(),
             storages: vec![],
         };
         assert!(cfg.validate().is_err());
@@ -655,6 +685,7 @@ mod tests {
             performance: perf,
             exif: ExifConfig::default(),
             stats: StatsConfig::default(),
+            trash: TrashConfig::default(),
             storages: vec![bad],
         };
         assert!(cfg.validate().is_err());

@@ -7,6 +7,14 @@ use std::path::{Path, PathBuf};
 /// for DB + config disaster-recovery snapshots. Automatically skipped by the file scanner.
 pub const META_BACKUP_DIR_NAME: &str = ".wing-photovault-meta";
 
+/// Reserved hidden trash directory placed directly under each managed storage root for O(1)
+/// same-volume reversible soft-deletes (`wingpv trash`). Automatically skipped by the file scanner.
+pub const TRASH_DIR_NAME: &str = ".wing-photovault-trash";
+
+/// Reserved hidden quarantine fallback directory placed directly under each managed storage root
+/// when no dedicated `tier = "quarantine"` storage is configured. Automatically skipped by the scanner.
+pub const QUARANTINE_DIR_NAME: &str = ".wing-photovault-quarantine";
+
 /// Standard OS-appropriate production directories for WING PhotoVault (no admin privileges required).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {

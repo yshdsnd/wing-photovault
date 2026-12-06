@@ -467,6 +467,7 @@ backup_mode = "none"
             performance: PerformanceConfig::default(),
             exif: ExifConfig::default(),
             stats: StatsConfig::default(),
+            trash: crate::config::TrashConfig::default(),
             storages: vec![mk_storage(
                 "nas_saturn",
                 r"\\saturn.local\Public\Photo",

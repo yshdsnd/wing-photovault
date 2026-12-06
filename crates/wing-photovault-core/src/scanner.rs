@@ -7,7 +7,7 @@ use walkdir::WalkDir;
 
 use crate::config::StorageConfig;
 use crate::model::{classify_extension, MediaKind};
-use crate::platform::META_BACKUP_DIR_NAME;
+use crate::platform::{META_BACKUP_DIR_NAME, QUARANTINE_DIR_NAME, TRASH_DIR_NAME};
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredFile {
@@ -51,10 +51,14 @@ pub fn walk_storage_files<F>(
         .follow_links(follow_symlinks)
         .into_iter()
         .filter_entry(|entry| {
-            // Always skip reserved WING metadata mirror directories (`.wing-photovault-meta`).
+            // Always skip reserved WING hidden directories (`.wing-photovault-meta`,
+            // `.wing-photovault-trash`, `.wing-photovault-quarantine`).
             if entry.depth() > 0 && entry.file_type().is_dir() {
                 if let Some(name) = entry.file_name().to_str() {
-                    if name.eq_ignore_ascii_case(META_BACKUP_DIR_NAME) {
+                    if name.eq_ignore_ascii_case(META_BACKUP_DIR_NAME)
+                        || name.eq_ignore_ascii_case(TRASH_DIR_NAME)
+                        || name.eq_ignore_ascii_case(QUARANTINE_DIR_NAME)
+                    {
                         return false;
                     }
                 }
@@ -210,9 +214,13 @@ mod tests {
         let keep_dir = dir.path().join("2026").join("2026_11_24").join("100EOSR5");
         let skip_dir = dir.path().join("_Showcase");
         let meta_dir = dir.path().join(META_BACKUP_DIR_NAME);
+        let trash_dir = dir.path().join(TRASH_DIR_NAME);
+        let quarantine_dir = dir.path().join(QUARANTINE_DIR_NAME);
         fs::create_dir_all(&keep_dir).unwrap();
         fs::create_dir_all(&skip_dir).unwrap();
         fs::create_dir_all(&meta_dir).unwrap();
+        fs::create_dir_all(&trash_dir).unwrap();
+        fs::create_dir_all(&quarantine_dir).unwrap();
 
         fs::write(keep_dir.join("IMG_0001.CR3"), b"raw").unwrap();
         fs::write(keep_dir.join("IMG_0001.JPG"), b"jpg").unwrap();
@@ -221,6 +229,8 @@ mod tests {
         fs::write(keep_dir.join("notes.txt"), b"ignore").unwrap();
         fs::write(skip_dir.join("best.jpg"), b"excluded").unwrap();
         fs::write(meta_dir.join("should_ignore.jpg"), b"meta").unwrap();
+        fs::write(trash_dir.join("trashed_ignore.jpg"), b"trash").unwrap();
+        fs::write(quarantine_dir.join("quar_ignore.jpg"), b"quar").unwrap();
 
         let storage = StorageConfig {
             id: "test_ssd".into(),

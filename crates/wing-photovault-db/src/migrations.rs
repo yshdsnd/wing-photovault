@@ -28,6 +28,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "v8_conflict_rel_path_index",
         V8_CONFLICT_REL_PATH_INDEX,
     ),
+    (9, "v9_trash_records", V9_TRASH_RECORDS),
 ];
 
 const V1_INITIAL_SCHEMA: &str = r#"
@@ -290,6 +291,34 @@ const V8_CONFLICT_REL_PATH_INDEX: &str = r#"
 -- without a temp B-tree or self-join over all 400k+ rows.
 CREATE INDEX IF NOT EXISTS idx_files_presence_rel_path_storage_content
     ON files(presence, rel_path, storage_id, content_id);
+"#;
+
+const V9_TRASH_RECORDS: &str = r#"
+-- Phase 4.5: Reversible same-volume trash (`wingpv trash`, replacing direct `delete`).
+CREATE TABLE IF NOT EXISTS trash_records (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id         INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    asset_id        INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+    content_id      INTEGER REFERENCES contents(id) ON DELETE SET NULL,
+    orig_storage_id TEXT NOT NULL REFERENCES storages(id),
+    orig_rel_path   TEXT NOT NULL,
+    orig_role       TEXT NOT NULL,
+    trash_path      TEXT NOT NULL,
+    hash_algo       TEXT NOT NULL,
+    hash_hex        TEXT NOT NULL,
+    byte_size       INTEGER NOT NULL,
+    reason          TEXT NOT NULL,
+    is_last_copy    INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'trashed', -- 'trashed' | 'restored' | 'deleted'
+    trashed_at      TEXT NOT NULL,
+    expires_at      TEXT,
+    restored_at     TEXT,
+    deleted_at      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_trash_status ON trash_records(status, trashed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trash_expires ON trash_records(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_trash_file_id ON trash_records(file_id);
 "#;
 
 pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {

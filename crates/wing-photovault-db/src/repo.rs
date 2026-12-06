@@ -316,6 +316,60 @@ pub struct QuarantineRecordRow {
     pub restored_at: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct TrashRecordInput {
+    pub file_id: i64,
+    pub asset_id: Option<i64>,
+    pub content_id: i64,
+    pub orig_storage_id: String,
+    pub orig_rel_path: String,
+    pub orig_role: String,
+    pub trash_path: String,
+    pub hash_algo: String,
+    pub hash_hex: String,
+    pub byte_size: i64,
+    pub reason: String,
+    pub is_last_copy: bool,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrashRecordRow {
+    pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<i64>,
+    pub orig_storage_id: String,
+    pub orig_rel_path: String,
+    pub orig_role: String,
+    pub trash_path: String,
+    pub hash_algo: String,
+    pub hash_hex: String,
+    pub byte_size: i64,
+    pub reason: String,
+    pub is_last_copy: bool,
+    pub status: String,
+    pub trashed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TrashSummary {
+    pub trashed_count: u64,
+    pub trashed_bytes: u64,
+    pub expired_count: u64,
+    pub expired_bytes: u64,
+    pub last_copy_count: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ScanRunSummary {
     pub scan_run_id: i64,
@@ -4023,6 +4077,392 @@ impl Database {
         Ok(out)
     }
 
+    /// Count how many `present` copies of `content_id` exist across all storages, optionally excluding `exclude_file_id`.
+    pub fn count_present_copies_for_content(
+        &self,
+        content_id: i64,
+        exclude_file_id: Option<i64>,
+    ) -> DbResult<u64> {
+        let count: i64 = match exclude_file_id {
+            Some(fid) => self.conn.query_row(
+                "SELECT COUNT(*) FROM files WHERE content_id = ?1 AND presence = 'present' AND id != ?2",
+                params![content_id, fid],
+                |r| r.get(0),
+            )?,
+            None => self.conn.query_row(
+                "SELECT COUNT(*) FROM files WHERE content_id = ?1 AND presence = 'present'",
+                params![content_id],
+                |r| r.get(0),
+            )?,
+        };
+        Ok(count.max(0) as u64)
+    }
+
+    /// Record a file moved into `.wing-photovault-trash/` and mark its `files` row
+    /// `role = 'trashed', presence = 'missing'` in a single atomic transaction (preserving `asset_id`).
+    pub fn commit_trash_record(
+        &mut self,
+        input: &TrashRecordInput,
+        journal_id: Option<i64>,
+    ) -> DbResult<i64> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO trash_records (
+                file_id, asset_id, content_id, orig_storage_id, orig_rel_path, orig_role,
+                trash_path, hash_algo, hash_hex, byte_size, reason, is_last_copy,
+                status, trashed_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'trashed', ?13, ?14)",
+            params![
+                input.file_id,
+                input.asset_id,
+                input.content_id,
+                input.orig_storage_id,
+                input.orig_rel_path,
+                input.orig_role,
+                input.trash_path,
+                input.hash_algo,
+                input.hash_hex,
+                input.byte_size,
+                input.reason,
+                if input.is_last_copy { 1i64 } else { 0i64 },
+                now,
+                input.expires_at,
+            ],
+        )?;
+        let rec_id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE files SET role = 'trashed', presence = 'missing', updated_at = ?1 WHERE id = ?2",
+            params![now, input.file_id],
+        )?;
+        if let Some(jid) = journal_id {
+            tx.execute(
+                "UPDATE operation_journal SET state = 'committed', updated_at = ?1 WHERE id = ?2",
+                params![now, jid],
+            )?;
+        }
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok(rec_id)
+    }
+
+    /// Atomically transition a quarantined file into `trash_records` (`quarantine_records.status = 'trashed'`).
+    pub fn commit_quarantine_to_trash(
+        &mut self,
+        quarantine_id: i64,
+        input: &TrashRecordInput,
+        journal_id: Option<i64>,
+    ) -> DbResult<i64> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE quarantine_records
+             SET status = 'trashed', restored_at = ?1
+             WHERE id = ?2",
+            params![now, quarantine_id],
+        )?;
+        tx.execute(
+            "INSERT INTO trash_records (
+                file_id, asset_id, content_id, orig_storage_id, orig_rel_path, orig_role,
+                trash_path, hash_algo, hash_hex, byte_size, reason, is_last_copy,
+                status, trashed_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'trashed', ?13, ?14)",
+            params![
+                input.file_id,
+                input.asset_id,
+                input.content_id,
+                input.orig_storage_id,
+                input.orig_rel_path,
+                input.orig_role,
+                input.trash_path,
+                input.hash_algo,
+                input.hash_hex,
+                input.byte_size,
+                input.reason,
+                if input.is_last_copy { 1i64 } else { 0i64 },
+                now,
+                input.expires_at,
+            ],
+        )?;
+        let rec_id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE files SET role = 'trashed', presence = 'missing', updated_at = ?1 WHERE id = ?2",
+            params![now, input.file_id],
+        )?;
+        if let Some(jid) = journal_id {
+            tx.execute(
+                "UPDATE operation_journal SET state = 'committed', updated_at = ?1 WHERE id = ?2",
+                params![now, jid],
+            )?;
+        }
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok(rec_id)
+    }
+
+    /// Restore a trashed file back to `presence = 'present'` with its original `role` and `asset_id`.
+    pub fn commit_trash_restore(
+        &mut self,
+        record_id: i64,
+        journal_id: Option<i64>,
+    ) -> DbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        let (file_id, orig_role): (Option<i64>, String) = tx.query_row(
+            "SELECT file_id, orig_role FROM trash_records WHERE id = ?1",
+            params![record_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if let Some(fid) = file_id {
+            tx.execute(
+                "UPDATE files
+                 SET role = ?1, presence = 'present', last_seen_at = ?2, last_verified_at = ?2, updated_at = ?2
+                 WHERE id = ?3",
+                params![orig_role, now, fid],
+            )?;
+        }
+        tx.execute(
+            "UPDATE trash_records
+             SET status = 'restored', restored_at = ?1
+             WHERE id = ?2",
+            params![now, record_id],
+        )?;
+        if let Some(jid) = journal_id {
+            tx.execute(
+                "UPDATE operation_journal SET state = 'committed', updated_at = ?1 WHERE id = ?2",
+                params![now, jid],
+            )?;
+        }
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically mark a trashed file as permanently deleted, remove its `files` row (unless
+    /// referenced by `quarantine_records`), clean up orphaned `assets`/`contents`, and commit
+    /// its `operation_journal` row.
+    pub fn commit_trash_permanent_delete(
+        &mut self,
+        record_id: i64,
+        journal_id: Option<i64>,
+    ) -> DbResult<(u64, u64)> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        let file_id: Option<i64> = tx.query_row(
+            "SELECT file_id FROM trash_records WHERE id = ?1",
+            params![record_id],
+            |r| r.get(0),
+        )?;
+
+        tx.execute(
+            "UPDATE trash_records
+             SET status = 'deleted', deleted_at = ?1, file_id = NULL, asset_id = NULL, content_id = NULL
+             WHERE id = ?2",
+            params![now, record_id],
+        )?;
+
+        if let Some(fid) = file_id {
+            tx.execute(
+                "UPDATE operation_journal SET file_id = NULL WHERE file_id = ?1",
+                params![fid],
+            )?;
+            let has_quarantine_ref: bool = tx
+                .query_row(
+                    "SELECT 1 FROM quarantine_records WHERE file_id = ?1 LIMIT 1",
+                    params![fid],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if has_quarantine_ref {
+                tx.execute(
+                    "UPDATE files SET role = 'deleted', presence = 'missing', updated_at = ?1 WHERE id = ?2",
+                    params![now, fid],
+                )?;
+            } else {
+                tx.execute("DELETE FROM files WHERE id = ?1", params![fid])?;
+            }
+        }
+
+        tx.execute(
+            "UPDATE operation_journal
+             SET asset_id = NULL
+             WHERE asset_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM files WHERE files.asset_id = operation_journal.asset_id)
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = operation_journal.asset_id)
+               AND NOT EXISTS (SELECT 1 FROM trash_records WHERE trash_records.status = 'trashed' AND trash_records.asset_id = operation_journal.asset_id)",
+            [],
+        )?;
+
+        let deleted_orphan_assets = tx.execute(
+            "DELETE FROM assets
+             WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.asset_id = assets.id)
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = assets.id)
+               AND NOT EXISTS (SELECT 1 FROM trash_records WHERE trash_records.status = 'trashed' AND trash_records.asset_id = assets.id)",
+            [],
+        )? as u64;
+
+        let deleted_orphan_contents = tx.execute(
+            "DELETE FROM contents
+             WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.content_id = contents.id)
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.content_id = contents.id)
+               AND NOT EXISTS (SELECT 1 FROM trash_records WHERE trash_records.status = 'trashed' AND trash_records.content_id = contents.id)",
+            [],
+        )? as u64;
+
+        if let Some(jid) = journal_id {
+            tx.execute(
+                "UPDATE operation_journal SET state = 'committed', updated_at = ?1 WHERE id = ?2",
+                params![now, jid],
+            )?;
+        }
+
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok((deleted_orphan_assets, deleted_orphan_contents))
+    }
+
+    fn has_trash_table(&self) -> DbResult<bool> {
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trash_records' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        Ok(exists)
+    }
+
+    pub fn get_trash_record(&self, record_id: i64) -> DbResult<Option<TrashRecordRow>> {
+        if !self.has_trash_table()? {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT id, file_id, asset_id, content_id, orig_storage_id, orig_rel_path, orig_role,
+                        trash_path, hash_algo, hash_hex, byte_size, reason, is_last_copy,
+                        status, trashed_at, expires_at, restored_at, deleted_at
+                 FROM trash_records
+                 WHERE id = ?1",
+                params![record_id],
+                |r| {
+                    Ok(TrashRecordRow {
+                        id: r.get(0)?,
+                        file_id: r.get(1)?,
+                        asset_id: r.get(2)?,
+                        content_id: r.get(3)?,
+                        orig_storage_id: r.get(4)?,
+                        orig_rel_path: r.get(5)?,
+                        orig_role: r.get(6)?,
+                        trash_path: r.get(7)?,
+                        hash_algo: r.get(8)?,
+                        hash_hex: r.get(9)?,
+                        byte_size: r.get(10)?,
+                        reason: r.get(11)?,
+                        is_last_copy: r.get::<_, i64>(12)? != 0,
+                        status: r.get(13)?,
+                        trashed_at: r.get(14)?,
+                        expires_at: r.get(15)?,
+                        restored_at: r.get(16)?,
+                        deleted_at: r.get(17)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_trash_records(
+        &self,
+        only_active: bool,
+        expired_only: bool,
+        now_rfc3339: &str,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<TrashRecordRow>> {
+        if !self.has_trash_table()? {
+            return Ok(Vec::new());
+        }
+        let mut sql = String::from(
+            "SELECT id, file_id, asset_id, content_id, orig_storage_id, orig_rel_path, orig_role,
+                    trash_path, hash_algo, hash_hex, byte_size, reason, is_last_copy,
+                    status, trashed_at, expires_at, restored_at, deleted_at
+             FROM trash_records WHERE 1 = 1",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if only_active {
+            sql.push_str(" AND status = 'trashed'");
+        }
+        if expired_only {
+            sql.push_str(" AND expires_at IS NOT NULL AND expires_at <= ?");
+            binds.push(now_rfc3339.to_string().into());
+        }
+        sql.push_str(" ORDER BY id DESC");
+        if let Some(lim) = limit {
+            if lim > 0 {
+                sql.push_str(" LIMIT ?");
+                binds.push((lim as i64).into());
+            }
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+            Ok(TrashRecordRow {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                asset_id: r.get(2)?,
+                content_id: r.get(3)?,
+                orig_storage_id: r.get(4)?,
+                orig_rel_path: r.get(5)?,
+                orig_role: r.get(6)?,
+                trash_path: r.get(7)?,
+                hash_algo: r.get(8)?,
+                hash_hex: r.get(9)?,
+                byte_size: r.get(10)?,
+                reason: r.get(11)?,
+                is_last_copy: r.get::<_, i64>(12)? != 0,
+                status: r.get(13)?,
+                trashed_at: r.get(14)?,
+                expires_at: r.get(15)?,
+                restored_at: r.get(16)?,
+                deleted_at: r.get(17)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn trash_summary(&self, now_rfc3339: &str) -> DbResult<TrashSummary> {
+        if !self.has_trash_table()? {
+            return Ok(TrashSummary::default());
+        }
+        self.conn
+            .query_row(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(byte_size), 0),
+                    COALESCE(SUM(CASE WHEN expires_at IS NOT NULL AND expires_at <= ?1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN expires_at IS NOT NULL AND expires_at <= ?1 THEN byte_size ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_last_copy != 0 THEN 1 ELSE 0 END), 0)
+                 FROM trash_records
+                 WHERE status = 'trashed'",
+                params![now_rfc3339],
+                |r| {
+                    Ok(TrashSummary {
+                        trashed_count: r.get::<_, i64>(0)?.max(0) as u64,
+                        trashed_bytes: r.get::<_, i64>(1)?.max(0) as u64,
+                        expired_count: r.get::<_, i64>(2)?.max(0) as u64,
+                        expired_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                        last_copy_count: r.get::<_, i64>(4)?.max(0) as u64,
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
+
     /// Stream all present files of a storage (with hash + metadata) to a callback as `ScanManifestRecord`s.
     /// Avoids loading the entire catalog into memory (32-bit and million-file safe).
     pub fn stream_storage_manifest<F>(
@@ -6022,7 +6462,10 @@ impl Database {
 
         let skipped_sql = format!(
             "SELECT COUNT(*) FROM files f {where_clause}
-             AND EXISTS (SELECT 1 FROM quarantine_records q WHERE q.file_id = f.id)"
+             AND (
+                EXISTS (SELECT 1 FROM quarantine_records q WHERE q.file_id = f.id)
+                OR EXISTS (SELECT 1 FROM trash_records t WHERE t.status = 'trashed' AND t.file_id = f.id)
+             )"
         );
         let skipped_quarantined: i64 = self.conn.query_row(
             &skipped_sql,
@@ -6034,6 +6477,7 @@ impl Database {
             "SELECT f.id, f.storage_id, f.rel_path
              FROM files f {where_clause}
              AND NOT EXISTS (SELECT 1 FROM quarantine_records q WHERE q.file_id = f.id)
+             AND NOT EXISTS (SELECT 1 FROM trash_records t WHERE t.status = 'trashed' AND t.file_id = f.id)
              ORDER BY f.storage_id ASC, f.rel_path ASC"
         );
         let delete_cap = filter.max_delete.filter(|&n| n > 0).unwrap_or(usize::MAX);
@@ -6093,21 +6537,24 @@ impl Database {
              SET asset_id = NULL
              WHERE asset_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM files WHERE files.asset_id = operation_journal.asset_id)
-               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = operation_journal.asset_id)",
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = operation_journal.asset_id)
+               AND NOT EXISTS (SELECT 1 FROM trash_records WHERE trash_records.status = 'trashed' AND trash_records.asset_id = operation_journal.asset_id)",
             [],
         )?;
 
         let deleted_orphan_assets = tx.execute(
             "DELETE FROM assets
              WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.asset_id = assets.id)
-               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = assets.id)",
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = assets.id)
+               AND NOT EXISTS (SELECT 1 FROM trash_records WHERE trash_records.status = 'trashed' AND trash_records.asset_id = assets.id)",
             [],
         )? as u64;
 
         let deleted_orphan_contents = tx.execute(
             "DELETE FROM contents
              WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.content_id = contents.id)
-               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.content_id = contents.id)",
+               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.content_id = contents.id)
+               AND NOT EXISTS (SELECT 1 FROM trash_records WHERE trash_records.status = 'trashed' AND trash_records.content_id = contents.id)",
             [],
         )? as u64;
 
@@ -9027,7 +9474,7 @@ mod tests {
     #[test]
     fn operation_journal_lifecycle_and_verify_candidates_work() {
         let mut db = Database::open_in_memory().unwrap();
-        assert_eq!(db.status().unwrap().schema_version, 8);
+        assert_eq!(db.status().unwrap().schema_version, 9);
 
         db.upsert_host("h1", "Host", "windows").unwrap();
         let hot = StorageConfig {

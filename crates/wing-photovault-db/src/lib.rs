@@ -19,5 +19,6 @@ pub use repo::{
     QuarantineRecordInput, QuarantineRecordRow,
     ScanRunSummary, SeedBenchmarkReport, SidecarLinkReport, StatsFilter, StatsReport, StatusReport,
     StorageCoverageReport, StorageCoverageSegment, StorageCoverageStorage, StorageStatsRow,
-    SyncBackupCandidateRow, UpsertFileInput, VerifyCandidateRow, YearStatsRow,
+    SyncBackupCandidateRow, TrashRecordInput, TrashRecordRow, TrashSummary, UpsertFileInput,
+    VerifyCandidateRow, YearStatsRow,
 };

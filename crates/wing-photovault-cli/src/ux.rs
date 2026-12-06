@@ -413,10 +413,14 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
 
         // quarantine
         ("quarantine", "list", UiLang::Ja) => Some("現在隔離中のファイル一覧を表示（既定の読み取り専用動作）"),
-        ("quarantine", "restore", UiLang::Ja) => Some("指定した隔離レコード ID のファイルを元パス・元 Asset ID で復元"),
+        ("quarantine", "restore", UiLang::Ja) => Some("指定した隔離レコード ID（単一・範囲 `1-5`・カンマ可）を元パス・元 Asset ID で復元"),
         ("quarantine", "restore_all", UiLang::Ja) => Some("現在隔離中の全レコードを元パスへ復元"),
+        ("quarantine", "trash", UiLang::Ja) => Some("確認済みの不要な隔離レコード ID（単一・範囲 `1-5`・カンマ可）をゴミ箱（trash）へ移動"),
+        ("quarantine", "trash_all", UiLang::Ja) => Some("現在隔離中の全レコードをゴミ箱（trash）へ移動"),
+        ("quarantine", "allow_last_copy", UiLang::Ja) => Some("他に健全コピーがない最後の 1 コピーをゴミ箱へ移動することを許可（警告付き）"),
+        ("quarantine", "yes", UiLang::Ja) => Some("対話的な y/N 確認プロンプトを省略"),
         ("quarantine", "limit", UiLang::Ja) => Some("一覧表示する最大隔離レコード数（0 で無制限）"),
-        ("quarantine", "dry_run", UiLang::Ja) => Some("ファイル書き込みや DB 更新を行わず復元予定のみプレビュー"),
+        ("quarantine", "dry_run", UiLang::Ja) => Some("ファイル移動や DB 更新を行わず復元／ゴミ箱移動予定のみプレビュー"),
 
         // benchmark
         ("benchmark", "path", UiLang::Ja) => Some("ベンチマーク対象ディレクトリ（読み取り専用）"),
@@ -445,16 +449,23 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("db restore", "config_from", UiLang::Ja) => Some("同時に復元する wing-photovault.toml のパス（任意）"),
         ("db restore", "dry_run", UiLang::Ja) => Some("整合性検証と復元予定のみ確認（既存 DB・設定は非変更）"),
 
-        // delete
-        ("delete", "target", UiLang::Ja) => Some("削除対象ファイル（`<storage>:<相対パス>` 形式、例: `hdd_archive_f:2017/2017_12_24/IMG_1044.CR2`）"),
-        ("delete", "file_ids", UiLang::Ja) => Some("削除対象のファイル ID（複数指定可）"),
-        ("delete", "asset_ids", UiLang::Ja) => Some("削除対象のアセット ID（書き込み可能・非バックアップ上のファイルのみ対象、複数指定可）"),
-        ("delete", "storage", UiLang::Ja) => Some("ストレージ ID（--path 指定時は必須、--asset-id 指定時は絞り込み用）"),
-        ("delete", "path", UiLang::Ja) => Some("`--storage` 内の削除対象相対パス（完全一致）"),
-        ("delete", "allow_last_copy", UiLang::Ja) => Some("カタログ内で最後の 1 コピーとなるファイルの削除を許可（確認語 DELETE の一致必須）"),
-        ("delete", "confirm_last_copy", UiLang::Ja) => Some("`--allow-last-copy` の非対話確認語（完全一致で `DELETE` を指定）"),
-        ("delete", "yes", UiLang::Ja) => Some("他コピーが残る場合の y/N 確認を省略（最後の 1 コピー保護は解除しない）"),
-        ("delete", "dry_run", UiLang::Ja) => Some("実ファイルや DB を変更せず削除予定と最後の 1 コピー警告のみプレビュー"),
+        // trash
+        ("trash", "target", UiLang::Ja) => Some("`--put` 対象ファイル（`<storage>:<相対パス>` 形式、例: `ssd_hot_j:2026/2026_12_01/IMG_0099.CR3`）"),
+        ("trash", "list", UiLang::Ja) => Some("ゴミ箱内のファイル一覧を表示（既定の読み取り専用動作・期限超過と LAST COPY を通知）"),
+        ("trash", "put", UiLang::Ja) => Some("指定した管理対象ファイルを同一ストレージ内の `.wing-photovault-trash/` へ O(1) リネーム移動"),
+        ("trash", "restore", UiLang::Ja) => Some("指定したゴミ箱レコード ID（単一・範囲 `1-3,7` 可）を元パス・元 Asset ID で復元"),
+        ("trash", "restore_all", UiLang::Ja) => Some("ゴミ箱内の全ファイルを元パスへ復元"),
+        ("trash", "delete", UiLang::Ja) => Some("指定したゴミ箱レコード ID（単一・範囲 `1-3,7` 可）をディスクと DB から個別に完全削除"),
+        ("trash", "clean", UiLang::Ja) => Some("ゴミ箱を空にして完全削除＋孤児 DB 掃除（`--expired` 併用で期限超過分のみ削除）"),
+        ("trash", "expired", UiLang::Ja) => Some("`--list` / `--clean` の対象を保持期限（`[trash].retention_days`）超過分のみに限定"),
+        ("trash", "file_ids", UiLang::Ja) => Some("`--put` 対象のファイル ID（複数指定可）"),
+        ("trash", "asset_ids", UiLang::Ja) => Some("`--put` 対象のアセット ID（書き込み可能・非バックアップ上のファイルのみ対象、複数指定可）"),
+        ("trash", "storage", UiLang::Ja) => Some("ストレージ ID（`--path` 指定時は必須、`--asset-id` 指定時は絞り込み用）"),
+        ("trash", "path", UiLang::Ja) => Some("`--storage` 内の `--put` 対象相対パス（完全一致）"),
+        ("trash", "allow_last_copy", UiLang::Ja) => Some("カタログ内で最後の 1 コピーとなるファイルをゴミ箱へ移動することを許可（警告付き）"),
+        ("trash", "limit", UiLang::Ja) => Some("一覧表示する最大ゴミ箱レコード数（0 で無制限）"),
+        ("trash", "yes", UiLang::Ja) => Some("対話的な y/N 確認プロンプトを省略"),
+        ("trash", "dry_run", UiLang::Ja) => Some("実ファイルや DB を変更せず実行予定と LAST COPY 警告のみプレビュー"),
 
         // move
         ("move", "src_target", UiLang::Ja) => Some("移動元ターゲット（`<storage>` または `<storage>:<フォルダ>`、例: `ssd_hot_j:2024/`）"),
@@ -542,14 +553,14 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("verify", UiLang::En) => Some("[expert] Verify file integrity on disk by recomputing content hashes"),
         ("journal", UiLang::Ja) => Some("[上級] 操作ジャーナルの閲覧・failed 解消・未完了ジョブ整合・中断 .tmp 掃除"),
         ("journal", UiLang::En) => Some("[expert] Inspect operation journal, reconcile incomplete/failed entries, and clean stale .tmp files"),
-        ("quarantine", UiLang::Ja) => Some("[上級] 隔離ボックス内ファイルの一覧表示および元パス・元 Asset ID での安全復元"),
-        ("quarantine", UiLang::En) => Some("[expert] List quarantined files and restore them preserving original path and Asset ID"),
+        ("quarantine", UiLang::Ja) => Some("[上級] 隔離ボックス内ファイルの一覧・安全復元・ゴミ箱送り（`--trash`）"),
+        ("quarantine", UiLang::En) => Some("[expert] List quarantined files, restore them preserving Asset ID, or move to trash"),
         ("missing", UiLang::Ja) => Some("[上級] `presence = 'missing'` レコードの一覧確認および DB からの安全削除（実ファイル非操作）"),
         ("missing", UiLang::En) => Some("[expert] List or safely prune confirmed-unwanted missing rows from DB (never touches disk)"),
         ("conflict", UiLang::Ja) => Some("[上級] 同パス・内容違い衝突の一覧確認および 1 コマンド解決（原本差し替え／安全リネーム）"),
         ("conflict", UiLang::En) => Some("[expert] List and resolve same-path content conflicts in 1 command (use-backup or safe rename)"),
-        ("delete", UiLang::Ja) => Some("[上級] 不要な管理対象ファイルを安全に 1 コマンド削除（backup/read_only 保護・最後の 1 コピー確認付き）"),
-        ("delete", UiLang::En) => Some("[expert] Safely delete unwanted managed files with backup/read_only protection and last-copy guard"),
+        ("trash", UiLang::Ja) => Some("[上級] 同一ストレージ内ゴミ箱（`.wing-photovault-trash/`）への安全な退避・復元・期限管理・完全削除"),
+        ("trash", UiLang::En) => Some("[expert] Reversible same-volume trash (`--put`, `--list`, `--restore`, `--delete`, `--clean`)"),
         ("move", UiLang::Ja) => Some("[上級] イベント／フォルダ単位で Hot ↔ Warm ↔ Archive 階層移動・古いデータ自動退避（Asset ID 維持・検証付き）"),
         ("move", UiLang::En) => Some("[expert] Verified Hot/Warm/Archive tier migration & oldest-first space freeing preserving Asset IDs"),
         ("benchmark", UiLang::Ja) => Some("[上級] ハッシュ・EXIF・大規模 DB クエリの性能測定"),
@@ -1050,6 +1061,14 @@ pub struct CheckReport {
     pub missing_files: i64,
     pub recent_failed_journal: usize,
     pub incomplete_journal: usize,
+    #[serde(default)]
+    pub trash_count: u64,
+    #[serde(default)]
+    pub trash_bytes: u64,
+    #[serde(default)]
+    pub trash_expired_count: u64,
+    #[serde(default)]
+    pub trash_expired_bytes: u64,
     pub storages: Vec<CheckStorageItem>,
     pub recommendations: Vec<RecommendedAction>,
 }
@@ -1260,9 +1279,20 @@ pub fn build_check_report_with_options(
             ),
         });
     }
+    let trash_summary = db.trash_summary(&chrono::Utc::now().to_rfc3339())?;
+    if trash_summary.expired_count > 0 {
+        recommendations.push(RecommendedAction {
+            command: "wingpv trash --clean --expired -n".to_string(),
+            reason: format!(
+                "保持期限超過のゴミ箱ファイル {} 件（{}）を確認・完全削除",
+                trash_summary.expired_count,
+                human_bytes(trash_summary.expired_bytes)
+            ),
+        });
+    }
     if recommendations.is_empty() {
         recommendations.push(RecommendedAction {
-            command: "wingpv stats --coverage".to_string(),
+            command: "wingpv storage".to_string(),
             reason: "異常なし — ストレージ横断分布の詳細を見る".to_string(),
         });
     }
@@ -1282,6 +1312,10 @@ pub fn build_check_report_with_options(
         missing_files: status.total_missing_files,
         recent_failed_journal: failed_journal.len(),
         incomplete_journal: incomplete_journal.len(),
+        trash_count: trash_summary.trashed_count,
+        trash_bytes: trash_summary.trashed_bytes,
+        trash_expired_count: trash_summary.expired_count,
+        trash_expired_bytes: trash_summary.expired_bytes,
         storages,
         recommendations,
     })
@@ -1414,6 +1448,23 @@ pub fn cmd_check(
                         ""
                     }
                 );
+                if report.trash_count > 0 || report.trash_expired_count > 0 {
+                    let exp_note = if report.trash_expired_count > 0 {
+                        format!(
+                            "（うち保持期限超過 {} 件 / {} -> wingpv trash --clean --expired -n）",
+                            report.trash_expired_count,
+                            human_bytes(report.trash_expired_bytes)
+                        )
+                    } else {
+                        "  -> wingpv trash".to_string()
+                    };
+                    println!(
+                        "  ゴミ箱 (trash)     : {} 件 ({}){}",
+                        report.trash_count,
+                        human_bytes(report.trash_bytes),
+                        exp_note
+                    );
+                }
 
                 println!("\nおすすめの次の操作");
             } else {

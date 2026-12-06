@@ -1536,7 +1536,7 @@ impl WingUiApp {
                     });
 
                     ui.separator();
-                    ui.strong("2) 重複ファイルの安全隔離 (quarantine --duplicates)");
+                    ui.strong("2) 重複ファイルの安全隔離 (duplicates --quarantine)");
                     ui.small("※ 健全な keep コピーが確認できた重複のみを隔離します。read_only / external バックアップには一切触れません。");
                     ui.horizontal_wrapped(|ui| {
                         ui.label("対象ストレージ:");
