@@ -183,10 +183,10 @@
 - [x] **`backup [TARGET]`（フォルダ単位優先バックアップ）＆ `backup --restore <BACKUP[:path]> --to <DST>`（災害・故障時の本復元）**:
   - `backup` で `storage:path` による特定イベントフォルダの優先バックアップに対応済み。
   - 媒体故障・誤削除時に、バックアップストレージから管理ストレージへ元パス構造・Asset ID 維持のままハッシュ検証コピー復元＆DB 登録する `--restore` を実装済み（バックアップ側は非破壊、`-n` プレビュー・`y/N` 確認対応）。
-- [ ] **`conflict` の破損診断（`--diagnose` / DB ヒント強化）＆ `--resolve quarantine` / `--resolve trash` 追加（実データ試用メモ・未実装）**:
-  - **通常一覧の DB ヒント強化**: 同サイズ・ハッシュ違い衝突（例: サイレント破損 CR2）を見分けやすくするため、他ストレージとのハッシュ一致数（多数決 `copies: src=1 vs bak=2`）、正確なバイト数差、片方のみ EXIF 欠損タグ（`[src:EXIF欠損]`）を表示。
-  - **精密診断 `wingpv conflict [TARGET] --diagnose`**: 実ファイルを読み取り専用で検査（ゼロ埋め検出・CR2/TIFF/CR3/MP4/JPEG マジック＆構造整合性・EXIF 読取テスト・先頭不一致オフセット）し、`SRC CORRUPT` / `BAK CORRUPT` / `RESIZED/SHRUNK` / `BOTH VALID (DIFF)` を判定・推奨表示。
-  - **`--resolve <MODE>` 拡張**: 既存の `use-backup` / `rename` に加え、正常なバックアップがある前提で `src` 側をそのまま隔離またはゴミ箱送りにする **`quarantine`** / **`trash`**（`LAST COPY` 時は `--allow-last-copy` ガード＋確認付き）を追加。`SRC CORRUPT` 判定のみに絞る `--only-corrupt` も検討。
+- [x] **`conflict` の破損診断（`--diagnose` / DB ヒント強化）＆ `--resolve quarantine` / `--resolve trash` / `--only-corrupt` 追加**:
+  - **通常一覧の DB ヒント強化**: 他ストレージとのハッシュ一致数（多数決 `copies=XvY`）、正確なバイト数差（`same-bytes` / `±B`）、片方のみ EXIF 欠損タグ（`[src:EXIF欠損]`）を表示済み。
+  - **精密診断 `wingpv conflict [TARGET] --diagnose`**: 共通診断コア（`wing-photovault-core::diagnose`）で両側の実ファイルを読み取り専用検査し、先頭不一致オフセットと総合判定（`SRC CORRUPT` / `BAK CORRUPT` / `BOTH CORRUPT` / `RESIZED/SHRUNK` / `BOTH VALID (DIFF)` / `OFFLINE/MISSING`）＆推奨コマンドを表示済み。
+  - **`--resolve <MODE>` 拡張**: `use-backup` / `rename` に加え、`src` 側をそのまま隔離またはゴミ箱送りにする **`quarantine`** / **`trash`**（`LAST COPY` 時は `--allow-last-copy` ガード＋確認付き、バックアップ側非破壊）および `SRC CORRUPT` 判定のみに絞る **`--only-corrupt`** を実装済み。
 - [x] **`duplicates` の `[TARGET]` (`<storage>:<path>`)・`--path` 絞り込み対応＆冗長な `--storage` 廃止**:
   - 大量の重複グループをフォルダ単位で段階的に確認・隔離できるよう、`duplicates` の `[TARGET]` を `<storage>:<path_prefix>`（境界付き前方一致）に対応させ、`--path <TEXT>`（大文字小文字無視の部分一致・ストレージ未指定でも利用可）を追加済み。
   - `--quarantine` 併用時は、指定パスに該当する重複コピーのみを隔離対象に限定（`keep` 原本の健全性検証は従来どおり全ストレージ横断で実施）。

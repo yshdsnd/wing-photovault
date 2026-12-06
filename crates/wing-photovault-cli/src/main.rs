@@ -3,7 +3,10 @@
 mod trash;
 mod ux;
 
-use trash::{cmd_quarantine_to_trash, cmd_trash, move_file_to_hidden_box, parse_id_spec};
+use trash::{
+    cmd_quarantine_to_trash, cmd_trash, compute_trash_expires_at, move_file_to_hidden_box,
+    parse_id_spec,
+};
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Write};
@@ -31,7 +34,7 @@ use wing_photovault_core::coverage_svg::{
     CoverageSvgStorage,
 };
 use wing_photovault_core::diagnose::{
-    diagnose_file_on_disk, FileDiagnosticReport, FileHealthVerdict,
+    diagnose_file_on_disk, first_diff_offset, FileDiagnosticReport, FileHealthVerdict,
 };
 use wing_photovault_core::hashing::{hash_file, partial_hash_file};
 use wing_photovault_core::ingest::{
@@ -50,7 +53,7 @@ use wing_photovault_core::model::{
 };
 use wing_photovault_core::platform::{
     available_disk_bytes, default_app_paths, resolve_default_config_path, META_BACKUP_DIR_NAME,
-    QUARANTINE_DIR_NAME,
+    QUARANTINE_DIR_NAME, TRASH_DIR_NAME,
 };
 use wing_photovault_core::scanner::{discover_storage_files, walk_storage_files, DiscoveredFile};
 use wing_photovault_core::timeline_svg::{
@@ -61,7 +64,7 @@ use wing_photovault_db::{
     matches_rel_path_filter, Database, DerivativeConfidence, DerivativeLinkOptions,
     DuplicateFilter, FindCursor, FindFilter, FocalDistributionReport, JournalEntryInput,
     JournalFilter, PruneMissingFilter, QuarantineRecordInput, ScanRunSummary, StatsFilter,
-    StorageCoverageReport, UpsertFileInput,
+    StorageCoverageReport, TrashRecordInput, UpsertFileInput,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -918,6 +921,10 @@ enum ResolveConflictMode {
     /// Safely rename the managed source file in place (e.g. IMG_1047.JPG -> IMG_1047_picasa.JPG) and update the catalog immediately
     #[value(alias = "rename-src")]
     Rename,
+    /// Move the conflicting source file into quarantine without copying from backup (reversible)
+    Quarantine,
+    /// Move the conflicting source file into `<storage_root>/.wing-photovault-trash/` via O(1) rename (reversible)
+    Trash,
 }
 
 #[derive(Debug, Args)]
@@ -930,7 +937,15 @@ struct ConflictArgs {
     #[arg(short = 'l', long)]
     list: bool,
 
-    /// Resolve matching conflict(s): `use-backup` (quarantine src + restore from backup) or `rename` (rename src in place)
+    /// Inspect conflicting files on disk (zero-fill, container/header structure, EXIF, first diff offset) and classify corruption
+    #[arg(long)]
+    diagnose: bool,
+
+    /// Restrict `--diagnose` or `--resolve` to conflicts diagnosed on disk as `SRC CORRUPT`
+    #[arg(long)]
+    only_corrupt: bool,
+
+    /// Resolve matching conflict(s): `use-backup`, `rename`, `quarantine`, or `trash`
     #[arg(long, value_enum)]
     resolve: Option<ResolveConflictMode>,
 
@@ -946,13 +961,17 @@ struct ConflictArgs {
     #[arg(long, default_value = "_conflict")]
     suffix: String,
 
-    /// Override quarantine directory for `--resolve use-backup` (defaults to configured writable `tier = "quarantine"` storage)
+    /// Override quarantine directory for `--resolve use-backup` or `--resolve quarantine`
     #[arg(long)]
     quarantine_dir: Option<PathBuf>,
 
     /// Batch `--resolve use-backup` only: allow replacing even when `src_byte_size >= dst_byte_size` (default: Fail Closed skips non-smaller src)
     #[arg(long)]
     allow_larger_src: bool,
+
+    /// With `--resolve trash`, allow trashing a conflicting source file that has no other copy of its content hash
+    #[arg(long)]
+    allow_last_copy: bool,
 
     /// Maximum number of sample rows to print in list or batch output (0 = all)
     #[arg(long, default_value_t = 30)]
@@ -6670,11 +6689,188 @@ struct ConflictListItem {
     rel_path: String,
     src_byte_size: i64,
     dst_byte_size: i64,
+    src_copies: u64,
+    dst_copies: u64,
+    src_missing_exif: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     src_resolution: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dst_resolution: Option<String>,
     src_smaller_than_dst: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnosis: Option<ConflictPairDiagnosis>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConflictPairDiagnosis {
+    verdict: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_diff_offset: Option<u64>,
+    src_verdict: FileHealthVerdict,
+    dst_verdict: FileHealthVerdict,
+    src_issues: Vec<String>,
+    dst_issues: Vec<String>,
+    recommended_action: String,
+}
+
+fn diagnose_conflict_pair(
+    cfg: &Config,
+    src: &wing_photovault_db::ConflictFileDetail,
+    dst: &wing_photovault_db::ConflictFileDetail,
+) -> ConflictPairDiagnosis {
+    let storage_map: std::collections::HashMap<&str, &StorageConfig> =
+        cfg.storages.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    let inspect_side = |side: &wing_photovault_db::ConflictFileDetail| -> (Option<PathBuf>, FileDiagnosticReport) {
+        let Some(&st) = storage_map.get(side.storage_id.as_str()) else {
+            return (
+                None,
+                FileDiagnosticReport {
+                    verdict: FileHealthVerdict::Offline,
+                    exists: false,
+                    disk_bytes: None,
+                    size_matches: None,
+                    hash_matches: None,
+                    actual_hash: None,
+                    format_ok: None,
+                    exif_ok: None,
+                    zero_filled_head: false,
+                    zero_filled_tail: false,
+                    issues: vec![format!("storage '{}' is not configured", side.storage_id)],
+                },
+            );
+        };
+        if !st.root.is_dir() {
+            return (
+                None,
+                FileDiagnosticReport {
+                    verdict: FileHealthVerdict::Offline,
+                    exists: false,
+                    disk_bytes: None,
+                    size_matches: None,
+                    hash_matches: None,
+                    actual_hash: None,
+                    format_ok: None,
+                    exif_ok: None,
+                    zero_filled_head: false,
+                    zero_filled_tail: false,
+                    issues: vec![format!("storage '{}' is offline", side.storage_id)],
+                },
+            );
+        }
+        match safe_join_rel_path(&st.root, &side.rel_path, false) {
+            Ok(abs) => {
+                let exp_hash = side.hash_hex.as_deref().map(|h| {
+                    let algo = side
+                        .hash_algo
+                        .as_deref()
+                        .map(parse_hash_algo_str)
+                        .unwrap_or(HashAlgorithm::Blake3);
+                    (algo, h)
+                });
+                let rep = diagnose_file_on_disk(
+                    &abs,
+                    Some(side.byte_size.max(0) as u64),
+                    exp_hash,
+                    false,
+                );
+                (Some(abs), rep)
+            }
+            Err(err) => (
+                None,
+                FileDiagnosticReport {
+                    verdict: FileHealthVerdict::Unreadable,
+                    exists: false,
+                    disk_bytes: None,
+                    size_matches: None,
+                    hash_matches: None,
+                    actual_hash: None,
+                    format_ok: None,
+                    exif_ok: None,
+                    zero_filled_head: false,
+                    zero_filled_tail: false,
+                    issues: vec![err],
+                },
+            ),
+        }
+    };
+
+    let (src_abs, src_diag) = inspect_side(src);
+    let (dst_abs, dst_diag) = inspect_side(dst);
+
+    let diff_off = match (&src_abs, &dst_abs) {
+        (Some(a), Some(b)) if src_diag.exists && dst_diag.exists => {
+            first_diff_offset(a, b).ok().flatten()
+        }
+        _ => None,
+    };
+
+    let src_bad = matches!(
+        src_diag.verdict,
+        FileHealthVerdict::Corrupt | FileHealthVerdict::HashMismatch
+    );
+    let dst_bad = matches!(
+        dst_diag.verdict,
+        FileHealthVerdict::Corrupt | FileHealthVerdict::HashMismatch
+    );
+    let any_offline = matches!(
+        src_diag.verdict,
+        FileHealthVerdict::Offline | FileHealthVerdict::Missing | FileHealthVerdict::Unreadable
+    ) || matches!(
+        dst_diag.verdict,
+        FileHealthVerdict::Offline | FileHealthVerdict::Missing | FileHealthVerdict::Unreadable
+    );
+
+    let (verdict, recommended_action) = if any_offline {
+        (
+            "OFFLINE/MISSING",
+            "bring both storages online and re-run `wingpv conflict --diagnose`".to_string(),
+        )
+    } else if src_bad && !dst_bad {
+        (
+            "SRC CORRUPT",
+            format!(
+                "wingpv conflict {}:{} --backup {} --resolve use-backup --allow-larger-src -n  (or --resolve trash --allow-last-copy -n)",
+                src.storage_id, src.rel_path, dst.storage_id
+            ),
+        )
+    } else if dst_bad && !src_bad {
+        (
+            "BAK CORRUPT",
+            "DO NOT use-backup (backup copy appears corrupt; inspect backup storage)".to_string(),
+        )
+    } else if src_bad && dst_bad {
+        (
+            "BOTH CORRUPT",
+            "both copies failed structural check; inspect other backups before modifying".to_string(),
+        )
+    } else if src.byte_size < dst.byte_size {
+        (
+            "RESIZED/SHRUNK",
+            format!(
+                "wingpv conflict {}:{} --backup {} --resolve use-backup -n",
+                src.storage_id, src.rel_path, dst.storage_id
+            ),
+        )
+    } else {
+        (
+            "BOTH VALID (DIFF)",
+            format!(
+                "inspect visually, then `--resolve rename` or `--resolve quarantine` (src={}:{})",
+                src.storage_id, src.rel_path
+            ),
+        )
+    };
+
+    ConflictPairDiagnosis {
+        verdict: verdict.to_string(),
+        first_diff_offset: diff_off,
+        src_verdict: src_diag.verdict,
+        dst_verdict: dst_diag.verdict,
+        src_issues: src_diag.issues,
+        dst_issues: dst_diag.issues,
+        recommended_action,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -6724,10 +6920,27 @@ fn cmd_conflict(
             resolved_path.as_deref(),
             args.backup.as_deref(),
             args.limit,
+            args.diagnose || args.only_corrupt,
+            args.only_corrupt,
             quiet,
             format,
         );
     };
+
+    if matches!(
+        mode,
+        ResolveConflictMode::Quarantine | ResolveConflictMode::Trash
+    ) {
+        return cmd_conflict_remove_src(
+            config_path,
+            resolved_storage.as_deref(),
+            resolved_path.as_deref(),
+            args,
+            mode,
+            quiet,
+            format,
+        );
+    }
 
     // Resolve mode: decide single-file vs batch mode
     let path_is_prefix = resolved_path
@@ -6845,12 +7058,15 @@ fn cmd_conflict(
     cmd_resolve_conflict(config_path, &req, quiet, format)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_conflict_list(
     config_path: &Path,
     storage_filter: Option<&str>,
     path_prefix: Option<&str>,
     backup_filter: Option<&str>,
     limit: usize,
+    diagnose: bool,
+    only_corrupt: bool,
     quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
@@ -6880,7 +7096,23 @@ fn cmd_conflict_list(
                 .collect()
         }
     };
+    let all_cids: Vec<i64> = filtered
+        .iter()
+        .flat_map(|(s, d)| [s.content_id, d.content_id].into_iter().flatten())
+        .collect::<std::collections::HashSet<i64>>()
+        .into_iter()
+        .collect();
+    let copy_counts = db.count_present_copies_by_content_ids(&all_cids)?;
     sp.finish_and_clear();
+
+    let diag_sp = if diagnose && !filtered.is_empty() {
+        Some(start_spinner(
+            quiet || !matches!(format, OutputFormat::Text),
+            &format!("衝突ペア {} 件の実ファイルを診断中...", filtered.len()),
+        ))
+    } else {
+        None
+    };
 
     let mut pair_map: std::collections::BTreeMap<(String, String), (usize, usize, usize)> =
         std::collections::BTreeMap::new();
@@ -6891,6 +7123,16 @@ fn cmd_conflict_list(
     let mut items = Vec::with_capacity(filtered.len());
 
     for (s, d) in &filtered {
+        let diag = if diagnose {
+            Some(diagnose_conflict_pair(&cfg, s, d))
+        } else {
+            None
+        };
+        if only_corrupt
+            && diag.as_ref().map(|x| x.verdict.as_str()) != Some("SRC CORRUPT")
+        {
+            continue;
+        }
         let smaller = s.byte_size < d.byte_size;
         if smaller {
             smaller_src_count += 1;
@@ -6920,16 +7162,35 @@ fn cmd_conflict_list(
         } else {
             fe.2 += 1;
         }
+        let src_copies = s
+            .content_id
+            .and_then(|c| copy_counts.get(&c).copied())
+            .unwrap_or(1);
+        let dst_copies = d
+            .content_id
+            .and_then(|c| copy_counts.get(&c).copied())
+            .unwrap_or(1);
+        let src_has_exif =
+            s.width.is_some() || s.height.is_some() || s.captured_at.is_some() || s.camera_model.is_some();
+        let dst_has_exif =
+            d.width.is_some() || d.height.is_some() || d.captured_at.is_some() || d.camera_model.is_some();
         items.push(ConflictListItem {
             src_storage_id: s.storage_id.clone(),
             dst_storage_id: d.storage_id.clone(),
             rel_path: s.rel_path.clone(),
             src_byte_size: s.byte_size,
             dst_byte_size: d.byte_size,
+            src_copies,
+            dst_copies,
+            src_missing_exif: !src_has_exif && dst_has_exif,
             src_resolution: format_resolution(s.width, s.height),
             dst_resolution: format_resolution(d.width, d.height),
             src_smaller_than_dst: smaller,
+            diagnosis: diag,
         });
+    }
+    if let Some(sp) = diag_sp {
+        sp.finish_and_clear();
     }
 
     let by_pair: Vec<ConflictListPairSummary> = pair_map
@@ -7027,13 +7288,28 @@ fn cmd_conflict_list(
                 for item in report.items.iter().take(show_n) {
                     let s_res = item.src_resolution.as_deref().unwrap_or("-");
                     let d_res = item.dst_resolution.as_deref().unwrap_or("-");
-                    let marker = if item.src_smaller_than_dst {
+                    let marker = if let Some(diag) = &item.diagnosis {
+                        diag.verdict.as_str()
+                    } else if item.src_smaller_than_dst {
                         "src<bak"
                     } else {
                         "src>=bak"
                     };
+                    let delta = item.src_byte_size - item.dst_byte_size;
+                    let delta_note = if delta == 0 {
+                        "same-bytes".to_string()
+                    } else if delta > 0 {
+                        format!("+{}B", delta)
+                    } else {
+                        format!("-{}B", delta.unsigned_abs())
+                    };
+                    let exif_tag = if item.src_missing_exif {
+                        " [src:EXIF欠損]"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "  - [{}] {}:{}  src={} ({})  vs  {}={} ({})",
+                        "  - [{}] {}:{}  src={} ({})  vs  {}={} ({})  [{} | copies={}v{}]{}",
                         marker,
                         item.src_storage_id,
                         item.rel_path,
@@ -7041,8 +7317,31 @@ fn cmd_conflict_list(
                         s_res,
                         item.dst_storage_id,
                         human_bytes(item.dst_byte_size.max(0) as u64),
-                        d_res
+                        d_res,
+                        delta_note,
+                        item.src_copies,
+                        item.dst_copies,
+                        exif_tag
                     );
+                    if let Some(diag) = &item.diagnosis {
+                        let diff_s = diag
+                            .first_diff_offset
+                            .map(|o| format!("0x{o:X} ({o} B)"))
+                            .unwrap_or_else(|| "-".to_string());
+                        println!(
+                            "      diagnose: src={}  bak={}  first_diff={}  -> {}",
+                            diag.src_verdict.as_badge(),
+                            diag.dst_verdict.as_badge(),
+                            diff_s,
+                            diag.recommended_action
+                        );
+                        for iss in &diag.src_issues {
+                            println!("        src! {iss}");
+                        }
+                        for iss in &diag.dst_issues {
+                            println!("        bak! {iss}");
+                        }
+                    }
                 }
                 if report.items.len() > show_n {
                     println!(
@@ -7054,16 +7353,465 @@ fn cmd_conflict_list(
             if let Some(first_pair) = report.by_pair.first() {
                 println!("\nNext steps (preview with `-n`):");
                 println!(
+                    "  wingpv conflict {} --backup {} --diagnose",
+                    first_pair.src_storage_id, first_pair.dst_storage_id
+                );
+                println!(
                     "  wingpv conflict {} --backup {} --resolve use-backup -n",
                     first_pair.src_storage_id, first_pair.dst_storage_id
                 );
                 println!(
-                    "  wingpv conflict {}:<folder>/ --backup {} --resolve rename --suffix _edited -n",
+                    "  wingpv conflict {} --backup {} --resolve trash --only-corrupt --allow-last-copy -n",
                     first_pair.src_storage_id, first_pair.dst_storage_id
                 );
             }
         }
     }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConflictRemoveSrcItem {
+    src_storage_id: String,
+    dst_storage_id: String,
+    rel_path: String,
+    byte_size: u64,
+    is_last_copy: bool,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConflictRemoveSrcReport {
+    mode: String,
+    dry_run: bool,
+    matched: usize,
+    succeeded: usize,
+    would_apply: usize,
+    last_copy_count: usize,
+    skipped: usize,
+    errors: usize,
+    total_bytes: u64,
+    items: Vec<ConflictRemoveSrcItem>,
+}
+
+/// Handle `wingpv conflict [TARGET] --resolve quarantine` and `--resolve trash`:
+/// moves the conflicting `src` file into quarantine or `.wing-photovault-trash/` without touching `bak`.
+fn cmd_conflict_remove_src(
+    config_path: &Path,
+    storage_filter: Option<&str>,
+    path_filter: Option<&str>,
+    args: &ConflictArgs,
+    mode: ResolveConflictMode,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let cfg = Config::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+
+    let mut db = if args.dry_run {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        let db = Database::open(&cfg.general.db_path)?;
+        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
+        db
+    };
+
+    let managed_ids: Vec<&str> = match storage_filter {
+        Some(s) => vec![s],
+        None => managed_non_backup_storage_ids(&cfg),
+    };
+    let clean_prefix = path_filter.map(|p| p.replace('\\', "/").trim_end_matches('*').to_string());
+    let sp = start_spinner(
+        quiet || !matches!(format, OutputFormat::Text),
+        "同パス内容衝突をカタログから検索中...",
+    );
+    let raw_pairs = match (storage_filter, args.backup.as_deref()) {
+        (Some(src), Some(dst)) => {
+            db.list_same_path_conflicts(src, dst, clean_prefix.as_deref())?
+        }
+        _ => {
+            let all = db.list_all_managed_conflicts(&managed_ids, clean_prefix.as_deref())?;
+            all.into_iter()
+                .filter(|(_, d)| {
+                    args.backup
+                        .as_deref()
+                        .map(|b| d.storage_id == b)
+                        .unwrap_or(true)
+                })
+                .collect()
+        }
+    };
+    sp.finish_and_clear();
+
+    // Deduplicate by src.file_id (in case multiple backup storages conflict with the same src file)
+    let mut seen_src: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut pairs = Vec::new();
+    for (s, d) in raw_pairs {
+        if seen_src.insert(s.file_id) {
+            if args.only_corrupt {
+                let diag = diagnose_conflict_pair(&cfg, &s, &d);
+                if diag.verdict != "SRC CORRUPT" {
+                    continue;
+                }
+            }
+            pairs.push((s, d));
+        }
+    }
+
+    let storage_map: std::collections::HashMap<&str, &StorageConfig> =
+        cfg.storages.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    let mut prepared = Vec::with_capacity(pairs.len());
+    let mut last_copy_count = 0usize;
+    let mut total_bytes = 0u64;
+    for (s, d) in pairs {
+        let is_last_copy = match s.content_id {
+            Some(cid) => db.count_present_copies_for_content(cid, Some(s.file_id))? == 0,
+            None => true,
+        };
+        if is_last_copy {
+            last_copy_count += 1;
+        }
+        total_bytes = total_bytes.saturating_add(s.byte_size.max(0) as u64);
+        prepared.push((s, d, is_last_copy));
+    }
+
+    let mode_label = match mode {
+        ResolveConflictMode::Quarantine => "quarantine",
+        ResolveConflictMode::Trash => "trash",
+        _ => unreachable!(),
+    };
+
+    if !args.dry_run {
+        if mode == ResolveConflictMode::Trash && last_copy_count > 0 && !args.allow_last_copy {
+            anyhow::bail!(
+                "refusing to trash {last_copy_count} conflicting source file(s) with no other copy of their content hash; preview with `-n` or pass `--allow-last-copy`"
+            );
+        }
+        if !args.yes && !prepared.is_empty() && matches!(format, OutputFormat::Text) {
+            let dest_desc = if mode == ResolveConflictMode::Trash {
+                "ゴミ箱（.wing-photovault-trash）"
+            } else {
+                "隔離ボックス（quarantine）"
+            };
+            let warn = if last_copy_count > 0 {
+                format!("（うち LAST COPY {last_copy_count} 件を含む）")
+            } else {
+                String::new()
+            };
+            if !ux::confirm_yes_no(&format!(
+                "衝突している管理対象ファイル {} 件（{}）{}を{dest_desc}へ移動しますか？（バックアップ側は非破壊）",
+                prepared.len(),
+                human_bytes(total_bytes),
+                warn
+            ))? {
+                println!("処理をキャンセルしました。");
+                return Ok(());
+            }
+        }
+    }
+
+    let explicit_q_root: Option<PathBuf> = if let Some(dir) = args.quarantine_dir.as_ref() {
+        Some(dir.clone())
+    } else {
+        cfg.storages
+            .iter()
+            .find(|s| s.tier == StorageTier::Quarantine && s.allows_mutation())
+            .map(|qs| qs.root.clone())
+    };
+    let op_stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S_%3f").to_string();
+    let op_group_id = format!("conflict-{mode_label}-{}", chrono::Utc::now().timestamp_millis());
+    let expires_at = compute_trash_expires_at(cfg.trash.retention_days);
+
+    let mut report = ConflictRemoveSrcReport {
+        mode: mode_label.to_string(),
+        dry_run: args.dry_run,
+        matched: prepared.len(),
+        succeeded: 0,
+        would_apply: 0,
+        last_copy_count,
+        skipped: 0,
+        errors: 0,
+        total_bytes: 0,
+        items: Vec::with_capacity(prepared.len()),
+    };
+
+    for (src, dst, is_last_copy) in prepared {
+        let sz = src.byte_size.max(0) as u64;
+        let Some(&st) = storage_map.get(src.storage_id.as_str()) else {
+            report.errors += 1;
+            report.items.push(ConflictRemoveSrcItem {
+                src_storage_id: src.storage_id,
+                dst_storage_id: dst.storage_id,
+                rel_path: src.rel_path,
+                byte_size: sz,
+                is_last_copy,
+                status: "error".into(),
+                record_id: None,
+                detail: Some("source storage not configured".into()),
+            });
+            continue;
+        };
+        if !st.allows_mutation() || st.tier == StorageTier::Backup || !st.root.is_dir() {
+            report.skipped += 1;
+            report.items.push(ConflictRemoveSrcItem {
+                src_storage_id: src.storage_id,
+                dst_storage_id: dst.storage_id,
+                rel_path: src.rel_path,
+                byte_size: sz,
+                is_last_copy,
+                status: "skipped_unsafe".into(),
+                record_id: None,
+                detail: Some("source storage is protected or offline (Fail Closed)".into()),
+            });
+            continue;
+        }
+        let src_abs = match safe_join_rel_path(&st.root, &src.rel_path, false) {
+            Ok(p) => p,
+            Err(err) => {
+                report.errors += 1;
+                report.items.push(ConflictRemoveSrcItem {
+                    src_storage_id: src.storage_id,
+                    dst_storage_id: dst.storage_id,
+                    rel_path: src.rel_path,
+                    byte_size: sz,
+                    is_last_copy,
+                    status: "error".into(),
+                    record_id: None,
+                    detail: Some(err),
+                });
+                continue;
+            }
+        };
+        if !src_abs.is_file() {
+            report.errors += 1;
+            report.items.push(ConflictRemoveSrcItem {
+                src_storage_id: src.storage_id,
+                dst_storage_id: dst.storage_id,
+                rel_path: src.rel_path,
+                byte_size: sz,
+                is_last_copy,
+                status: "error".into(),
+                record_id: None,
+                detail: Some(format!("source file missing on disk: {}", src_abs.display())),
+            });
+            continue;
+        }
+        let Some(content_id) = src.content_id else {
+            report.errors += 1;
+            report.items.push(ConflictRemoveSrcItem {
+                src_storage_id: src.storage_id,
+                dst_storage_id: dst.storage_id,
+                rel_path: src.rel_path,
+                byte_size: sz,
+                is_last_copy,
+                status: "error".into(),
+                record_id: None,
+                detail: Some("missing content_id in catalog".into()),
+            });
+            continue;
+        };
+        let hash_algo_str = src
+            .hash_algo
+            .clone()
+            .unwrap_or_else(|| "blake3".to_string());
+        let hash_hex = src.hash_hex.clone().unwrap_or_default();
+        let algo = parse_hash_algo_str(&hash_algo_str);
+
+        let (box_root, box_rel) = match mode {
+            ResolveConflictMode::Quarantine => match explicit_q_root.as_ref() {
+                Some(qr) => (qr.clone(), format!("{op_stamp}/{}/{}", src.storage_id, src.rel_path)),
+                None => (
+                    st.root.join(QUARANTINE_DIR_NAME),
+                    format!("{op_stamp}/{}", src.rel_path),
+                ),
+            },
+            ResolveConflictMode::Trash => (
+                st.root.join(TRASH_DIR_NAME),
+                format!("{op_stamp}/{}", src.rel_path),
+            ),
+            _ => unreachable!(),
+        };
+        let box_abs = match safe_join_rel_path(&box_root, &box_rel, false) {
+            Ok(p) => p,
+            Err(err) => {
+                report.errors += 1;
+                report.items.push(ConflictRemoveSrcItem {
+                    src_storage_id: src.storage_id,
+                    dst_storage_id: dst.storage_id,
+                    rel_path: src.rel_path,
+                    byte_size: sz,
+                    is_last_copy,
+                    status: "error".into(),
+                    record_id: None,
+                    detail: Some(err),
+                });
+                continue;
+            }
+        };
+        let box_abs_str = box_abs.to_string_lossy().into_owned();
+
+        if args.dry_run {
+            report.would_apply += 1;
+            report.total_bytes += sz;
+            report.items.push(ConflictRemoveSrcItem {
+                src_storage_id: src.storage_id,
+                dst_storage_id: dst.storage_id,
+                rel_path: src.rel_path,
+                byte_size: sz,
+                is_last_copy,
+                status: format!("would_{mode_label}"),
+                record_id: None,
+                detail: Some(box_abs_str),
+            });
+            continue;
+        }
+
+        let jid = db.insert_journal_entry(&JournalEntryInput {
+            op_group_id: op_group_id.clone(),
+            op_type: format!("conflict_{mode_label}"),
+            state: "planned".to_string(),
+            host_id: Some(cfg.host.id.clone()),
+            asset_id: src.asset_id,
+            file_id: Some(src.file_id),
+            src_storage_id: Some(src.storage_id.clone()),
+            src_rel_path: Some(src.rel_path.clone()),
+            dst_storage_id: Some(src.storage_id.clone()),
+            dst_rel_path: Some(box_abs_str.clone()),
+            expected_algo: Some(hash_algo_str.clone()),
+            expected_hash: (!hash_hex.is_empty()).then_some(hash_hex.clone()),
+            actual_hash: None,
+            byte_size: Some(src.byte_size),
+            error_message: is_last_copy.then(|| "last_copy_confirmed".to_string()),
+        })?;
+
+        match move_file_to_hidden_box(&src_abs, &box_abs, algo, &hash_hex, false) {
+            Ok(()) => {
+                let rec_id = match mode {
+                    ResolveConflictMode::Quarantine => {
+                        let qid = db.commit_quarantine_record(&QuarantineRecordInput {
+                            file_id: src.file_id,
+                            asset_id: src.asset_id,
+                            content_id,
+                            orig_storage_id: src.storage_id.clone(),
+                            orig_rel_path: src.rel_path.clone(),
+                            orig_role: src.role.clone(),
+                            quarantine_path: box_abs_str,
+                            hash_algo: hash_algo_str,
+                            hash_hex,
+                            byte_size: src.byte_size,
+                            reason: format!("conflict:{}", dst.storage_id),
+                        })?;
+                        db.update_journal_state(jid, "committed", None, None)?;
+                        qid
+                    }
+                    ResolveConflictMode::Trash => db.commit_trash_record(
+                        &TrashRecordInput {
+                            file_id: src.file_id,
+                            asset_id: src.asset_id,
+                            content_id,
+                            orig_storage_id: src.storage_id.clone(),
+                            orig_rel_path: src.rel_path.clone(),
+                            orig_role: src.role.clone(),
+                            trash_path: box_abs_str,
+                            hash_algo: hash_algo_str,
+                            hash_hex,
+                            byte_size: src.byte_size,
+                            reason: format!("conflict:{}", dst.storage_id),
+                            is_last_copy,
+                            expires_at: expires_at.clone(),
+                        },
+                        Some(jid),
+                    )?,
+                    _ => unreachable!(),
+                };
+                report.succeeded += 1;
+                report.total_bytes += sz;
+                report.items.push(ConflictRemoveSrcItem {
+                    src_storage_id: src.storage_id,
+                    dst_storage_id: dst.storage_id,
+                    rel_path: src.rel_path,
+                    byte_size: sz,
+                    is_last_copy,
+                    status: format!("{mode_label}d"),
+                    record_id: Some(rec_id),
+                    detail: None,
+                });
+            }
+            Err(err) => {
+                let msg = format!("{err}");
+                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                report.errors += 1;
+                report.items.push(ConflictRemoveSrcItem {
+                    src_storage_id: src.storage_id,
+                    dst_storage_id: dst.storage_id,
+                    rel_path: src.rel_path,
+                    byte_size: sz,
+                    is_last_copy,
+                    status: "error".into(),
+                    record_id: None,
+                    detail: Some(msg),
+                });
+            }
+        }
+    }
+
+    if report.succeeded > 0 {
+        refresh_summaries_with_spinner(&db, quiet);
+    }
+
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Jsonl => {
+            for item in &report.items {
+                println!("{}", serde_json::to_string(item)?);
+            }
+        }
+        OutputFormat::Text => {
+            let prefix = if report.dry_run { "[dry-run] " } else { "" };
+            println!(
+                "{prefix}Conflict Resolve ({}): matched={} succeeded={} would_apply={} bytes={} last_copy={} skipped={} errors={}",
+                report.mode,
+                report.matched,
+                report.succeeded,
+                report.would_apply,
+                human_bytes(report.total_bytes),
+                report.last_copy_count,
+                report.skipped,
+                report.errors
+            );
+            for item in &report.items {
+                let rid = item
+                    .record_id
+                    .map(|id| format!(" #{id}"))
+                    .unwrap_or_default();
+                let warn = if item.is_last_copy { " [LAST COPY!]" } else { "" };
+                let detail = item
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(" — {d}"))
+                    .unwrap_or_default();
+                println!(
+                    "  - [{:<17}]{} {}:{} ({}){}{}",
+                    item.status,
+                    rid,
+                    item.src_storage_id,
+                    item.rel_path,
+                    human_bytes(item.byte_size),
+                    warn,
+                    detail
+                );
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -7610,6 +8358,9 @@ fn cmd_resolve_conflict(
             };
             print_resolve_conflict_report(&report, format)?;
         }
+        ResolveConflictMode::Quarantine | ResolveConflictMode::Trash => {
+            unreachable!("handled by cmd_conflict_remove_src");
+        }
     }
 
     Ok(())
@@ -7673,6 +8424,9 @@ fn print_resolve_conflict_report(
                             println!("  journal resolved   : #{jid}");
                         }
                     }
+                }
+                ResolveConflictMode::Quarantine | ResolveConflictMode::Trash => {
+                    unreachable!("handled by cmd_conflict_remove_src");
                 }
             }
             if report.dry_run {
@@ -7840,6 +8594,9 @@ fn cmd_resolve_conflict_batch(
             }
         }
         ResolveConflictMode::Rename => None,
+        ResolveConflictMode::Quarantine | ResolveConflictMode::Trash => {
+            unreachable!("handled by cmd_conflict_remove_src");
+        }
     };
 
     let mut db = if args.dry_run {
@@ -7905,6 +8662,9 @@ fn cmd_resolve_conflict_batch(
                     ResolveConflictMode::Rename => build_renamed_rel_path(&s.rel_path, &args.suffix)
                         .ok()
                         .map(|(nr, _, _)| format!("-> {nr}")),
+                    ResolveConflictMode::Quarantine | ResolveConflictMode::Trash => {
+                        unreachable!("handled by cmd_conflict_remove_src");
+                    }
                 };
                 ResolveConflictBatchItem {
                     rel_path: s.rel_path.clone(),
@@ -8192,6 +8952,9 @@ fn cmd_resolve_conflict_batch(
                         None,
                     )?;
                     Ok(Some(format!("-> {new_rel_path}")))
+                }
+                ResolveConflictMode::Quarantine | ResolveConflictMode::Trash => {
+                    unreachable!("handled by cmd_conflict_remove_src");
                 }
             }
         })();
@@ -15742,5 +16505,181 @@ sealed = false
         assert_eq!(restored_rows[0].rel_path, "2024/OLD_0001.JPG");
         assert_eq!(restored_rows[0].asset_id, orig_asset_id);
         assert_eq!(restored_rows[0].role, "original");
+    }
+
+    #[test]
+    fn conflict_diagnose_and_resolve_quarantine_trash_work() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("ssd_hot");
+        let nas_root = dir.path().join("nas_bak");
+        std::fs::create_dir_all(hot_root.join("2011/09")).unwrap();
+        std::fs::create_dir_all(nas_root.join("2011/09")).unwrap();
+
+        // 1) Corrupt (all-zero) CR2 on ssd_hot vs valid CR2 header on nas_bak (same byte size!)
+        let corrupt_cr2 = vec![0u8; 256];
+        let mut valid_cr2 = vec![0x42u8; 256];
+        valid_cr2[..12].copy_from_slice(b"II*\0\x10\0\0\0CR\x02\0");
+        let p_hot_cr2 = hot_root.join("2011/09/_MG_3822.CR2");
+        let p_nas_cr2 = nas_root.join("2011/09/_MG_3822.CR2");
+        std::fs::write(&p_hot_cr2, &corrupt_cr2).unwrap();
+        std::fs::write(&p_nas_cr2, &valid_cr2).unwrap();
+
+        // 2) Two valid but differing JPEGs on ssd_hot vs nas_bak
+        let mut jpg_a = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpg_a.extend_from_slice(&[0x11u8; 64]);
+        jpg_a.extend_from_slice(&[0xFF, 0xD9]);
+        let mut jpg_b = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpg_b.extend_from_slice(&[0x22u8; 64]);
+        jpg_b.extend_from_slice(&[0xFF, 0xD9]);
+        let p_hot_jpg = hot_root.join("2011/09/IMG_0001.JPG");
+        let p_nas_jpg = nas_root.join("2011/09/IMG_0001.JPG");
+        std::fs::write(&p_hot_jpg, &jpg_a).unwrap();
+        std::fs::write(&p_nas_jpg, &jpg_b).unwrap();
+
+        let db_path = dir.path().join("vault.sqlite");
+        let cfg_path = dir.path().join("wing-photovault.toml");
+        let toml_text = format!(
+            r#"[host]
+id = "host1"
+name = "Host 1"
+
+[general]
+db_path = '{}'
+log_dir = '{}'
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+
+[[storages]]
+id = "nas_bak"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-1"
+"#,
+            db_path.display(),
+            dir.path().join("logs").display(),
+            hot_root.display(),
+            nas_root.display(),
+        );
+        std::fs::write(&cfg_path, toml_text).unwrap();
+
+        let cfg = Config::load(&cfg_path).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_host("host1", "Host 1", "windows").unwrap();
+        for s in &cfg.storages {
+            db.upsert_storage(s, "host1", StorageStatus::Online).unwrap();
+        }
+        let upsert_one = |db: &mut Database, storage_id: &str, rel_path: &str, path: &Path, ext: &str, fmt: &str| {
+            let h = hash_file(path, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+            let meta = std::fs::metadata(path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let rec = UpsertFileInput {
+                storage_id: storage_id.into(),
+                rel_path: rel_path.into(),
+                file_name: name,
+                file_stem: stem,
+                ext: ext.into(),
+                byte_size: meta.len(),
+                mtime_ns: 1_700_000_000_000_000_000,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: fmt.into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h,
+                partial_hash: None,
+                metadata: None,
+            };
+            let run_id = db.start_scan_run(storage_id, "full").unwrap();
+            db.upsert_scanned_batch(&[rec], run_id).unwrap();
+        };
+        upsert_one(&mut db, "ssd_hot", "2011/09/_MG_3822.CR2", &p_hot_cr2, "cr2", "cr2");
+        upsert_one(&mut db, "nas_bak", "2011/09/_MG_3822.CR2", &p_nas_cr2, "cr2", "cr2");
+        upsert_one(&mut db, "ssd_hot", "2011/09/IMG_0001.JPG", &p_hot_jpg, "jpg", "jpeg");
+        upsert_one(&mut db, "nas_bak", "2011/09/IMG_0001.JPG", &p_nas_jpg, "jpg", "jpeg");
+
+        // 1. Diagnose verifies CR2 is SRC CORRUPT with first_diff_offset == Some(0),
+        //    and JPG is BOTH VALID (DIFF).
+        let pairs = db.list_same_path_conflicts("ssd_hot", "nas_bak", None).unwrap();
+        assert_eq!(pairs.len(), 2);
+        let cr2_pair = pairs.iter().find(|(s, _)| s.rel_path.ends_with(".CR2")).unwrap();
+        let cr2_diag = diagnose_conflict_pair(&cfg, &cr2_pair.0, &cr2_pair.1);
+        assert_eq!(cr2_diag.verdict, "SRC CORRUPT");
+        assert_eq!(cr2_diag.first_diff_offset, Some(0));
+
+        let jpg_pair = pairs.iter().find(|(s, _)| s.rel_path.ends_with(".JPG")).unwrap();
+        let jpg_diag = diagnose_conflict_pair(&cfg, &jpg_pair.0, &jpg_pair.1);
+        assert_eq!(jpg_diag.verdict, "BOTH VALID (DIFF)");
+        drop(db);
+
+        // 2. `--resolve trash --only-corrupt` fails closed without `--allow-last-copy`
+        let trash_no_flag = ConflictArgs {
+            target: Some("ssd_hot:2011/09".into()),
+            list: false,
+            backup: Some("nas_bak".into()),
+            diagnose: false,
+            only_corrupt: true,
+            allow_last_copy: false,
+            resolve: Some(ResolveConflictMode::Trash),
+            journal_id: None,
+            quarantine_dir: None,
+            allow_larger_src: false,
+            suffix: "local".into(),
+            yes: true,
+            dry_run: false,
+            limit: 100,
+        };
+        assert!(cmd_conflict(&cfg_path, &trash_no_flag, true, OutputFormat::Json).is_err());
+        assert!(p_hot_cr2.is_file());
+
+        // 3. With `--allow-last-copy --yes`, ONLY corrupt CR2 is moved to `.wing-photovault-trash/`!
+        let mut trash_ok = trash_no_flag;
+        trash_ok.allow_last_copy = true;
+        cmd_conflict(&cfg_path, &trash_ok, true, OutputFormat::Json).unwrap();
+        assert!(!p_hot_cr2.exists());
+        assert!(p_nas_cr2.is_file());
+        assert!(p_hot_jpg.is_file());
+        assert!(hot_root.join(TRASH_DIR_NAME).is_dir());
+
+        // 4. `--resolve quarantine --allow-last-copy --yes` moves remaining JPG to `.wing-photovault-quarantine/`
+        let quarantine_args = ConflictArgs {
+            target: Some("ssd_hot:2011/09/IMG_0001.JPG".into()),
+            list: false,
+            backup: Some("nas_bak".into()),
+            diagnose: false,
+            only_corrupt: false,
+            allow_last_copy: true,
+            resolve: Some(ResolveConflictMode::Quarantine),
+            journal_id: None,
+            quarantine_dir: None,
+            allow_larger_src: false,
+            suffix: "local".into(),
+            yes: true,
+            dry_run: false,
+            limit: 100,
+        };
+        cmd_conflict(&cfg_path, &quarantine_args, true, OutputFormat::Json).unwrap();
+        assert!(!p_hot_jpg.exists());
+        assert!(p_nas_jpg.is_file());
+        assert!(hot_root.join(QUARANTINE_DIR_NAME).is_dir());
+
+        let db = Database::open_read_only(&db_path).unwrap();
+        assert_eq!(
+            db.list_trash_records(true, false, "2026-01-01T00:00:00Z", Some(100))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(db.list_quarantine_records(true, Some(100)).unwrap().len(), 1);
     }
 }

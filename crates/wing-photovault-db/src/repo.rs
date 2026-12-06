@@ -4393,6 +4393,37 @@ impl Database {
         Ok(out)
     }
 
+    /// Count how many `present` copies each `content_id` has across all storages (used for conflict majority-vote hints).
+    pub fn count_present_copies_by_content_ids(
+        &self,
+        content_ids: &[i64],
+    ) -> DbResult<HashMap<i64, u64>> {
+        let mut out: HashMap<i64, u64> = HashMap::new();
+        if content_ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in content_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT content_id, COUNT(*)
+                 FROM files
+                 WHERE presence = 'present'
+                   AND content_id IN ({placeholders})
+                 GROUP BY content_id"
+            );
+            let binds: Vec<rusqlite::types::Value> = chunk.iter().map(|&id| id.into()).collect();
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+            })?;
+            for row in rows {
+                let (cid, cnt) = row?;
+                out.insert(cid, cnt);
+            }
+        }
+        Ok(out)
+    }
+
     /// Count how many `present` copies of `content_id` exist across all storages, optionally excluding `exclude_file_id`.
     pub fn count_present_copies_for_content(
         &self,
