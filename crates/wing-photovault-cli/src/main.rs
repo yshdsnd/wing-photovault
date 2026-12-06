@@ -46,7 +46,8 @@ use wing_photovault_core::model::{
     MediaType, Presence, ScanManifestRecord, StorageStatus, StorageTier,
 };
 use wing_photovault_core::platform::{
-    default_app_paths, resolve_default_config_path, META_BACKUP_DIR_NAME, QUARANTINE_DIR_NAME,
+    available_disk_bytes, default_app_paths, resolve_default_config_path, META_BACKUP_DIR_NAME,
+    QUARANTINE_DIR_NAME,
 };
 use wing_photovault_core::scanner::{discover_storage_files, walk_storage_files, DiscoveredFile};
 use wing_photovault_core::timeline_svg::{
@@ -790,13 +791,21 @@ struct ImportArgs {
 
 #[derive(Debug, Args)]
 struct BackupArgs {
-    /// 同期先を特定の Managed Backup ストレージ ID に限定（省略時はオンラインの全 Managed Backup）
+    /// 優先バックアップ対象（`<storage>` または `<storage>:<相対フォルダ>`、例: `ssd_hot_j:2026/2026_12_01_Tsuiki`）
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
+
+    /// 同期先 Managed Backup（または `--restore` 時の復元先管理ストレージ）を 1 つに限定
     #[arg(long)]
     to: Option<String>,
 
     /// 同期元を特定のストレージ ID に限定（省略時はオンラインの全非バックアップストレージ）
     #[arg(long)]
     from: Option<String>,
+
+    /// 媒体故障・誤削除時にバックアップから `--to <DST>` へ元パス・Asset ID 維持で復元（`<BACKUP[:path]>`）
+    #[arg(long, value_name = "BACKUP_TARGET", conflicts_with_all = ["target", "from", "skip_exported"])]
+    restore: Option<String>,
 
     /// 親 Asset のオリジナルがバックアップ済みの派生 JPEG（role=exported）を除外
     #[arg(long)]
@@ -9347,6 +9356,9 @@ fn cmd_ingest(
         access_mode: AccessMode::ReadOnly,
         backup_mode: BackupMode::None,
         failure_domain: None,
+        backup_domain: None,
+        sealed: false,
+        min_free_gb: None,
         volume_id: None,
         priority: None,
         io_workers: None,
@@ -10805,6 +10817,7 @@ fn cmd_restore(
 struct SyncBackupOpts<'a> {
     dst_storage_id: &'a str,
     from_storage_id: Option<&'a str>,
+    from_path_prefix: Option<&'a str>,
     include_sidecars: bool,
     skip_exported: bool,
     limit: Option<usize>,
@@ -10838,6 +10851,10 @@ struct SyncBackupReport {
     conflicts: u64,
     errors: u64,
     bytes_copied: u64,
+    #[serde(default)]
+    stopped_min_free_gb: bool,
+    #[serde(default)]
+    skipped_min_free_gb: u64,
     elapsed_ms: u128,
     items: Vec<SyncBackupItemResult>,
 }
@@ -10863,11 +10880,17 @@ fn cmd_sync_backup(
     };
 
     // Core Safety Invariant (Fail Closed):
-    // Only allow `sync-backup` into a writable Managed Backup storage (NEVER external/read_only!).
+    // Only allow `backup` into a writable, non-sealed Managed Backup storage (NEVER external/read_only/sealed!).
     if dst_storage.tier != StorageTier::Backup
         || dst_storage.backup_mode != BackupMode::Managed
-        || !dst_storage.allows_mutation()
+        || !dst_storage.allows_backup_write()
     {
+        if dst_storage.sealed {
+            anyhow::bail!(
+                "refusing to backup into sealed storage '{}': `sealed = true` freezes new writes (keep for coverage & `--restore`)",
+                dst_storage.id
+            );
+        }
         anyhow::bail!(
             "refusing to backup into '{}' (tier={}, backup_mode={}, access_mode={}): destination must be a Managed Backup (tier='backup', backup_mode='managed', access_mode='managed')",
             dst_storage.id,
@@ -10907,22 +10930,33 @@ fn cmd_sync_backup(
         db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
     }
 
-    let dst_domain = dst_storage
-        .failure_domain
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&dst_storage.id)
-        .to_string();
+    let dst_domain = dst_storage.effective_backup_domain().to_string();
 
     let candidates = db.select_sync_backup_candidates(
         &dst_storage.id,
         &dst_domain,
         opts.from_storage_id,
+        opts.from_path_prefix,
         opts.include_sidecars,
         opts.skip_exported,
         opts.limit,
     )?;
+
+    // Enforce `min_free_gb` guard (Fail Closed if free space cannot be queried when configured).
+    let free_budget_bytes: Option<u64> = if let Some(min_gb) = dst_storage.min_free_gb {
+        let min_bytes = min_gb.saturating_mul(1024 * 1024 * 1024);
+        let avail = available_disk_bytes(&dst_storage.root).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unable to determine available free space on '{}' ({}) to enforce min_free_gb={} GB (Fail Closed)",
+                dst_storage.id,
+                dst_storage.root.display(),
+                min_gb
+            )
+        })?;
+        Some(avail.saturating_sub(min_bytes))
+    } else {
+        None
+    };
 
     let storage_map: std::collections::HashMap<&str, &StorageConfig> = cfg
         .storages
@@ -10957,6 +10991,8 @@ fn cmd_sync_backup(
         conflicts: 0,
         errors: 0,
         bytes_copied: 0,
+        stopped_min_free_gb: false,
+        skipped_min_free_gb: 0,
         elapsed_ms: 0,
         items: Vec::new(),
     };
@@ -10968,6 +11004,7 @@ fn cmd_sync_backup(
     }
 
     let mut tasks: Vec<SyncTask> = Vec::with_capacity(candidates.len());
+    let mut planned_new_bytes: u64 = 0;
     for cand in candidates {
         let Some(src_st) = storage_map.get(cand.src_storage_id.as_str()) else {
             report.skipped_source_offline += 1;
@@ -11009,6 +11046,17 @@ fn cmd_sync_backup(
                 continue;
             }
         };
+        if let Some(budget) = free_budget_bytes {
+            if !dst_abs.exists() && planned_new_bytes.saturating_add(cand.byte_size) > budget {
+                report.stopped_min_free_gb = true;
+                report.skipped_min_free_gb += 1;
+                pb.inc(1);
+                continue;
+            }
+            if !dst_abs.exists() {
+                planned_new_bytes = planned_new_bytes.saturating_add(cand.byte_size);
+            }
+        }
         tasks.push(SyncTask {
             cand,
             src_abs,
@@ -11389,13 +11437,35 @@ fn cmd_backup(
     quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    if let Some(restore_spec) = args.restore.as_deref() {
+        return cmd_backup_restore(config_path, restore_spec, args, quiet, format);
+    }
+
+    let (resolved_from, resolved_prefix) = resolve_storage_and_path_target(
+        config_path,
+        args.target.as_deref(),
+        args.from.as_deref(),
+        None,
+    )?;
     let to_filter = args.to.as_deref();
-    let from_filter = args.from.as_deref();
+    let from_filter = resolved_from.as_deref();
+    let from_path_prefix = resolved_prefix.as_deref();
     let include_sidecars = !args.no_sidecars;
     let limit = (args.limit > 0).then_some(args.limit);
 
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+
+    if let Some(t) = to_filter {
+        if let Some(st) = cfg.storages.iter().find(|s| s.id == t) {
+            if st.sealed {
+                anyhow::bail!(
+                    "指定されたバックアップ先 '{}' は `sealed = true` で新規書き込み凍結中です（既存データ参照や `--restore` 元としてのみ有効）",
+                    st.id
+                );
+            }
+        }
+    }
 
     let managed_backups: Vec<&StorageConfig> = cfg
         .storages
@@ -11403,7 +11473,7 @@ fn cmd_backup(
         .filter(|s| {
             s.tier == StorageTier::Backup
                 && s.backup_mode == BackupMode::Managed
-                && s.allows_mutation()
+                && s.allows_backup_write()
                 && to_filter.map(|t| s.id == t).unwrap_or(true)
         })
         .collect();
@@ -11416,7 +11486,7 @@ fn cmd_backup(
             );
         }
         anyhow::bail!(
-            "書き込み可能な Managed Backup ストレージが設定されていません（wingpv setup でバックアップ先を登録してください）"
+            "書き込み可能な（非 sealed）Managed Backup ストレージが設定されていません（wingpv setup でバックアップ先を登録してください）"
         );
     }
 
@@ -11436,35 +11506,76 @@ fn cmd_backup(
         anyhow::bail!("オンラインの Managed Backup ストレージが見つかりません。NAS や外付け HDD の接続を確認してください。");
     }
 
+    // Group online writable Managed Backups by `backup_domain` (ordered by priority DESC within each domain)
+    // so sharded multi-NAS backup lines write to one active shard at a time and automatically spill over
+    // to the next shard in the same `backup_domain` when `min_free_gb` is reached.
+    let mut domain_order: Vec<String> = Vec::new();
+    let mut by_domain: std::collections::HashMap<String, Vec<&StorageConfig>> =
+        std::collections::HashMap::new();
+    for st in online_targets {
+        let dom = st.effective_backup_domain().to_string();
+        if !by_domain.contains_key(&dom) {
+            domain_order.push(dom.clone());
+        }
+        by_domain.entry(dom).or_default().push(st);
+    }
+    for list in by_domain.values_mut() {
+        list.sort_by_key(|a| std::cmp::Reverse(a.effective_priority()));
+    }
+
     // Non-destructive append-only backup: run directly (preview only when `-n/--dry-run` is specified)
     let _ = args.yes;
     let emit_per_target = !matches!(format, OutputFormat::Json);
-    let mut reports: Vec<SyncBackupReport> = Vec::with_capacity(online_targets.len());
-    for st in &online_targets {
-        if matches!(format, OutputFormat::Text) {
-            if args.dry_run {
-                println!("=== バックアップ予定プレビュー -> [{}] ===", st.id);
+    let mut reports: Vec<SyncBackupReport> = Vec::new();
+    for dom in &domain_order {
+        let shards = &by_domain[dom];
+        for (idx, st) in shards.iter().enumerate() {
+            if matches!(format, OutputFormat::Text) {
+                if args.dry_run {
+                    println!("=== バックアップ予定プレビュー -> [{}] (domain={}) ===", st.id, dom);
+                } else {
+                    println!("=== バックアップ実行 -> [{}] (domain={}) ===", st.id, dom);
+                }
+            }
+            let rep = cmd_sync_backup(
+                config_path,
+                SyncBackupOpts {
+                    dst_storage_id: &st.id,
+                    from_storage_id: from_filter,
+                    from_path_prefix,
+                    include_sidecars,
+                    skip_exported: args.skip_exported,
+                    limit,
+                    cooldown_every: args.cooldown_every,
+                    cooldown_secs: args.cooldown_secs,
+                    dry_run: args.dry_run,
+                    quiet,
+                    emit_output: emit_per_target,
+                },
+                format,
+            )?;
+            let hit_min_free = rep.stopped_min_free_gb;
+            let remaining_skipped = rep.skipped_min_free_gb;
+            reports.push(rep);
+            if !hit_min_free {
+                break;
+            }
+            if idx + 1 < shards.len() {
+                eprintln!(
+                    "通知: '{}' が min_free_gb 下限に到達したため、同一 backup_domain '{}' 内の次ストレージ '{}' へ自動切替します（残り {} 件）",
+                    st.id,
+                    dom,
+                    shards[idx + 1].id,
+                    remaining_skipped
+                );
             } else {
-                println!("=== バックアップ実行 -> [{}] ===", st.id);
+                eprintln!(
+                    "警告: backup_domain '{}' 内の全ストレージが min_free_gb 下限に到達したため安全停止しました（未同期 {} 件）。新しい NAS を追加するか設定を確認してください。",
+                    dom,
+                    remaining_skipped
+                );
             }
         }
-        let rep = cmd_sync_backup(
-            config_path,
-            SyncBackupOpts {
-                dst_storage_id: &st.id,
-                from_storage_id: from_filter,
-                include_sidecars,
-                skip_exported: args.skip_exported,
-                limit,
-                cooldown_every: args.cooldown_every,
-                cooldown_secs: args.cooldown_secs,
-                dry_run: args.dry_run,
-                quiet,
-                emit_output: emit_per_target,
-            },
-            format,
-        )?;
-        reports.push(rep);
     }
 
     if matches!(format, OutputFormat::Json) {
@@ -11473,6 +11584,353 @@ fn cmd_backup(
             targets: reports,
         };
         println!("{}", serde_json::to_string_pretty(&out)?);
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BackupRestoreItemResult {
+    rel_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restored_file_id: Option<i64>,
+    byte_size: u64,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BackupRestoreReport {
+    dry_run: bool,
+    backup_storage_id: String,
+    dst_storage_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_prefix: Option<String>,
+    candidates: usize,
+    restored: usize,
+    would_restore: usize,
+    skipped_identical: usize,
+    conflicts: usize,
+    errors: usize,
+    bytes_restored: u64,
+    items: Vec<BackupRestoreItemResult>,
+}
+
+fn cmd_backup_restore(
+    config_path: &Path,
+    restore_spec: &str,
+    args: &BackupArgs,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let (backup_id_opt, path_prefix) =
+        resolve_storage_and_path_target(config_path, Some(restore_spec), None, None)?;
+    let backup_id = backup_id_opt.ok_or_else(|| {
+        anyhow::anyhow!(
+            "`--restore` requires `<BACKUP_STORAGE>` or `<BACKUP_STORAGE>:<path>` (got `{restore_spec}`)"
+        )
+    })?;
+    let dst_id = args.to.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("`backup --restore` requires `--to <DST_STORAGE>` to specify the destination managed storage")
+    })?;
+    if backup_id == dst_id {
+        anyhow::bail!("restore source and destination storage cannot be the same (`{backup_id}`)");
+    }
+
+    let cfg = Config::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+
+    let backup_st = cfg
+        .storages
+        .iter()
+        .find(|s| s.id == backup_id)
+        .ok_or_else(|| anyhow::anyhow!("backup storage '{backup_id}' is not configured"))?;
+    let dst_st = cfg
+        .storages
+        .iter()
+        .find(|s| s.id == dst_id)
+        .ok_or_else(|| anyhow::anyhow!("destination storage '{dst_id}' is not configured"))?;
+
+    if !dst_st.allows_mutation() || dst_st.tier == StorageTier::Backup {
+        anyhow::bail!(
+            "refusing to restore into protected/backup storage '{}' (tier={}, access_mode={}, backup_mode={})",
+            dst_st.id,
+            dst_st.tier,
+            dst_st.access_mode,
+            dst_st.backup_mode
+        );
+    }
+    if !backup_st.root.is_dir() {
+        anyhow::bail!(
+            "backup storage '{}' is offline/inaccessible: {}",
+            backup_st.id,
+            backup_st.root.display()
+        );
+    }
+    if !dst_st.root.is_dir() {
+        anyhow::bail!(
+            "destination storage '{}' is offline/inaccessible: {}",
+            dst_st.id,
+            dst_st.root.display()
+        );
+    }
+
+    let mut db = if args.dry_run {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        let db = Database::open(&cfg.general.db_path)?;
+        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
+        db
+    };
+
+    for st in [backup_st, dst_st] {
+        let expected_vid = st
+            .volume_id
+            .clone()
+            .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
+        if !verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok() {
+            anyhow::bail!(
+                "storage '{}' failed .wing-volume-id check (Fail Closed)",
+                st.id
+            );
+        }
+    }
+
+    let limit = (args.limit > 0).then_some(args.limit);
+    let candidates = db.select_backup_restore_candidates(
+        &backup_st.id,
+        path_prefix.as_deref(),
+        !args.no_sidecars,
+        limit,
+    )?;
+
+    if !args.dry_run && !args.yes && !candidates.is_empty() && matches!(format, OutputFormat::Text) {
+        let total_bytes: u64 = candidates.iter().map(|c| c.byte_size).sum();
+        if !ux::confirm_yes_no(&format!(
+            "バックアップ [{}] から [{}] へ {} 件（{}）をハッシュ検証コピーで復元しますか？（バックアップ側は非破壊）",
+            backup_st.id,
+            dst_st.id,
+            candidates.len(),
+            human_bytes(total_bytes)
+        ))? {
+            println!("復元をキャンセルしました。");
+            return Ok(());
+        }
+    }
+
+    let op_group_id = format!("backup-restore-{}", chrono::Utc::now().timestamp_millis());
+    let mut report = BackupRestoreReport {
+        dry_run: args.dry_run,
+        backup_storage_id: backup_st.id.clone(),
+        dst_storage_id: dst_st.id.clone(),
+        path_prefix: path_prefix.clone(),
+        candidates: candidates.len(),
+        restored: 0,
+        would_restore: 0,
+        skipped_identical: 0,
+        conflicts: 0,
+        errors: 0,
+        bytes_restored: 0,
+        items: Vec::with_capacity(candidates.len()),
+    };
+
+    for cand in candidates {
+        let src_abs = match safe_join_rel_path(&backup_st.root, &cand.rel_path, false) {
+            Ok(p) => p,
+            Err(err) => {
+                report.errors += 1;
+                report.items.push(BackupRestoreItemResult {
+                    rel_path: cand.rel_path,
+                    asset_id: cand.asset_id,
+                    restored_file_id: None,
+                    byte_size: cand.byte_size,
+                    status: "error".into(),
+                    detail: Some(err),
+                });
+                continue;
+            }
+        };
+        let dst_abs = match safe_join_rel_path(&dst_st.root, &cand.rel_path, false) {
+            Ok(p) => p,
+            Err(err) => {
+                report.errors += 1;
+                report.items.push(BackupRestoreItemResult {
+                    rel_path: cand.rel_path,
+                    asset_id: cand.asset_id,
+                    restored_file_id: None,
+                    byte_size: cand.byte_size,
+                    status: "error".into(),
+                    detail: Some(err),
+                });
+                continue;
+            }
+        };
+
+        let journal_id = if !args.dry_run {
+            Some(db.insert_journal_entry(&JournalEntryInput {
+                op_group_id: op_group_id.clone(),
+                op_type: "backup_restore".to_string(),
+                state: "planned".to_string(),
+                host_id: Some(cfg.host.id.clone()),
+                asset_id: cand.asset_id,
+                file_id: Some(cand.file_id),
+                src_storage_id: Some(backup_st.id.clone()),
+                src_rel_path: Some(cand.rel_path.clone()),
+                dst_storage_id: Some(dst_st.id.clone()),
+                dst_rel_path: Some(cand.rel_path.clone()),
+                expected_algo: Some(cand.hash_algo.as_str().to_string()),
+                expected_hash: Some(cand.hash_hex.clone()),
+                actual_hash: None,
+                byte_size: Some(cand.byte_size as i64),
+                error_message: None,
+            })?)
+        } else {
+            None
+        };
+
+        let copy_res = verified_copy_file(
+            &src_abs,
+            &dst_abs,
+            cand.hash_algo,
+            Some(&cand.hash_hex),
+            args.dry_run,
+        );
+
+        match copy_res.status {
+            CopyStatus::WouldCopy => {
+                report.would_restore += 1;
+                report.bytes_restored += cand.byte_size;
+                report.items.push(BackupRestoreItemResult {
+                    rel_path: cand.rel_path,
+                    asset_id: cand.asset_id,
+                    restored_file_id: None,
+                    byte_size: cand.byte_size,
+                    status: "would_restore".into(),
+                    detail: None,
+                });
+            }
+            CopyStatus::Copied | CopyStatus::SkippedIdentical => {
+                let is_copied = copy_res.status == CopyStatus::Copied;
+                let restored_fid = if !args.dry_run {
+                    Some(db.register_restored_backup_file(
+                        &dst_st.id,
+                        &cand,
+                        cand.mtime_ns,
+                        journal_id,
+                    )?)
+                } else {
+                    None
+                };
+                if is_copied {
+                    report.restored += 1;
+                    report.bytes_restored += cand.byte_size;
+                } else {
+                    report.skipped_identical += 1;
+                }
+                report.items.push(BackupRestoreItemResult {
+                    rel_path: cand.rel_path,
+                    asset_id: cand.asset_id,
+                    restored_file_id: restored_fid,
+                    byte_size: cand.byte_size,
+                    status: if is_copied {
+                        "restored".into()
+                    } else {
+                        "skipped_identical".into()
+                    },
+                    detail: copy_res.detail,
+                });
+            }
+            CopyStatus::ConflictDifferentContent => {
+                if let Some(jid) = journal_id {
+                    let _ = db.update_journal_state(
+                        jid,
+                        "failed",
+                        copy_res.hash_hex.as_deref(),
+                        copy_res.detail.as_deref(),
+                    );
+                }
+                report.conflicts += 1;
+                report.items.push(BackupRestoreItemResult {
+                    rel_path: cand.rel_path,
+                    asset_id: cand.asset_id,
+                    restored_file_id: None,
+                    byte_size: cand.byte_size,
+                    status: "conflict".into(),
+                    detail: copy_res.detail,
+                });
+            }
+            CopyStatus::MissingSource | CopyStatus::Failed => {
+                if let Some(jid) = journal_id {
+                    let _ = db.update_journal_state(
+                        jid,
+                        "failed",
+                        None,
+                        copy_res.detail.as_deref(),
+                    );
+                }
+                report.errors += 1;
+                report.items.push(BackupRestoreItemResult {
+                    rel_path: cand.rel_path,
+                    asset_id: cand.asset_id,
+                    restored_file_id: None,
+                    byte_size: cand.byte_size,
+                    status: "error".into(),
+                    detail: copy_res.detail,
+                });
+            }
+        }
+    }
+
+    if !args.dry_run && (report.restored > 0 || report.skipped_identical > 0) {
+        refresh_summaries_with_spinner(&db, quiet);
+    }
+
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Jsonl => {
+            for item in &report.items {
+                println!("{}", serde_json::to_string(item)?);
+            }
+        }
+        OutputFormat::Text => {
+            let prefix = if report.dry_run { "[dry-run] " } else { "" };
+            println!(
+                "{prefix}Backup Restore [{}] -> [{}]: candidates={} restored={} would_restore={} skipped_identical={} conflicts={} errors={} bytes={}",
+                report.backup_storage_id,
+                report.dst_storage_id,
+                report.candidates,
+                report.restored,
+                report.would_restore,
+                report.skipped_identical,
+                report.conflicts,
+                report.errors,
+                human_bytes(report.bytes_restored)
+            );
+            for item in report.items.iter().take(50) {
+                let detail = item
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(" — {d}"))
+                    .unwrap_or_default();
+                println!(
+                    "  - [{:<17}] {} ({}, asset={:?}){}",
+                    item.status,
+                    item.rel_path,
+                    human_bytes(item.byte_size),
+                    item.asset_id,
+                    detail
+                );
+            }
+            if report.items.len() > 50 {
+                println!("  ... and {} more", report.items.len() - 50);
+            }
+        }
     }
 
     Ok(())
@@ -11817,6 +12275,9 @@ fn cmd_benchmark(
         access_mode: AccessMode::ReadOnly,
         backup_mode: BackupMode::None,
         failure_domain: None,
+        backup_domain: None,
+        sealed: false,
+        min_free_gb: None,
         volume_id: None,
         priority: None,
         io_workers: None,
@@ -12546,6 +13007,9 @@ backup_mode = "external"
                     access_mode: AccessMode::Managed,
                     backup_mode: BackupMode::None,
                     failure_domain: Some("ikaros-sata-d".into()),
+                    backup_domain: None,
+                    sealed: false,
+                    min_free_gb: None,
                     volume_id: None,
                     priority: Some(65),
                     io_workers: None,
@@ -12559,6 +13023,9 @@ backup_mode = "external"
                     access_mode: AccessMode::Managed,
                     backup_mode: BackupMode::None,
                     failure_domain: Some("ikaros-nvme-j".into()),
+                    backup_domain: None,
+                    sealed: false,
+                    min_free_gb: None,
                     volume_id: None,
                     priority: Some(110),
                     io_workers: None,
@@ -12572,6 +13039,9 @@ backup_mode = "external"
                     access_mode: AccessMode::Managed,
                     backup_mode: BackupMode::Managed,
                     failure_domain: Some("nas-eagle".into()),
+                    backup_domain: None,
+                    sealed: false,
+                    min_free_gb: None,
                     volume_id: None,
                     priority: Some(20),
                     io_workers: Some(4),
@@ -12713,6 +13183,9 @@ backup_mode = "external"
                     access_mode: AccessMode::Managed,
                     backup_mode: BackupMode::None,
                     failure_domain: Some("dom-hot".into()),
+                    backup_domain: None,
+                    sealed: false,
+                    min_free_gb: None,
                     volume_id: None,
                     priority: None,
                     io_workers: None,
@@ -12726,6 +13199,9 @@ backup_mode = "external"
                     access_mode: AccessMode::ReadOnly,
                     backup_mode: BackupMode::External,
                     failure_domain: Some("dom-nas".into()),
+                    backup_domain: None,
+                    sealed: false,
+                    min_free_gb: None,
                     volume_id: None,
                     priority: None,
                     io_workers: None,
@@ -13042,6 +13518,9 @@ backup_mode = "external"
                     access_mode: AccessMode::Managed,
                     backup_mode: BackupMode::Managed,
                     failure_domain: Some("nas-eagle".into()),
+                    backup_domain: None,
+                    sealed: false,
+                    min_free_gb: None,
                     volume_id: None,
                     priority: None,
                     io_workers: None,
@@ -13055,6 +13534,9 @@ backup_mode = "external"
                     access_mode: AccessMode::ReadOnly,
                     backup_mode: BackupMode::External,
                     failure_domain: Some("nas-saturn".into()),
+                    backup_domain: None,
+                    sealed: false,
+                    min_free_gb: None,
                     volume_id: None,
                     priority: None,
                     io_workers: None,
@@ -14063,6 +14545,9 @@ failure_domain = "local"
                 access_mode: AccessMode::Managed,
                 backup_mode: BackupMode::None,
                 failure_domain: Some("local".into()),
+                backup_domain: None,
+                sealed: false,
+                min_free_gb: None,
                 volume_id: None,
                 priority: Some(20),
                 io_workers: None,
@@ -14076,6 +14561,9 @@ failure_domain = "local"
                 access_mode: AccessMode::Managed,
                 backup_mode: BackupMode::None,
                 failure_domain: Some("local".into()),
+                backup_domain: None,
+                sealed: false,
+                min_free_gb: None,
                 volume_id: None,
                 priority: Some(10),
                 io_workers: None,
@@ -14783,5 +15271,236 @@ backup_mode = "none"
             db.get_journal_entry(planned_id).unwrap().unwrap().state,
             "planned"
         );
+    }
+
+    #[test]
+    fn sharded_backup_domain_sealed_target_and_restore_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let dst_restore_root = dir.path().join("restored");
+        let nas1_root = dir.path().join("nas1_sealed");
+        let nas2_root = dir.path().join("nas2_active");
+        std::fs::create_dir_all(hot_root.join("2024")).unwrap();
+        std::fs::create_dir_all(hot_root.join("2025/event_a")).unwrap();
+        std::fs::create_dir_all(hot_root.join("2025/event_b")).unwrap();
+        std::fs::create_dir_all(&dst_restore_root).unwrap();
+        std::fs::create_dir_all(nas1_root.join("2024")).unwrap();
+        std::fs::create_dir_all(&nas2_root).unwrap();
+
+        let p2024 = hot_root.join("2024/OLD_0001.JPG");
+        let p2025a = hot_root.join("2025/event_a/NEW_0001.JPG");
+        let p2025b = hot_root.join("2025/event_b/NEW_0002.JPG");
+        std::fs::write(&p2024, b"old-2024-photo-bytes").unwrap();
+        std::fs::write(&p2025a, b"new-2025-event-a-bytes").unwrap();
+        std::fs::write(&p2025b, b"new-2025-event-b-bytes").unwrap();
+        // Pre-existing backup on sealed nas1
+        std::fs::write(nas1_root.join("2024/OLD_0001.JPG"), b"old-2024-photo-bytes").unwrap();
+
+        let db_path = dir.path().join("shard_test.db");
+        let cfg_path = dir.path().join("wing-photovault.toml");
+        let toml_text = format!(
+            r#"[host]
+id = "host1"
+name = "Host 1"
+
+[general]
+db_path = '{}'
+log_dir = '{}'
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+
+[[storages]]
+id = "hdd_restore"
+root = '{}'
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-hdd"
+
+[[storages]]
+id = "nas_1"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-1"
+backup_domain = "nas_main"
+sealed = true
+
+[[storages]]
+id = "nas_2"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-2"
+backup_domain = "nas_main"
+sealed = false
+"#,
+            db_path.display(),
+            dir.path().join("logs").display(),
+            hot_root.display(),
+            dst_restore_root.display(),
+            nas1_root.display(),
+            nas2_root.display(),
+        );
+        std::fs::write(&cfg_path, toml_text).unwrap();
+
+        let cfg = Config::load(&cfg_path).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_host("host1", "Host 1", "windows").unwrap();
+        for s in &cfg.storages {
+            db.upsert_storage(s, "host1", StorageStatus::Online).unwrap();
+        }
+        let h2024 = hash_file(&p2024, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+        let h2025a = hash_file(&p2025a, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+        let h2025b = hash_file(&p2025b, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+
+        let mk = |st: &str, rel: &str, h: &str, sz: u64, role: FileRole| UpsertFileInput {
+            storage_id: st.into(),
+            rel_path: rel.into(),
+            file_name: rel.rsplit('/').next().unwrap_or(rel).into(),
+            file_stem: "IMG".into(),
+            ext: "jpg".into(),
+            byte_size: sz,
+            mtime_ns: 100,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: h.into(),
+            partial_hash: None,
+            metadata: None,
+        };
+        let r1 = db.start_scan_run("ssd_hot", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[
+                mk("ssd_hot", "2024/OLD_0001.JPG", &h2024, 20, FileRole::Original),
+                mk("ssd_hot", "2025/event_a/NEW_0001.JPG", &h2025a, 22, FileRole::Original),
+                mk("ssd_hot", "2025/event_b/NEW_0002.JPG", &h2025b, 22, FileRole::Original),
+            ],
+            r1,
+        )
+        .unwrap();
+        let r2 = db.start_scan_run("nas_1", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[mk("nas_1", "2024/OLD_0001.JPG", &h2024, 20, FileRole::Backup)],
+            r2,
+        )
+        .unwrap();
+        let orig_asset_id = db
+            .find(&FindFilter {
+                storage_id: Some("ssd_hot".into()),
+                path_contains: Some("OLD_0001".into()),
+                ..Default::default()
+            })
+            .unwrap()[0]
+            .asset_id;
+        drop(db);
+
+        // 1. Explicit `--to nas_1` (sealed = true) MUST fail closed!
+        let sealed_args = BackupArgs {
+            target: None,
+            to: Some("nas_1".into()),
+            from: None,
+            restore: None,
+            skip_exported: false,
+            no_sidecars: false,
+            limit: 0,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            yes: true,
+            dry_run: false,
+        };
+        assert!(cmd_backup(&cfg_path, &sealed_args, true, OutputFormat::Json).is_err());
+
+        // 2. Folder-targeted priority backup `ssd_hot:2025/event_a` copies ONLY event_a to nas_2
+        //    and NEVER re-copies 2024/OLD_0001.JPG (already in backup_domain = "nas_main" via nas_1)!
+        let target_args = BackupArgs {
+            target: Some("ssd_hot:2025/event_a".into()),
+            to: None,
+            from: None,
+            restore: None,
+            skip_exported: false,
+            no_sidecars: false,
+            limit: 0,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            yes: true,
+            dry_run: false,
+        };
+        cmd_backup(&cfg_path, &target_args, true, OutputFormat::Json).unwrap();
+        assert!(nas2_root.join("2025/event_a/NEW_0001.JPG").is_file());
+        assert!(!nas2_root.join("2025/event_b/NEW_0002.JPG").exists());
+        assert!(!nas2_root.join("2024/OLD_0001.JPG").exists());
+
+        // 3. Full backup copies remaining 2025/event_b to nas_2, still skipping 2024/OLD_0001.JPG!
+        let full_args = BackupArgs {
+            target: None,
+            to: None,
+            from: None,
+            restore: None,
+            skip_exported: false,
+            no_sidecars: false,
+            limit: 0,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            yes: true,
+            dry_run: false,
+        };
+        cmd_backup(&cfg_path, &full_args, true, OutputFormat::Json).unwrap();
+        assert!(nas2_root.join("2025/event_b/NEW_0002.JPG").is_file());
+        assert!(!nas2_root.join("2024/OLD_0001.JPG").exists());
+
+        // 4. Stats count nas_1 + nas_2 as ONE logical backup_domain ("nas_main") covering all 3 contents!
+        let db = Database::open_read_only(&db_path).unwrap();
+        let st = db.stats().unwrap();
+        assert_eq!(st.backed_up_contents, 3);
+        assert_eq!(st.backed_up_2plus_domains, 0);
+        assert_eq!(st.by_backup_domain.len(), 1);
+        assert_eq!(st.by_backup_domain[0].label, "nas_main");
+        assert_eq!(st.by_backup_domain[0].count, 3);
+        drop(db);
+
+        // 5. `backup --restore nas_1:2024/ --to hdd_restore` restores from sealed nas_1 preserving Asset ID!
+        let restore_args = BackupArgs {
+            target: None,
+            to: Some("hdd_restore".into()),
+            from: None,
+            restore: Some("nas_1:2024/".into()),
+            skip_exported: false,
+            no_sidecars: false,
+            limit: 0,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            yes: true,
+            dry_run: false,
+        };
+        cmd_backup(&cfg_path, &restore_args, true, OutputFormat::Json).unwrap();
+        assert!(dst_restore_root.join("2024/OLD_0001.JPG").is_file());
+        assert!(nas1_root.join("2024/OLD_0001.JPG").is_file());
+
+        let db = Database::open_read_only(&db_path).unwrap();
+        let restored_rows = db
+            .find(&FindFilter {
+                storage_id: Some("hdd_restore".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(restored_rows.len(), 1);
+        assert_eq!(restored_rows[0].rel_path, "2024/OLD_0001.JPG");
+        assert_eq!(restored_rows[0].asset_id, orig_asset_id);
+        assert_eq!(restored_rows[0].role, "original");
     }
 }

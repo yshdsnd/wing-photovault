@@ -251,6 +251,52 @@ pub fn detect_candidate_drives() -> Vec<DetectedDrive> {
     out
 }
 
+/// Query available free disk space (in bytes) for the filesystem containing `path`,
+/// using strictly safe Rust (`#![forbid(unsafe_code)]`) and injection-safe process invocation.
+/// Supports both local drives and Windows UNC SMB paths (`\\server\share\...`).
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    if !path.exists() {
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        // Pass path via environment variable so it is never interpolated into shell text.
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$p = $env:WINGPV_FREE_SPACE_PATH; $fso = New-Object -ComObject Scripting.FileSystemObject; $dn = $fso.GetDriveName($p); if ($dn) { [uint64]$fso.GetDrive($dn).AvailableSpace }",
+            ])
+            .env("WINGPV_FREE_SPACE_PATH", path)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.trim().parse::<u64>().ok()
+    }
+
+    #[cfg(not(windows))]
+    {
+        // POSIX `df -k -P -- <path>`: 4th column of line 2 is Available 1024-byte blocks.
+        let out = std::process::Command::new("df")
+            .args(["-k", "-P", "--"])
+            .arg(path)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let data_line = text.lines().nth(1)?;
+        let avail_kb: u64 = data_line.split_whitespace().nth(3)?.parse().ok()?;
+        avail_kb.checked_mul(1024)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -308,6 +308,17 @@ pub struct StorageConfig {
     pub backup_mode: BackupMode,
     #[serde(default)]
     pub failure_domain: Option<String>,
+    /// Logical backup domain for sharding one backup line across multiple NAS/HDDs
+    /// (independent of `failure_domain`; falls back to `failure_domain`, then `id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_domain: Option<String>,
+    /// When `true`, freezes new backup writes to this storage (e.g. a full NAS) while keeping it
+    /// active for backup coverage counts, verification, and `backup --restore`.
+    #[serde(default)]
+    pub sealed: bool,
+    /// Minimum free disk space guard in GB before writing new backup files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_gb: Option<u64>,
     /// Optional volume identity matched against `<root>/.wing-volume-id` (Fail Closed guard for removable USB HDDs).
     #[serde(default)]
     pub volume_id: Option<String>,
@@ -346,9 +357,29 @@ impl StorageConfig {
         tier_base + media_bonus
     }
 
+    /// Effective logical backup domain (`backup_domain` -> `failure_domain` -> `id`).
+    pub fn effective_backup_domain(&self) -> &str {
+        self.backup_domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.failure_domain
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(self.id.as_str())
+    }
+
     /// Core invariant (Fail Closed): read_only or external backup storages are never mutable by WING.
     pub fn allows_mutation(&self) -> bool {
         self.access_mode == AccessMode::Managed && self.backup_mode != BackupMode::External
+    }
+
+    /// Whether new backup files may be written to this storage (`allows_mutation() && !sealed`).
+    pub fn allows_backup_write(&self) -> bool {
+        self.allows_mutation() && !self.sealed
     }
 
     /// Core invariant: read_only, backup tier, or external backup storages are excluded from duplicate quarantine.
@@ -546,6 +577,9 @@ mod tests {
                 access_mode: AccessMode::Managed,
                 backup_mode: BackupMode::External,
                 failure_domain: Some("nas-eagle".into()),
+                backup_domain: None,
+                sealed: false,
+                min_free_gb: None,
                 volume_id: None,
                 priority: None,
                 io_workers: None,
@@ -565,6 +599,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-eagle".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -581,6 +618,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::Managed,
             failure_domain: Some("nas-eagle".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -640,6 +680,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::Managed,
             failure_domain: Some("nas-eagle".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: Some(6),
@@ -653,6 +696,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-saturn".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: Some(1),
@@ -666,6 +712,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,

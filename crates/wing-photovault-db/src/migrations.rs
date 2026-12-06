@@ -29,6 +29,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         V8_CONFLICT_REL_PATH_INDEX,
     ),
     (9, "v9_trash_records", V9_TRASH_RECORDS),
+    (10, "v10_storage_backup_domain", V10_STORAGE_BACKUP_DOMAIN),
 ];
 
 const V1_INITIAL_SCHEMA: &str = r#"
@@ -319,6 +320,11 @@ CREATE TABLE IF NOT EXISTS trash_records (
 CREATE INDEX IF NOT EXISTS idx_trash_status ON trash_records(status, trashed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trash_expires ON trash_records(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_trash_file_id ON trash_records(file_id);
+"#;
+
+const V10_STORAGE_BACKUP_DOMAIN: &str = r#"
+-- Phase 4.5: Logical backup_domain independent of failure_domain for multi-NAS capacity sharding.
+ALTER TABLE storages ADD COLUMN backup_domain TEXT;
 "#;
 
 pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {

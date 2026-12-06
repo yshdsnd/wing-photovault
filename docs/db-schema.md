@@ -42,6 +42,7 @@ erDiagram
 > - **Migration v7**（実装済み）: `catalog_meta`（`catalog_generation` 世代カウンタ）、`summary_cache`（書き込み時事前集計スナップショット＆オンデマンド集計キャッシュ）、および `idx_files_presence_content_storage(presence, content_id, storage_id)` カバリングインデックスを追加。
 > - **Migration v8**（実装済み）: 同パス内容衝突検出（`wingpv conflict`）高速化用のカバリングインデックス `idx_files_presence_rel_path_storage_content(presence, rel_path, storage_id, content_id)` を追加。
 > - **Migration v9**（実装済み）: 可逆な同一ボリュームゴミ箱管理用の `trash_records` テーブル（`expires_at` / `is_last_copy` / `status` インデックス付き）を追加。
+> - **Migration v10**（実装済み）: 複数 NAS 容量分割バックアップ用の `storages.backup_domain` カラム（`failure_domain` と独立・省略時は `failure_domain` へフォールバック）を追加。
 
 ### 3.1 `schema_migrations`
 適用済みマイグレーションのバージョン履歴を管理する。

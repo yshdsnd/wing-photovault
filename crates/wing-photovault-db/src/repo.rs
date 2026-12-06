@@ -1232,9 +1232,9 @@ impl Database {
         self.conn.execute(
             "INSERT INTO storages (
                 id, root_path, media_type, tier, priority, volume_id, access_mode, backup_mode,
-                status, failure_domain, last_seen_at, created_at, updated_at
+                status, failure_domain, backup_domain, last_seen_at, created_at, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
              ON CONFLICT(id) DO UPDATE SET
                root_path = excluded.root_path,
                media_type = excluded.media_type,
@@ -1245,6 +1245,7 @@ impl Database {
                backup_mode = excluded.backup_mode,
                status = excluded.status,
                failure_domain = COALESCE(excluded.failure_domain, storages.failure_domain),
+               backup_domain = excluded.backup_domain,
                last_seen_at = COALESCE(excluded.last_seen_at, storages.last_seen_at),
                updated_at = excluded.updated_at",
             params![
@@ -1258,6 +1259,7 @@ impl Database {
                 storage.backup_mode.as_str(),
                 status.as_str(),
                 storage.failure_domain,
+                storage.backup_domain,
                 last_seen,
                 now
             ],
@@ -3238,15 +3240,18 @@ impl Database {
         Ok(found.is_some())
     }
 
-    /// Select present files whose `content_id` does not yet exist on the destination backup
-    /// failure domain (`dst_domain`), deduplicated per `content_id` preferring `hot` > `archive` > `inbox` > `backup`.
+    /// Select present files whose `content_id` does not yet exist on the destination logical
+    /// backup domain (`dst_domain`), deduplicated per `content_id` preferring `hot` > `warm` > `archive` > `inbox` > `backup`.
+    /// Supports optional `src_storage_filter` and boundary-aware `src_path_prefix` (`storage:path`).
     /// When `skip_exported` is true, `role = 'exported'` derivative files are omitted **only** when
     /// their parent `asset_id` already has a present non-exported original backed up on `dst_domain` (Fail Closed).
+    #[allow(clippy::too_many_arguments)]
     pub fn select_sync_backup_candidates(
         &self,
         dst_storage_id: &str,
         dst_domain: &str,
         src_storage_filter: Option<&str>,
+        src_path_prefix: Option<&str>,
         include_sidecars: bool,
         skip_exported: bool,
         limit: Option<usize>,
@@ -3260,7 +3265,7 @@ impl Database {
              JOIN contents c ON c.id = f.content_id
              WHERE f.presence = 'present'
                AND f.content_id IS NOT NULL
-               AND f.role != 'quarantined'
+               AND f.role NOT IN ('quarantined', 'trashed', 'deleted')
                AND f.storage_id != ?
                AND NOT EXISTS (
                    SELECT 1
@@ -3268,7 +3273,7 @@ impl Database {
                    JOIN storages sb ON sb.id = fb.storage_id
                    WHERE fb.content_id = f.content_id
                      AND fb.presence = 'present'
-                     AND (fb.storage_id = ? OR (sb.tier = 'backup' AND COALESCE(NULLIF(TRIM(sb.failure_domain), ''), sb.id) = ?))
+                     AND (fb.storage_id = ? OR (sb.tier = 'backup' AND COALESCE(NULLIF(TRIM(sb.backup_domain), ''), NULLIF(TRIM(sb.failure_domain), ''), sb.id) = ?))
                )",
         );
         let mut binds: Vec<rusqlite::types::Value> = vec![
@@ -3290,8 +3295,8 @@ impl Database {
                         JOIN storages so ON so.id = fo.storage_id
                         WHERE fo.asset_id = f.asset_id
                           AND fo.presence = 'present'
-                          AND fo.role NOT IN ('exported', 'sidecar', 'quarantined')
-                          AND (fo.storage_id = ? OR (so.tier = 'backup' AND COALESCE(NULLIF(TRIM(so.failure_domain), ''), so.id) = ?))
+                          AND fo.role NOT IN ('exported', 'sidecar', 'quarantined', 'trashed', 'deleted')
+                          AND (fo.storage_id = ? OR (so.tier = 'backup' AND COALESCE(NULLIF(TRIM(so.backup_domain), ''), NULLIF(TRIM(so.failure_domain), ''), so.id) = ?))
                     )
                 )",
             );
@@ -3301,6 +3306,16 @@ impl Database {
         if let Some(src) = src_storage_filter {
             sql.push_str(" AND f.storage_id = ?");
             binds.push(src.to_string().into());
+        }
+        if let Some(pfx) = src_path_prefix {
+            let norm = pfx.replace('\\', "/").trim_matches('/').to_string();
+            if !norm.is_empty() {
+                sql.push_str(
+                    " AND (LOWER(f.rel_path) = LOWER(?) OR LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\')",
+                );
+                binds.push(norm.clone().into());
+                binds.push(escape_like_prefix_dir(&norm).into());
+            }
         }
         sql.push_str(
             " ORDER BY s.priority DESC,
@@ -3363,6 +3378,154 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    /// Select present files on a backup storage for disaster/accident restore (`wingpv backup --restore`),
+    /// optionally scoped by boundary-aware `path_prefix` (`<backup_storage>:<path>`).
+    pub fn select_backup_restore_candidates(
+        &self,
+        backup_storage_id: &str,
+        path_prefix: Option<&str>,
+        include_sidecars: bool,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<SyncBackupCandidateRow>> {
+        let mut sql = String::from(
+            "SELECT f.id, f.asset_id, f.content_id, f.storage_id, s.tier, f.rel_path,
+                    f.file_name, f.file_stem, f.ext, f.byte_size, f.mtime_ns, f.ctime_ns,
+                    c.media_kind, c.format, f.role, c.hash_algo, c.hash_hex, c.partial_hash
+             FROM files f
+             JOIN storages s ON s.id = f.storage_id
+             JOIN contents c ON c.id = f.content_id
+             WHERE f.storage_id = ?
+               AND f.presence = 'present'
+               AND f.content_id IS NOT NULL
+               AND f.role NOT IN ('quarantined', 'trashed', 'deleted')",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = vec![backup_storage_id.to_string().into()];
+        if !include_sidecars {
+            sql.push_str(" AND f.role != 'sidecar'");
+        }
+        if let Some(pfx) = path_prefix {
+            let norm = pfx.replace('\\', "/").trim_matches('/').to_string();
+            if !norm.is_empty() {
+                sql.push_str(
+                    " AND (LOWER(f.rel_path) = LOWER(?) OR LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\')",
+                );
+                binds.push(norm.clone().into());
+                binds.push(escape_like_prefix_dir(&norm).into());
+            }
+        }
+        sql.push_str(" ORDER BY f.rel_path ASC, f.id ASC");
+        if let Some(lim) = limit {
+            if lim > 0 {
+                sql.push_str(" LIMIT ?");
+                binds.push((lim as i64).into());
+            }
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+            let mk_str: String = r.get(12)?;
+            let media_kind = match mk_str.as_str() {
+                "image" => MediaKind::Image,
+                "raw" => MediaKind::Raw,
+                "video" => MediaKind::Video,
+                _ => MediaKind::Other,
+            };
+            let algo_str: String = r.get(15)?;
+            let hash_algo = match algo_str.as_str() {
+                "sha256" => HashAlgorithm::Sha256,
+                _ => HashAlgorithm::Blake3,
+            };
+            Ok(SyncBackupCandidateRow {
+                file_id: r.get(0)?,
+                asset_id: r.get(1)?,
+                content_id: r.get(2)?,
+                src_storage_id: r.get(3)?,
+                src_tier: r.get(4)?,
+                rel_path: r.get(5)?,
+                file_name: r.get(6)?,
+                file_stem: r.get(7)?,
+                ext: r.get(8)?,
+                byte_size: r.get::<_, i64>(9)?.max(0) as u64,
+                mtime_ns: r.get(10)?,
+                ctime_ns: r.get(11)?,
+                media_kind,
+                format: r.get(13)?,
+                role: r.get(14)?,
+                hash_algo,
+                hash_hex: r.get(16)?,
+                partial_hash: r.get(17)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically register a file restored from backup onto `dst_storage_id`, preserving its
+    /// `asset_id` and `content_id`, and commit its `operation_journal` row.
+    pub fn register_restored_backup_file(
+        &mut self,
+        dst_storage_id: &str,
+        src: &SyncBackupCandidateRow,
+        restored_mtime_ns: i64,
+        journal_id: Option<i64>,
+    ) -> DbResult<i64> {
+        let now = Utc::now().to_rfc3339();
+        let restored_role = if src.role == "backup" {
+            "original"
+        } else {
+            src.role.as_str()
+        };
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO files (
+                storage_id, rel_path, file_name, file_stem, ext, byte_size, mtime_ns, ctime_ns,
+                content_id, asset_id, role, presence, last_seen_at, last_verified_at,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'present', ?12, ?12, ?12, ?12)
+             ON CONFLICT(storage_id, rel_path) DO UPDATE SET
+                byte_size = excluded.byte_size,
+                mtime_ns = excluded.mtime_ns,
+                content_id = excluded.content_id,
+                asset_id = COALESCE(excluded.asset_id, files.asset_id),
+                role = excluded.role,
+                presence = 'present',
+                last_seen_at = excluded.last_seen_at,
+                last_verified_at = excluded.last_verified_at,
+                updated_at = excluded.updated_at",
+            params![
+                dst_storage_id,
+                src.rel_path,
+                src.file_name,
+                src.file_stem,
+                src.ext,
+                src.byte_size as i64,
+                restored_mtime_ns,
+                src.ctime_ns,
+                src.content_id,
+                src.asset_id,
+                restored_role,
+                now,
+            ],
+        )?;
+        let file_id: i64 = tx.query_row(
+            "SELECT id FROM files WHERE storage_id = ?1 AND rel_path = ?2",
+            params![dst_storage_id, src.rel_path],
+            |r| r.get(0),
+        )?;
+        if let Some(jid) = journal_id {
+            tx.execute(
+                "UPDATE operation_journal SET state = 'committed', updated_at = ?1 WHERE id = ?2",
+                params![now, jid],
+            )?;
+        }
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok(file_id)
     }
 
     /// Select present files with recorded hashes on a storage for integrity verification,
@@ -4623,7 +4786,7 @@ impl Database {
         // 1. Load non-quarantine storages ordered: backup rows first, then priority DESC, id ASC.
         let mut st_stmt = self.conn.prepare(
             "SELECT s.id, s.tier, s.media_type, s.priority,
-                    COALESCE(NULLIF(TRIM(s.failure_domain), ''), s.id)
+                    COALESCE(NULLIF(TRIM(s.backup_domain), ''), NULLIF(TRIM(s.failure_domain), ''), s.id)
              FROM storages s
              WHERE s.tier != 'quarantine'
              ORDER BY CASE WHEN s.tier = 'backup' THEN 0 ELSE 1 END ASC,
@@ -4837,7 +5000,7 @@ impl Database {
                     JOIN storages s ON s.id = f.storage_id
                     WHERE f.presence = 'present' AND f.content_id IS NOT NULL AND s.tier = 'backup'
                     GROUP BY f.content_id
-                    HAVING COUNT(DISTINCT COALESCE(NULLIF(TRIM(s.failure_domain), ''), s.id)) >= 2
+                    HAVING COUNT(DISTINCT COALESCE(NULLIF(TRIM(s.backup_domain), ''), NULLIF(TRIM(s.failure_domain), ''), s.id)) >= 2
                  )",
                 [],
                 |r| r.get(0),
@@ -4846,7 +5009,7 @@ impl Database {
                 "SELECT domain, COUNT(*), COALESCE(SUM(byte_size), 0)
                  FROM (
                     SELECT DISTINCT
-                           COALESCE(NULLIF(TRIM(s.failure_domain), ''), s.id) AS domain,
+                           COALESCE(NULLIF(TRIM(s.backup_domain), ''), NULLIF(TRIM(s.failure_domain), ''), s.id) AS domain,
                            f.content_id,
                            c.byte_size
                     FROM files f
@@ -4916,7 +5079,7 @@ impl Database {
                         JOIN storages s ON s.id = f.storage_id
                         {w} AND f.presence = 'present' AND f.content_id IS NOT NULL AND s.tier = 'backup'
                         GROUP BY f.content_id
-                        HAVING COUNT(DISTINCT COALESCE(NULLIF(TRIM(s.failure_domain), ''), s.id)) >= 2
+                        HAVING COUNT(DISTINCT COALESCE(NULLIF(TRIM(s.backup_domain), ''), NULLIF(TRIM(s.failure_domain), ''), s.id)) >= 2
                      )"
                 ),
                 rusqlite::params_from_iter(b.clone()),
@@ -4927,7 +5090,7 @@ impl Database {
                     "SELECT domain, COUNT(*), COALESCE(SUM(byte_size), 0)
                      FROM (
                         SELECT DISTINCT
-                               COALESCE(NULLIF(TRIM(s.failure_domain), ''), s.id) AS domain,
+                               COALESCE(NULLIF(TRIM(s.backup_domain), ''), NULLIF(TRIM(s.failure_domain), ''), s.id) AS domain,
                                f.content_id,
                                c.byte_size
                         FROM files f
@@ -6840,6 +7003,9 @@ impl Database {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: Some("bench-nvme".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -6853,6 +7019,9 @@ impl Database {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("bench-nas".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -7524,6 +7693,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: Some("pc-nvme-g".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -7537,6 +7709,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-eagle".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -7622,6 +7797,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -7685,6 +7863,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -7866,6 +8047,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-eagle".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -8028,6 +8212,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-eagle".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -8170,6 +8357,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -8263,6 +8453,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -8462,6 +8655,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -8623,6 +8819,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: Some("pc-nvme".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -8636,6 +8835,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-eagle".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -8756,6 +8958,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -8769,6 +8974,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -8972,6 +9180,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -9064,6 +9275,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -9077,6 +9291,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("eagle".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -9474,7 +9691,7 @@ mod tests {
     #[test]
     fn operation_journal_lifecycle_and_verify_candidates_work() {
         let mut db = Database::open_in_memory().unwrap();
-        assert_eq!(db.status().unwrap().schema_version, 9);
+        assert_eq!(db.status().unwrap().schema_version, 10);
 
         db.upsert_host("h1", "Host", "windows").unwrap();
         let hot = StorageConfig {
@@ -9485,6 +9702,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: None,
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -9498,6 +9718,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("eagle".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -9684,6 +9907,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: Some("pc-nvme".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -9697,6 +9923,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::Managed,
             failure_domain: Some("nas-eagle".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -9710,6 +9939,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("nas-saturn".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -9780,6 +10012,7 @@ mod tests {
                 "nas_backup_eagle",
                 "nas-eagle",
                 None,
+                None,
                 false,
                 false,
                 None,
@@ -9807,6 +10040,9 @@ mod tests {
                 BackupMode::None
             },
             failure_domain: Some(id.into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority,
             io_workers: None,
@@ -9895,7 +10131,7 @@ mod tests {
 
         // Sync-backup source selection prefers highest priority online copy!
         let cands = db
-            .select_sync_backup_candidates("nas_bak", "nas_bak", None, false, false, None)
+            .select_sync_backup_candidates("nas_bak", "nas_bak", None, None, false, false, None)
             .unwrap();
         assert_eq!(cands.len(), 2);
         let c1 = cands.iter().find(|c| c.hash_hex == "hash_photo1").unwrap();
@@ -9918,6 +10154,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("nas".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: Some(0),
             io_workers: None,
@@ -10077,6 +10316,9 @@ mod tests {
                 BackupMode::None
             },
             failure_domain: Some(domain.into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -10174,6 +10416,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: Some("pc".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: None,
             io_workers: None,
@@ -10263,6 +10508,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: Some("pc".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: Some(100),
             io_workers: None,
@@ -10276,6 +10524,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::Managed,
             failure_domain: Some("nas".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: Some(20),
             io_workers: None,
@@ -10409,14 +10660,14 @@ mod tests {
 
         // Without skip_exported: exp1, raw2, exp2 are all candidates (3 items)
         let all_cands = db
-            .select_sync_backup_candidates("nas_bak", "nas", None, false, false, None)
+            .select_sync_backup_candidates("nas_bak", "nas", None, None, false, false, None)
             .unwrap();
         assert_eq!(all_cands.len(), 3);
 
         // With skip_exported: exp1 is skipped (parent raw1 is backed up on nas),
         // while raw2 AND exp2 remain candidates (parent raw2 is NOT backed up yet — Fail Closed!)
         let filtered = db
-            .select_sync_backup_candidates("nas_bak", "nas", None, false, true, None)
+            .select_sync_backup_candidates("nas_bak", "nas", None, None, false, true, None)
             .unwrap();
         let hashes: Vec<&str> = filtered.iter().map(|c| c.hash_hex.as_str()).collect();
         assert_eq!(hashes.len(), 2);
@@ -10437,6 +10688,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: Some("local".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             priority: Some(10),
             io_workers: None,
@@ -10709,6 +10963,9 @@ mod tests {
             access_mode: AccessMode::Managed,
             backup_mode: BackupMode::None,
             failure_domain: Some("pc".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             io_workers: None,
             exclude_paths: vec![],
@@ -10722,6 +10979,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("nas1".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             io_workers: None,
             exclude_paths: vec![],
@@ -10735,6 +10995,9 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             backup_mode: BackupMode::External,
             failure_domain: Some("nas2".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
             volume_id: None,
             io_workers: None,
             exclude_paths: vec![],

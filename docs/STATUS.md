@@ -177,12 +177,12 @@
 - [x] **`quarantine` の統一感向上（`trash` と合わせて整備）**:
   - `quarantine --restore <SPEC>` / `--trash <SPEC>` を単一・範囲 `1-5`・カンマ指定に対応させ、`--trash-all` を追加済み。
   - `tier = "quarantine"` ストレージ未設定時は、各管理ストレージ直下の隠しフォルダ `.wing-photovault-quarantine/` へ同一ボリューム内 O(1) リネーム退避するフォールバックを追加（スキャナ自動除外）。
-- [ ] **複数 NAS 容量分割バックアップ（`backup_domain`）・満杯凍結（`sealed`）・空き容量下限ガード（`min_free_gb`）（仕様確定・未実装）**:
-  - `[[storages]]` に `backup_domain`（論理バックアップ系統、`failure_domain` とは独立・省略時は `failure_domain` へフォールバック）・`sealed`（満杯凍結）・`min_free_gb`（空き容量下限ガード＆同ドメイン内次ストレージへの自動切替）を追加。
+- [x] **複数 NAS 容量分割バックアップ（`backup_domain`）・満杯凍結（`sealed`）・空き容量下限ガード（`min_free_gb`）**:
+  - `[[storages]]`（`StorageConfig`）に `backup_domain`（Schema v10 `storages.backup_domain`、`failure_domain` と独立・省略時は `failure_domain` へフォールバック）・`sealed`（満杯凍結）・`min_free_gb`（空き容量下限ガード＆同ドメイン内次ストレージへの自動切替、`platform::available_disk_bytes` 実装）を追加済み。
   - 同一 `backup_domain` 内のいずれかにコピーがあればバックアップ済みと判定し、`NAS1`（過去分・凍結）＋`NAS2`（新着分）のように複数 NAS へ容量分割しても重複コピーせず、`check` / `stats` も正確に集計。
-- [ ] **`backup [TARGET]`（フォルダ単位優先バックアップ）＆ `backup --restore <BACKUP[:path]> --to <DST>`（災害・故障時の本復元）（仕様確定・未実装）**:
-  - `backup` で `storage:path` による特定イベントフォルダの優先バックアップに対応。
-  - 媒体故障・誤削除時に、バックアップストレージから管理ストレージへ元パス構造・Asset ID 維持のままハッシュ検証コピー復元＆DB 登録する `--restore` を追加（バックアップ側は非破壊、`-n` プレビュー対応）。
+- [x] **`backup [TARGET]`（フォルダ単位優先バックアップ）＆ `backup --restore <BACKUP[:path]> --to <DST>`（災害・故障時の本復元）**:
+  - `backup` で `storage:path` による特定イベントフォルダの優先バックアップに対応済み。
+  - 媒体故障・誤削除時に、バックアップストレージから管理ストレージへ元パス構造・Asset ID 維持のままハッシュ検証コピー復元＆DB 登録する `--restore` を実装済み（バックアップ側は非破壊、`-n` プレビュー・`y/N` 確認対応）。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:
