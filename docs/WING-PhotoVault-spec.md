@@ -110,10 +110,10 @@ WING-UI: Windows 11 x64 を先行対象とし、macOS 対応を視野に入れ�
 - **アクセス権限（access_mode）**: `managed`（WINGが書き込み可） / `read_only`（参照・検証・復元元のみ。Coreで変更操作を拒否し重複削除候補から除外）
 - **接続・健全状態（status）**: `online` / `offline` / `failed` / `retired`（ファイルの存在状態 `present` / `missing` / `corrupted` とは別軸で管理し、未接続を消失とみなさない）
 - **障害ドメイン（failure_domain）**: 同一物理ディスクや同一NAS筐体上の複数コピーを独立した冗長性とみなさない（RAIDとバックアップも区別する）
-- **論理バックアップセット（backup_set）・凍結（sealed）・空き容量下限（min_free_gb）** *(Phase 4.5 続き・実装予定)*:
-  - `backup_set`: 複数 NAS に容量分割して 1 セットのバックアップを構成するための論理グループ名（`failure_domain` とは独立。省略時はストレージ ID ごとに別セット＝従来互換）。同一 `backup_set` 内のいずれかにコピーがあれば「そのセットにはバックアップ済み」と判定し、過去分の重複コピーを防ぐ。
+- **論理バックアップドメイン（backup_domain）・凍結（sealed）・空き容量下限（min_free_gb）** *(Phase 4.5 続き・実装予定)*:
+  - `backup_domain`: 複数 NAS に容量分割して 1 系統のバックアップを構成するための論理ドメイン名（`failure_domain` とは独立。省略時は `failure_domain`、それも未設定なら `id` へフォールバック＝従来互換）。同一 `backup_domain` 内のいずれかにコピーがあれば「そのバックアップ系統にはバックアップ済み」と判定し、過去分の重複コピーを防ぐ。
   - `sealed`: 満杯になった Managed Backup の新規書き込み停止フラグ（`true` で新規投入をスキップし、既存バックアップの参照・復元元・集計対象として維持）。
-  - `min_free_gb`: 書き込み前の空き容量下限ガード（GB）。下限を下回る前に安全停止し、同一 `backup_set` 内に別の空き Managed Backup があれば自動で次ストレージへ切り替える。
+  - `min_free_gb`: 書き込み前の空き容量下限ガード（GB）。下限を下回る前に安全停止し、同一 `backup_domain` 内に別の空き Managed Backup があれば自動で次ストレージへ切り替える。
 
 オフラインストレージと故障復元:
 - オリジナルがオフラインでも、ローカルSSD上のカタログ・EXIF・評価・永続縮小サムネイルから検索・閲覧できるようにする。
@@ -128,7 +128,7 @@ WING-UI: Windows 11 x64 を先行対象とし、macOS 対応を視野に入れ�
 - SMB/UNC（例: `\\eagle\...`）およびマップ済みドライブの両方に対応。ドライブ文字の変更に影響されにくいよう、設定上の固定ストレージIDとホスト別マウントパスで管理する。
 - バックアップ済み判定は相対パス一致ではなく Content（ハッシュ）一致を基本とし、過去データのフォルダ構造差（`YYYY/MM_DD` や `JPEG/`・`RAW/` 分割等）があっても二重バックアップを防ぐ。
 - 毎回全件ハッシュ検証を行わず、存在確認と整合性検証（`verify`）を別タスクとする。階層移動でNASコピーを不要に再作成せず、デフォルトでは削除を伝播させない。robocopy利用はファイル単位の結果・検証管理が可能なことを条件とする。
-- **容量分割（複数 NAS へのスパン）と本復元** *(実装予定)*: 1 台の NAS 容量上限を超えた場合は `backup_set` による容量分割（満杯 NAS の `sealed = true` 凍結＋新 NAS への切替＋`min_free_gb` 空き容量ガード）で全写真をシームレスにカバーする。管理ストレージ故障時は `backup --restore <BACKUP[:path]> --to <DST>` により、元パス構造・Asset ID を維持したままハッシュ検証コピー復元＆DB 登録を行えるようにする。
+- **容量分割（複数 NAS へのスパン）と本復元** *(実装予定)*: 1 台の NAS 容量上限を超えた場合は `backup_domain` による容量分割（満杯 NAS の `sealed = true` 凍結＋新 NAS への切替＋`min_free_gb` 空き容量ガード）で全写真をシームレスにカバーする。管理ストレージ故障時は `backup --restore <BACKUP[:path]> --to <DST>` により、元パス構造・Asset ID を維持したままハッシュ検証コピー復元＆DB 登録を行えるようにする。
 
 NAS上の大量ファイルのスキャン・ハッシュ検証は、SMB越しの全量転送を避けるため NAS ホスト側でのローカル実行を想定する:
 - **Step 1（JSONL連携）**: NAS 上で `wingpv` をローカル実行してスキャン結果（パス・サイズ・更新日時・ハッシュ・EXIF）を標準 JSONL 形式で出力し、Windows 側 DB へ取り込む（SSH 経由パイプ取り込みを含む）。
@@ -226,7 +226,7 @@ flowchart TD
 | `setup` | [基本] 対話式の設定ウィザード（新規作成・コメント保持差分編集） | — |
 | `check` | [基本] 全体の状態・バックアップ達成率・注意項目を 1 画面で確認（読み取り専用） | — |
 | `import` | [基本] カード／フォルダからの安全取り込み（おすすめ既定＋詳細レイアウト等） | `ingest` を統合・廃止 |
-| `backup` | [基本] バックアップ同期（`[storage:path]` 優先指定、`backup_set` 分割対応、`--restore` で本復元予定） | `sync-backup` を統合・廃止 |
+| `backup` | [基本] バックアップ同期（`[storage:path]` 優先指定、`backup_domain` 分割対応、`--restore` で本復元予定） | `sync-backup` を統合・廃止 |
 | `find` | [基本] 検索・抽出・作業コピー（`[storage:path]`、`--since`/`--until`/`--year`/`--copy-to`） | `--from`/`--to` → `--since`/`--until` |
 
 #### 状態確認＋整理（名詞ベース・既定＝読み取り専用一覧：7 コマンド）
@@ -311,7 +311,7 @@ media = "nas"
 tier = "backup"
 backup_mode = "managed"
 failure_domain = "nas_eagle"
-# backup_set = "nas_primary"   # 複数 NAS で容量分割して 1 セット構成する場合に同じ値を指定
+# backup_domain = "nas_primary" # 複数 NAS で容量分割して 1 系統構成する場合に同じ値を指定（省略時は failure_domain）
 # sealed = false               # 満杯時に true へ切替（新規書込停止・参照/復元元として維持）
 # min_free_gb = 200            # 空き容量下限ガード（GB）
 [import]
