@@ -993,6 +993,36 @@ pub struct FindRow {
     pub fps: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FileCopyLocation {
+    pub file_id: i64,
+    pub storage_id: String,
+    pub rel_path: String,
+    pub role: String,
+    pub presence: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileDetailRow {
+    pub file_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash_algo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash_hex: Option<String>,
+    pub mtime_ns: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_verified_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<i64>,
+    pub copies: Vec<FileCopyLocation>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LensAliasChange {
     pub raw_lens: String,
@@ -4269,6 +4299,97 @@ impl Database {
         for row in rows {
             out.push(row?);
         }
+        Ok(out)
+    }
+
+    /// Fetch rich per-file catalog details (hash, mtime, verification timestamp, resolution, and all
+    /// present copies of the same `content_id` across storages) for `wingpv find --details/--diagnose`.
+    pub fn get_file_details_batch(
+        &self,
+        file_ids: &[i64],
+    ) -> DbResult<HashMap<i64, FileDetailRow>> {
+        let mut out: HashMap<i64, FileDetailRow> = HashMap::new();
+        if file_ids.is_empty() {
+            return Ok(out);
+        }
+
+        let mut content_ids: HashSet<i64> = HashSet::new();
+        for chunk in file_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT f.id, f.content_id, c.hash_algo, c.hash_hex, f.mtime_ns,
+                        f.last_seen_at, f.last_verified_at, a.width, a.height
+                 FROM files f
+                 LEFT JOIN contents c ON c.id = f.content_id
+                 LEFT JOIN assets a ON a.id = f.asset_id
+                 WHERE f.id IN ({placeholders})"
+            );
+            let binds: Vec<rusqlite::types::Value> = chunk.iter().map(|&id| id.into()).collect();
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+                Ok(FileDetailRow {
+                    file_id: r.get(0)?,
+                    content_id: r.get(1)?,
+                    hash_algo: r.get(2)?,
+                    hash_hex: r.get(3)?,
+                    mtime_ns: r.get(4)?,
+                    last_seen_at: r.get(5)?,
+                    last_verified_at: r.get(6)?,
+                    width: r.get(7)?,
+                    height: r.get(8)?,
+                    copies: Vec::new(),
+                })
+            })?;
+            for row in rows {
+                let d = row?;
+                if let Some(cid) = d.content_id {
+                    content_ids.insert(cid);
+                }
+                out.insert(d.file_id, d);
+            }
+        }
+
+        if !content_ids.is_empty() {
+            let cid_vec: Vec<i64> = content_ids.into_iter().collect();
+            let mut copies_by_cid: HashMap<i64, Vec<FileCopyLocation>> = HashMap::new();
+            for chunk in cid_vec.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT f.content_id, f.id, f.storage_id, f.rel_path, f.role, f.presence
+                     FROM files f
+                     WHERE f.content_id IN ({placeholders})
+                       AND f.presence = 'present'
+                     ORDER BY f.storage_id ASC, f.rel_path ASC"
+                );
+                let binds: Vec<rusqlite::types::Value> =
+                    chunk.iter().map(|&id| id.into()).collect();
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        FileCopyLocation {
+                            file_id: r.get(1)?,
+                            storage_id: r.get(2)?,
+                            rel_path: r.get(3)?,
+                            role: r.get(4)?,
+                            presence: r.get(5)?,
+                        },
+                    ))
+                })?;
+                for row in rows {
+                    let (cid, loc) = row?;
+                    copies_by_cid.entry(cid).or_default().push(loc);
+                }
+            }
+            for detail in out.values_mut() {
+                if let Some(cid) = detail.content_id {
+                    if let Some(locs) = copies_by_cid.get(&cid) {
+                        detail.copies = locs.clone();
+                    }
+                }
+            }
+        }
+
         Ok(out)
     }
 

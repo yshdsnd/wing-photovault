@@ -195,9 +195,9 @@
   - 位置引数 `<STORAGE[:path]>` と重複する冗長オプションを一括廃止（`scan`/`verify`/`duplicates`/`find` の `--storage`、`backup --from`、`move --from`/`--to`/`--path-prefix`、`trash --storage`/`--path`。Mini UI 側引数ビルダーも同期済み）。
   - パス部分一致オプションを `find` / `derivatives` / `missing` / `duplicates` すべて **`--path`** に統一（`--path-contains` はエイリアス維持）。
   - 即実行化で no-op になった `import --yes` をヘルプ非表示（`hide = true`）とし、`import` / `backup` / `journal` の doc コメントに残った旧記述も修正済み。
-- [ ] **`find` の詳細表示（`--details`）＆破損診断（`--diagnose`）オプション追加（実データ試用メモ・未実装）**:
-  - `wingpv find ... --details`: ヒットした各ファイルについて、DB 内の詳細情報（`file_id` / `asset_id` / 正確なバイト数 / BLAKE3 ハッシュ / `mtime` / `last_verified_at` / 解像度・EXIF・他ストレージ上の同一コンテンツ所在一覧）を整形表示する。
-  - `wingpv find ... --diagnose`: `conflict --diagnose` と共通の読み取り専用診断コア（`wing-photovault-core`）を使い、ヒットした実ファイルの存在・サイズ・ハッシュ照合・ゼロ埋め・フォーマット構造（CR2/TIFF・CR3/MP4・JPEG）・EXIF 読取可否を検査して `OK` / `CORRUPT` / `HASH MISMATCH` / `MISSING` を表示する（例: `wingpv find --path _MG_3822.CR2 --diagnose` で全ストレージ上のコピーの健全性を一発比較可能）。
+- [x] **`find` の詳細表示（`--details`）＆破損診断（`--diagnose`）オプション追加**:
+  - `wing-photovault-core::diagnose` に共通の読み取り専用診断コア（ゼロ埋め検出・CR2/TIFF・CR3/MP4/MOV・JPEG・PNG 構造整合性・EXIF 読取・ハッシュ照合・先頭不一致オフセット）を実装済み。
+  - `wingpv find ... --details`（DB 詳細メタデータ＋同一コンテンツの全ストレージ所在一覧）および `wingpv find ... --diagnose`（実ファイル健全性診断・`OK` / `CORRUPT` / `HASH MISMATCH` / `MISSING` / `OFFLINE` / `WARNING` 表示）を追加済み。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:

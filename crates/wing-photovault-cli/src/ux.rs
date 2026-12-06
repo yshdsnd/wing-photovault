@@ -292,6 +292,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("find", "limit", UiLang::En) => Some("Maximum number of results to return"),
         ("find", "cursor", UiLang::Ja) => Some("次ページ取得用のキーセットカーソル（`v1:<file_id>:<captured_at>`）"),
         ("find", "page_info", UiLang::Ja) => Some("`--format json` 時に `{ items, has_more, next_cursor }` 形式で出力"),
+        ("find", "details", UiLang::Ja) => Some("ヒットした各ファイルの詳細情報（正確なバイト数・ハッシュ・解像度・他ストレージ所在一覧）を表示"),
+        ("find", "diagnose", UiLang::Ja) => Some("ヒットした実ファイルを読み取り専用で検査（ゼロ埋め・フォーマット構造・EXIF・ハッシュ照合）"),
         ("find", "copy_to", UiLang::Ja) => Some("該当ファイルを指定フォルダへハッシュ検証付きで非破壊コピー"),
         ("find", "with_companions", UiLang::Ja) => Some("`--copy-to` 時にペアの RAW/JPEG と .xmp/.thm サイドカーも同梱コピー"),
         ("find", "flat", UiLang::Ja) => Some("`--copy-to` 時にサブフォルダを作らず `<copy-to>/<ファイル名>` に直接配置"),

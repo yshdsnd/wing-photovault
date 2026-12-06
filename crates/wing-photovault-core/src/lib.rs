@@ -4,6 +4,7 @@ pub mod config;
 pub mod config_edit;
 pub mod copy;
 pub mod coverage_svg;
+pub mod diagnose;
 pub mod error;
 pub mod hashing;
 pub mod ingest;

@@ -30,6 +30,9 @@ use wing_photovault_core::coverage_svg::{
     render_coverage_svg, CoverageSvgInput, CoverageSvgMetric, CoverageSvgSegment,
     CoverageSvgStorage,
 };
+use wing_photovault_core::diagnose::{
+    diagnose_file_on_disk, FileDiagnosticReport, FileHealthVerdict,
+};
 use wing_photovault_core::hashing::{hash_file, partial_hash_file};
 use wing_photovault_core::ingest::{
     build_ingest_rel_path_with_camera_dir, extract_camera_subdir, sanitize_subdir_suffix,
@@ -1044,6 +1047,14 @@ struct FindArgs {
     /// With `--format json`, wrap results in `{ items, has_more, next_cursor }`
     #[arg(long)]
     page_info: bool,
+    /// Show rich per-file catalog details (exact bytes, hash, mtime, resolution, and all copies across storages)
+    #[arg(long)]
+    details: bool,
+
+    /// Inspect matched files on disk (read-only: zero-fill, container/header structure, EXIF, and hash verification)
+    #[arg(long)]
+    diagnose: bool,
+
     /// Perform hash-verified non-destructive copy of matched files to this destination directory
     #[arg(long)]
     copy_to: Option<PathBuf>,
@@ -1284,6 +1295,8 @@ fn run_main() -> Result<()> {
                 limit,
                 cursor,
                 page_info,
+                details,
+                diagnose,
                 copy_to,
                 with_companions,
                 flat,
@@ -1336,6 +1349,9 @@ fn run_main() -> Result<()> {
                 },
                 FindExecOpts {
                     page_info,
+                    details,
+                    diagnose,
+                    quiet: cli.quiet,
                     copy_to,
                     with_companions,
                     flat,
@@ -4846,12 +4862,25 @@ fn cmd_duplicates(
 
 struct FindExecOpts {
     page_info: bool,
+    details: bool,
+    diagnose: bool,
+    quiet: bool,
     copy_to: Option<PathBuf>,
     with_companions: bool,
     flat: bool,
     unique_names: bool,
     name_prefix: Option<String>,
     dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FindDetailItem {
+    #[serde(flatten)]
+    file: wing_photovault_db::FindRow,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<wing_photovault_db::FileDetailRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnosis: Option<FileDiagnosticReport>,
 }
 
 fn cmd_find(
@@ -4914,6 +4943,223 @@ fn cmd_find(
             exec_opts.dry_run,
             format,
         );
+    }
+
+    if exec_opts.details || exec_opts.diagnose {
+        let file_ids: Vec<i64> = page.items.iter().map(|r| r.file_id).collect();
+        let detail_map = db.get_file_details_batch(&file_ids)?;
+        let sp = if exec_opts.diagnose {
+            Some(start_spinner(
+                exec_opts.quiet || !matches!(format, OutputFormat::Text),
+                &format!("ヒットした {} 件の実ファイルを診断中...", page.items.len()),
+            ))
+        } else {
+            None
+        };
+
+        let mut detailed_items: Vec<FindDetailItem> = Vec::with_capacity(page.items.len());
+        for row in page.items {
+            let detail = detail_map.get(&row.file_id).cloned();
+            let diagnosis = if exec_opts.diagnose {
+                let st_root = storage_roots.get(row.storage_id.as_str()).copied();
+                match st_root {
+                    None => Some(FileDiagnosticReport {
+                        verdict: FileHealthVerdict::Offline,
+                        exists: false,
+                        disk_bytes: None,
+                        size_matches: None,
+                        hash_matches: None,
+                        actual_hash: None,
+                        format_ok: None,
+                        exif_ok: None,
+                        zero_filled_head: false,
+                        zero_filled_tail: false,
+                        issues: vec![format!("storage '{}' is not configured", row.storage_id)],
+                    }),
+                    Some(root) if !root.is_dir() => Some(FileDiagnosticReport {
+                        verdict: FileHealthVerdict::Offline,
+                        exists: false,
+                        disk_bytes: None,
+                        size_matches: None,
+                        hash_matches: None,
+                        actual_hash: None,
+                        format_ok: None,
+                        exif_ok: None,
+                        zero_filled_head: false,
+                        zero_filled_tail: false,
+                        issues: vec![format!(
+                            "storage '{}' is offline/inaccessible ({})",
+                            row.storage_id,
+                            root.display()
+                        )],
+                    }),
+                    Some(root) => match safe_join_rel_path(root, &row.rel_path, false) {
+                        Ok(abs) => {
+                            let exp_hash = detail.as_ref().and_then(|d| {
+                                let hex = d.hash_hex.as_deref()?;
+                                let algo = d
+                                    .hash_algo
+                                    .as_deref()
+                                    .map(parse_hash_algo_str)
+                                    .unwrap_or(HashAlgorithm::Blake3);
+                                Some((algo, hex))
+                            });
+                            Some(diagnose_file_on_disk(
+                                &abs,
+                                Some(row.byte_size.max(0) as u64),
+                                exp_hash,
+                                true,
+                            ))
+                        }
+                        Err(err) => Some(FileDiagnosticReport {
+                            verdict: FileHealthVerdict::Unreadable,
+                            exists: false,
+                            disk_bytes: None,
+                            size_matches: None,
+                            hash_matches: None,
+                            actual_hash: None,
+                            format_ok: None,
+                            exif_ok: None,
+                            zero_filled_head: false,
+                            zero_filled_tail: false,
+                            issues: vec![err],
+                        }),
+                    },
+                }
+            } else {
+                None
+            };
+            detailed_items.push(FindDetailItem {
+                file: row,
+                detail,
+                diagnosis,
+            });
+        }
+        if let Some(s) = sp {
+            s.finish_and_clear();
+        }
+
+        match format {
+            OutputFormat::Json => {
+                if exec_opts.page_info {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "items": detailed_items,
+                            "has_more": page.has_more,
+                            "next_cursor": page.next_cursor,
+                        }))?
+                    );
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&detailed_items)?);
+                }
+            }
+            OutputFormat::Jsonl => {
+                for item in &detailed_items {
+                    println!("{}", serde_json::to_string(item)?);
+                }
+                if let Some(next) = &page.next_cursor {
+                    eprintln!("next_cursor={next}");
+                }
+            }
+            OutputFormat::Text => {
+                if detailed_items.is_empty() {
+                    println!("No matching files.");
+                }
+                for item in &detailed_items {
+                    let r = &item.file;
+                    let display_path = r.full_path.as_deref().unwrap_or(&r.rel_path);
+                    let health_badge = item
+                        .diagnosis
+                        .as_ref()
+                        .map(|d| format!("[{}] ", d.verdict.as_badge()))
+                        .unwrap_or_default();
+                    println!(
+                        "{health_badge}{display_path}  (file_id={}, asset_id={:?}, storage={}, role={}, presence={})",
+                        r.file_id, r.asset_id, r.storage_id, r.role, r.presence
+                    );
+                    let res_str = item
+                        .detail
+                        .as_ref()
+                        .and_then(|d| format_resolution(d.width, d.height))
+                        .unwrap_or_else(|| "-".to_string());
+                    println!(
+                        "  size     : {} ({} bytes)  format={}  res={}",
+                        human_bytes(r.byte_size.max(0) as u64),
+                        r.byte_size,
+                        r.format,
+                        res_str
+                    );
+                    println!(
+                        "  capture  : {}  camera={}  lens={}  focal={}  f={}  ss={}  iso={}",
+                        r.captured_at.as_deref().unwrap_or("-"),
+                        r.camera_model.as_deref().unwrap_or("-"),
+                        r.lens_model.as_deref().unwrap_or("-"),
+                        r.focal_length_mm
+                            .map(|f| format!("{f:.0}mm"))
+                            .unwrap_or_else(|| "-".to_string()),
+                        r.f_number
+                            .map(|f| format!("f/{f:.1}"))
+                            .unwrap_or_else(|| "-".to_string()),
+                        r.shutter_speed_str.as_deref().unwrap_or("-"),
+                        r.iso
+                            .map(|i| i.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                    );
+                    if let Some(d) = &item.detail {
+                        let hash_str = match (&d.hash_algo, &d.hash_hex) {
+                            (Some(a), Some(h)) => format!("{a}:{h}"),
+                            _ => "-".to_string(),
+                        };
+                        println!(
+                            "  hash     : {}  verified={}",
+                            hash_str,
+                            d.last_verified_at.as_deref().unwrap_or("never")
+                        );
+                        if !d.copies.is_empty() {
+                            let locs: Vec<String> = d
+                                .copies
+                                .iter()
+                                .map(|c| format!("{}:{} ({})", c.storage_id, c.rel_path, c.role))
+                                .collect();
+                            println!("  copies({}): {}", d.copies.len(), locs.join(" | "));
+                        }
+                    }
+                    if let Some(diag) = &item.diagnosis {
+                        let fmt_s = diag
+                            .format_ok
+                            .map(|b| if b { "ok" } else { "NG" })
+                            .unwrap_or("-");
+                        let exif_s = diag
+                            .exif_ok
+                            .map(|b| if b { "ok" } else { "NG" })
+                            .unwrap_or("-");
+                        let hash_s = diag
+                            .hash_matches
+                            .map(|b| if b { "match" } else { "MISMATCH" })
+                            .unwrap_or("-");
+                        println!(
+                            "  diagnose : verdict={}  format={}  exif={}  hash={}  zero_head={}  zero_tail={}",
+                            diag.verdict.as_badge(),
+                            fmt_s,
+                            exif_s,
+                            hash_s,
+                            diag.zero_filled_head,
+                            diag.zero_filled_tail
+                        );
+                        for issue in &diag.issues {
+                            println!("    ! {issue}");
+                        }
+                    }
+                }
+                if page.has_more {
+                    if let Some(next) = &page.next_cursor {
+                        println!("... more results available; pass `--cursor {next}`");
+                    }
+                }
+            }
+        }
+        return Ok(());
     }
 
     match format {
