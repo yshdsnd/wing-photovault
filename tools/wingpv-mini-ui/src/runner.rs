@@ -377,13 +377,12 @@ pub fn build_ingest_args(config_path: &Path, params: &IngestParams, dry_run: boo
 /// Build arguments for backup (`wingpv backup` in standard or advanced mode).
 pub fn build_backup_args(config_path: &Path, params: &BackupParams, dry_run: bool) -> Vec<String> {
     let mut args = build_simple_args(config_path, false, "backup");
+    if !params.from_storage.trim().is_empty() {
+        args.push(params.from_storage.trim().to_string());
+    }
     if !params.to_storage.trim().is_empty() {
         args.push("--to".to_string());
         args.push(params.to_storage.trim().to_string());
-    }
-    if !params.from_storage.trim().is_empty() {
-        args.push("--from".to_string());
-        args.push(params.from_storage.trim().to_string());
     }
     if params.advanced_mode {
         if !params.include_sidecars {
@@ -432,7 +431,7 @@ pub fn build_link_derivatives_args(
         args.push(st.to_string());
     }
     if !path.is_empty() {
-        args.push("--path-contains".to_string());
+        args.push("--path".to_string());
         args.push(path.to_string());
     }
     if params.raw_only {
@@ -461,7 +460,7 @@ pub fn build_prune_missing_args(
         args.push(st.to_string());
     }
     if !path.is_empty() {
-        args.push("--path-contains".to_string());
+        args.push("--path".to_string());
         args.push(path.to_string());
     }
     if let Ok(n) = params.show.trim().parse::<usize>() {
@@ -481,13 +480,12 @@ pub fn build_quarantine_duplicates_args(
 ) -> Vec<String> {
     let mut args = build_simple_args(config_path, false, "duplicates");
     args.push("--quarantine".to_string());
+    if !params.storage.trim().is_empty() {
+        args.push(params.storage.trim().to_string());
+    }
     if !params.to_dir.trim().is_empty() {
         args.push("--quarantine-dir".to_string());
         args.push(params.to_dir.trim().to_string());
-    }
-    if !params.storage.trim().is_empty() {
-        args.push("--storage".to_string());
-        args.push(params.storage.trim().to_string());
     }
     if let Ok(b) = params.min_bytes.trim().parse::<u64>() {
         if b > 0 {
@@ -532,7 +530,6 @@ pub fn build_restore_args(
 pub fn build_verify_args(config_path: &Path, params: &VerifyParams, dry_run: bool) -> Vec<String> {
     let mut args = build_simple_args(config_path, false, "verify");
     if !params.storage.trim().is_empty() {
-        args.push("--storage".to_string());
         args.push(params.storage.trim().to_string());
     }
     if let Ok(days) = params.older_than_days.trim().parse::<u64>() {
@@ -665,7 +662,6 @@ pub fn build_duplicates_args(
 ) -> Vec<String> {
     let mut args = build_simple_args(config_path, json, "duplicates");
     if !storage.trim().is_empty() {
-        args.push("--storage".to_string());
         args.push(storage.trim().to_string());
     }
     if include_backups {
@@ -685,11 +681,10 @@ pub fn build_find_args(
 ) -> Vec<String> {
     let mut args = build_simple_args(config_path, params.json_output, "find");
     if !params.storage.trim().is_empty() {
-        args.push("--storage".to_string());
         args.push(params.storage.trim().to_string());
     }
     if !params.ext_format.trim().is_empty() {
-        args.push("--ext-format".to_string());
+        args.push("--ext".to_string());
         args.push(params.ext_format.trim().to_string());
     }
     if !params.camera.trim().is_empty() {
@@ -701,11 +696,11 @@ pub fn build_find_args(
         args.push(params.lens.trim().to_string());
     }
     if !params.from.trim().is_empty() {
-        args.push("--from".to_string());
+        args.push("--since".to_string());
         args.push(params.from.trim().to_string());
     }
     if !params.to.trim().is_empty() {
-        args.push("--to".to_string());
+        args.push("--until".to_string());
         args.push(params.to.trim().to_string());
     }
     if !params.min_focal.trim().is_empty() {
@@ -773,7 +768,6 @@ pub fn build_find_args(
 pub fn build_scan_args(config_path: &Path, params: &ScanParams) -> Vec<String> {
     let mut args = build_simple_args(config_path, false, "scan");
     if !params.storage.trim().is_empty() {
-        args.push("--storage".to_string());
         args.push(params.storage.trim().to_string());
     }
     if params.full {
@@ -1178,10 +1172,9 @@ mod tests {
                 "--config",
                 r"C:\test\wing-photovault.toml",
                 "backup",
+                "ssd_hot_j",
                 "--to",
                 "nas_eagle",
-                "--from",
-                "ssd_hot_j",
                 "--dry-run",
             ]
         );
@@ -1191,10 +1184,9 @@ mod tests {
                 "--config",
                 r"C:\test\wing-photovault.toml",
                 "backup",
+                "ssd_hot_j",
                 "--to",
                 "nas_eagle",
-                "--from",
-                "ssd_hot_j",
                 "--yes",
             ]
         );
@@ -1212,14 +1204,14 @@ mod tests {
                 "missing",
                 "--prune",
                 "nas_eagle",
-                "--path-contains",
+                "--path",
                 "._",
                 "--limit",
                 "25",
                 "--dry-run",
             ]
         );
-        // Empty storage MUST still preserve `--path-contains` (never silently drop filter!)
+        // Empty storage MUST still preserve `--path` (never silently drop filter!)
         let prune_all_storages = PruneMissingParams {
             storage: String::new(),
             path_contains: "._".into(),
@@ -1232,7 +1224,7 @@ mod tests {
                 r"C:\test\wing-photovault.toml",
                 "missing",
                 "--prune",
-                "--path-contains",
+                "--path",
                 "._",
                 "--limit",
                 "25",
@@ -1254,7 +1246,7 @@ mod tests {
                 "derivatives",
                 "--link",
                 "ssd_hot_j",
-                "--path-contains",
+                "--path",
                 "Export",
                 "--raw-only",
                 "--limit",
@@ -1275,7 +1267,7 @@ mod tests {
                 r"C:\test\wing-photovault.toml",
                 "derivatives",
                 "--link",
-                "--path-contains",
+                "--path",
                 "Export",
                 "--limit",
                 "30",
@@ -1298,7 +1290,6 @@ mod tests {
                 r"C:\test\wing-photovault.toml",
                 "duplicates",
                 "--quarantine",
-                "--storage",
                 "ssd_hot_j",
                 "--min-bytes",
                 "1048576",

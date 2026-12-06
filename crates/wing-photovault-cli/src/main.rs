@@ -55,9 +55,10 @@ use wing_photovault_core::timeline_svg::{
 };
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
-    Database, DerivativeConfidence, DerivativeLinkOptions, DuplicateFilter, FindCursor, FindFilter,
-    FocalDistributionReport, JournalEntryInput, JournalFilter, PruneMissingFilter,
-    QuarantineRecordInput, ScanRunSummary, StatsFilter, StorageCoverageReport, UpsertFileInput,
+    matches_rel_path_filter, Database, DerivativeConfidence, DerivativeLinkOptions,
+    DuplicateFilter, FindCursor, FindFilter, FocalDistributionReport, JournalEntryInput,
+    JournalFilter, PruneMissingFilter, QuarantineRecordInput, ScanRunSummary, StatsFilter,
+    StorageCoverageReport, UpsertFileInput,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -136,10 +137,10 @@ enum Commands {
         no_cache: bool,
     },
 
-    /// [基本] SD/CFexpress カードからおすすめ設定で安全に取り込む（ingest の簡略版）
+    /// [基本] SD/CFexpress カードから安全に写真を取り込む（1パス検証コピー・自動日付整理）
     Import(Box<ImportArgs>),
 
-    /// [基本] 設定済みの Managed Backup 先へ未バックアップ分をまとめて同期（dry-run 確認付き）
+    /// [基本] 設定済みの Managed Backup 先へ未バックアップ分をまとめて同期（`-n` でプレビュー、`--restore` で復元）
     Backup(Box<BackupArgs>),
 
     /// Non-destructively scan storages and update the index database
@@ -147,10 +148,6 @@ enum Commands {
         /// Optional target storage ID (e.g. `hdd_archive_f`)
         #[arg(value_name = "TARGET")]
         target: Option<String>,
-
-        /// Scan only a specific storage ID
-        #[arg(long)]
-        storage: Option<String>,
 
         /// Re-hash and re-extract metadata even for unchanged files
         #[arg(long)]
@@ -181,9 +178,13 @@ enum Commands {
 
     /// Detect exact duplicate files (read-only by default; use `--quarantine` to safely move redundant copies)
     Duplicates {
-        /// Optional target storage ID (e.g. `hdd_archive_f`)
+        /// Optional target in `<storage>` or `<storage>:<rel_path_prefix>` format (e.g. `hdd_archive_f:2017/`)
         #[arg(value_name = "TARGET")]
         target: Option<String>,
+
+        /// Case-insensitive substring filter against relative path (works across all storages, e.g. `2017_05`)
+        #[arg(long = "path", alias = "path-contains")]
+        path: Option<String>,
 
         /// List duplicate groups (default read-only behavior)
         #[arg(short = 'l', long)]
@@ -193,13 +194,9 @@ enum Commands {
         #[arg(long)]
         quarantine: bool,
 
-        /// Override quarantine destination directory for `--quarantine` (defaults to configured writable `tier = "quarantine"` storage)
+        /// Override quarantine destination directory for `--quarantine` (defaults to configured writable `tier = "quarantine"` storage or `<storage_root>/.wing-photovault-quarantine/`)
         #[arg(long)]
         quarantine_dir: Option<PathBuf>,
-
-        /// Restrict duplicate search to a single storage ID (alternative to positional TARGET)
-        #[arg(long)]
-        storage: Option<String>,
 
         /// Also include within-storage duplicates inside read-only/backup storages (marked protected; list mode only)
         #[arg(long)]
@@ -230,10 +227,6 @@ enum Commands {
         /// Optional target storage ID (e.g. `hdd_archive_f`)
         #[arg(value_name = "TARGET")]
         target: Option<String>,
-
-        /// Restrict verification to a single storage ID (default: all online configured storages)
-        #[arg(long)]
-        storage: Option<String>,
 
         /// Only verify files never verified or last verified more than N days ago
         #[arg(long)]
@@ -266,7 +259,7 @@ enum Commands {
         #[arg(short = 'l', long)]
         list: bool,
 
-        /// Filter by operation type (copy, ingest, move, quarantine, restore, verify, etc.)
+        /// Filter by operation type (import, backup, move, quarantine, trash_put, verify, etc.)
         #[arg(long = "op", alias = "op-type")]
         op_type: Option<String>,
 
@@ -380,7 +373,7 @@ enum Commands {
         target: Option<String>,
 
         /// Case-insensitive substring filter against relative path (works across all storages, e.g. `._`)
-        #[arg(long)]
+        #[arg(long = "path", alias = "path-contains")]
         path_contains: Option<String>,
 
         /// List `presence = 'missing'` catalog rows without modifying the database (default behavior)
@@ -600,14 +593,6 @@ pub(crate) struct TrashArgs {
     #[arg(long = "asset-id")]
     asset_ids: Vec<i64>,
 
-    /// Storage ID (required with `--path`; optional filter with `--asset-id`)
-    #[arg(long)]
-    storage: Option<String>,
-
-    /// Exact relative path within `--storage` for `--put`
-    #[arg(long)]
-    path: Option<String>,
-
     /// Allow moving the LAST remaining copy of a content into trash (with warning)
     #[arg(long)]
     allow_last_copy: bool,
@@ -635,21 +620,9 @@ struct MoveArgs {
     #[arg(value_name = "DST_STORAGE")]
     dst_storage: Option<String>,
 
-    /// Source writable non-backup storage ID (alternative to positional SRC_TARGET)
-    #[arg(long)]
-    from: Option<String>,
-
-    /// Destination writable non-backup storage ID (alternative to positional DST_STORAGE)
-    #[arg(long)]
-    to: Option<String>,
-
-    /// List event/date folders on `--from` sorted oldest-first with sizes, backup%, and pin counts
+    /// List event/date folders on source storage sorted oldest-first with sizes, backup%, and pin counts
     #[arg(long)]
     list_folders: bool,
-
-    /// Restrict move to files under this relative folder prefix (e.g. `2025/2025_08_15`)
-    #[arg(long)]
-    path_prefix: Option<String>,
 
     /// Restrict move to a specific 4-digit capture year (e.g. 2025)
     #[arg(long)]
@@ -691,7 +664,7 @@ struct DerivativesArgs {
     target: Option<String>,
 
     /// Case-insensitive substring filter against relative path (works across all storages, e.g. `Export`)
-    #[arg(long)]
+    #[arg(long = "path", alias = "path-contains")]
     path_contains: Option<String>,
 
     /// List currently linked exported derivatives (default read-only behavior)
@@ -780,8 +753,8 @@ struct ImportArgs {
     #[arg(long)]
     workers: Option<usize>,
 
-    /// 確認プロンプトを省略して実行
-    #[arg(long)]
+    /// スクリプト互換用のノーオペオプション（import は非破壊のため確認なしで即実行）
+    #[arg(long, hide = true)]
     yes: bool,
 
     /// プレビューのみ表示して終了（ファイル・DB 非変更）
@@ -799,12 +772,8 @@ struct BackupArgs {
     #[arg(long)]
     to: Option<String>,
 
-    /// 同期元を特定のストレージ ID に限定（省略時はオンラインの全非バックアップストレージ）
-    #[arg(long)]
-    from: Option<String>,
-
     /// 媒体故障・誤削除時にバックアップから `--to <DST>` へ元パス・Asset ID 維持で復元（`<BACKUP[:path]>`）
-    #[arg(long, value_name = "BACKUP_TARGET", conflicts_with_all = ["target", "from", "skip_exported"])]
+    #[arg(long, value_name = "BACKUP_TARGET", conflicts_with_all = ["target", "skip_exported"])]
     restore: Option<String>,
 
     /// 親 Asset のオリジナルがバックアップ済みの派生 JPEG（role=exported）を除外
@@ -1017,8 +986,6 @@ struct FindArgs {
     /// Optional target in `<storage>` or `<storage>:<rel_path>` format (e.g. `hdd_archive_f:2017/`)
     #[arg(value_name = "TARGET")]
     target: Option<String>,
-    #[arg(long)]
-    storage: Option<String>,
     /// File extension / format filter (e.g. cr3, jpeg, mp4)
     #[arg(long = "ext", alias = "ext-format")]
     ext: Option<String>,
@@ -1132,7 +1099,6 @@ fn run_main() -> Result<()> {
         Commands::Backup(args) => cmd_backup(&config_path, &args, cli.quiet, cli.format),
         Commands::Scan {
             target,
-            storage,
             full,
             export_jsonl,
             cooldown_every,
@@ -1142,7 +1108,7 @@ fn run_main() -> Result<()> {
             let resolved_storage = resolve_storage_only_target(
                 &config_path,
                 target.as_deref(),
-                storage.as_deref(),
+                None,
             )?;
             cmd_scan(
                 &config_path,
@@ -1243,10 +1209,10 @@ fn run_main() -> Result<()> {
         }
         Commands::Duplicates {
             target,
+            path,
             list,
             quarantine,
             quarantine_dir,
-            storage,
             include_backups,
             include_sidecars,
             min_bytes,
@@ -1256,10 +1222,11 @@ fn run_main() -> Result<()> {
             if list && quarantine {
                 anyhow::bail!("cannot combine `--list` and `--quarantine`");
             }
-            let resolved_storage = resolve_storage_only_target(
+            let (resolved_storage, resolved_prefix) = resolve_storage_and_path_target(
                 &config_path,
                 target.as_deref(),
-                storage.as_deref(),
+                None,
+                None,
             )?;
             if quarantine {
                 cmd_quarantine(
@@ -1269,6 +1236,8 @@ fn run_main() -> Result<()> {
                         duplicates: true,
                         to_dir: quarantine_dir.as_deref(),
                         storage_id: resolved_storage,
+                        path_prefix: resolved_prefix,
+                        path_contains: path,
                         min_bytes,
                         limit: (limit > 0).then_some(limit),
                         dry_run,
@@ -1280,6 +1249,8 @@ fn run_main() -> Result<()> {
                     &config_path,
                     DuplicateFilter {
                         storage_id: resolved_storage,
+                        path_prefix: resolved_prefix,
+                        path_contains: path,
                         include_backups,
                         include_sidecars,
                         min_bytes,
@@ -1293,7 +1264,6 @@ fn run_main() -> Result<()> {
         Commands::Find(args) => {
             let FindArgs {
                 target,
-                storage,
                 ext,
                 camera,
                 lens,
@@ -1324,7 +1294,7 @@ fn run_main() -> Result<()> {
             let (resolved_storage, resolved_prefix) = resolve_storage_and_path_target(
                 &config_path,
                 target.as_deref(),
-                storage.as_deref(),
+                None,
                 None,
             )?;
             let from_date = since
@@ -1378,7 +1348,6 @@ fn run_main() -> Result<()> {
         }
         Commands::Verify {
             target,
-            storage,
             older_than_days,
             limit,
             cooldown_every,
@@ -1388,7 +1357,7 @@ fn run_main() -> Result<()> {
             let resolved_storage = resolve_storage_only_target(
                 &config_path,
                 target.as_deref(),
-                storage.as_deref(),
+                None,
             )?;
             cmd_verify(
                 &config_path,
@@ -1514,6 +1483,8 @@ fn run_main() -> Result<()> {
                         duplicates: false,
                         to_dir: None,
                         storage_id: None,
+                        path_prefix: None,
+                        path_contains: None,
                         min_bytes: 0,
                         limit: (limit > 0).then_some(limit),
                         dry_run: false,
@@ -1648,20 +1619,13 @@ fn run_main() -> Result<()> {
             let (resolved_from, resolved_prefix) = resolve_storage_and_path_target(
                 &config_path,
                 args.src_target.as_deref(),
-                args.from.as_deref(),
-                args.path_prefix.as_deref(),
+                None,
+                None,
             )?;
             let from_storage_id = resolved_from.context(
-                "move requires a source storage (pass `<src_storage[:path]>` or `--from <storage_id>`)",
+                "move requires a source storage (pass `<src_storage[:path]>`)",
             )?;
-            let to_storage_id = match (args.dst_storage.as_deref(), args.to.as_deref()) {
-                (Some(a), Some(b)) if a != b => {
-                    anyhow::bail!("conflicting destination storages: '{}' vs '--to {}'", a, b);
-                }
-                (Some(a), _) => Some(a.to_string()),
-                (None, Some(b)) => Some(b.to_string()),
-                (None, None) => None,
-            };
+            let to_storage_id = args.dst_storage.clone();
             cmd_move(
                 &config_path,
                 MoveOpts {
@@ -10074,6 +10038,8 @@ struct QuarantineOpts<'a> {
     duplicates: bool,
     to_dir: Option<&'a Path>,
     storage_id: Option<String>,
+    path_prefix: Option<String>,
+    path_contains: Option<String>,
     min_bytes: u64,
     limit: Option<usize>,
     dry_run: bool,
@@ -10191,6 +10157,8 @@ fn cmd_quarantine(
 
     let dup_report = db.find_duplicates(&DuplicateFilter {
         storage_id: opts.storage_id,
+        path_prefix: opts.path_prefix.clone(),
+        path_contains: opts.path_contains.clone(),
         include_backups: false,
         include_sidecars: false,
         min_bytes: opts.min_bytes,
@@ -10264,6 +10232,13 @@ fn cmd_quarantine(
         }
 
         for dup in group.files.iter().filter(|f| f.recommendation == "duplicate") {
+            if !matches_rel_path_filter(
+                &dup.rel_path,
+                opts.path_prefix.as_deref(),
+                opts.path_contains.as_deref(),
+            ) {
+                continue;
+            }
             let Some(st) = storage_map.get(dup.storage_id.as_str()) else {
                 report.skipped_unsafe += 1;
                 continue;
@@ -11444,7 +11419,7 @@ fn cmd_backup(
     let (resolved_from, resolved_prefix) = resolve_storage_and_path_target(
         config_path,
         args.target.as_deref(),
-        args.from.as_deref(),
+        None,
         None,
     )?;
     let to_filter = args.to.as_deref();
@@ -13787,8 +13762,6 @@ backup_mode = "managed"
             expired: false,
             file_ids: vec![],
             asset_ids: vec![],
-            storage: None,
-            path: None,
             allow_last_copy,
             limit: 50,
             yes,
@@ -13845,8 +13818,6 @@ backup_mode = "managed"
             expired: false,
             file_ids: vec![],
             asset_ids: vec![],
-            storage: None,
-            path: None,
             allow_last_copy: false,
             limit: 50,
             yes: true,
@@ -13887,8 +13858,6 @@ backup_mode = "managed"
             expired: false,
             file_ids: vec![],
             asset_ids: vec![],
-            storage: None,
-            path: None,
             allow_last_copy: false,
             limit: 50,
             yes: true,
@@ -14751,8 +14720,7 @@ failure_domain = "local"
         let ba = Cli::try_parse_from([
             "wingpv",
             "ba",
-            "--from",
-            "ssd_hot_j",
+            "ssd_hot_j:2026/",
             "--to",
             "nas_backup",
             "--skip-exported",
@@ -14768,7 +14736,7 @@ failure_domain = "local"
         .unwrap();
         match ba.command {
             Commands::Backup(args) => {
-                assert_eq!(args.from.as_deref(), Some("ssd_hot_j"));
+                assert_eq!(args.target.as_deref(), Some("ssd_hot_j:2026/"));
                 assert_eq!(args.to.as_deref(), Some("nas_backup"));
                 assert!(args.skip_exported);
                 assert!(args.no_sidecars);
@@ -14779,6 +14747,36 @@ failure_domain = "local"
             }
             other => panic!("expected Backup, got {other:?}"),
         }
+
+        // Batch A: duplicates supports `<storage>:<path>` + `--path`, and redundant `--storage`/`--from` are removed
+        let dup_p = Cli::try_parse_from([
+            "wingpv",
+            "dup",
+            "hdd_archive_f:2017/",
+            "--path",
+            "2017_05",
+            "--quarantine",
+            "-n",
+        ])
+        .unwrap();
+        match dup_p.command {
+            Commands::Duplicates {
+                target,
+                path,
+                quarantine,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(target.as_deref(), Some("hdd_archive_f:2017/"));
+                assert_eq!(path.as_deref(), Some("2017_05"));
+                assert!(quarantine);
+                assert!(dry_run);
+            }
+            other => panic!("expected Duplicates, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["wingpv", "dup", "--storage", "hdd_archive_f"]).is_err());
+        assert!(Cli::try_parse_from(["wingpv", "scan", "--storage", "hdd_archive_f"]).is_err());
+        assert!(Cli::try_parse_from(["wingpv", "backup", "--from", "ssd_hot_j"]).is_err());
 
         // Removed redundant commands must be rejected cleanly
         assert!(Cli::try_parse_from(["wingpv", "ingest", r"L:\DCIM"]).is_err());
@@ -15413,7 +15411,6 @@ sealed = false
         let sealed_args = BackupArgs {
             target: None,
             to: Some("nas_1".into()),
-            from: None,
             restore: None,
             skip_exported: false,
             no_sidecars: false,
@@ -15430,7 +15427,6 @@ sealed = false
         let target_args = BackupArgs {
             target: Some("ssd_hot:2025/event_a".into()),
             to: None,
-            from: None,
             restore: None,
             skip_exported: false,
             no_sidecars: false,
@@ -15449,7 +15445,6 @@ sealed = false
         let full_args = BackupArgs {
             target: None,
             to: None,
-            from: None,
             restore: None,
             skip_exported: false,
             no_sidecars: false,
@@ -15477,7 +15472,6 @@ sealed = false
         let restore_args = BackupArgs {
             target: None,
             to: Some("hdd_restore".into()),
-            from: None,
             restore: Some("nas_1:2024/".into()),
             skip_exported: false,
             no_sidecars: false,

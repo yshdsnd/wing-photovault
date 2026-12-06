@@ -82,7 +82,6 @@ failure_domain = "nas-eagle"
             "--format",
             "json",
             "scan",
-            "--storage",
             "ssd_hot",
             "--max-files",
             "1",

@@ -584,6 +584,10 @@ pub struct FocalDistributionReport {
 pub struct DuplicateFilter {
     /// Restrict detection to duplicates within a single storage ID.
     pub storage_id: Option<String>,
+    /// Optional boundary-aware relative path prefix filter (e.g. `2017/` matches `2017/a.jpg` but not `20170/a.jpg`).
+    pub path_prefix: Option<String>,
+    /// Optional case-insensitive substring filter against relative path.
+    pub path_contains: Option<String>,
     /// Also include within-storage duplicates found inside `read_only`/`backup`/`external` storages.
     /// Cross-tier intentional backups (e.g. 1 Hot + 1 Backup) are NEVER reported as duplicates.
     pub include_backups: bool,
@@ -593,6 +597,34 @@ pub struct DuplicateFilter {
     pub min_bytes: u64,
     /// Maximum number of groups to return (`None` or `Some(0)` = unlimited).
     pub limit: Option<usize>,
+}
+
+/// Boundary-aware case-insensitive path prefix + substring matcher for relative catalog paths.
+pub fn matches_rel_path_filter(
+    rel_path: &str,
+    path_prefix: Option<&str>,
+    path_contains: Option<&str>,
+) -> bool {
+    let norm_path = rel_path.replace('\\', "/").to_ascii_lowercase();
+    if let Some(pfx) = path_prefix {
+        let clean = pfx
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_ascii_lowercase();
+        if !clean.is_empty()
+            && norm_path != clean
+            && !norm_path.starts_with(&format!("{clean}/"))
+        {
+            return false;
+        }
+    }
+    if let Some(sub) = path_contains {
+        let clean = sub.replace('\\', "/").to_ascii_lowercase();
+        if !clean.is_empty() && !norm_path.contains(&clean) {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5980,6 +6012,19 @@ impl Database {
                             recommendation: "protected".to_string(),
                         });
                     }
+                }
+            }
+
+            if filter.path_prefix.is_some() || filter.path_contains.is_some() {
+                let any_match = files.iter().any(|f| {
+                    matches_rel_path_filter(
+                        &f.rel_path,
+                        filter.path_prefix.as_deref(),
+                        filter.path_contains.as_deref(),
+                    )
+                });
+                if !any_match {
+                    continue;
                 }
             }
 

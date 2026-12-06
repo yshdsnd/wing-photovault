@@ -187,15 +187,14 @@
   - **通常一覧の DB ヒント強化**: 同サイズ・ハッシュ違い衝突（例: サイレント破損 CR2）を見分けやすくするため、他ストレージとのハッシュ一致数（多数決 `copies: src=1 vs bak=2`）、正確なバイト数差、片方のみ EXIF 欠損タグ（`[src:EXIF欠損]`）を表示。
   - **精密診断 `wingpv conflict [TARGET] --diagnose`**: 実ファイルを読み取り専用で検査（ゼロ埋め検出・CR2/TIFF/CR3/MP4/JPEG マジック＆構造整合性・EXIF 読取テスト・先頭不一致オフセット）し、`SRC CORRUPT` / `BAK CORRUPT` / `RESIZED/SHRUNK` / `BOTH VALID (DIFF)` を判定・推奨表示。
   - **`--resolve <MODE>` 拡張**: 既存の `use-backup` / `rename` に加え、正常なバックアップがある前提で `src` 側をそのまま隔離またはゴミ箱送りにする **`quarantine`** / **`trash`**（`LAST COPY` 時は `--allow-last-copy` ガード＋確認付き）を追加。`SRC CORRUPT` 判定のみに絞る `--only-corrupt` も検討。
-- [ ] **`duplicates` の `[TARGET]` (`<storage>:<path>`)・`--path` 絞り込み対応＆冗長な `--storage` 廃止（実データ試用メモ・未実装）**:
-  - 大量の重複グループをフォルダ単位で段階的に確認・隔離できるよう、`duplicates` の `[TARGET]` を `<storage>:<path_prefix>`（境界付き前方一致）に対応させ、`--path <TEXT>`（大文字小文字無視の部分一致・ストレージ未指定でも利用可）を追加する。
-  - `--quarantine` 併用時は、指定パスに該当する重複コピーのみを隔離対象に限定する（`keep` 原本の健全性検証は従来どおり全ストレージ横断で実施）。
-  - `[TARGET]` と重複する冗長な `--storage` オプションを廃止する（Mini UI 側も位置引数 `[TARGET]` 形式へ合わせる）。
-- [ ] **全コマンドの冗長オプション整理・`--path` 統一・ヘルプ微修正（実データ試用メモ・未実装）**:
-  - 位置引数 `<STORAGE[:path]>` と重複する冗長オプションを一括廃止し、役割が異なる 2 つ目のストレージ指定（`import --to` / `backup --to` / `conflict --backup` / `manifest import --storage` / `db backup --mirror-storage`）だけを残す：
-    - 廃止対象: `scan --storage`、`verify --storage`、`duplicates --storage`、`find --storage`、`backup --from`、`move --from`/`--to`/`--path-prefix`、`trash --storage`/`--path`（Mini UI 側の引数ビルダーも合わせて更新）。
-  - パス部分一致オプションを `find` / `derivatives` / `missing` / `duplicates` すべて **`--path`** に統一（`--path-contains` の表記ゆれを解消）。
-  - 即実行化で no-op になった `import --yes` はヘルプ非表示（`hide = true`、スクリプト互換のみ維持）とし、`import` / `backup` の doc コメントに残った旧記述（`ingest の簡略版`・`dry-run 確認付き`）も修正する。
+- [x] **`duplicates` の `[TARGET]` (`<storage>:<path>`)・`--path` 絞り込み対応＆冗長な `--storage` 廃止**:
+  - 大量の重複グループをフォルダ単位で段階的に確認・隔離できるよう、`duplicates` の `[TARGET]` を `<storage>:<path_prefix>`（境界付き前方一致）に対応させ、`--path <TEXT>`（大文字小文字無視の部分一致・ストレージ未指定でも利用可）を追加済み。
+  - `--quarantine` 併用時は、指定パスに該当する重複コピーのみを隔離対象に限定（`keep` 原本の健全性検証は従来どおり全ストレージ横断で実施）。
+  - `[TARGET]` と重複する冗長な `--storage` オプションを廃止済み（Mini UI 側も位置引数 `[TARGET]` 形式へ統一）。
+- [x] **全コマンドの冗長オプション整理・`--path` 統一・ヘルプ微修正**:
+  - 位置引数 `<STORAGE[:path]>` と重複する冗長オプションを一括廃止（`scan`/`verify`/`duplicates`/`find` の `--storage`、`backup --from`、`move --from`/`--to`/`--path-prefix`、`trash --storage`/`--path`。Mini UI 側引数ビルダーも同期済み）。
+  - パス部分一致オプションを `find` / `derivatives` / `missing` / `duplicates` すべて **`--path`** に統一（`--path-contains` はエイリアス維持）。
+  - 即実行化で no-op になった `import --yes` をヘルプ非表示（`hide = true`）とし、`import` / `backup` / `journal` の doc コメントに残った旧記述も修正済み。
 - [ ] **`find` の詳細表示（`--details`）＆破損診断（`--diagnose`）オプション追加（実データ試用メモ・未実装）**:
   - `wingpv find ... --details`: ヒットした各ファイルについて、DB 内の詳細情報（`file_id` / `asset_id` / 正確なバイト数 / BLAKE3 ハッシュ / `mtime` / `last_verified_at` / 解像度・EXIF・他ストレージ上の同一コンテンツ所在一覧）を整形表示する。
   - `wingpv find ... --diagnose`: `conflict --diagnose` と共通の読み取り専用診断コア（`wing-photovault-core`）を使い、ヒットした実ファイルの存在・サイズ・ハッシュ照合・ゼロ埋め・フォーマット構造（CR2/TIFF・CR3/MP4・JPEG）・EXIF 読取可否を検査して `OK` / `CORRUPT` / `HASH MISMATCH` / `MISSING` を表示する（例: `wingpv find --path _MG_3822.CR2 --diagnose` で全ストレージ上のコピーの健全性を一発比較可能）。

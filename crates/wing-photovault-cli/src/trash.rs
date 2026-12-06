@@ -398,13 +398,13 @@ fn cmd_trash_put(
     let (resolved_storage, resolved_path) = resolve_storage_and_path_target(
         config_path,
         args.target.as_deref(),
-        args.storage.as_deref(),
-        args.path.as_deref(),
+        None,
+        None,
     )?;
 
     if args.file_ids.is_empty() && args.asset_ids.is_empty() && resolved_path.is_none() {
         anyhow::bail!(
-            "specify at least one target for `trash --put`: `<storage:rel_path>`, `--file-id <ID>`, `--asset-id <ID>`, or `--storage <ID> --path <REL_PATH>`"
+            "specify at least one target for `trash --put`: `<storage:rel_path>`, `--file-id <ID>`, or `--asset-id <ID>`"
         );
     }
     let storage_and_path = match (resolved_storage.as_deref(), resolved_path.as_deref()) {

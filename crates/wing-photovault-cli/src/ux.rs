@@ -379,11 +379,11 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("stats photos", "focal_35mm", UiLang::Ja) => Some("35mm 換算焦点距離分布を表示"),
 
         // duplicates
-        ("duplicates", "target", UiLang::Ja) => Some("重複検索対象のストレージ ID（例: `hdd_archive_f`）"),
+        ("duplicates", "target", UiLang::Ja) => Some("重複検索対象（`<storage>` または `<storage>:<フォルダ前方一致>`、例: `hdd_archive_f:2017/`）"),
+        ("duplicates", "path", UiLang::Ja) => Some("相対パスの部分一致フィルタ（大文字小文字無視・ストレージ未指定でも利用可、例: `2017_05`）"),
         ("duplicates", "list", UiLang::Ja) => Some("重複グループ一覧を表示（既定の読み取り専用動作）"),
         ("duplicates", "quarantine", UiLang::Ja) => Some("冗長な管理対象重複コピーを安全に隔離ボックスへ移動（バックアップ・最後の 1 コピーは絶対保護）"),
-        ("duplicates", "quarantine_dir", UiLang::Ja) => Some("`--quarantine` 時の隔離先ディレクトリを上書き（省略時は設定済みの `tier = \"quarantine\"` を使用）"),
-        ("duplicates", "storage", UiLang::Ja) => Some("重複検索を特定のストレージ ID に限定"),
+        ("duplicates", "quarantine_dir", UiLang::Ja) => Some("`--quarantine` 時の隔離先ディレクトリを上書き（省略時は `tier = \"quarantine\"` または `.wing-photovault-quarantine/` を使用）"),
         ("duplicates", "include_backups", UiLang::Ja) => Some("読み取り専用／バックアップストレージ内の重複も含める（保護マーク付き・一覧表示のみ）"),
         ("duplicates", "include_sidecars", UiLang::Ja) => Some("サイドカーファイル（.xmp, .thm）も含める（一覧表示のみ）"),
         ("duplicates", "min_bytes", UiLang::Ja) => Some("対象とする単一ファイルの最小サイズ（バイト、例: 1048576 = 1 MB）"),
