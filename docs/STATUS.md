@@ -154,7 +154,7 @@
   - `tools/wingpv-mini-ui` の CLI 呼び出し、`crates/wing-photovault-cli/src/ux.rs` ネスト日本語ヘルプ、`tests/cli_e2e.rs`、全ドキュメント・インストーラー（`v0.2.0`）を同期更新。
   - Codex レビュー P1/P2 全 6 件（`journal` 個別アクション分離、`storage:path` 境界付き前方一致統一、`missing --prune --limit` 実削除上限、`find --limit 0` 無制限化、`import`/`backup --format json` 単一 JSON 出力、Mini UI ストレージ未指定時 `--path-contains` 保持）を回帰テスト付きで修正済み。
 
-### Phase 4.5 続き: CLI v2 整理・UX・性能ブラッシュアップ（実データ試用フィードバック・未着手）
+### Phase 4.5 続き: CLI v2 整理・UX・性能ブラッシュアップ（バッチ1〜4 完了・追加試用フィードバック）
 - [x] **`import` / `backup` の即実行化（不要な事前プレビュー二重走査・`y/N` 確認の廃止）**:
   - `import` / `backup` は非破壊・追加のみ（上書き禁止・読取専用絶対保護・重複スキップ）のため、`-n`（`--dry-run`）なしなら事前プレビュー二重走査・`y/N` 確認なしで即コピー／同期を開始する（特に `import` のカード二重読み込み待ちを解消）。確認したいときだけ `-n` を使用し、`--yes` はスクリプト互換のため残してノーオペとする。
   - 一方、既存データの移動・置換・復元・削除を伴う操作（`move` / `conflict --resolve` / `trash` / `quarantine --trash/--restore` / `backup --restore`）は従来どおり `y/N` 確認付き（`--yes` で省略可）を維持する。
@@ -183,6 +183,22 @@
 - [x] **`backup [TARGET]`（フォルダ単位優先バックアップ）＆ `backup --restore <BACKUP[:path]> --to <DST>`（災害・故障時の本復元）**:
   - `backup` で `storage:path` による特定イベントフォルダの優先バックアップに対応済み。
   - 媒体故障・誤削除時に、バックアップストレージから管理ストレージへ元パス構造・Asset ID 維持のままハッシュ検証コピー復元＆DB 登録する `--restore` を実装済み（バックアップ側は非破壊、`-n` プレビュー・`y/N` 確認対応）。
+- [ ] **`conflict` の破損診断（`--diagnose` / DB ヒント強化）＆ `--resolve quarantine` / `--resolve trash` 追加（実データ試用メモ・未実装）**:
+  - **通常一覧の DB ヒント強化**: 同サイズ・ハッシュ違い衝突（例: サイレント破損 CR2）を見分けやすくするため、他ストレージとのハッシュ一致数（多数決 `copies: src=1 vs bak=2`）、正確なバイト数差、片方のみ EXIF 欠損タグ（`[src:EXIF欠損]`）を表示。
+  - **精密診断 `wingpv conflict [TARGET] --diagnose`**: 実ファイルを読み取り専用で検査（ゼロ埋め検出・CR2/TIFF/CR3/MP4/JPEG マジック＆構造整合性・EXIF 読取テスト・先頭不一致オフセット）し、`SRC CORRUPT` / `BAK CORRUPT` / `RESIZED/SHRUNK` / `BOTH VALID (DIFF)` を判定・推奨表示。
+  - **`--resolve <MODE>` 拡張**: 既存の `use-backup` / `rename` に加え、正常なバックアップがある前提で `src` 側をそのまま隔離またはゴミ箱送りにする **`quarantine`** / **`trash`**（`LAST COPY` 時は `--allow-last-copy` ガード＋確認付き）を追加。`SRC CORRUPT` 判定のみに絞る `--only-corrupt` も検討。
+- [ ] **`duplicates` の `[TARGET]` (`<storage>:<path>`)・`--path` 絞り込み対応＆冗長な `--storage` 廃止（実データ試用メモ・未実装）**:
+  - 大量の重複グループをフォルダ単位で段階的に確認・隔離できるよう、`duplicates` の `[TARGET]` を `<storage>:<path_prefix>`（境界付き前方一致）に対応させ、`--path <TEXT>`（大文字小文字無視の部分一致・ストレージ未指定でも利用可）を追加する。
+  - `--quarantine` 併用時は、指定パスに該当する重複コピーのみを隔離対象に限定する（`keep` 原本の健全性検証は従来どおり全ストレージ横断で実施）。
+  - `[TARGET]` と重複する冗長な `--storage` オプションを廃止する（Mini UI 側も位置引数 `[TARGET]` 形式へ合わせる）。
+- [ ] **全コマンドの冗長オプション整理・`--path` 統一・ヘルプ微修正（実データ試用メモ・未実装）**:
+  - 位置引数 `<STORAGE[:path]>` と重複する冗長オプションを一括廃止し、役割が異なる 2 つ目のストレージ指定（`import --to` / `backup --to` / `conflict --backup` / `manifest import --storage` / `db backup --mirror-storage`）だけを残す：
+    - 廃止対象: `scan --storage`、`verify --storage`、`duplicates --storage`、`find --storage`、`backup --from`、`move --from`/`--to`/`--path-prefix`、`trash --storage`/`--path`（Mini UI 側の引数ビルダーも合わせて更新）。
+  - パス部分一致オプションを `find` / `derivatives` / `missing` / `duplicates` すべて **`--path`** に統一（`--path-contains` の表記ゆれを解消）。
+  - 即実行化で no-op になった `import --yes` はヘルプ非表示（`hide = true`、スクリプト互換のみ維持）とし、`import` / `backup` の doc コメントに残った旧記述（`ingest の簡略版`・`dry-run 確認付き`）も修正する。
+- [ ] **`find` の詳細表示（`--details`）＆破損診断（`--diagnose`）オプション追加（実データ試用メモ・未実装）**:
+  - `wingpv find ... --details`: ヒットした各ファイルについて、DB 内の詳細情報（`file_id` / `asset_id` / 正確なバイト数 / BLAKE3 ハッシュ / `mtime` / `last_verified_at` / 解像度・EXIF・他ストレージ上の同一コンテンツ所在一覧）を整形表示する。
+  - `wingpv find ... --diagnose`: `conflict --diagnose` と共通の読み取り専用診断コア（`wing-photovault-core`）を使い、ヒットした実ファイルの存在・サイズ・ハッシュ照合・ゼロ埋め・フォーマット構造（CR2/TIFF・CR3/MP4・JPEG）・EXIF 読取可否を検査して `OK` / `CORRUPT` / `HASH MISMATCH` / `MISSING` を表示する（例: `wingpv find --path _MG_3822.CR2 --diagnose` で全ストレージ上のコピーの健全性を一発比較可能）。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:
