@@ -3455,6 +3455,27 @@ impl Database {
         include_sidecars: bool,
         limit: Option<usize>,
     ) -> DbResult<Vec<SyncBackupCandidateRow>> {
+        self.select_backup_restore_candidates_range(
+            backup_storage_id,
+            path_prefix,
+            None,
+            None,
+            include_sidecars,
+            limit,
+        )
+    }
+
+    /// Select present files on a backup storage for non-destructive restore (`backup --restore`),
+    /// optionally filtered by boundary-aware `path_prefix` and capture date bounds (`from_date` / `to_date`).
+    pub fn select_backup_restore_candidates_range(
+        &self,
+        backup_storage_id: &str,
+        path_prefix: Option<&str>,
+        from_date: Option<&str>,
+        to_date: Option<&str>,
+        include_sidecars: bool,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<SyncBackupCandidateRow>> {
         let mut sql = String::from(
             "SELECT f.id, f.asset_id, f.content_id, f.storage_id, s.tier, f.rel_path,
                     f.file_name, f.file_stem, f.ext, f.byte_size, f.mtime_ns, f.ctime_ns,
@@ -3462,6 +3483,7 @@ impl Database {
              FROM files f
              JOIN storages s ON s.id = f.storage_id
              JOIN contents c ON c.id = f.content_id
+             LEFT JOIN assets a ON a.id = f.asset_id
              WHERE f.storage_id = ?
                AND f.presence = 'present'
                AND f.content_id IS NOT NULL
@@ -3480,6 +3502,14 @@ impl Database {
                 binds.push(norm.clone().into());
                 binds.push(escape_like_prefix_dir(&norm).into());
             }
+        }
+        if let Some(from) = from_date.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND a.captured_at >= ?");
+            binds.push(from.to_string().into());
+        }
+        if let Some(to) = to_date.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND a.captured_at <= ?");
+            binds.push(to.to_string().into());
         }
         sql.push_str(" ORDER BY f.rel_path ASC, f.id ASC");
         if let Some(lim) = limit {
@@ -6649,6 +6679,19 @@ impl Database {
         path_prefix: Option<&str>,
         year: Option<&str>,
     ) -> DbResult<Vec<MoveCandidateRow>> {
+        self.select_move_candidates_range(src_storage_id, path_prefix, year, None, None)
+    }
+
+    /// Select candidate files for tier migration with optional path prefix, 4-digit year,
+    /// and/or capture date range (`from_date` / `to_date`).
+    pub fn select_move_candidates_range(
+        &self,
+        src_storage_id: &str,
+        path_prefix: Option<&str>,
+        year: Option<&str>,
+        from_date: Option<&str>,
+        to_date: Option<&str>,
+    ) -> DbResult<Vec<MoveCandidateRow>> {
         let mut sql = String::from(
             "SELECT f.id, f.asset_id, f.content_id, f.storage_id, f.rel_path, f.role, f.byte_size,
                     COALESCE(c.hash_algo, 'blake3'), c.hash_hex,
@@ -6671,7 +6714,7 @@ impl Database {
              LEFT JOIN assets a ON a.id = f.asset_id
              WHERE f.storage_id = ?1
                AND f.presence = 'present'
-               AND f.role != 'quarantined'",
+               AND f.role NOT IN ('quarantined', 'trashed', 'deleted')",
         );
         let mut binds: Vec<rusqlite::types::Value> = vec![src_storage_id.to_string().into()];
 
@@ -6695,6 +6738,14 @@ impl Database {
         if let Some(y) = year.map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND substr(a.captured_at, 1, 4) = ?");
             binds.push(y.to_string().into());
+        }
+        if let Some(from) = from_date.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND a.captured_at >= ?");
+            binds.push(from.to_string().into());
+        }
+        if let Some(to) = to_date.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND a.captured_at <= ?");
+            binds.push(to.to_string().into());
         }
 
         sql.push_str(" ORDER BY COALESCE(a.captured_at, '9999') ASC, f.rel_path ASC, f.id ASC");

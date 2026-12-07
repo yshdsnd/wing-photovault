@@ -618,27 +618,47 @@ pub(crate) struct TrashArgs {
 
 #[derive(Debug, Args)]
 struct MoveArgs {
-    /// Source target in `<src_storage>` or `<src_storage>:<path_prefix>` format (e.g. `ssd_hot_j:2024/`)
+    /// Source target: `<storage[:path]>` or tier name (`hot` / `warm` / `archive`; optional with `-l` or date + `--to`/`--demote`)
     #[arg(value_name = "SRC_TARGET")]
     src_target: Option<String>,
 
-    /// Destination writable non-backup storage ID (e.g. `hdd_archive_f`; omit with `--list-folders`)
+    /// Destination writable storage ID or tier name (`hot` / `warm` / `archive`; omit with `-l` or `--to`/`--demote`)
     #[arg(value_name = "DST_STORAGE")]
     dst_storage: Option<String>,
 
-    /// List event/date folders on source storage sorted oldest-first with sizes, backup%, and pin counts
-    #[arg(long)]
+    /// Destination writable storage ID or tier name (`hot` / `warm` / `archive`; auto-selects highest-priority drive with free space)
+    #[arg(long, value_name = "TIER_OR_STORAGE")]
+    to: Option<String>,
+
+    /// Demote by 1 or 2 tiers (`1`: hot->warm / warm->archive, `2`: hot->archive)
+    #[arg(long, value_name = "STEPS", num_args = 0..=1, default_missing_value = "1")]
+    demote: Option<u8>,
+
+    /// List tier distribution and event/date folders sorted oldest-first (cross-tier when source is omitted)
+    #[arg(short = 'l', long = "list", alias = "list-folders")]
     list_folders: bool,
 
-    /// Restrict move to a specific 4-digit capture year (e.g. 2025)
+    /// Restrict move/list to a specific 4-digit capture year (e.g. 2025)
     #[arg(long)]
     year: Option<String>,
+
+    /// Restrict move/list to a specific capture date (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`)
+    #[arg(long, value_name = "DATE")]
+    date: Option<String>,
+
+    /// Capture date lower bound (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or ISO timestamp)
+    #[arg(long, value_name = "DATE")]
+    since: Option<String>,
+
+    /// Capture date upper bound (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or ISO timestamp)
+    #[arg(long, value_name = "DATE")]
+    until: Option<String>,
 
     /// Select folders whose newest capture date is older than N days
     #[arg(long)]
     older_than_days: Option<u64>,
 
-    /// Auto-select oldest eligible folders until at least this many GB are freed from `--from`
+    /// Auto-select oldest eligible folders until at least this many GB are freed from source
     #[arg(long)]
     free_gb: Option<f64>,
 
@@ -774,13 +794,31 @@ struct BackupArgs {
     #[arg(value_name = "TARGET")]
     target: Option<String>,
 
-    /// 同期先 Managed Backup（または `--restore` 時の復元先管理ストレージ）を 1 つに限定
+    /// 同期先 Managed Backup（または `--restore` 時の復元先管理ストレージ／ティア `hot`/`warm`/`archive`）を指定
     #[arg(long)]
     to: Option<String>,
 
-    /// 媒体故障・誤削除時にバックアップから `--to <DST>` へ元パス・Asset ID 維持で復元（`<BACKUP[:path]>`）
-    #[arg(long, value_name = "BACKUP_TARGET", conflicts_with_all = ["target", "skip_exported"])]
+    /// 媒体故障・誤削除・作業用呼び戻し時にバックアップから `--to <DST|hot|warm|archive>` へ元パス・Asset ID 維持で非破壊コピー復元（`<BACKUP[:path]>`、日付指定時は省略可）
+    #[arg(
+        long,
+        value_name = "BACKUP_TARGET",
+        num_args = 0..=1,
+        default_missing_value = "auto",
+        conflicts_with_all = ["target", "skip_exported"]
+    )]
     restore: Option<String>,
+
+    /// `--restore` 時の撮影日絞り込み（`YYYY`, `YYYY-MM`, `YYYY-MM-DD`）
+    #[arg(long, value_name = "DATE")]
+    date: Option<String>,
+
+    /// `--restore` 時の撮影日下限（`YYYY`, `YYYY-MM`, `YYYY-MM-DD`）
+    #[arg(long, value_name = "DATE")]
+    since: Option<String>,
+
+    /// `--restore` 時の撮影日上限（`YYYY`, `YYYY-MM`, `YYYY-MM-DD`）
+    #[arg(long, value_name = "DATE")]
+    until: Option<String>,
 
     /// 親 Asset のオリジナルがバックアップ済みの派生 JPEG（role=exported）を除外
     #[arg(long)]
@@ -1660,37 +1698,7 @@ fn run_main() -> Result<()> {
             ),
         },
         Commands::Trash(args) => cmd_trash(&config_path, &args, cli.quiet, cli.format),
-        Commands::Move(args) => {
-            let (resolved_from, resolved_prefix) = resolve_storage_and_path_target(
-                &config_path,
-                args.src_target.as_deref(),
-                None,
-                None,
-            )?;
-            let from_storage_id = resolved_from.context(
-                "move requires a source storage (pass `<src_storage[:path]>`)",
-            )?;
-            let to_storage_id = args.dst_storage.clone();
-            cmd_move(
-                &config_path,
-                MoveOpts {
-                    from_storage_id: &from_storage_id,
-                    to_storage_id: to_storage_id.as_deref(),
-                    list_folders: args.list_folders,
-                    path_prefix: resolved_prefix.as_deref(),
-                    year: args.year.as_deref(),
-                    older_than_days: args.older_than_days,
-                    free_gb: args.free_gb,
-                    allow_unbacked: args.allow_unbacked,
-                    include_pinned: args.include_pinned,
-                    workers_override: args.workers,
-                    yes: args.yes,
-                    dry_run: args.dry_run,
-                    quiet: cli.quiet,
-                },
-                cli.format,
-            )
-        }
+        Commands::Move(args) => cmd_move_dispatch(&config_path, &args, cli.quiet, cli.format),
     }
 }
 
@@ -9637,12 +9645,553 @@ fn cmd_db_restore(
     Ok(())
 }
 
+fn parse_tier_keyword(raw: &str) -> Option<StorageTier> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hot" => Some(StorageTier::Hot),
+        "warm" => Some(StorageTier::Warm),
+        "archive" => Some(StorageTier::Archive),
+        _ => None,
+    }
+}
+
+fn tier_sort_rank(tier: StorageTier) -> u8 {
+    match tier {
+        StorageTier::Hot => 0,
+        StorageTier::Warm => 1,
+        StorageTier::Archive => 2,
+        StorageTier::Backup => 3,
+        StorageTier::Quarantine => 4,
+        StorageTier::Inbox => 5,
+    }
+}
+
+fn demote_target_tier(src: StorageTier, steps: u8) -> Option<StorageTier> {
+    match (src, steps) {
+        (StorageTier::Hot, 1) => Some(StorageTier::Warm),
+        (StorageTier::Hot, 2) => Some(StorageTier::Archive),
+        (StorageTier::Warm, 1) => Some(StorageTier::Archive),
+        _ => None,
+    }
+}
+
+/// Return online, unsealed, writable storages in `target_tier` sorted by
+/// `(effective_priority DESC, usable_free_bytes DESC, id ASC)`.
+fn select_writable_storages_for_tier<'a>(
+    cfg: &'a Config,
+    target_tier: StorageTier,
+    exclude_id: Option<&str>,
+) -> Vec<(&'a StorageConfig, u64)> {
+    let mut cands: Vec<(&StorageConfig, u64)> = cfg
+        .storages
+        .iter()
+        .filter(|s| {
+            s.tier == target_tier
+                && s.allows_mutation()
+                && !s.sealed
+                && s.root.is_dir()
+                && exclude_id != Some(s.id.as_str())
+        })
+        .map(|s| {
+            let avail = available_disk_bytes(&s.root).unwrap_or(0);
+            let reserve = s.min_free_gb.unwrap_or(0).saturating_mul(1_000_000_000);
+            (s, avail.saturating_sub(reserve))
+        })
+        .collect();
+    cands.sort_by(|(a, a_free), (b, b_free)| {
+        b.effective_priority()
+            .cmp(&a.effective_priority())
+            .then_with(|| b_free.cmp(a_free))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    cands
+}
+
+#[derive(Debug, Serialize)]
+struct TierListStorageSummary {
+    storage_id: String,
+    tier: String,
+    online: bool,
+    sealed: bool,
+    priority: i32,
+    usable_free_bytes: Option<u64>,
+    files: u64,
+    bytes: u64,
+    folders: Vec<wing_photovault_db::MoveFolderSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct TierListTierSummary {
+    tier: String,
+    storages: usize,
+    files: u64,
+    bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct TierListReport {
+    tiers: Vec<TierListTierSummary>,
+    storages: Vec<TierListStorageSummary>,
+}
+
+fn cmd_move_dispatch(
+    config_path: &Path,
+    args: &MoveArgs,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let cfg = Config::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+
+    let from_date = args
+        .since
+        .as_deref()
+        .or(args.date.as_deref())
+        .map(normalize_cli_date_from);
+    let to_date = args
+        .until
+        .as_deref()
+        .or(args.date.as_deref())
+        .map(normalize_cli_date_to);
+
+    if let Some(steps) = args.demote {
+        if steps != 1 && steps != 2 {
+            anyhow::bail!("--demote must be 1 or 2 (got {steps})");
+        }
+    }
+
+    let raw_dst = args.to.as_deref().or(args.dst_storage.as_deref());
+    if raw_dst.is_some() && args.demote.is_some() {
+        anyhow::bail!("cannot combine `--to` / `<DST_STORAGE>` with `--demote`");
+    }
+
+    // Fail-Closed helpful check: if source explicitly names a backup storage, point to `backup --restore`.
+    if let Some(ref raw_src) = args.src_target {
+        let maybe_id = raw_src.split(':').next().unwrap_or(raw_src);
+        if let Some(st) = cfg.storages.iter().find(|s| s.id == maybe_id) {
+            if st.tier == StorageTier::Backup {
+                anyhow::bail!(
+                    "refusing to move from backup storage '{}' (backups are immutable); for non-destructive copy restore to Hot/Warm/Archive, use `wingpv backup --restore {} --to hot -n`",
+                    st.id,
+                    raw_src
+                );
+            }
+        }
+    }
+
+    // 1. List mode (`-l` / `--list-folders`): supports omitted source (all local tiers), tier name, or `<storage[:path]>`.
+    if args.list_folders {
+        let src_tier_opt = args.src_target.as_deref().and_then(|raw| {
+            if cfg.storages.iter().any(|s| s.id == raw) {
+                None
+            } else {
+                parse_tier_keyword(raw)
+            }
+        });
+        if args.src_target.is_none() || src_tier_opt.is_some() {
+            let db = Database::open_read_only(&cfg.general.db_path)?;
+            let mut target_storages: Vec<&StorageConfig> = cfg
+                .storages
+                .iter()
+                .filter(|s| {
+                    matches!(s.tier, StorageTier::Hot | StorageTier::Warm | StorageTier::Archive)
+                        && src_tier_opt.map(|t| s.tier == t).unwrap_or(true)
+                })
+                .collect();
+            target_storages.sort_by(|a, b| {
+                tier_sort_rank(a.tier)
+                    .cmp(&tier_sort_rank(b.tier))
+                    .then_with(|| b.effective_priority().cmp(&a.effective_priority()))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+            let mut storage_rows = Vec::new();
+            let mut tier_totals: std::collections::BTreeMap<u8, (String, usize, u64, u64)> =
+                std::collections::BTreeMap::new();
+
+            for st in target_storages {
+                let cands = db.select_move_candidates_range(
+                    &st.id,
+                    None,
+                    args.year.as_deref(),
+                    from_date.as_deref(),
+                    to_date.as_deref(),
+                )?;
+                let folders = wing_photovault_db::summarize_move_folders(&cands);
+                let files: u64 = folders.iter().map(|f| f.files).sum();
+                let bytes: u64 = folders.iter().map(|f| f.bytes).sum();
+                let online = st.root.is_dir();
+                let usable_free_bytes = if online {
+                    available_disk_bytes(&st.root).map(|av| {
+                        av.saturating_sub(st.min_free_gb.unwrap_or(0).saturating_mul(1_000_000_000))
+                    })
+                } else {
+                    None
+                };
+                let rank = tier_sort_rank(st.tier);
+                let entry = tier_totals
+                    .entry(rank)
+                    .or_insert_with(|| (st.tier.to_string(), 0, 0, 0));
+                entry.1 += 1;
+                entry.2 += files;
+                entry.3 += bytes;
+
+                storage_rows.push(TierListStorageSummary {
+                    storage_id: st.id.clone(),
+                    tier: st.tier.to_string(),
+                    online,
+                    sealed: st.sealed,
+                    priority: st.effective_priority(),
+                    usable_free_bytes,
+                    files,
+                    bytes,
+                    folders,
+                });
+            }
+
+            let tiers: Vec<TierListTierSummary> = tier_totals
+                .into_values()
+                .map(|(tier, storages, files, bytes)| TierListTierSummary {
+                    tier,
+                    storages,
+                    files,
+                    bytes,
+                })
+                .collect();
+
+            let report = TierListReport {
+                tiers,
+                storages: storage_rows,
+            };
+
+            match format {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputFormat::Jsonl => {
+                    for s in &report.storages {
+                        println!("{}", serde_json::to_string(s)?);
+                    }
+                }
+                OutputFormat::Text => {
+                    println!("Tier Distribution (Hot / Warm / Archive):");
+                    for t in &report.tiers {
+                        println!(
+                            "  - {:<7} ({} storages): {:>7} files  {:>10}",
+                            t.tier.to_ascii_uppercase(),
+                            t.storages,
+                            t.files,
+                            human_bytes(t.bytes)
+                        );
+                    }
+                    for s in &report.storages {
+                        let status_tag = if !s.online {
+                            " [OFFLINE]".to_string()
+                        } else if s.sealed {
+                            " [SEALED]".to_string()
+                        } else if let Some(free) = s.usable_free_bytes {
+                            format!(" [free={}]", human_bytes(free))
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "\n[{}] tier={} prio={}{}  ({} folders, {} files, {}):",
+                            s.storage_id,
+                            s.tier,
+                            s.priority,
+                            status_tag,
+                            s.folders.len(),
+                            s.files,
+                            human_bytes(s.bytes)
+                        );
+                        for f in &s.folders {
+                            let b_pct = if f.files == 0 {
+                                100.0
+                            } else {
+                                (f.backed_up_files as f64 / f.files as f64) * 100.0
+                            };
+                            let oldest = f
+                                .oldest_captured_at
+                                .as_deref()
+                                .map(|ts| &ts[..10.min(ts.len())])
+                                .unwrap_or("-");
+                            let pin_tag = if f.pinned_files > 0 {
+                                format!("  pinned={}", f.pinned_files)
+                            } else {
+                                String::new()
+                            };
+                            println!(
+                                "  - {:<28} {:>6} files {:>10}  backed={:>5.1}%  oldest={}{}",
+                                f.folder,
+                                f.files,
+                                human_bytes(f.bytes),
+                                b_pct,
+                                oldest,
+                                pin_tag
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Single storage list
+        let (resolved_from, resolved_prefix) = resolve_storage_and_path_target(
+            config_path,
+            args.src_target.as_deref(),
+            None,
+            None,
+        )?;
+        let from_storage_id = resolved_from.context(
+            "move requires a source storage or tier (or omit with `-l` for cross-tier summary)",
+        )?;
+        return cmd_move(
+            config_path,
+            MoveOpts {
+                from_storage_id: &from_storage_id,
+                to_storage_id: None,
+                list_folders: true,
+                path_prefix: resolved_prefix.as_deref(),
+                year: args.year.as_deref(),
+                from_date: from_date.as_deref(),
+                to_date: to_date.as_deref(),
+                older_than_days: args.older_than_days,
+                free_gb: args.free_gb,
+                allow_unbacked: args.allow_unbacked,
+                include_pinned: args.include_pinned,
+                workers_override: args.workers,
+                yes: args.yes,
+                dry_run: args.dry_run,
+                quiet,
+            },
+            format,
+        );
+    }
+
+    // 2. Determine destination mode: explicit storage ID, target tier keyword, or `--demote N`.
+    let dst_explicit_storage: Option<&StorageConfig> =
+        raw_dst.and_then(|d| cfg.storages.iter().find(|s| s.id == d));
+    let dst_tier_opt: Option<StorageTier> = if dst_explicit_storage.is_some() {
+        None
+    } else {
+        raw_dst.and_then(parse_tier_keyword)
+    };
+    if let Some(d) = raw_dst {
+        if dst_explicit_storage.is_none() && dst_tier_opt.is_none() {
+            anyhow::bail!(
+                "destination '{d}' is neither a configured storage ID nor a tier (`hot`, `warm`, `archive`)"
+            );
+        }
+    }
+    if raw_dst.is_none() && args.demote.is_none() {
+        anyhow::bail!(
+            "specify destination (`--to <STORAGE|hot|warm|archive>`, positional `<DST_STORAGE>`, or `--demote [1|2]`), or pass `-l` to list"
+        );
+    }
+
+    // 3. Resolve source storage(s) + optional path prefix.
+    let mut source_entries: Vec<(&StorageConfig, Option<String>)> = Vec::new();
+    let src_was_omitted_or_tier: bool;
+    if let Some(ref raw_src) = args.src_target {
+        if let Some(st) = cfg.storages.iter().find(|s| s.id == *raw_src) {
+            source_entries.push((st, None));
+            src_was_omitted_or_tier = false;
+        } else if let Some(src_tier) = parse_tier_keyword(raw_src) {
+            src_was_omitted_or_tier = true;
+            for st in &cfg.storages {
+                if st.tier == src_tier && st.allows_mutation() && st.root.is_dir() {
+                    source_entries.push((st, None));
+                }
+            }
+            if source_entries.is_empty() {
+                anyhow::bail!("no online writable storages found in tier '{src_tier}'");
+            }
+        } else {
+            let (resolved_from, resolved_prefix) = resolve_storage_and_path_target(
+                config_path,
+                Some(raw_src.as_str()),
+                None,
+                None,
+            )?;
+            let from_id = resolved_from.with_context(|| {
+                format!("could not resolve source storage from '{raw_src}'")
+            })?;
+            let st = cfg
+                .storages
+                .iter()
+                .find(|s| s.id == from_id)
+                .with_context(|| format!("source storage '{from_id}' is not configured"))?;
+            source_entries.push((st, resolved_prefix));
+            src_was_omitted_or_tier = false;
+        }
+    } else {
+        // Omitted source: requires a date/year/age filter to prevent accidental whole-tier evacuation.
+        if args.year.is_none()
+            && from_date.is_none()
+            && to_date.is_none()
+            && args.older_than_days.is_none()
+        {
+            anyhow::bail!(
+                "omitting source storage requires a filter (`--year`, `--date`, `--since`/`--until`, or `--older-than-days`), or pass `-l` to list"
+            );
+        }
+        src_was_omitted_or_tier = true;
+        for st in &cfg.storages {
+            if !matches!(st.tier, StorageTier::Hot | StorageTier::Warm | StorageTier::Archive)
+                || !st.allows_mutation()
+                || !st.root.is_dir()
+            {
+                continue;
+            }
+            if let Some(dst_tier) = dst_tier_opt {
+                if st.tier == dst_tier {
+                    continue;
+                }
+            }
+            if let Some(dst_st) = dst_explicit_storage {
+                if st.id == dst_st.id {
+                    continue;
+                }
+            }
+            if let Some(steps) = args.demote {
+                if demote_target_tier(st.tier, steps).is_none() {
+                    continue;
+                }
+            }
+            source_entries.push((st, None));
+        }
+        source_entries.sort_by(|(a, _), (b, _)| {
+            tier_sort_rank(a.tier)
+                .cmp(&tier_sort_rank(b.tier))
+                .then_with(|| b.effective_priority().cmp(&a.effective_priority()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    if source_entries.is_empty() {
+        anyhow::bail!("no eligible online writable source storages matched");
+    }
+
+    // 4. Execute per source storage, resolving tier destinations to highest-priority drives with free space.
+    let mut executed_any = false;
+    for (src_st, path_prefix) in source_entries {
+        let resolved_dst_tier: Option<StorageTier> = if let Some(steps) = args.demote {
+            match demote_target_tier(src_st.tier, steps) {
+                Some(t) => Some(t),
+                None => {
+                    if src_was_omitted_or_tier {
+                        continue;
+                    }
+                    anyhow::bail!(
+                        "cannot demote storage '{}' (tier={}) by {} step(s)",
+                        src_st.id,
+                        src_st.tier,
+                        steps
+                    );
+                }
+            }
+        } else {
+            dst_tier_opt
+        };
+
+        // Probe matching candidates (read-only DB dropped immediately before writable `cmd_move`).
+        let probe_bytes: Option<u64> = if src_was_omitted_or_tier || resolved_dst_tier.is_some() {
+            let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+            let probe = db_ro.select_move_candidates_range(
+                &src_st.id,
+                path_prefix.as_deref(),
+                args.year.as_deref(),
+                from_date.as_deref(),
+                to_date.as_deref(),
+            )?;
+            if src_was_omitted_or_tier && probe.is_empty() {
+                continue;
+            }
+            Some(probe.iter().map(|c| c.byte_size.max(0) as u64).sum())
+        } else {
+            None
+        };
+
+        if let Some(dst_tier) = resolved_dst_tier {
+            let dst_cands = select_writable_storages_for_tier(&cfg, dst_tier, Some(&src_st.id));
+            if dst_cands.is_empty() {
+                anyhow::bail!(
+                    "no online, unsealed, writable destination storage available in tier '{}' (Fail Closed)",
+                    dst_tier
+                );
+            }
+            let needed_bytes = probe_bytes.unwrap_or(0);
+            let chosen_dst = dst_cands
+                .iter()
+                .find(|(_, free)| *free >= needed_bytes)
+                .or_else(|| dst_cands.iter().max_by_key(|(_, free)| *free))
+                .map(|(st, _)| *st)
+                .unwrap();
+
+            executed_any = true;
+            cmd_move(
+                config_path,
+                MoveOpts {
+                    from_storage_id: &src_st.id,
+                    to_storage_id: Some(&chosen_dst.id),
+                    list_folders: false,
+                    path_prefix: path_prefix.as_deref(),
+                    year: args.year.as_deref(),
+                    from_date: from_date.as_deref(),
+                    to_date: to_date.as_deref(),
+                    older_than_days: args.older_than_days,
+                    free_gb: args.free_gb,
+                    allow_unbacked: args.allow_unbacked,
+                    include_pinned: args.include_pinned,
+                    workers_override: args.workers,
+                    yes: args.yes,
+                    dry_run: args.dry_run,
+                    quiet,
+                },
+                format,
+            )?;
+        } else {
+            let dst_st = dst_explicit_storage.unwrap();
+            executed_any = true;
+            cmd_move(
+                config_path,
+                MoveOpts {
+                    from_storage_id: &src_st.id,
+                    to_storage_id: Some(&dst_st.id),
+                    list_folders: false,
+                    path_prefix: path_prefix.as_deref(),
+                    year: args.year.as_deref(),
+                    from_date: from_date.as_deref(),
+                    to_date: to_date.as_deref(),
+                    older_than_days: args.older_than_days,
+                    free_gb: args.free_gb,
+                    allow_unbacked: args.allow_unbacked,
+                    include_pinned: args.include_pinned,
+                    workers_override: args.workers,
+                    yes: args.yes,
+                    dry_run: args.dry_run,
+                    quiet,
+                },
+                format,
+            )?;
+        }
+    }
+
+    if !executed_any && matches!(format, OutputFormat::Text) {
+        println!("No matching files found to move.");
+    }
+    Ok(())
+}
+
 struct MoveOpts<'a> {
     from_storage_id: &'a str,
     to_storage_id: Option<&'a str>,
     list_folders: bool,
     path_prefix: Option<&'a str>,
     year: Option<&'a str>,
+    from_date: Option<&'a str>,
+    to_date: Option<&'a str>,
     older_than_days: Option<u64>,
     free_gb: Option<f64>,
     allow_unbacked: bool,
@@ -9713,7 +10262,13 @@ fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFormat) -> Res
 
     if opts.list_folders {
         let db = Database::open_read_only(&cfg.general.db_path)?;
-        let cands = db.select_move_candidates(&src_storage.id, opts.path_prefix, opts.year)?;
+        let cands = db.select_move_candidates_range(
+            &src_storage.id,
+            opts.path_prefix,
+            opts.year,
+            opts.from_date,
+            opts.to_date,
+        )?;
         let folders = wing_photovault_db::summarize_move_folders(&cands);
         match format {
             OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&folders)?),
@@ -9801,11 +10356,13 @@ fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFormat) -> Res
 
     if opts.path_prefix.is_none()
         && opts.year.is_none()
+        && opts.from_date.is_none()
+        && opts.to_date.is_none()
         && opts.older_than_days.is_none()
         && opts.free_gb.is_none()
     {
         anyhow::bail!(
-            "specify at least one selection filter: --path-prefix, --year, --older-than-days, or --free-gb (or use --list-folders to inspect)"
+            "specify at least one selection filter: `<storage:path>`, `--year`, `--date`, `--since`/`--until`, `--older-than-days`, or `--free-gb` (or use `-l` to inspect)"
         );
     }
     if let Some(gb) = opts.free_gb {
@@ -9853,7 +10410,13 @@ fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFormat) -> Res
         }
     }
 
-    let all_cands = db.select_move_candidates(&src_storage.id, opts.path_prefix, opts.year)?;
+    let all_cands = db.select_move_candidates_range(
+        &src_storage.id,
+        opts.path_prefix,
+        opts.year,
+        opts.from_date,
+        opts.to_date,
+    )?;
     let cutoff_date = opts.older_than_days.map(|days| {
         (chrono::Utc::now() - chrono::Duration::days(days as i64))
             .format("%Y-%m-%d")
@@ -12669,37 +13232,138 @@ fn cmd_backup_restore(
     quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let (backup_id_opt, path_prefix) =
-        resolve_storage_and_path_target(config_path, Some(restore_spec), None, None)?;
-    let backup_id = backup_id_opt.ok_or_else(|| {
-        anyhow::anyhow!(
-            "`--restore` requires `<BACKUP_STORAGE>` or `<BACKUP_STORAGE>:<path>` (got `{restore_spec}`)"
-        )
-    })?;
-    let dst_id = args.to.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("`backup --restore` requires `--to <DST_STORAGE>` to specify the destination managed storage")
-    })?;
-    if backup_id == dst_id {
-        anyhow::bail!("restore source and destination storage cannot be the same (`{backup_id}`)");
-    }
-
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
 
-    let backup_st = cfg
-        .storages
-        .iter()
-        .find(|s| s.id == backup_id)
-        .ok_or_else(|| anyhow::anyhow!("backup storage '{backup_id}' is not configured"))?;
-    let dst_st = cfg
-        .storages
-        .iter()
-        .find(|s| s.id == dst_id)
-        .ok_or_else(|| anyhow::anyhow!("destination storage '{dst_id}' is not configured"))?;
+    let from_date = args
+        .since
+        .as_deref()
+        .or(args.date.as_deref())
+        .map(normalize_cli_date_from);
+    let to_date = args
+        .until
+        .as_deref()
+        .or(args.date.as_deref())
+        .map(normalize_cli_date_to);
 
+    let dst_raw = args.to.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "`backup --restore` requires `--to <DST_STORAGE|hot|warm|archive>` to specify the destination storage or tier"
+        )
+    })?;
+
+    let limit = (args.limit > 0).then_some(args.limit);
+
+    // Resolve backup source: explicit `<BACKUP[:path]>` or `"auto"` (selects highest-priority online backup with matches).
+    let (backup_st, path_prefix, candidates) = if restore_spec.eq_ignore_ascii_case("auto") {
+        if from_date.is_none() && to_date.is_none() {
+            anyhow::bail!(
+                "`--restore` without `<BACKUP[:path]>` requires `--date`, `--since`, or `--until` (Fail Closed)"
+            );
+        }
+        let mut online_backups: Vec<&StorageConfig> = cfg
+            .storages
+            .iter()
+            .filter(|s| {
+                (s.tier == StorageTier::Backup || s.backup_mode != BackupMode::None)
+                    && s.root.is_dir()
+            })
+            .collect();
+        online_backups.sort_by(|a, b| {
+            let a_managed = usize::from(a.backup_mode == BackupMode::Managed);
+            let b_managed = usize::from(b.backup_mode == BackupMode::Managed);
+            b.effective_priority()
+                .cmp(&a.effective_priority())
+                .then_with(|| b_managed.cmp(&a_managed))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if online_backups.is_empty() {
+            anyhow::bail!("no online backup storage available for `--restore` (Fail Closed)");
+        }
+        let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+        let mut found: Option<(&StorageConfig, Vec<wing_photovault_db::SyncBackupCandidateRow>)> =
+            None;
+        for b in online_backups {
+            let cands = db_ro.select_backup_restore_candidates_range(
+                &b.id,
+                None,
+                from_date.as_deref(),
+                to_date.as_deref(),
+                !args.no_sidecars,
+                limit,
+            )?;
+            if !cands.is_empty() {
+                found = Some((b, cands));
+                break;
+            }
+        }
+        let Some((b, cands)) = found else {
+            anyhow::bail!("no matching files found on any online backup storage for the given date filter");
+        };
+        (b, None, cands)
+    } else {
+        let (backup_id_opt, path_prefix) =
+            resolve_storage_and_path_target(config_path, Some(restore_spec), None, None)?;
+        let backup_id = backup_id_opt.ok_or_else(|| {
+            anyhow::anyhow!(
+                "`--restore` requires `<BACKUP_STORAGE>` or `<BACKUP_STORAGE>:<path>` (got `{restore_spec}`)"
+            )
+        })?;
+        let backup_st = cfg
+            .storages
+            .iter()
+            .find(|s| s.id == backup_id)
+            .ok_or_else(|| anyhow::anyhow!("backup storage '{backup_id}' is not configured"))?;
+        if !backup_st.root.is_dir() {
+            anyhow::bail!(
+                "backup storage '{}' is offline/inaccessible: {}",
+                backup_st.id,
+                backup_st.root.display()
+            );
+        }
+        let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+        let cands = db_ro.select_backup_restore_candidates_range(
+            &backup_st.id,
+            path_prefix.as_deref(),
+            from_date.as_deref(),
+            to_date.as_deref(),
+            !args.no_sidecars,
+            limit,
+        )?;
+        (backup_st, path_prefix, cands)
+    };
+
+    // Resolve destination: explicit storage ID or tier (`hot` / `warm` / `archive`).
+    let dst_st: &StorageConfig = if let Some(st) = cfg.storages.iter().find(|s| s.id == dst_raw) {
+        st
+    } else if let Some(dst_tier) = parse_tier_keyword(dst_raw) {
+        let dst_cands = select_writable_storages_for_tier(&cfg, dst_tier, Some(&backup_st.id));
+        if dst_cands.is_empty() {
+            anyhow::bail!(
+                "no online, unsealed, writable destination storage available in tier '{}' (Fail Closed)",
+                dst_tier
+            );
+        }
+        let needed_bytes: u64 = candidates.iter().map(|c| c.byte_size).sum();
+        dst_cands
+            .iter()
+            .find(|(_, free)| *free >= needed_bytes)
+            .or_else(|| dst_cands.iter().max_by_key(|(_, free)| *free))
+            .map(|(st, _)| *st)
+            .unwrap()
+    } else {
+        anyhow::bail!(
+            "destination '{}' is neither a configured storage ID nor a tier (`hot`, `warm`, `archive`)",
+            dst_raw
+        );
+    };
+
+    if backup_st.id == dst_st.id {
+        anyhow::bail!("restore source and destination storage cannot be the same (`{}`)", backup_st.id);
+    }
     if !dst_st.allows_mutation() || dst_st.tier == StorageTier::Backup {
         anyhow::bail!(
             "refusing to restore into protected/backup storage '{}' (tier={}, access_mode={}, backup_mode={})",
@@ -12707,13 +13371,6 @@ fn cmd_backup_restore(
             dst_st.tier,
             dst_st.access_mode,
             dst_st.backup_mode
-        );
-    }
-    if !backup_st.root.is_dir() {
-        anyhow::bail!(
-            "backup storage '{}' is offline/inaccessible: {}",
-            backup_st.id,
-            backup_st.root.display()
         );
     }
     if !dst_st.root.is_dir() {
@@ -12744,14 +13401,6 @@ fn cmd_backup_restore(
             );
         }
     }
-
-    let limit = (args.limit > 0).then_some(args.limit);
-    let candidates = db.select_backup_restore_candidates(
-        &backup_st.id,
-        path_prefix.as_deref(),
-        !args.no_sidecars,
-        limit,
-    )?;
 
     if !args.dry_run && !args.yes && !candidates.is_empty() && matches!(format, OutputFormat::Text) {
         let total_bytes: u64 = candidates.iter().map(|c| c.byte_size).sum();
@@ -15188,6 +15837,8 @@ backup_mode = "managed"
                 list_folders: false,
                 path_prefix: Some("2024/2024_01_01"),
                 year: None,
+                from_date: None,
+                to_date: None,
                 older_than_days: None,
                 free_gb: None,
                 allow_unbacked: false,
@@ -15210,6 +15861,8 @@ backup_mode = "managed"
                 list_folders: false,
                 path_prefix: None,
                 year: None,
+                from_date: None,
+                to_date: None,
                 older_than_days: None,
                 free_gb: Some(0.000_001),
                 allow_unbacked: false,
@@ -16480,6 +17133,9 @@ sealed = false
             target: None,
             to: Some("nas_1".into()),
             restore: None,
+            date: None,
+            since: None,
+            until: None,
             skip_exported: false,
             no_sidecars: false,
             limit: 0,
@@ -16496,6 +17152,9 @@ sealed = false
             target: Some("ssd_hot:2025/event_a".into()),
             to: None,
             restore: None,
+            date: None,
+            since: None,
+            until: None,
             skip_exported: false,
             no_sidecars: false,
             limit: 0,
@@ -16514,6 +17173,9 @@ sealed = false
             target: None,
             to: None,
             restore: None,
+            date: None,
+            since: None,
+            until: None,
             skip_exported: false,
             no_sidecars: false,
             limit: 0,
@@ -16541,6 +17203,9 @@ sealed = false
             target: None,
             to: Some("hdd_restore".into()),
             restore: Some("nas_1:2024/".into()),
+            date: None,
+            since: None,
+            until: None,
             skip_exported: false,
             no_sidecars: false,
             limit: 0,
@@ -16766,5 +17431,250 @@ failure_domain = "nas-1"
             1
         );
         assert_eq!(db.list_quarantine_records(true, Some(100)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tier_based_move_demote_promote_and_backup_restore_work() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("ssd_hot");
+        let warm_root = dir.path().join("ssd_warm");
+        let arch_root = dir.path().join("hdd_archive");
+        let nas_root = dir.path().join("nas_bak");
+        std::fs::create_dir_all(hot_root.join("2024/2024_06_15")).unwrap();
+        std::fs::create_dir_all(hot_root.join("2025/2025_03_01")).unwrap();
+        std::fs::create_dir_all(&warm_root).unwrap();
+        std::fs::create_dir_all(&arch_root).unwrap();
+        std::fs::create_dir_all(nas_root.join("2024/2024_06_15")).unwrap();
+        std::fs::create_dir_all(nas_root.join("2025/2025_03_01")).unwrap();
+
+        let p2024_hot = hot_root.join("2024/2024_06_15/IMG_2024.JPG");
+        let p2024_nas = nas_root.join("2024/2024_06_15/IMG_2024.JPG");
+        let p2025_hot = hot_root.join("2025/2025_03_01/IMG_2025.JPG");
+        let p2025_nas = nas_root.join("2025/2025_03_01/IMG_2025.JPG");
+        std::fs::write(&p2024_hot, b"photo-2024-06-15-payload").unwrap();
+        std::fs::write(&p2024_nas, b"photo-2024-06-15-payload").unwrap();
+        std::fs::write(&p2025_hot, b"photo-2025-03-01-payload").unwrap();
+        std::fs::write(&p2025_nas, b"photo-2025-03-01-payload").unwrap();
+
+        let db_path = dir.path().join("vault.sqlite");
+        let cfg_path = dir.path().join("wing-photovault.toml");
+        let toml_text = format!(
+            r#"[host]
+id = "host1"
+name = "Host 1"
+
+[general]
+db_path = '{}'
+log_dir = '{}'
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 100
+
+[[storages]]
+id = "ssd_warm"
+root = '{}'
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 70
+
+[[storages]]
+id = "hdd_archive"
+root = '{}'
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-hdd"
+priority = 30
+
+[[storages]]
+id = "nas_bak"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-1"
+"#,
+            db_path.display(),
+            dir.path().join("logs").display(),
+            hot_root.display(),
+            warm_root.display(),
+            arch_root.display(),
+            nas_root.display(),
+        );
+        std::fs::write(&cfg_path, toml_text).unwrap();
+
+        let cfg = Config::load(&cfg_path).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_host("host1", "Host 1", "windows").unwrap();
+        for s in &cfg.storages {
+            db.upsert_storage(s, "host1", StorageStatus::Online).unwrap();
+        }
+        let add = |db: &mut Database, st: &str, rel: &str, p: &Path, cap: &str| {
+            let h = hash_file(p, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+            let meta = std::fs::metadata(p).unwrap();
+            let rec = UpsertFileInput {
+                storage_id: st.into(),
+                rel_path: rel.into(),
+                file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
+                file_stem: p.file_stem().unwrap().to_string_lossy().into_owned(),
+                ext: "jpg".into(),
+                byte_size: meta.len(),
+                mtime_ns: 1_700_000_000_000_000_000,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: if st == "nas_bak" { FileRole::Backup } else { FileRole::Original },
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h,
+                partial_hash: None,
+                metadata: Some(ExtractedMetadata {
+                    captured_at: Some(cap.into()),
+                    ..Default::default()
+                }),
+            };
+            let r = db.start_scan_run(st, "full").unwrap();
+            db.upsert_scanned_batch(&[rec], r).unwrap();
+        };
+        add(&mut db, "ssd_hot", "2024/2024_06_15/IMG_2024.JPG", &p2024_hot, "2024-06-15T10:00:00");
+        add(&mut db, "nas_bak", "2024/2024_06_15/IMG_2024.JPG", &p2024_nas, "2024-06-15T10:00:00");
+        add(&mut db, "ssd_hot", "2025/2025_03_01/IMG_2025.JPG", &p2025_hot, "2025-03-01T12:00:00");
+        add(&mut db, "nas_bak", "2025/2025_03_01/IMG_2025.JPG", &p2025_nas, "2025-03-01T12:00:00");
+        let asset_2024 = db
+            .find(&FindFilter {
+                storage_id: Some("ssd_hot".into()),
+                path_contains: Some("IMG_2024".into()),
+                ..Default::default()
+            })
+            .unwrap()[0]
+            .asset_id;
+        drop(db);
+
+        // 1. Cross-tier list (`move -l --date 2024-06-15`) works without specifying a storage
+        let list_args = MoveArgs {
+            src_target: None,
+            dst_storage: None,
+            to: None,
+            demote: None,
+            list_folders: true,
+            year: None,
+            date: Some("2024-06-15".into()),
+            since: None,
+            until: None,
+            older_than_days: None,
+            free_gb: None,
+            allow_unbacked: false,
+            include_pinned: false,
+            workers: Some(1),
+            yes: true,
+            dry_run: false,
+        };
+        cmd_move_dispatch(&cfg_path, &list_args, true, OutputFormat::Json).unwrap();
+
+        // 2. Date-only tier move (`move --date 2024-06-15 --to archive`) moves IMG_2024 from ssd_hot -> hdd_archive
+        let to_archive_args = MoveArgs {
+            to: Some("archive".into()),
+            list_folders: false,
+            ..list_args
+        };
+        cmd_move_dispatch(&cfg_path, &to_archive_args, true, OutputFormat::Json).unwrap();
+        assert!(!p2024_hot.exists());
+        assert!(arch_root.join("2024/2024_06_15/IMG_2024.JPG").is_file());
+        assert!(p2025_hot.is_file());
+
+        // 3. `--demote 1` on `hot` for `--year 2025` moves IMG_2025 from ssd_hot -> ssd_warm
+        let demote_args = MoveArgs {
+            src_target: Some("hot".into()),
+            dst_storage: None,
+            to: None,
+            demote: Some(1),
+            list_folders: false,
+            year: Some("2025".into()),
+            date: None,
+            since: None,
+            until: None,
+            older_than_days: None,
+            free_gb: None,
+            allow_unbacked: false,
+            include_pinned: false,
+            workers: Some(1),
+            yes: true,
+            dry_run: false,
+        };
+        cmd_move_dispatch(&cfg_path, &demote_args, true, OutputFormat::Json).unwrap();
+        assert!(!p2025_hot.exists());
+        assert!(warm_root.join("2025/2025_03_01/IMG_2025.JPG").is_file());
+
+        // 4. Promote back (`move archive --date 2024-06-15 --to hot`) moves IMG_2024 -> ssd_hot preserving Asset ID!
+        let promote_args = MoveArgs {
+            src_target: Some("archive".into()),
+            dst_storage: None,
+            to: Some("hot".into()),
+            demote: None,
+            list_folders: false,
+            year: None,
+            date: Some("2024-06-15".into()),
+            since: None,
+            until: None,
+            older_than_days: None,
+            free_gb: None,
+            allow_unbacked: false,
+            include_pinned: false,
+            workers: Some(1),
+            yes: true,
+            dry_run: false,
+        };
+        cmd_move_dispatch(&cfg_path, &promote_args, true, OutputFormat::Json).unwrap();
+        assert!(p2024_hot.is_file());
+        assert!(!arch_root.join("2024/2024_06_15/IMG_2024.JPG").exists());
+
+        // 5. Moving from backup storage MUST fail closed!
+        let bad_backup_move = MoveArgs {
+            src_target: Some("nas_bak".into()),
+            ..promote_args
+        };
+        assert!(cmd_move_dispatch(&cfg_path, &bad_backup_move, true, OutputFormat::Json).is_err());
+
+        // 6. `backup --restore --date 2025-03-01 --to hot` auto-picks nas_bak + ssd_hot and copies non-destructively!
+        let auto_restore = BackupArgs {
+            target: None,
+            to: Some("hot".into()),
+            restore: Some("auto".into()),
+            date: Some("2025-03-01".into()),
+            since: None,
+            until: None,
+            skip_exported: false,
+            no_sidecars: false,
+            limit: 0,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            yes: true,
+            dry_run: false,
+        };
+        cmd_backup(&cfg_path, &auto_restore, true, OutputFormat::Json).unwrap();
+        assert!(p2025_hot.is_file());
+        assert!(p2025_nas.is_file());
+
+        let db = Database::open_read_only(&db_path).unwrap();
+        let rows = db
+            .find(&FindFilter {
+                storage_id: Some("ssd_hot".into()),
+                path_contains: Some("IMG_2024".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].asset_id, asset_2024);
     }
 }
