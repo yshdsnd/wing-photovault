@@ -1,8 +1,8 @@
 # WING PhotoVault — 開発ステータス・引き継ぎメモ
 
-- Last Updated: 2026-12-03
-- Current Phase: **Phase 1〜4 完了（本番／開発分離・応答性＆キャッシュ・運用ユーティリティ・階層移動・`wingpv-agent` 増分スキャンすべて実装済み）→ 実データ検証＆Phase 5 へ**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
-- Branch: `main`（ワークスペース 62 テスト＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
+- Last Updated: 2026-12-08
+- Current Phase: **Phase 1〜4.5 完了（本番／開発分離・応答性＆キャッシュ・CLI v2・階層移動・`wingpv-agent` 増分スキャン・網羅 E2E＆実画像コーパス検証まで実装済み）→ 実運用検証＆Phase 5 へ**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
+- Branch: `main`（ワークスペース 80 テスト＋実画像コーパス E2E 1 本＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / Schema v10 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 > ユーザー目線の段階的導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)、AI 運用プレイブックは [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) を参照してください。
@@ -207,6 +207,21 @@
 - [x] **バッチ F: 容量目標による自動カスケード順送り（`HOT → WARM → ARCHIVE`）＆ `ARCHIVE` 溢れ時の安全ハンドリング**:
   - **自動カスケード順送り**: `--free <SIZE>`（例: `1TB`, `500GB`, `200GiB`、既存 `--free-gb` と互換維持）＋ `--cascade`（移動先省略時は `--free` 単体でも自動カスケード）で、指定ストレージ／ティアから古いフォルダを自動選択し、下流 `WARM → ARCHIVE` を先に押し出してから上流 `HOT → WARM` を移動する実行計画＆空き容量シミュレーションを生成（`-n` プレビュー・`y/N` 承認）を実装済み。
   - **`ARCHIVE` 溢れ時の安全ハンドリング（Fail Closed）**: `ARCHIVE` の空きが不足する場合は、必ずバックアップ済みの古い `ARCHIVE` フォルダのみを解放候補として提示し、明示確認（対話 `y/N` または `--evict-backed-archive`）後にのみローカル解放（`operation_journal` 記録・バックアップ非破壊）。バックアップが無く不足を賄えない場合は Fail Closed で停止し、`ARCHIVE` 追加または `wingpv backup` 実施を案内。
+- [x] **アーキテクチャ原則の明文化（ADR-0010 / ADR-0011）＆ドキュメント同期**:
+  - Canonical Relative Path Namespace（[ADR-0010](adr/0010-canonical-relative-path-namespace.md)）および Filesystem-first 外部操作原則（[ADR-0011](adr/0011-filesystem-first-external-operations.md)）を仕様書・導入ガイドへ明文化済み。
+  - [docs/CLI-v2-reference.md](CLI-v2-reference.md) および [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) を Batches A〜F・最新オプション・統一パス表記へ同期済み。
+- [x] **Lightroom Enhanced DNG 対応・`find` 強化・全コマンドの `<storage>:/<rel_path>` 表記統一**:
+  - 既定スキャン対象拡張子に `.dng` を追加し、`derivatives` で Lightroom Classic Enhanced DNG（`-強化-NR` / `-強化-SR` / `-Enhanced-NR` 等および同 `captured_at` RAW 同伴 DNG）を派生候補として安全に紐付け可能化（単体ネイティブ DNG 原本は誤検出せず保護）。
+  - `find` の一覧表示を `#<file_id> | <fmt> | <metric> | <captured_at> | <camera> | <storage>:/<rel_path>` 形式へ刷新し、`--added-since` / `--updated-since` / `--file-id` / `--full-path` および `--details` 内の `disk:` 行を追加。
+  - `find` / `derivatives` / `duplicates` / `missing` の `--path` で先頭 `/` 指定時のルート前方一致アンカーを統一し、全コマンド（`find` / `trash` / `quarantine` / `derivatives` / `journal` / `missing`）のパス表示を `<storage>:/<rel_path>` 形式へ統一済み。
+- [x] **実運用バグ修正（`conflict` / `quarantine` / `trash` / インクリメンタル `scan`）**:
+  - `conflict --resolve use-backup` のコピー方向ラベル明確化・`--backup` 一意自動推定・同一ストレージ Fail-Closed 拒否を実装済み。
+  - `quarantine --trash` で `resolve-conflict` 置換済み残骸（元パスに健全な `present` 置換先あり）を `LAST-COPY` 誤判定しないよう改善。
+  - `trash` 状態遷移（`commit_quarantine_to_trash` / `commit_trash_permanent_delete` / `commit_trash_restore` / `commit_trash_record`）で `content_id`・`role` を厳格照合し、置換済み残骸の完全削除時に健全 `files` 行が巻き込まれないよう修正。
+  - インクリメンタル `scan` の既登録インデックス（`load_storage_file_index`）から非 `present` / `deleted` / `trashed` / `quarantined` 行を除外し、欠落・削除扱い後に復帰した実ファイルを `--full` なしで自動再登録するよう修正。
+- [x] **網羅的 E2E テスト基盤＆実画像コーパス検証スイート整備**:
+  - 共通 5 ストレージ分離サンドボックス（`crates/wing-photovault-cli/tests/common/mod.rs`: 毎ステップのディスク↔DB 完全一致検証、`--dry-run` 純粋性検証、`<storage>:/<rel_path>` 形式検証）および通常 `cargo test` で走る 4 本の連鎖 E2E テスト（`tests/e2e_comprehensive.rs`）を追加。
+  - 実カメラ画像（CR2 / CR3 / JPG / Enhanced DNG、5 年分・4 機種・18 ファイル）を読み取り専用コピーで展開して 8 ステップの一気通貫ライフサイクルを検証する実画像コーパス E2E（`tests/e2e_real_corpus.rs`、`WINGPV_TEST_CORPUS` / 既定 `D:\wingpv-test-corpus`）を追加・完走確認済み。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:
