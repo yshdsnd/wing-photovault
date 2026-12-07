@@ -619,9 +619,18 @@ pub fn matches_rel_path_filter(
         }
     }
     if let Some(sub) = path_contains {
-        let clean = sub.replace('\\', "/").to_ascii_lowercase();
-        if !clean.is_empty() && !norm_path.contains(&clean) {
-            return false;
+        let norm_sub = sub.trim().replace('\\', "/").to_ascii_lowercase();
+        let anchored = norm_sub.starts_with('/');
+        let clean = norm_sub.trim_start_matches('/');
+        if !clean.is_empty() {
+            let ok = if anchored {
+                norm_path.starts_with(clean)
+            } else {
+                norm_path.contains(clean)
+            };
+            if !ok {
+                return false;
+            }
         }
     }
     true
@@ -757,21 +766,6 @@ fn normalize_path_prefix(raw: &str) -> String {
         .trim_end_matches('*')
         .trim_end_matches('/')
         .to_string()
-}
-
-fn rel_path_matches_prefix(rel_path: &str, normalized_prefix_lower: &str) -> bool {
-    if normalized_prefix_lower.is_empty() {
-        return true;
-    }
-    let rel_lower = rel_path.replace('\\', "/").to_ascii_lowercase();
-    if rel_lower == normalized_prefix_lower {
-        return true;
-    }
-    rel_lower.starts_with(normalized_prefix_lower)
-        && rel_lower
-            .as_bytes()
-            .get(normalized_prefix_lower.len())
-            == Some(&b'/')
 }
 
 fn escape_like_prefix_dir(normalized_prefix: &str) -> String {
@@ -2362,15 +2356,6 @@ impl Database {
                 )
         };
 
-        let path_prefix_norm = opts
-            .path_prefix
-            .as_deref()
-            .map(|s| normalize_path_prefix(s).to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        let path_needle = opts
-            .path_contains
-            .as_deref()
-            .map(|s| s.to_ascii_lowercase());
         let date_from = opts.captured_from.as_deref().map(|raw| {
             let s = raw.trim();
             match s.len() {
@@ -2405,15 +2390,12 @@ impl Database {
                     Some(sid) => f.storage_id == *sid,
                     None => true,
                 };
-                let prefix_ok = match &path_prefix_norm {
-                    Some(pref) => rel_path_matches_prefix(&f.rel_path, pref),
-                    None => true,
-                };
-                let path_ok = match &path_needle {
-                    Some(sub) => f.rel_path.to_ascii_lowercase().contains(sub.as_str()),
-                    None => true,
-                };
-                storage_ok && prefix_ok && path_ok
+                storage_ok
+                    && matches_rel_path_filter(
+                        &f.rel_path,
+                        opts.path_prefix.as_deref(),
+                        opts.path_contains.as_deref(),
+                    )
             })
         };
 
@@ -11603,8 +11585,14 @@ mod tests {
         )
         .unwrap();
 
+        // Leading-slash `--path /2024/` works identically in `derivatives` and `duplicates`
+        assert!(matches_rel_path_filter("2024/2024_12_08/a.dng", None, Some("/2024/")));
+        assert!(!matches_rel_path_filter("old/2024/a.dng", None, Some("/2024/")));
+        assert!(matches_rel_path_filter("old/2024/a.dng", None, Some("2024/")));
+
         let report = db
             .link_derivative_jpegs(&DerivativeLinkOptions {
+                path_contains: Some("/2024/".into()),
                 dry_run: false,
                 ..Default::default()
             })
