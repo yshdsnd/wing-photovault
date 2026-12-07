@@ -288,6 +288,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("find", "role", UiLang::Ja) => Some("ファイル役割で絞り込み（original / backup / exported / sidecar）"),
         ("find", "presence", UiLang::Ja) => Some("存在状態で絞り込み（present / missing / corrupted / all）"),
         ("find", "unbacked", UiLang::Ja) => Some("バックアップ未完了のファイルのみ表示"),
+        ("find", "on_storages", UiLang::Ja) => Some("同一コンテンツが指定ストレージにも存在するファイルに絞り込み（複数指定可）"),
+        ("find", "not_on_storages", UiLang::Ja) => Some("同一コンテンツが指定ストレージに存在しないファイルに絞り込み（複数指定可）"),
         ("find", "limit", UiLang::Ja) => Some("最大表示件数"),
         ("find", "limit", UiLang::En) => Some("Maximum number of results to return"),
         ("find", "cursor", UiLang::Ja) => Some("次ページ取得用のキーセットカーソル（`v1:<file_id>:<captured_at>`）"),

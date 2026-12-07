@@ -730,6 +730,10 @@ pub struct FindFilter {
     /// `Some("corrupted")`, or `Some("all")`.
     pub presence: Option<String>,
     pub unbacked_only: bool,
+    /// Only include files whose content_id also exists (`presence = 'present'`) on every listed storage.
+    pub on_storages: Vec<String>,
+    /// Exclude files whose content_id exists (`presence = 'present'`) on any listed storage.
+    pub not_on_storages: Vec<String>,
     pub limit: Option<i64>,
     pub cursor: Option<FindCursor>,
 }
@@ -6381,6 +6385,36 @@ impl Database {
                   )",
             );
         }
+        for st in &filter.on_storages {
+            let trimmed = st.trim();
+            if !trimmed.is_empty() {
+                sql.push_str(
+                    " AND f.content_id IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM files fon
+                          WHERE fon.presence = 'present'
+                            AND fon.content_id = f.content_id
+                            AND fon.storage_id = ?
+                      )",
+                );
+                bind_values.push(trimmed.to_string().into());
+            }
+        }
+        for st in &filter.not_on_storages {
+            let trimmed = st.trim();
+            if !trimmed.is_empty() {
+                sql.push_str(
+                    " AND f.content_id IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM files fno
+                          WHERE fno.presence = 'present'
+                            AND fno.content_id = f.content_id
+                            AND fno.storage_id = ?
+                      )",
+                );
+                bind_values.push(trimmed.to_string().into());
+            }
+        }
         if let Some(cursor) = &filter.cursor {
             sql.push_str(
                 " AND (COALESCE(a.captured_at, '') < ? OR (COALESCE(a.captured_at, '') = ? AND f.id > ?))",
@@ -9331,6 +9365,28 @@ mod tests {
             .unwrap();
         assert!(!unbacked.iter().any(|r| r.rel_path.ends_with("IMG_1.CR3")));
         assert!(unbacked.iter().any(|r| r.rel_path.ends_with("IMG_2.JPG")));
+
+        // `--on` / `--not-on` storage presence filters
+        let on_nas = db
+            .find(&FindFilter {
+                storage_id: Some("ssd_hot".into()),
+                on_storages: vec!["nas_bak".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(on_nas.len(), 1);
+        assert_eq!(on_nas[0].rel_path, "2025/2025_11_03/IMG_1.CR3");
+
+        let not_on_nas = db
+            .find(&FindFilter {
+                storage_id: Some("ssd_hot".into()),
+                not_on_storages: vec!["nas_bak".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!not_on_nas.iter().any(|r| r.rel_path.ends_with("IMG_1.CR3")));
+        assert!(not_on_nas.iter().any(|r| r.rel_path.ends_with("IMG_1.JPG")));
+        assert!(not_on_nas.iter().any(|r| r.rel_path.ends_with("IMG_2.JPG")));
 
         // Wide aperture filter (max_f_number = 2.0)
         let wide = db

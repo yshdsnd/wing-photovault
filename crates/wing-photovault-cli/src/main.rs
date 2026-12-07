@@ -1057,6 +1057,12 @@ struct FindArgs {
     /// Only show files whose content is NOT backed up on any backup-tier storage
     #[arg(long)]
     unbacked: bool,
+    /// Only show files whose content also exists on this storage (repeatable)
+    #[arg(long = "on", value_name = "STORAGE")]
+    on_storages: Vec<String>,
+    /// Only show files whose content does NOT exist on this storage (repeatable)
+    #[arg(long = "not-on", value_name = "STORAGE")]
+    not_on_storages: Vec<String>,
     /// Maximum number of results to return (`0` = unlimited)
     #[arg(long, default_value_t = 100)]
     limit: usize,
@@ -1311,6 +1317,8 @@ fn run_main() -> Result<()> {
                 role,
                 presence,
                 unbacked,
+                on_storages,
+                not_on_storages,
                 limit,
                 cursor,
                 page_info,
@@ -1363,6 +1371,8 @@ fn run_main() -> Result<()> {
                     role,
                     presence: Some(presence),
                     unbacked_only: unbacked,
+                    on_storages,
+                    not_on_storages,
                     limit: (limit > 0).then_some(limit as i64),
                     cursor: decoded_cursor,
                 },

@@ -198,8 +198,8 @@
 - [x] **`find` の詳細表示（`--details`）＆破損診断（`--diagnose`）オプション追加**:
   - `wing-photovault-core::diagnose` に共通の読み取り専用診断コア（ゼロ埋め検出・CR2/TIFF・CR3/MP4/MOV・JPEG・PNG 構造整合性・EXIF 読取・ハッシュ照合・先頭不一致オフセット）を実装済み。
   - `wingpv find ... --details`（DB 詳細メタデータ＋同一コンテンツの全ストレージ所在一覧）および `wingpv find ... --diagnose`（実ファイル健全性診断・`OK` / `CORRUPT` / `HASH MISMATCH` / `MISSING` / `OFFLINE` / `WARNING` 表示）を追加済み。
-- [ ] **バッチ D: `find` のストレージ所在フィルタ（`--on <STORAGE>` / `--not-on <STORAGE>`）追加**:
-  - `stats --coverage`（Storage Coverage & Overlap Matrix）の特定行（例: `[BACKED] nas_backup_eagle + ssd_hot_j` にあり `nas_backup_saturn` にはまだないファイル群）を直接掘り出せるよう、`wingpv find` に複数指定可能な `--on <STORAGE>` / `--not-on <STORAGE>` を追加（`EXISTS` / `NOT EXISTS` で既存カバリングインデックス `idx_files_presence_content_storage` を活用）。
+- [x] **バッチ D: `find` のストレージ所在フィルタ（`--on <STORAGE>` / `--not-on <STORAGE>`）追加**:
+  - `stats --coverage`（Storage Coverage & Overlap Matrix）の特定行（例: `[BACKED] nas_backup_eagle + ssd_hot_j` にあり `nas_backup_saturn` にはまだないファイル群）を直接掘り出せるよう、`wingpv find` に複数指定可能な `--on <STORAGE>` / `--not-on <STORAGE>` を実装済み（`EXISTS` / `NOT EXISTS` で既存カバリングインデックス `idx_files_presence_content_storage` を活用）。
 - [ ] **バッチ E: ティアベース移動・昇格＆バックアップ復元（`move` / `backup --restore`）**:
   - **ティア横断の配置一覧＆日付絞り込み**: `move -l` をストレージ未指定で `HOT`/`WARM`/`ARCHIVE` 横断表示に対応させ、`--year` に加え `--date` / `--since` / `--until`（`YYYY` / `YYYY-MM` / `YYYY-MM-DD`）で各ティア・各ストレージの件数・容量を一覧化。
   - **ティア指定による移動＆1〜2段階落とし・昇格**: 物理ストレージ ID を意識せず `hot` / `warm` / `archive` ティア指定（`--to hot|warm|archive`、`--demote 1|2` 等）で、対象ティア内のオンライン・`!sealed`・`min_free_gb` 順守・優先度／空き容量順のストレージへ自動振り分け（`ARCHIVE / WARM → HOT / WARM` の昇格移動も Asset ID 維持で対応）。
