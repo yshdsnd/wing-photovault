@@ -204,9 +204,9 @@
   - **ティア横断の配置一覧＆日付絞り込み**: `move -l` をストレージ未指定で `HOT`/`WARM`/`ARCHIVE` 横断表示に対応させ、`--year` に加え `--date` / `--since` / `--until`（`YYYY` / `YYYY-MM` / `YYYY-MM-DD`）で各ティア・各ストレージの件数・容量を一覧化済み。
   - **ティア指定による移動＆1〜2段階落とし・昇格**: 物理ストレージ ID を意識せず `hot` / `warm` / `archive` ティア指定（`--to hot|warm|archive`、`--demote 1|2`）で、対象ティア内のオンライン・`!sealed`・`min_free_gb` 順守・優先度／空き容量順のストレージへ自動振り分けを実装済み（`ARCHIVE / WARM → HOT / WARM` の昇格移動も Asset ID 維持で対応）。
   - **バックアップからの非破壊コピー復元（`backup --restore` 拡張）**: `move` に混ぜず **`wingpv backup --restore`** 側で `--to hot|warm|archive`（ティア自動選択）および日付指定（`--date`/`--since`/`--until`、`--restore` 値省略時のオンラインバックアップ自動選択）に対応済み。`move` にバックアップを指定した場合は Fail Closed で拒否し `backup --restore` を案内。
-- [ ] **バッチ F: 容量目標による自動カスケード順送り（`HOT → WARM → ARCHIVE`）＆ `ARCHIVE` 溢れ時の安全ハンドリング**:
-  - **自動カスケード順送り**: `--free <SIZE>`（例: `1TB`, `500GB`、既存 `--free-gb` と互換維持）＋ `--cascade` で、指定ストレージ／ティアから古いフォルダを自動選択し、必要に応じて下流 `WARM → ARCHIVE` を先に押し出してから上流 `HOT → WARM` を移動する実行計画＆容量シミュレーションを生成（`-n` プレビュー・`y/N` 承認）。
-  - **`ARCHIVE` 溢れ時の安全ハンドリング（Fail Closed）**: `ARCHIVE` の空きが不足する場合は、バックアップ済みの古い `ARCHIVE` フォルダをローカルから解放（`trash` 送り）して空きを作るか**明示確認**を提示（無断削除しない）。バックアップが無く不足を賄えない場合は Fail Closed で停止し、`ARCHIVE` 追加または `wingpv backup` 実施を案内。
+- [x] **バッチ F: 容量目標による自動カスケード順送り（`HOT → WARM → ARCHIVE`）＆ `ARCHIVE` 溢れ時の安全ハンドリング**:
+  - **自動カスケード順送り**: `--free <SIZE>`（例: `1TB`, `500GB`, `200GiB`、既存 `--free-gb` と互換維持）＋ `--cascade`（移動先省略時は `--free` 単体でも自動カスケード）で、指定ストレージ／ティアから古いフォルダを自動選択し、下流 `WARM → ARCHIVE` を先に押し出してから上流 `HOT → WARM` を移動する実行計画＆空き容量シミュレーションを生成（`-n` プレビュー・`y/N` 承認）を実装済み。
+  - **`ARCHIVE` 溢れ時の安全ハンドリング（Fail Closed）**: `ARCHIVE` の空きが不足する場合は、必ずバックアップ済みの古い `ARCHIVE` フォルダのみを解放候補として提示し、明示確認（対話 `y/N` または `--evict-backed-archive`）後にのみローカル解放（`operation_journal` 記録・バックアップ非破壊）。バックアップが無く不足を賄えない場合は Fail Closed で停止し、`ARCHIVE` 追加または `wingpv backup` 実施を案内。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:

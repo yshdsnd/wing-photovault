@@ -658,9 +658,21 @@ struct MoveArgs {
     #[arg(long)]
     older_than_days: Option<u64>,
 
+    /// Auto-select oldest eligible folders until at least this amount of space is freed (e.g. `1TB`, `500GB`, `200GiB`)
+    #[arg(long, value_name = "SIZE")]
+    free: Option<String>,
+
     /// Auto-select oldest eligible folders until at least this many GB are freed from source
     #[arg(long)]
     free_gb: Option<f64>,
+
+    /// Cascade oldest folders down tiers (`HOT -> WARM -> ARCHIVE`) to make room for `--free` / `--free-gb`
+    #[arg(long)]
+    cascade: bool,
+
+    /// With `--cascade`, allow deleting backed-up oldest folders from `ARCHIVE` when `ARCHIVE` is full (requires backup copy)
+    #[arg(long)]
+    evict_backed_archive: bool,
 
     /// Allow moving files that do not yet have a backup copy (default: skip unbacked files)
     #[arg(long)]
@@ -9645,6 +9657,643 @@ fn cmd_db_restore(
     Ok(())
 }
 
+fn parse_size_bytes(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        anyhow::bail!("size value cannot be empty");
+    }
+    let idx = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let num_str = s[..idx].trim();
+    let unit_str = s[idx..].trim().to_ascii_lowercase();
+    let num: f64 = num_str
+        .parse()
+        .with_context(|| format!("invalid size number in '{raw}' (expected e.g. `1TB`, `500GB`, `200GiB`)"))?;
+    if !num.is_finite() || num <= 0.0 {
+        anyhow::bail!("size must be a positive number (got '{raw}')");
+    }
+    let mult: f64 = match unit_str.as_str() {
+        "" | "g" | "gb" => 1_000_000_000.0,
+        "gib" => 1_073_741_824.0,
+        "t" | "tb" => 1_000_000_000_000.0,
+        "tib" => 1_099_511_627_776.0,
+        "m" | "mb" => 1_000_000.0,
+        "mib" => 1_048_576.0,
+        "k" | "kb" => 1_000.0,
+        "kib" => 1_024.0,
+        "b" => 1.0,
+        _ => anyhow::bail!("unknown size unit '{unit_str}' in '{raw}' (use B, KB, MB, GB, TB, KiB, MiB, GiB, TiB)"),
+    };
+    let bytes = num * mult;
+    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+        anyhow::bail!("size value overflows u64: '{raw}'");
+    }
+    Ok(bytes.ceil() as u64)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CascadeMoveStep {
+    stage: String,
+    from_storage_id: String,
+    to_storage_id: String,
+    folder: String,
+    files: u64,
+    bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CascadeArchiveEviction {
+    storage_id: String,
+    folder: String,
+    files: u64,
+    bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CascadeSpaceDelta {
+    storage_id: String,
+    tier: String,
+    usable_free_before: u64,
+    usable_free_after: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CascadeMovePlan {
+    src_storage_id: String,
+    target_free_bytes: u64,
+    planned_free_bytes: u64,
+    archive_evictions: Vec<CascadeArchiveEviction>,
+    /// Execution order: downstream (`WARM -> ARCHIVE`) first, then upstream (`HOT -> WARM` / `HOT -> ARCHIVE`).
+    steps: Vec<CascadeMoveStep>,
+    /// Non-zero when `ARCHIVE` cannot fit the cascade even after evicting all backed-up oldest archive folders.
+    archive_shortfall_bytes: u64,
+    space_simulation: Vec<CascadeSpaceDelta>,
+}
+
+/// Pure, deterministic cascade planner (`HOT -> WARM -> ARCHIVE`) with `ARCHIVE` overflow detection.
+/// Takes `usable_free_map` explicitly so unit tests can simulate tight/full drives deterministically.
+fn plan_cascade_move(
+    cfg: &Config,
+    db: &Database,
+    src_storage: &StorageConfig,
+    target_free_bytes: u64,
+    usable_free_map: &std::collections::HashMap<String, u64>,
+    allow_unbacked: bool,
+    include_pinned: bool,
+) -> Result<CascadeMovePlan> {
+    if !matches!(src_storage.tier, StorageTier::Hot | StorageTier::Warm) {
+        anyhow::bail!(
+            "--cascade requires a Hot or Warm source storage (got '{}' with tier={})",
+            src_storage.id,
+            src_storage.tier
+        );
+    }
+
+    let mut sim_free = usable_free_map.clone();
+
+    let pick_eligible_folders = |st: &StorageConfig, require_backed_up: bool| -> Result<Vec<wing_photovault_db::MoveFolderSummary>> {
+        let cands = db.select_move_candidates_range(&st.id, None, None, None, None)?;
+        let protect_pinned = st.tier == StorageTier::Hot && !include_pinned;
+        let filtered: Vec<wing_photovault_db::MoveCandidateRow> = cands
+            .into_iter()
+            .filter(|c| {
+                if protect_pinned && c.is_hot_pinned {
+                    return false;
+                }
+                if require_backed_up && !c.is_backed_up {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        Ok(wing_photovault_db::summarize_move_folders(&filtered))
+    };
+
+    // 1. Select oldest eligible folders on `src_storage` until `acc >= target_free_bytes`.
+    let src_folders = pick_eligible_folders(src_storage, !allow_unbacked)?;
+    let mut picked_src = Vec::new();
+    let mut planned_free_bytes = 0u64;
+    for f in src_folders {
+        if planned_free_bytes >= target_free_bytes {
+            break;
+        }
+        planned_free_bytes = planned_free_bytes.saturating_add(f.bytes);
+        picked_src.push(f);
+    }
+
+    if picked_src.is_empty() {
+        return Ok(CascadeMovePlan {
+            src_storage_id: src_storage.id.clone(),
+            target_free_bytes,
+            planned_free_bytes: 0,
+            archive_evictions: Vec::new(),
+            steps: Vec::new(),
+            archive_shortfall_bytes: 0,
+            space_simulation: Vec::new(),
+        });
+    }
+
+    let sorted_tier_storages = |tier: StorageTier, exclude: Option<&str>| -> Vec<&StorageConfig> {
+        let mut v: Vec<&StorageConfig> = cfg
+            .storages
+            .iter()
+            .filter(|s| {
+                s.tier == tier
+                    && s.allows_mutation()
+                    && !s.sealed
+                    && exclude != Some(s.id.as_str())
+                    && sim_free.contains_key(&s.id)
+            })
+            .collect();
+        v.sort_by(|a, b| {
+            b.effective_priority()
+                .cmp(&a.effective_priority())
+                .then_with(|| {
+                    sim_free
+                        .get(&b.id)
+                        .copied()
+                        .unwrap_or(0)
+                        .cmp(&sim_free.get(&a.id).copied().unwrap_or(0))
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        v
+    };
+
+    let warm_storages = if src_storage.tier == StorageTier::Hot {
+        sorted_tier_storages(StorageTier::Warm, Some(&src_storage.id))
+    } else {
+        Vec::new()
+    };
+    let archive_storages = sorted_tier_storages(StorageTier::Archive, Some(&src_storage.id));
+
+    let next_tier = if src_storage.tier == StorageTier::Hot && !warm_storages.is_empty() {
+        StorageTier::Warm
+    } else {
+        StorageTier::Archive
+    };
+
+    let mut downstream_steps: Vec<CascadeMoveStep> = Vec::new();
+    let mut upstream_steps: Vec<CascadeMoveStep> = Vec::new();
+    let mut archive_evictions: Vec<CascadeArchiveEviction> = Vec::new();
+    let mut archive_shortfall_bytes = 0u64;
+
+    // 2. If `HOT -> WARM` overflows total `WARM` usable free space, plan `WARM -> ARCHIVE` push-down first.
+    let mut need_archive_bytes = 0u64;
+    let mut warm_push_folders: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary)> =
+        Vec::new();
+
+    if next_tier == StorageTier::Warm {
+        let warm_avail: u64 = warm_storages
+            .iter()
+            .map(|s| sim_free.get(&s.id).copied().unwrap_or(0))
+            .sum();
+        if warm_avail < planned_free_bytes {
+            let mut shortfall = planned_free_bytes - warm_avail;
+            // Gather oldest eligible folders across all Warm storages (oldest captured_at first)
+            let mut warm_pool: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary)> =
+                Vec::new();
+            for ws in &warm_storages {
+                for f in pick_eligible_folders(ws, !allow_unbacked)? {
+                    warm_pool.push((*ws, f));
+                }
+            }
+            warm_pool.sort_by(|(_, a), (_, b)| {
+                a.oldest_captured_at
+                    .as_deref()
+                    .unwrap_or("9999")
+                    .cmp(b.oldest_captured_at.as_deref().unwrap_or("9999"))
+                    .then_with(|| a.folder.cmp(&b.folder))
+            });
+            for (ws, f) in warm_pool {
+                if shortfall == 0 {
+                    break;
+                }
+                need_archive_bytes = need_archive_bytes.saturating_add(f.bytes);
+                shortfall = shortfall.saturating_sub(f.bytes);
+                warm_push_folders.push((ws, f));
+            }
+        }
+    } else {
+        // Direct `HOT -> ARCHIVE` or `WARM -> ARCHIVE`
+        need_archive_bytes = planned_free_bytes;
+    }
+
+    // 3. Check `ARCHIVE` capacity; if overflowing, find strictly backed-up oldest `ARCHIVE` folders to evict.
+    if need_archive_bytes > 0 {
+        let archive_avail: u64 = archive_storages
+            .iter()
+            .map(|s| sim_free.get(&s.id).copied().unwrap_or(0))
+            .sum();
+        if archive_avail < need_archive_bytes {
+            let mut shortfall = need_archive_bytes - archive_avail;
+            // Always require `is_backed_up == true` for ARCHIVE eviction (NEVER evict unbacked data!)
+            let mut arch_pool: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary)> =
+                Vec::new();
+            for a_st in &archive_storages {
+                for f in pick_eligible_folders(a_st, true)? {
+                    arch_pool.push((*a_st, f));
+                }
+            }
+            arch_pool.sort_by(|(_, a), (_, b)| {
+                a.oldest_captured_at
+                    .as_deref()
+                    .unwrap_or("9999")
+                    .cmp(b.oldest_captured_at.as_deref().unwrap_or("9999"))
+                    .then_with(|| a.folder.cmp(&b.folder))
+            });
+            for (a_st, f) in arch_pool {
+                if shortfall == 0 {
+                    break;
+                }
+                if let Some(slot) = sim_free.get_mut(&a_st.id) {
+                    *slot = slot.saturating_add(f.bytes);
+                }
+                shortfall = shortfall.saturating_sub(f.bytes);
+                archive_evictions.push(CascadeArchiveEviction {
+                    storage_id: a_st.id.clone(),
+                    folder: f.folder,
+                    files: f.files,
+                    bytes: f.bytes,
+                });
+            }
+            archive_shortfall_bytes = shortfall;
+        }
+    }
+
+    // Helper to assign a folder to the highest-priority destination storage with enough simulated free bytes.
+    let assign_to_tier = |tier_storages: &[&StorageConfig],
+                          sim_free: &mut std::collections::HashMap<String, u64>,
+                          bytes: u64|
+     -> Option<String> {
+        let chosen = tier_storages
+            .iter()
+            .find(|s| sim_free.get(&s.id).copied().unwrap_or(0) >= bytes)
+            .or_else(|| {
+                tier_storages
+                    .iter()
+                    .max_by_key(|s| sim_free.get(&s.id).copied().unwrap_or(0))
+            })?;
+        if let Some(slot) = sim_free.get_mut(&chosen.id) {
+            *slot = slot.saturating_sub(bytes);
+        }
+        Some(chosen.id.clone())
+    };
+
+    // 4. Assign downstream `WARM -> ARCHIVE` steps first (freeing space on `WARM`).
+    for (ws, f) in warm_push_folders {
+        if let Some(dst_id) = assign_to_tier(&archive_storages, &mut sim_free, f.bytes) {
+            if let Some(slot) = sim_free.get_mut(&ws.id) {
+                *slot = slot.saturating_add(f.bytes);
+            }
+            downstream_steps.push(CascadeMoveStep {
+                stage: "WARM->ARCHIVE".to_string(),
+                from_storage_id: ws.id.clone(),
+                to_storage_id: dst_id,
+                folder: f.folder,
+                files: f.files,
+                bytes: f.bytes,
+            });
+        }
+    }
+
+    // 5. Assign upstream `src -> next_tier` steps.
+    let next_targets = if next_tier == StorageTier::Warm {
+        &warm_storages
+    } else {
+        &archive_storages
+    };
+    let stage_label = format!(
+        "{}->{}",
+        src_storage.tier.to_string().to_ascii_uppercase(),
+        next_tier.to_string().to_ascii_uppercase()
+    );
+    for f in picked_src {
+        if let Some(dst_id) = assign_to_tier(next_targets, &mut sim_free, f.bytes) {
+            if let Some(slot) = sim_free.get_mut(&src_storage.id) {
+                *slot = slot.saturating_add(f.bytes);
+            }
+            upstream_steps.push(CascadeMoveStep {
+                stage: stage_label.clone(),
+                from_storage_id: src_storage.id.clone(),
+                to_storage_id: dst_id,
+                folder: f.folder,
+                files: f.files,
+                bytes: f.bytes,
+            });
+        } else if archive_shortfall_bytes == 0 {
+            archive_shortfall_bytes = archive_shortfall_bytes.saturating_add(f.bytes);
+        }
+    }
+
+    let mut steps = downstream_steps;
+    steps.extend(upstream_steps);
+
+    let mut involved: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    involved.insert(&src_storage.id);
+    for e in &archive_evictions {
+        involved.insert(&e.storage_id);
+    }
+    for st in &steps {
+        involved.insert(&st.from_storage_id);
+        involved.insert(&st.to_storage_id);
+    }
+    let mut space_simulation: Vec<CascadeSpaceDelta> = involved
+        .into_iter()
+        .filter_map(|id| {
+            let st = cfg.storages.iter().find(|s| s.id == id)?;
+            Some(CascadeSpaceDelta {
+                storage_id: id.to_string(),
+                tier: st.tier.to_string(),
+                usable_free_before: usable_free_map.get(id).copied().unwrap_or(0),
+                usable_free_after: sim_free.get(id).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    space_simulation.sort_by(|a, b| {
+        let ra = parse_tier_keyword(&a.tier).map(tier_sort_rank).unwrap_or(9);
+        let rb = parse_tier_keyword(&b.tier).map(tier_sort_rank).unwrap_or(9);
+        ra.cmp(&rb).then_with(|| a.storage_id.cmp(&b.storage_id))
+    });
+
+    Ok(CascadeMovePlan {
+        src_storage_id: src_storage.id.clone(),
+        target_free_bytes,
+        planned_free_bytes,
+        archive_evictions,
+        steps,
+        archive_shortfall_bytes,
+        space_simulation,
+    })
+}
+
+fn evict_backed_archive_folder(
+    cfg: &Config,
+    storage: &StorageConfig,
+    folder: &str,
+) -> Result<(usize, u64)> {
+    if storage.tier != StorageTier::Archive || !storage.allows_mutation() || !storage.root.is_dir() {
+        anyhow::bail!(
+            "refusing archive eviction on storage '{}' (tier={}, access_mode={}); Fail Closed",
+            storage.id,
+            storage.tier,
+            storage.access_mode
+        );
+    }
+    let mut db = Database::open(&cfg.general.db_path)?;
+    let expected_vid = storage
+        .volume_id
+        .clone()
+        .or_else(|| db.get_storage_volume_id(&storage.id).ok().flatten());
+    if !verify_volume_identity(&storage.root, expected_vid.as_deref()).is_ok() {
+        anyhow::bail!(
+            "archive storage '{}' failed .wing-volume-id check (Fail Closed)",
+            storage.id
+        );
+    }
+    let cands = db.select_move_candidates_range(&storage.id, Some(folder), None, None, None)?;
+    let op_group_id = format!("cascade-evict-{}", chrono::Utc::now().timestamp_millis());
+    let mut removed = 0usize;
+    let mut freed_bytes = 0u64;
+    for c in cands {
+        if !c.is_backed_up {
+            anyhow::bail!(
+                "refusing to evict unbacked archive file '{}:{}' (Fail Closed)",
+                storage.id,
+                c.rel_path
+            );
+        }
+        let abs = safe_join_rel_path(&storage.root, &c.rel_path, false)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let jid = db.insert_journal_entry(&JournalEntryInput {
+            op_group_id: op_group_id.clone(),
+            op_type: "archive_evict".to_string(),
+            state: "planned".to_string(),
+            host_id: Some(cfg.host.id.clone()),
+            asset_id: c.asset_id,
+            file_id: Some(c.file_id),
+            src_storage_id: Some(storage.id.clone()),
+            src_rel_path: Some(c.rel_path.clone()),
+            dst_storage_id: None,
+            dst_rel_path: None,
+            expected_algo: Some(c.hash_algo.clone()),
+            expected_hash: c.hash_hex.clone(),
+            actual_hash: None,
+            byte_size: Some(c.byte_size),
+            error_message: None,
+        })?;
+        if abs.is_file() {
+            std::fs::remove_file(&abs)
+                .with_context(|| format!("failed to remove evicted archive file {}", abs.display()))?;
+            prune_empty_parent_dirs(&abs, &storage.root);
+        }
+        db.commit_deleted_file(c.file_id, jid)?;
+        removed += 1;
+        freed_bytes = freed_bytes.saturating_add(c.byte_size.max(0) as u64);
+    }
+    Ok((removed, freed_bytes))
+}
+
+fn cmd_move_cascade(
+    config_path: &Path,
+    cfg: &Config,
+    args: &MoveArgs,
+    target_free_bytes: u64,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let raw_src = args.src_target.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("--cascade requires a source storage (e.g. `wingpv move ssd_hot_i --free 1TB -n`)")
+    })?;
+    let src_storage = cfg
+        .storages
+        .iter()
+        .find(|s| s.id == raw_src)
+        .or_else(|| {
+            parse_tier_keyword(raw_src).and_then(|t| {
+                cfg.storages
+                    .iter()
+                    .filter(|s| s.tier == t && s.allows_mutation() && s.root.is_dir())
+                    .max_by_key(|s| s.effective_priority())
+            })
+        })
+        .with_context(|| format!("source storage or tier '{raw_src}' not found / offline"))?;
+
+    let mut usable_free_map = std::collections::HashMap::new();
+    for s in &cfg.storages {
+        if matches!(s.tier, StorageTier::Hot | StorageTier::Warm | StorageTier::Archive)
+            && s.allows_mutation()
+            && !s.sealed
+            && s.root.is_dir()
+        {
+            let avail = available_disk_bytes(&s.root).unwrap_or(0);
+            let reserve = s.min_free_gb.unwrap_or(0).saturating_mul(1_000_000_000);
+            usable_free_map.insert(s.id.clone(), avail.saturating_sub(reserve));
+        }
+    }
+
+    let plan = {
+        let db = Database::open_read_only(&cfg.general.db_path)?;
+        plan_cascade_move(
+            cfg,
+            &db,
+            src_storage,
+            target_free_bytes,
+            &usable_free_map,
+            args.allow_unbacked,
+            args.include_pinned,
+        )?
+    };
+
+    if matches!(format, OutputFormat::Text) {
+        let prefix = if args.dry_run { "[dry-run] " } else { "" };
+        println!(
+            "{prefix}Cascade Move Plan: free {} on [{}] (planned={})",
+            human_bytes(plan.target_free_bytes),
+            plan.src_storage_id,
+            human_bytes(plan.planned_free_bytes)
+        );
+        if plan.steps.is_empty() && plan.archive_evictions.is_empty() {
+            println!("  No eligible folders found to move.");
+            return Ok(());
+        }
+        if !plan.archive_evictions.is_empty() {
+            let ev_bytes: u64 = plan.archive_evictions.iter().map(|e| e.bytes).sum();
+            println!(
+                "\n[ARCHIVE Overflow] Backed-up oldest folders eligible for local release ({} folders, {}):",
+                plan.archive_evictions.len(),
+                human_bytes(ev_bytes)
+            );
+            for e in &plan.archive_evictions {
+                println!(
+                    "  - [EVICT-BACKED] {}:{}  ({} files, {}, backup verified)",
+                    e.storage_id,
+                    e.folder,
+                    e.files,
+                    human_bytes(e.bytes)
+                );
+            }
+        }
+        println!("\nMove Steps (executed downstream -> upstream):");
+        for (i, st) in plan.steps.iter().enumerate() {
+            println!(
+                "  {}. [{}] {} -> {}  {}  ({} files, {})",
+                i + 1,
+                st.stage,
+                st.from_storage_id,
+                st.to_storage_id,
+                st.folder,
+                st.files,
+                human_bytes(st.bytes)
+            );
+        }
+        if !plan.space_simulation.is_empty() {
+            println!("\nUsable Free Space Simulation:");
+            for d in &plan.space_simulation {
+                println!(
+                    "  - {:<18} ({:<7}): {} -> {}",
+                    d.storage_id,
+                    d.tier,
+                    human_bytes(d.usable_free_before),
+                    human_bytes(d.usable_free_after)
+                );
+            }
+        }
+    } else if args.dry_run {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    }
+
+    if plan.archive_shortfall_bytes > 0 {
+        anyhow::bail!(
+            "ARCHIVE capacity shortfall of {} even after checking backed-up archive folders; add a new ARCHIVE storage or attach/run `wingpv backup` first (Fail Closed)",
+            human_bytes(plan.archive_shortfall_bytes)
+        );
+    }
+
+    if args.dry_run || plan.steps.is_empty() {
+        return Ok(());
+    }
+
+    // Confirm ARCHIVE eviction explicitly (NEVER silently delete local archive files).
+    if !plan.archive_evictions.is_empty() {
+        if args.yes && !args.evict_backed_archive {
+            anyhow::bail!(
+                "ARCHIVE is full and requires releasing {} backed-up archive folder(s); pass `--evict-backed-archive` to authorize local release (Fail Closed)",
+                plan.archive_evictions.len()
+            );
+        }
+        if !args.yes && matches!(format, OutputFormat::Text) {
+            let ev_bytes: u64 = plan.archive_evictions.iter().map(|e| e.bytes).sum();
+            if !ux::confirm_yes_no(&format!(
+                "ARCHIVE の空き容量が不足しています。バックアップ済みの古い ARCHIVE {} フォルダ（{}）をローカルから削除して空きを作りますか？（バックアップは保持されます）",
+                plan.archive_evictions.len(),
+                human_bytes(ev_bytes)
+            ))? {
+                println!("キャンセルしました。変更は行っていません。");
+                return Ok(());
+            }
+        }
+    }
+
+    if !args.yes
+        && matches!(format, OutputFormat::Text)
+        && !ux::confirm_yes_no(&format!(
+            "上記 {} ステップのカスケード移動を実行しますか？",
+            plan.steps.len()
+        ))?
+    {
+        println!("キャンセルしました。変更は行っていません。");
+        return Ok(());
+    }
+
+    // Step 0: Evict approved backed-up oldest archive folders first to free space on ARCHIVE.
+    for ev in &plan.archive_evictions {
+        let st = cfg
+            .storages
+            .iter()
+            .find(|s| s.id == ev.storage_id)
+            .with_context(|| format!("archive storage '{}' not found", ev.storage_id))?;
+        let (cnt, freed) = evict_backed_archive_folder(cfg, st, &ev.folder)?;
+        if matches!(format, OutputFormat::Text) {
+            println!(
+                "Released backed-up archive folder {}:{} ({} files, {} freed)",
+                ev.storage_id,
+                ev.folder,
+                cnt,
+                human_bytes(freed)
+            );
+        }
+    }
+
+    // Step 1..N: Execute move steps strictly downstream -> upstream.
+    for st in &plan.steps {
+        cmd_move(
+            config_path,
+            MoveOpts {
+                from_storage_id: &st.from_storage_id,
+                to_storage_id: Some(&st.to_storage_id),
+                list_folders: false,
+                path_prefix: Some(&st.folder),
+                year: None,
+                from_date: None,
+                to_date: None,
+                older_than_days: None,
+                free_gb: None,
+                allow_unbacked: args.allow_unbacked,
+                include_pinned: args.include_pinned,
+                workers_override: args.workers,
+                yes: true,
+                dry_run: false,
+                quiet,
+            },
+            format,
+        )?;
+    }
+
+    Ok(())
+}
+
 fn parse_tier_keyword(raw: &str) -> Option<StorageTier> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "hot" => Some(StorageTier::Hot),
@@ -9766,6 +10415,30 @@ fn cmd_move_dispatch(
     if raw_dst.is_some() && args.demote.is_some() {
         anyhow::bail!("cannot combine `--to` / `<DST_STORAGE>` with `--demote`");
     }
+
+    let free_target_bytes: Option<u64> = match (&args.free, args.free_gb) {
+        (Some(raw), _) => Some(parse_size_bytes(raw)?),
+        (None, Some(gb)) => {
+            if !gb.is_finite() || gb <= 0.0 {
+                anyhow::bail!("--free-gb must be a positive number");
+            }
+            Some((gb * 1_000_000_000.0).ceil() as u64)
+        }
+        (None, None) => None,
+    };
+
+    // Auto-route to cascade planner when `--cascade` is set, OR when `--free`/`--free-gb` is given
+    // without an explicit destination (`wingpv move ssd_hot_i --free 1TB -n`).
+    if !args.list_folders
+        && (args.cascade || (free_target_bytes.is_some() && raw_dst.is_none() && args.demote.is_none()))
+    {
+        let target_bytes = free_target_bytes.ok_or_else(|| {
+            anyhow::anyhow!("--cascade requires `--free <SIZE>` (e.g. `--free 1TB`) or `--free-gb <GB>`")
+        })?;
+        return cmd_move_cascade(config_path, &cfg, args, target_bytes, quiet, format);
+    }
+
+    let effective_free_gb = free_target_bytes.map(|b| b as f64 / 1_000_000_000.0);
 
     // Fail-Closed helpful check: if source explicitly names a backup storage, point to `backup --restore`.
     if let Some(ref raw_src) = args.src_target {
@@ -10141,7 +10814,7 @@ fn cmd_move_dispatch(
                     from_date: from_date.as_deref(),
                     to_date: to_date.as_deref(),
                     older_than_days: args.older_than_days,
-                    free_gb: args.free_gb,
+                    free_gb: effective_free_gb,
                     allow_unbacked: args.allow_unbacked,
                     include_pinned: args.include_pinned,
                     workers_override: args.workers,
@@ -10165,7 +10838,7 @@ fn cmd_move_dispatch(
                     from_date: from_date.as_deref(),
                     to_date: to_date.as_deref(),
                     older_than_days: args.older_than_days,
-                    free_gb: args.free_gb,
+                    free_gb: effective_free_gb,
                     allow_unbacked: args.allow_unbacked,
                     include_pinned: args.include_pinned,
                     workers_override: args.workers,
@@ -17573,7 +18246,10 @@ failure_domain = "nas-1"
             since: None,
             until: None,
             older_than_days: None,
+            free: None,
             free_gb: None,
+            cascade: false,
+            evict_backed_archive: false,
             allow_unbacked: false,
             include_pinned: false,
             workers: Some(1),
@@ -17605,7 +18281,10 @@ failure_domain = "nas-1"
             since: None,
             until: None,
             older_than_days: None,
+            free: None,
             free_gb: None,
+            cascade: false,
+            evict_backed_archive: false,
             allow_unbacked: false,
             include_pinned: false,
             workers: Some(1),
@@ -17628,7 +18307,10 @@ failure_domain = "nas-1"
             since: None,
             until: None,
             older_than_days: None,
+            free: None,
             free_gb: None,
+            cascade: false,
+            evict_backed_archive: false,
             allow_unbacked: false,
             include_pinned: false,
             workers: Some(1),
@@ -17676,5 +18358,181 @@ failure_domain = "nas-1"
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].asset_id, asset_2024);
+    }
+
+    #[test]
+    fn cascade_move_plans_downstream_first_and_handles_archive_overflow() {
+        assert_eq!(parse_size_bytes("1TB").unwrap(), 1_000_000_000_000);
+        assert_eq!(parse_size_bytes("500GB").unwrap(), 500_000_000_000);
+        assert_eq!(parse_size_bytes("2GiB").unwrap(), 2 * 1_073_741_824);
+        assert!(parse_size_bytes("10XB").is_err());
+
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("ssd_hot");
+        let warm_root = dir.path().join("ssd_warm");
+        let arch_root = dir.path().join("hdd_archive");
+        let nas_root = dir.path().join("nas_bak");
+        std::fs::create_dir_all(hot_root.join("2025/2025_05_01")).unwrap();
+        std::fs::create_dir_all(warm_root.join("2024/2024_04_01")).unwrap();
+        std::fs::create_dir_all(arch_root.join("2020/2020_01_01")).unwrap();
+        std::fs::create_dir_all(arch_root.join("2021/2021_01_01")).unwrap();
+        std::fs::create_dir_all(nas_root.join("2025/2025_05_01")).unwrap();
+        std::fs::create_dir_all(nas_root.join("2024/2024_04_01")).unwrap();
+        std::fs::create_dir_all(nas_root.join("2020/2020_01_01")).unwrap();
+
+        let p_hot = hot_root.join("2025/2025_05_01/HOT.JPG");
+        let p_hot_bak = nas_root.join("2025/2025_05_01/HOT.JPG");
+        let p_warm = warm_root.join("2024/2024_04_01/WARM.JPG");
+        let p_warm_bak = nas_root.join("2024/2024_04_01/WARM.JPG");
+        let p_arch_backed = arch_root.join("2020/2020_01_01/OLD_BACKED.JPG");
+        let p_arch_backed_nas = nas_root.join("2020/2020_01_01/OLD_BACKED.JPG");
+        let p_arch_unbacked = arch_root.join("2021/2021_01_01/UNBACKED.JPG");
+
+        let payload_hot = vec![b'H'; 1000];
+        let payload_warm = vec![b'W'; 1000];
+        let payload_arch_b = vec![b'A'; 1000];
+        let payload_arch_u = vec![b'U'; 1000];
+        std::fs::write(&p_hot, &payload_hot).unwrap();
+        std::fs::write(&p_hot_bak, &payload_hot).unwrap();
+        std::fs::write(&p_warm, &payload_warm).unwrap();
+        std::fs::write(&p_warm_bak, &payload_warm).unwrap();
+        std::fs::write(&p_arch_backed, &payload_arch_b).unwrap();
+        std::fs::write(&p_arch_backed_nas, &payload_arch_b).unwrap();
+        std::fs::write(&p_arch_unbacked, &payload_arch_u).unwrap();
+
+        let db_path = dir.path().join("vault.sqlite");
+        let cfg_path = dir.path().join("wing-photovault.toml");
+        let toml_text = format!(
+            r#"[host]
+id = "host1"
+name = "Host 1"
+
+[general]
+db_path = '{}'
+log_dir = '{}'
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 100
+
+[[storages]]
+id = "ssd_warm"
+root = '{}'
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 70
+
+[[storages]]
+id = "hdd_archive"
+root = '{}'
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-hdd"
+priority = 30
+
+[[storages]]
+id = "nas_bak"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-1"
+"#,
+            db_path.display(),
+            dir.path().join("logs").display(),
+            hot_root.display(),
+            warm_root.display(),
+            arch_root.display(),
+            nas_root.display(),
+        );
+        std::fs::write(&cfg_path, toml_text).unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_host("host1", "Host 1", "windows").unwrap();
+        for s in &cfg.storages {
+            db.upsert_storage(s, "host1", StorageStatus::Online).unwrap();
+        }
+        let add = |db: &mut Database, st: &str, rel: &str, p: &Path, cap: &str| {
+            let h = hash_file(p, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+            let meta = std::fs::metadata(p).unwrap();
+            let rec = UpsertFileInput {
+                storage_id: st.into(),
+                rel_path: rel.into(),
+                file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
+                file_stem: p.file_stem().unwrap().to_string_lossy().into_owned(),
+                ext: "jpg".into(),
+                byte_size: meta.len(),
+                mtime_ns: 1_700_000_000_000_000_000,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: if st == "nas_bak" { FileRole::Backup } else { FileRole::Original },
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h,
+                partial_hash: None,
+                metadata: Some(ExtractedMetadata {
+                    captured_at: Some(cap.into()),
+                    ..Default::default()
+                }),
+            };
+            let r = db.start_scan_run(st, "full").unwrap();
+            db.upsert_scanned_batch(&[rec], r).unwrap();
+        };
+        add(&mut db, "ssd_hot", "2025/2025_05_01/HOT.JPG", &p_hot, "2025-05-01T10:00:00");
+        add(&mut db, "nas_bak", "2025/2025_05_01/HOT.JPG", &p_hot_bak, "2025-05-01T10:00:00");
+        add(&mut db, "ssd_warm", "2024/2024_04_01/WARM.JPG", &p_warm, "2024-04-01T10:00:00");
+        add(&mut db, "nas_bak", "2024/2024_04_01/WARM.JPG", &p_warm_bak, "2024-04-01T10:00:00");
+        add(&mut db, "hdd_archive", "2020/2020_01_01/OLD_BACKED.JPG", &p_arch_backed, "2020-01-01T10:00:00");
+        add(&mut db, "nas_bak", "2020/2020_01_01/OLD_BACKED.JPG", &p_arch_backed_nas, "2020-01-01T10:00:00");
+        add(&mut db, "hdd_archive", "2021/2021_01_01/UNBACKED.JPG", &p_arch_unbacked, "2021-01-01T10:00:00");
+
+        let src_hot = cfg.storages.iter().find(|s| s.id == "ssd_hot").unwrap();
+
+        // Case 1: WARM is full (0 free), ARCHIVE has room (5000 free) -> plans WARM->ARCHIVE FIRST, then HOT->WARM!
+        let mut free_map = std::collections::HashMap::new();
+        free_map.insert("ssd_hot".into(), 100);
+        free_map.insert("ssd_warm".into(), 0);
+        free_map.insert("hdd_archive".into(), 5000);
+        let plan1 = plan_cascade_move(&cfg, &db, src_hot, 1000, &free_map, false, false).unwrap();
+        assert_eq!(plan1.archive_shortfall_bytes, 0);
+        assert!(plan1.archive_evictions.is_empty());
+        assert_eq!(plan1.steps.len(), 2);
+        assert_eq!(plan1.steps[0].stage, "WARM->ARCHIVE");
+        assert_eq!(plan1.steps[1].stage, "HOT->WARM");
+
+        // Case 2: Both WARM and ARCHIVE are full (0 free) -> proposes evicting ONLY backed-up 2020/2020_01_01 (NEVER unbacked 2021)!
+        free_map.insert("hdd_archive".into(), 0);
+        let plan2 = plan_cascade_move(&cfg, &db, src_hot, 1000, &free_map, false, false).unwrap();
+        assert_eq!(plan2.archive_shortfall_bytes, 0);
+        assert_eq!(plan2.archive_evictions.len(), 1);
+        assert_eq!(plan2.archive_evictions[0].folder, "2020/2020_01_01");
+
+        // Case 3: Evict backed-up archive folder safely and verify backup remains intact,
+        //         then re-plan with full ARCHIVE -> Fail Closed shortfall (will NOT evict unbacked 2021)!
+        drop(db);
+        let arch_st = cfg.storages.iter().find(|s| s.id == "hdd_archive").unwrap();
+        let (cnt, freed) = evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(freed, 1000);
+        assert!(!p_arch_backed.exists());
+        assert!(p_arch_backed_nas.is_file());
+        assert!(p_arch_unbacked.is_file());
+
+        let db = Database::open_read_only(&db_path).unwrap();
+        let plan3 = plan_cascade_move(&cfg, &db, src_hot, 1000, &free_map, false, false).unwrap();
+        assert!(plan3.archive_evictions.is_empty());
+        assert_eq!(plan3.archive_shortfall_bytes, 1000);
     }
 }
