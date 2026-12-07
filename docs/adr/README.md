@@ -20,3 +20,4 @@ WING PhotoVault の主要な設計判断と「なぜその方針を選んだか�
 | [0007](0007-security-by-design.md) | Security by Design と Core 不変条件（Fail Closed） | Accepted | 2026-11-25 |
 | [0008](0008-performance-and-scalability.md) | 3つの性能軸・パイプライン・有界キュー・計測駆動 | Accepted | 2026-11-25 |
 | [0009](0009-no-virtual-filesystem.md) | 仮想ファイルシステム（WinFsp / Dokan 等）を当面採用しない | Accepted | 2026-11-25 |
+| [0010](0010-canonical-relative-path-namespace.md) | ストレージ横断の共通相対パス空間と `conflict` / `duplicates` / `derivatives` の境界 | Accepted | 2026-12-07 |

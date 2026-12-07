@@ -61,6 +61,19 @@ WING-UIはGUIフロントエンド、WING-CLI / WING-Coreは独立して動作�
 - Portability: Windows優先、OS依存部分を分離しLinux/FreeBSD対応を妨げない。
 - Maintainability: 過度な抽象化を避け、性能上の複雑化は測定に基づく。
 
+### 3.1 相対パス名前空間の原則（Canonical Relative Path Principle）
+WING PhotoVault は、すべての管理ストレージ（`hot` / `warm` / `archive`）およびバックアップストレージ（`backup`）にわたって **共通の相対パス名前空間（`rel_path`）** を前提とする（詳細は [ADR-0010](adr/0010-canonical-relative-path-namespace.md)）。
+
+- **同一相対パス = 同一ファイルの論理スロット**: `storage1:/a/b/c.jpg` と `backup1:/a/b/c.jpg` のように、ストレージが異なっていても同じ `rel_path` にあるファイルは本来同じ内容（同じ `content_id`）であるべきものとして扱う。
+- **パス維持**: `backup`・`backup --restore`・`move` はいずれも `rel_path` をそのまま維持してコピー／移動する。
+
+| 相対パス（`rel_path`） | 内容（`content_id`） | WING PhotoVault での扱い | 主なコマンド |
+|---|---|---|---|
+| **同じ** | **同じ** | 正常な複製（冗長コピー / バックアップ済み） | `stats`, `backup`（自動スキップ） |
+| **同じ** | **異なる** | **衝突（`conflict`）**。ビット腐敗・縮小上書き・同名別ファイル衝突として扱い、**`derivative` にはならない** | `conflict --diagnose`, `conflict --resolve` |
+| **異なる** | **同じ** | **重複（`duplicates`）**。バックアップ同期では同一 `backup_domain` 内の別パスに既存なら二重コピーしない | `duplicates`, `duplicates --quarantine` |
+| **異なる**（別拡張子・別名・`Export/` 等） | **異なる**（同一撮影由来） | **派生（`derivatives` / `role=exported`）**。原本 Asset へ紐付け可能 | `derivatives --candidates`, `derivatives --link` |
+
 ## 4. 技術要件
 WING-CLI / WING-Core: Windows 11 x64（主対象）、Rust Stable、Cargo、ネイティブCLI（`wingpv`）、SQLite WAL、TOML、JSON/JSONL、構造化ログ。同期I/Oとワーカースレッドを基本とし、unsafeは原則使用しない。
 
