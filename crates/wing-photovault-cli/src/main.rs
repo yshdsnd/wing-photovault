@@ -1113,6 +1113,12 @@ struct FindArgs {
     /// Only show files whose content does NOT exist on this storage (repeatable)
     #[arg(long = "not-on", value_name = "STORAGE")]
     not_on_storages: Vec<String>,
+    /// Only show files first cataloged at or after this time (e.g. `10m`, `24h`, `7d`, `2026-12-07`)
+    #[arg(long, value_name = "DURATION_OR_DATE")]
+    added_since: Option<String>,
+    /// Only show files whose catalog record was updated at or after this time (e.g. `10m`, `24h`, `7d`, `2026-12-07`)
+    #[arg(long, value_name = "DURATION_OR_DATE")]
+    updated_since: Option<String>,
     /// Maximum number of results to return (`0` = unlimited)
     #[arg(long, default_value_t = 100)]
     limit: usize,
@@ -1369,6 +1375,8 @@ fn run_main() -> Result<()> {
                 unbacked,
                 on_storages,
                 not_on_storages,
+                added_since,
+                updated_since,
                 limit,
                 cursor,
                 page_info,
@@ -1393,6 +1401,14 @@ fn run_main() -> Result<()> {
             let to_date = until
                 .or_else(|| year.map(|y| format!("{y:04}")))
                 .map(|s| normalize_cli_date_to(&s));
+            let added_since_rfc = added_since
+                .as_deref()
+                .map(parse_since_rfc3339)
+                .transpose()?;
+            let updated_since_rfc = updated_since
+                .as_deref()
+                .map(parse_since_rfc3339)
+                .transpose()?;
             let decoded_cursor = match cursor {
                 Some(raw) => Some(
                     FindCursor::decode(&raw)
@@ -1423,6 +1439,8 @@ fn run_main() -> Result<()> {
                     unbacked_only: unbacked,
                     on_storages,
                     not_on_storages,
+                    added_since: added_since_rfc,
+                    updated_since: updated_since_rfc,
                     limit: (limit > 0).then_some(limit as i64),
                     cursor: decoded_cursor,
                 },
@@ -1869,6 +1887,61 @@ fn normalize_cli_date_to(raw: &str) -> String {
         10 => format!("{s}T23:59:59"),
         _ => s.to_string(),
     }
+}
+
+/// Parse a relative duration (`10m`, `24h`, `7d`, `60s`) or local/RFC3339 date/time
+/// (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, RFC3339) into an RFC3339 UTC string
+/// suitable for comparing against `files.created_at` / `files.updated_at`.
+fn parse_since_rfc3339(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        anyhow::bail!("timestamp/duration value cannot be empty");
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(num_str) = lower.strip_suffix('s') {
+        if let Ok(n) = num_str.parse::<i64>() {
+            if n >= 0 {
+                return Ok((chrono::Utc::now() - chrono::Duration::seconds(n)).to_rfc3339());
+            }
+        }
+    }
+    if let Some(num_str) = lower.strip_suffix('m') {
+        if let Ok(n) = num_str.parse::<i64>() {
+            if n >= 0 {
+                return Ok((chrono::Utc::now() - chrono::Duration::minutes(n)).to_rfc3339());
+            }
+        }
+    }
+    if let Some(num_str) = lower.strip_suffix('h') {
+        if let Ok(n) = num_str.parse::<i64>() {
+            if n >= 0 {
+                return Ok((chrono::Utc::now() - chrono::Duration::hours(n)).to_rfc3339());
+            }
+        }
+    }
+    if let Some(num_str) = lower.strip_suffix('d') {
+        if let Ok(n) = num_str.parse::<i64>() {
+            if n >= 0 {
+                return Ok((chrono::Utc::now() - chrono::Duration::days(n)).to_rfc3339());
+            }
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.with_timezone(&chrono::Utc).to_rfc3339());
+    }
+    let norm = normalize_cli_date_from(s);
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&norm, "%Y-%m-%dT%H:%M:%S") {
+        use chrono::TimeZone;
+        let utc_dt = chrono::Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|| chrono::Utc.from_utc_datetime(&naive));
+        return Ok(utc_dt.to_rfc3339());
+    }
+    anyhow::bail!(
+        "invalid time/duration '{raw}'; expected e.g. `10m`, `24h`, `7d`, `2026-12-07`, or RFC3339"
+    );
 }
 
 pub(crate) fn load_config_or_default(path: &Path) -> Result<Config> {

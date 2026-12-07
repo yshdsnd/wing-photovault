@@ -743,6 +743,10 @@ pub struct FindFilter {
     pub on_storages: Vec<String>,
     /// Exclude files whose content_id exists (`presence = 'present'`) on any listed storage.
     pub not_on_storages: Vec<String>,
+    /// Only include files whose `files.created_at >= added_since` (RFC3339 UTC).
+    pub added_since: Option<String>,
+    /// Only include files whose `files.updated_at >= updated_since` (RFC3339 UTC).
+    pub updated_since: Option<String>,
     pub limit: Option<i64>,
     pub cursor: Option<FindCursor>,
 }
@@ -6461,6 +6465,14 @@ impl Database {
                 bind_values.push(trimmed.to_string().into());
             }
         }
+        if let Some(ts) = &filter.added_since {
+            sql.push_str(" AND f.created_at >= ?");
+            bind_values.push(ts.clone().into());
+        }
+        if let Some(ts) = &filter.updated_since {
+            sql.push_str(" AND f.updated_at >= ?");
+            bind_values.push(ts.clone().into());
+        }
         if let Some(cursor) = &filter.cursor {
             sql.push_str(
                 " AND (COALESCE(a.captured_at, '') < ? OR (COALESCE(a.captured_at, '') = ? AND f.id > ?))",
@@ -6470,7 +6482,13 @@ impl Database {
             bind_values.push(cursor.file_id.into());
         }
 
-        sql.push_str(" ORDER BY COALESCE(a.captured_at, '') DESC, f.id ASC");
+        if filter.cursor.is_none() && filter.added_since.is_some() {
+            sql.push_str(" ORDER BY f.created_at DESC, f.id DESC");
+        } else if filter.cursor.is_none() && filter.updated_since.is_some() {
+            sql.push_str(" ORDER BY f.updated_at DESC, f.id DESC");
+        } else {
+            sql.push_str(" ORDER BY COALESCE(a.captured_at, '') DESC, f.id ASC");
+        }
 
         let effective_limit = filter.limit.filter(|&l| l > 0);
         if let Some(limit) = effective_limit {
@@ -9488,6 +9506,29 @@ mod tests {
             })
             .unwrap();
         assert!(!leading_slash.is_empty());
+
+        // `--added-since` / `--updated-since` filters
+        let recent_added = db
+            .find(&FindFilter {
+                added_since: Some("2000-01-01T00:00:00+00:00".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!recent_added.is_empty());
+        let future_added = db
+            .find(&FindFilter {
+                added_since: Some("2999-01-01T00:00:00+00:00".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(future_added.is_empty());
+        let future_updated = db
+            .find(&FindFilter {
+                updated_since: Some("2999-01-01T00:00:00+00:00".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(future_updated.is_empty());
 
         // Wide aperture filter (max_f_number = 2.0)
         let wide = db

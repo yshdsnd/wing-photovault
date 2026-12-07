@@ -293,6 +293,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("find", "unbacked", UiLang::Ja) => Some("バックアップ未完了のファイルのみ表示"),
         ("find", "on_storages", UiLang::Ja) => Some("同一コンテンツが指定ストレージにも存在するファイルに絞り込み（複数指定可）"),
         ("find", "not_on_storages", UiLang::Ja) => Some("同一コンテンツが指定ストレージに存在しないファイルに絞り込み（複数指定可）"),
+        ("find", "added_since", UiLang::Ja) => Some("指定時刻以降にカタログへ新規登録されたファイルのみ表示（例: `10m`, `24h`, `7d`, `2026-12-07`、登録が新しい順）"),
+        ("find", "updated_since", UiLang::Ja) => Some("指定時刻以降にカタログ情報が更新されたファイルのみ表示（例: `10m`, `24h`, `7d`, `2026-12-07`、更新が新しい順）"),
         ("find", "limit", UiLang::Ja) => Some("最大表示件数"),
         ("find", "limit", UiLang::En) => Some("Maximum number of results to return"),
         ("find", "cursor", UiLang::Ja) => Some("次ページ取得用のキーセットカーソル（`v1:<file_id>:<captured_at>`）"),
