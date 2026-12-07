@@ -198,6 +198,15 @@
 - [x] **`find` の詳細表示（`--details`）＆破損診断（`--diagnose`）オプション追加**:
   - `wing-photovault-core::diagnose` に共通の読み取り専用診断コア（ゼロ埋め検出・CR2/TIFF・CR3/MP4/MOV・JPEG・PNG 構造整合性・EXIF 読取・ハッシュ照合・先頭不一致オフセット）を実装済み。
   - `wingpv find ... --details`（DB 詳細メタデータ＋同一コンテンツの全ストレージ所在一覧）および `wingpv find ... --diagnose`（実ファイル健全性診断・`OK` / `CORRUPT` / `HASH MISMATCH` / `MISSING` / `OFFLINE` / `WARNING` 表示）を追加済み。
+- [ ] **バッチ D: `find` のストレージ所在フィルタ（`--on <STORAGE>` / `--not-on <STORAGE>`）追加**:
+  - `stats --coverage`（Storage Coverage & Overlap Matrix）の特定行（例: `[BACKED] nas_backup_eagle + ssd_hot_j` にあり `nas_backup_saturn` にはまだないファイル群）を直接掘り出せるよう、`wingpv find` に複数指定可能な `--on <STORAGE>` / `--not-on <STORAGE>` を追加（`EXISTS` / `NOT EXISTS` で既存カバリングインデックス `idx_files_presence_content_storage` を活用）。
+- [ ] **バッチ E: ティアベース移動・昇格＆バックアップ復元（`move` / `backup --restore`）**:
+  - **ティア横断の配置一覧＆日付絞り込み**: `move -l` をストレージ未指定で `HOT`/`WARM`/`ARCHIVE` 横断表示に対応させ、`--year` に加え `--date` / `--since` / `--until`（`YYYY` / `YYYY-MM` / `YYYY-MM-DD`）で各ティア・各ストレージの件数・容量を一覧化。
+  - **ティア指定による移動＆1〜2段階落とし・昇格**: 物理ストレージ ID を意識せず `hot` / `warm` / `archive` ティア指定（`--to hot|warm|archive`、`--demote 1|2` 等）で、対象ティア内のオンライン・`!sealed`・`min_free_gb` 順守・優先度／空き容量順のストレージへ自動振り分け（`ARCHIVE / WARM → HOT / WARM` の昇格移動も Asset ID 維持で対応）。
+  - **バックアップからの非破壊コピー復元（`backup --restore` 拡張）**: `move` に混ぜず **`wingpv backup --restore`** 側で `--to hot|warm|archive`（ティア自動選択）および日付指定（`--date`/`--since`/`--until`）に対応させ、バックアップを消さずに優先度の高いストレージへ検証付きコピー復元（Asset ID 維持）。`move` にバックアップを指定した場合は従来どおり Fail Closed で拒否し `backup --restore` を案内。
+- [ ] **バッチ F: 容量目標による自動カスケード順送り（`HOT → WARM → ARCHIVE`）＆ `ARCHIVE` 溢れ時の安全ハンドリング**:
+  - **自動カスケード順送り**: `--free <SIZE>`（例: `1TB`, `500GB`、既存 `--free-gb` と互換維持）＋ `--cascade` で、指定ストレージ／ティアから古いフォルダを自動選択し、必要に応じて下流 `WARM → ARCHIVE` を先に押し出してから上流 `HOT → WARM` を移動する実行計画＆容量シミュレーションを生成（`-n` プレビュー・`y/N` 承認）。
+  - **`ARCHIVE` 溢れ時の安全ハンドリング（Fail Closed）**: `ARCHIVE` の空きが不足する場合は、バックアップ済みの古い `ARCHIVE` フォルダをローカルから解放（`trash` 送り）して空きを作るか**明示確認**を提示（無断削除しない）。バックアップが無く不足を賄えない場合は Fail Closed で停止し、`ARCHIVE` 追加または `wingpv backup` 実施を案内。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:
