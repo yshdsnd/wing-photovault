@@ -16913,6 +16913,57 @@ failure_domain = "local"
             std::fs::read(&qrecs[0].quarantine_path).unwrap(),
             b"picasa-small-cr2"
         );
+        let qid_str = qrecs[0].id.to_string();
+        drop(db);
+
+        // 3b. Regression guard: moving the replaced quarantined file to trash and cleaning trash
+        //     must succeed without `--allow-last-copy` AND MUST NOT delete or corrupt the healthy
+        //     restored `files` row at `hdd_archive:/2017/2017_12_24/IMG_1044.CR2`!
+        cmd_quarantine_to_trash(
+            &cfg_path,
+            Some(&qid_str),
+            false,
+            false,
+            false,
+            true,
+            true,
+            OutputFormat::Json,
+        )
+        .unwrap();
+        cmd_trash(
+            &cfg_path,
+            &TrashArgs {
+                target: None,
+                list: false,
+                put: false,
+                restore: None,
+                restore_all: false,
+                delete: None,
+                clean: true,
+                expired: false,
+                file_ids: vec![],
+                asset_ids: vec![],
+                allow_last_copy: false,
+                limit: 100,
+                yes: true,
+                dry_run: false,
+            },
+            true,
+            OutputFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&p_hot_cr2).unwrap(),
+            b"full-original-29mb-cr2-content"
+        );
+        let db = Database::open_read_only(&db_path).unwrap();
+        let still_present = db
+            .get_file_conflict_detail("hdd_archive", "2017/2017_12_24/IMG_1044.CR2")
+            .unwrap()
+            .expect("restored healthy files row must remain in DB after trash --clean");
+        assert_eq!(still_present.presence, "present");
+        assert_eq!(still_present.role, "original");
+        assert_eq!(still_present.content_id, bak_cr2_detail.content_id);
         drop(db);
 
         // 4. Apply rename-src: IMG_1047.JPG -> IMG_1047_picasa.JPG on disk + DB (preserving file_id & asset_id)

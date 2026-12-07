@@ -1501,7 +1501,9 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id, rel_path, byte_size, mtime_ns, content_id, asset_id
              FROM files
-             WHERE storage_id = ?1",
+             WHERE storage_id = ?1
+               AND presence = 'present'
+               AND role NOT IN ('deleted', 'trashed', 'quarantined')",
         )?;
         let rows = stmt.query_map(params![storage_id], |r| {
             let rel_path: String = r.get(1)?;
@@ -4534,8 +4536,10 @@ impl Database {
         )?;
         let rec_id = tx.last_insert_rowid();
         tx.execute(
-            "UPDATE files SET role = 'trashed', presence = 'missing', updated_at = ?1 WHERE id = ?2",
-            params![now, input.file_id],
+            "UPDATE files
+             SET role = 'trashed', presence = 'missing', updated_at = ?1
+             WHERE id = ?2 AND content_id = ?3",
+            params![now, input.file_id, input.content_id],
         )?;
         if let Some(jid) = journal_id {
             tx.execute(
@@ -4587,9 +4591,13 @@ impl Database {
             ],
         )?;
         let rec_id = tx.last_insert_rowid();
+        // Only mark the `files` row as trashed if it still belongs to this exact quarantined
+        // content (never clobber a healthy replacement row created by `conflict --resolve use-backup`).
         tx.execute(
-            "UPDATE files SET role = 'trashed', presence = 'missing', updated_at = ?1 WHERE id = ?2",
-            params![now, input.file_id],
+            "UPDATE files
+             SET role = 'trashed', presence = 'missing', updated_at = ?1
+             WHERE id = ?2 AND content_id = ?3 AND role = 'quarantined'",
+            params![now, input.file_id, input.content_id],
         )?;
         if let Some(jid) = journal_id {
             tx.execute(
@@ -4610,17 +4618,17 @@ impl Database {
     ) -> DbResult<()> {
         let now = Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
-        let (file_id, orig_role): (Option<i64>, String) = tx.query_row(
-            "SELECT file_id, orig_role FROM trash_records WHERE id = ?1",
+        let (file_id, content_id, orig_role): (Option<i64>, Option<i64>, String) = tx.query_row(
+            "SELECT file_id, content_id, orig_role FROM trash_records WHERE id = ?1",
             params![record_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        if let Some(fid) = file_id {
+        if let (Some(fid), Some(cid)) = (file_id, content_id) {
             tx.execute(
                 "UPDATE files
                  SET role = ?1, presence = 'present', last_seen_at = ?2, last_verified_at = ?2, updated_at = ?2
-                 WHERE id = ?3",
-                params![orig_role, now, fid],
+                 WHERE id = ?3 AND content_id = ?4 AND role = 'trashed'",
+                params![orig_role, now, fid, cid],
             )?;
         }
         tx.execute(
@@ -4650,10 +4658,10 @@ impl Database {
     ) -> DbResult<(u64, u64)> {
         let now = Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
-        let file_id: Option<i64> = tx.query_row(
-            "SELECT file_id FROM trash_records WHERE id = ?1",
+        let (file_id, content_id): (Option<i64>, Option<i64>) = tx.query_row(
+            "SELECT file_id, content_id FROM trash_records WHERE id = ?1",
             params![record_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
 
         tx.execute(
@@ -4663,26 +4671,42 @@ impl Database {
             params![now, record_id],
         )?;
 
-        if let Some(fid) = file_id {
-            tx.execute(
-                "UPDATE operation_journal SET file_id = NULL WHERE file_id = ?1",
-                params![fid],
-            )?;
-            let has_quarantine_ref: bool = tx
+        if let (Some(fid), Some(cid)) = (file_id, content_id) {
+            // Only remove/mark the `files` row if it STILL points to this exact trashed content.
+            // If `conflict --resolve use-backup` reused `files.id` for the healthy restored file,
+            // its `content_id` differs (and `role != 'trashed'`), so we MUST NOT touch it!
+            let row_belongs_to_trash: bool = tx
                 .query_row(
-                    "SELECT 1 FROM quarantine_records WHERE file_id = ?1 LIMIT 1",
-                    params![fid],
+                    "SELECT 1 FROM files WHERE id = ?1 AND content_id = ?2 AND role = 'trashed' LIMIT 1",
+                    params![fid, cid],
                     |_| Ok(()),
                 )
                 .optional()?
                 .is_some();
-            if has_quarantine_ref {
+            if row_belongs_to_trash {
                 tx.execute(
-                    "UPDATE files SET role = 'deleted', presence = 'missing', updated_at = ?1 WHERE id = ?2",
-                    params![now, fid],
+                    "UPDATE operation_journal SET file_id = NULL WHERE file_id = ?1",
+                    params![fid],
                 )?;
-            } else {
-                tx.execute("DELETE FROM files WHERE id = ?1", params![fid])?;
+                let has_quarantine_ref: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM quarantine_records WHERE file_id = ?1 LIMIT 1",
+                        params![fid],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if has_quarantine_ref {
+                    tx.execute(
+                        "UPDATE files SET role = 'deleted', presence = 'missing', updated_at = ?1 WHERE id = ?2 AND content_id = ?3 AND role = 'trashed'",
+                        params![now, fid, cid],
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM files WHERE id = ?1 AND content_id = ?2 AND role = 'trashed'",
+                        params![fid, cid],
+                    )?;
+                }
             }
         }
 
