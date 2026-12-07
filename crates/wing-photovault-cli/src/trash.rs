@@ -1341,7 +1341,15 @@ pub(crate) fn cmd_quarantine_to_trash(
     let mut last_copy_count = 0usize;
     for rec in targets {
         let present_copies = db.count_present_copies_for_content(rec.content_id, None)?;
-        let is_last_copy = present_copies == 0;
+        // A file quarantined by `conflict --resolve use-backup` has its own (corrupt/shrunk)
+        // content_id with 0 other copies, but is NOT a last-copy photo if the healthy replacement
+        // is confirmed present at the original path.
+        let replaced_at_orig_path = rec.reason.starts_with("resolve-conflict: replaced from ")
+            && db
+                .get_file_conflict_detail(&rec.orig_storage_id, &rec.orig_rel_path)?
+                .map(|d| d.presence == "present")
+                .unwrap_or(false);
+        let is_last_copy = present_copies == 0 && !replaced_at_orig_path;
         if is_last_copy {
             last_copy_count += 1;
         }
