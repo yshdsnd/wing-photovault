@@ -734,6 +734,7 @@ pub struct FindFilter {
     pub path_prefix: Option<String>,
     pub path_contains: Option<String>,
     pub asset_id: Option<i64>,
+    pub file_id: Option<i64>,
     pub role: Option<String>,
     /// File presence filter: `None` or `Some("present")` (default), `Some("missing")`,
     /// `Some("corrupted")`, or `Some("all")`.
@@ -6419,6 +6420,10 @@ impl Database {
             sql.push_str(" AND f.asset_id = ?");
             bind_values.push(aid.into());
         }
+        if let Some(fid) = filter.file_id {
+            sql.push_str(" AND f.id = ?");
+            bind_values.push(fid.into());
+        }
         if let Some(role) = &filter.role {
             sql.push_str(" AND LOWER(f.role) = LOWER(?)");
             bind_values.push(role.clone().into());
@@ -9529,6 +9534,17 @@ mod tests {
             })
             .unwrap();
         assert!(future_updated.is_empty());
+
+        // `--file-id` exact match filter
+        let fid_target = recent_added[0].file_id;
+        let by_fid = db
+            .find(&FindFilter {
+                file_id: Some(fid_target),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_fid.len(), 1);
+        assert_eq!(by_fid[0].file_id, fid_target);
 
         // Wide aperture filter (max_f_number = 2.0)
         let wide = db

@@ -1098,6 +1098,9 @@ struct FindArgs {
     /// Exact logical asset_id filter
     #[arg(long)]
     asset_id: Option<i64>,
+    /// Exact catalog file_id filter (e.g. from `#12345` shown in `find` output)
+    #[arg(long)]
+    file_id: Option<i64>,
     /// Filter by file role (original, backup, exported, sidecar)
     #[arg(long)]
     role: Option<String>,
@@ -1135,6 +1138,10 @@ struct FindArgs {
     /// Inspect matched files on disk (read-only: zero-fill, container/header structure, EXIF, and hash verification)
     #[arg(long)]
     diagnose: bool,
+
+    /// Show native OS full filesystem paths instead of `<storage>:/<rel_path>` in text list output
+    #[arg(long)]
+    full_path: bool,
 
     /// Perform hash-verified non-destructive copy of matched files to this destination directory
     #[arg(long)]
@@ -1370,6 +1377,7 @@ fn run_main() -> Result<()> {
                 max_f,
                 path,
                 asset_id,
+                file_id,
                 role,
                 presence,
                 unbacked,
@@ -1382,6 +1390,7 @@ fn run_main() -> Result<()> {
                 page_info,
                 details,
                 diagnose,
+                full_path,
                 copy_to,
                 with_companions,
                 flat,
@@ -1434,6 +1443,7 @@ fn run_main() -> Result<()> {
                     path_prefix: resolved_prefix,
                     path_contains: path,
                     asset_id,
+                    file_id,
                     role,
                     presence: Some(presence),
                     unbacked_only: unbacked,
@@ -1448,6 +1458,7 @@ fn run_main() -> Result<()> {
                     page_info,
                     details,
                     diagnose,
+                    full_path,
                     quiet: cli.quiet,
                     copy_to,
                     with_companions,
@@ -1745,6 +1756,13 @@ fn init_logging(verbose: bool, quiet: bool) {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+}
+
+/// Format a catalog storage + relative path in canonical UNIX-style `<storage>:/<rel_path>` notation.
+fn fmt_vault_path(storage_id: &str, rel_path: &str) -> String {
+    let clean = rel_path.replace('\\', "/");
+    let trimmed = clean.trim_start_matches('/');
+    format!("{storage_id}:/{trimmed}")
 }
 
 /// Parse a CLI v2 target specifier `<storage_id>` or `<storage_id>:<rel_path>`.
@@ -4971,8 +4989,11 @@ fn cmd_duplicates(
                     );
                     for f in &g.files {
                         println!(
-                            "  - [{:<9}] {:<18} ({}/{}) {}",
-                            f.recommendation, f.storage_id, f.tier, f.access_mode, f.rel_path
+                            "  - [{:<9}] ({}/{}) {}",
+                            f.recommendation,
+                            f.tier,
+                            f.access_mode,
+                            fmt_vault_path(&f.storage_id, &f.rel_path)
                         );
                     }
                 }
@@ -4986,6 +5007,7 @@ struct FindExecOpts {
     page_info: bool,
     details: bool,
     diagnose: bool,
+    full_path: bool,
     quiet: bool,
     copy_to: Option<PathBuf>,
     with_companions: bool,
@@ -5190,16 +5212,23 @@ fn cmd_find(
                 }
                 for item in &detailed_items {
                     let r = &item.file;
-                    let display_path = r.full_path.as_deref().unwrap_or(&r.rel_path);
+                    let vault_path = fmt_vault_path(&r.storage_id, &r.rel_path);
                     let health_badge = item
                         .diagnosis
                         .as_ref()
                         .map(|d| format!("[{}] ", d.verdict.as_badge()))
                         .unwrap_or_default();
+                    let asset_str = r
+                        .asset_id
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "-".to_string());
                     println!(
-                        "{health_badge}{display_path}  (file_id={}, asset_id={:?}, storage={}, role={}, presence={})",
-                        r.file_id, r.asset_id, r.storage_id, r.role, r.presence
+                        "{health_badge}{vault_path}  (file_id={}, asset_id={}, role={}, presence={})",
+                        r.file_id, asset_str, r.role, r.presence
                     );
+                    if let Some(ref fp) = r.full_path {
+                        println!("  disk     : {fp}");
+                    }
                     let res_str = item
                         .detail
                         .as_ref()
@@ -5242,7 +5271,13 @@ fn cmd_find(
                             let locs: Vec<String> = d
                                 .copies
                                 .iter()
-                                .map(|c| format!("{}:{} ({})", c.storage_id, c.rel_path, c.role))
+                                .map(|c| {
+                                    format!(
+                                        "{} ({})",
+                                        fmt_vault_path(&c.storage_id, &c.rel_path),
+                                        c.role
+                                    )
+                                })
                                 .collect();
                             println!("  copies({}): {}", d.copies.len(), locs.join(" | "));
                         }
@@ -5330,10 +5365,16 @@ fn cmd_find(
                     "corrupted" => " [corrupted]",
                     _ => "",
                 };
-                let display_path = r.full_path.as_deref().unwrap_or(&r.rel_path);
+                let display_path = if exec_opts.full_path {
+                    r.full_path
+                        .clone()
+                        .unwrap_or_else(|| fmt_vault_path(&r.storage_id, &r.rel_path))
+                } else {
+                    fmt_vault_path(&r.storage_id, &r.rel_path)
+                };
                 println!(
-                    "{} | {:<16} | {:<6} | {:<19} | {:<18} | {}{}{}",
-                    r.storage_id,
+                    "#{:<7} | {:<5} | {:<6} | {:<19} | {:<18} | {}{}{}",
+                    r.file_id,
                     r.format,
                     metric,
                     r.captured_at.as_deref().unwrap_or("-"),
@@ -6933,8 +6974,9 @@ fn diagnose_conflict_pair(
         (
             "SRC CORRUPT",
             format!(
-                "wingpv conflict {}:{} --backup {} --resolve use-backup --allow-larger-src -n  (or --resolve trash --allow-last-copy -n)",
-                src.storage_id, src.rel_path, dst.storage_id
+                "wingpv conflict {} --backup {} --resolve use-backup --allow-larger-src -n  (or --resolve trash --allow-last-copy -n)",
+                fmt_vault_path(&src.storage_id, &src.rel_path),
+                dst.storage_id
             ),
         )
     } else if dst_bad && !src_bad {
@@ -6951,16 +6993,17 @@ fn diagnose_conflict_pair(
         (
             "RESIZED/SHRUNK",
             format!(
-                "wingpv conflict {}:{} --backup {} --resolve use-backup -n",
-                src.storage_id, src.rel_path, dst.storage_id
+                "wingpv conflict {} --backup {} --resolve use-backup -n",
+                fmt_vault_path(&src.storage_id, &src.rel_path),
+                dst.storage_id
             ),
         )
     } else {
         (
             "BOTH VALID (DIFF)",
             format!(
-                "inspect visually, then `--resolve rename` or `--resolve quarantine` (src={}:{})",
-                src.storage_id, src.rel_path
+                "inspect visually, then `--resolve rename` or `--resolve quarantine` (src={})",
+                fmt_vault_path(&src.storage_id, &src.rel_path)
             ),
         )
     };
@@ -7368,10 +7411,9 @@ fn cmd_conflict_list(
                 });
                 for f in sorted_folders.iter().take(15) {
                     println!(
-                        "  - {:>5}  {}:{}  (backup: {}, src<bak={}, src>=bak={})",
+                        "  - {:>5}  {}  (backup: {}, src<bak={}, src>=bak={})",
                         f.total_conflicts,
-                        f.src_storage_id,
-                        f.folder,
+                        fmt_vault_path(&f.src_storage_id, &f.folder),
                         f.dst_storage_id,
                         f.smaller_src_count,
                         f.non_smaller_src_count
@@ -7412,10 +7454,9 @@ fn cmd_conflict_list(
                         ""
                     };
                     println!(
-                        "  - [{}] {}:{}  src={} ({})  vs  {}={} ({})  [{} | copies={}v{}]{}",
+                        "  - [{}] {}  src={} ({})  vs  {}={} ({})  [{} | copies={}v{}]{}",
                         marker,
-                        item.src_storage_id,
-                        item.rel_path,
+                        fmt_vault_path(&item.src_storage_id, &item.rel_path),
                         human_bytes(item.src_byte_size.max(0) as u64),
                         s_res,
                         item.dst_storage_id,
@@ -7902,11 +7943,10 @@ fn cmd_conflict_remove_src(
                     .map(|d| format!(" — {d}"))
                     .unwrap_or_default();
                 println!(
-                    "  - [{:<17}]{} {}:{} ({}){}{}",
+                    "  - [{:<17}]{} {} ({}){}{}",
                     item.status,
                     rid,
-                    item.src_storage_id,
-                    item.rel_path,
+                    fmt_vault_path(&item.src_storage_id, &item.rel_path),
                     human_bytes(item.byte_size),
                     warn,
                     detail
@@ -8187,16 +8227,14 @@ fn cmd_resolve_conflict(
             if !args.yes && matches!(format, OutputFormat::Text) {
                 println!("=== Resolve Conflict (use-backup) ===");
                 println!(
-                    "  コピー元 (バックアップ): {}:{} ({}, {})",
-                    dst_st_id,
-                    dst_rel,
+                    "  コピー元 (バックアップ): {} ({}, {})",
+                    fmt_vault_path(&dst_st_id, &dst_rel),
                     human_bytes(dst_detail.byte_size.max(0) as u64),
                     dst_res.as_deref().unwrap_or("-")
                 );
                 println!(
-                    "  置換対象 (上書き先)    : {}:{} ({}, {})",
-                    src_storage_id,
-                    src_rel_path,
+                    "  置換対象 (上書き先)    : {} ({}, {})",
+                    fmt_vault_path(&src_storage_id, &src_rel_path),
                     human_bytes(src_detail.byte_size.max(0) as u64),
                     src_res.as_deref().unwrap_or("-")
                 );
@@ -8425,8 +8463,8 @@ fn cmd_resolve_conflict(
 
             if !args.yes && matches!(format, OutputFormat::Text) {
                 println!("=== Resolve Conflict (rename) ===");
-                println!("  リネーム元: {}:{}", src_storage_id, src_rel_path);
-                println!("  リネーム先: {}:{}", src_storage_id, new_rel_path);
+                println!("  リネーム元: {}", fmt_vault_path(&src_storage_id, &src_rel_path));
+                println!("  リネーム先: {}", fmt_vault_path(&src_storage_id, &new_rel_path));
                 print!("\n元ファイルをリネームして DB を更新しますか？ [y/N]: ");
                 io::stdout().flush()?;
                 let mut line = String::new();
@@ -8527,17 +8565,15 @@ fn print_resolve_conflict_report(
                         (&report.dst_storage_id, &report.dst_rel_path)
                     {
                         println!(
-                            "  from (backup)  : {}:{} ({}, {})",
-                            dst_st,
-                            dst_rel,
+                            "  from (backup)  : {} ({}, {})",
+                            fmt_vault_path(dst_st, dst_rel),
                             human_bytes(report.dst_byte_size.unwrap_or(0).max(0) as u64),
                             report.dst_resolution.as_deref().unwrap_or("-")
                         );
                     }
                     println!(
-                        "  to   (replace) : {}:{} ({}, {})",
-                        report.src_storage_id,
-                        report.src_rel_path,
+                        "  to   (replace) : {} ({}, {})",
+                        fmt_vault_path(&report.src_storage_id, &report.src_rel_path),
                         human_bytes(report.src_byte_size.max(0) as u64),
                         report.src_resolution.as_deref().unwrap_or("-")
                     );
@@ -8558,9 +8594,9 @@ fn print_resolve_conflict_report(
                 }
                 ResolveConflictMode::Rename => {
                     println!("{prefix}Resolve conflict (rename):");
-                    println!("  from: {}:{}", report.src_storage_id, report.src_rel_path);
+                    println!("  from: {}", fmt_vault_path(&report.src_storage_id, &report.src_rel_path));
                     if let Some(ref new_rel) = report.renamed_rel_path {
-                        println!("  to  : {}:{}", report.src_storage_id, new_rel);
+                        println!("  to  : {}", fmt_vault_path(&report.src_storage_id, new_rel));
                     }
                     if let Some(jid) = report.resolved_journal_id {
                         if report.dry_run {
@@ -10240,9 +10276,8 @@ fn cmd_move_cascade(
             );
             for e in &plan.archive_evictions {
                 println!(
-                    "  - [EVICT-BACKED] {}:{}  ({} files, {}, backup verified)",
-                    e.storage_id,
-                    e.folder,
+                    "  - [EVICT-BACKED] {}  ({} files, {}, backup verified)",
+                    fmt_vault_path(&e.storage_id, &e.folder),
                     e.files,
                     human_bytes(e.bytes)
                 );
@@ -10330,9 +10365,8 @@ fn cmd_move_cascade(
         let (cnt, freed) = evict_backed_archive_folder(cfg, st, &ev.folder)?;
         if matches!(format, OutputFormat::Text) {
             println!(
-                "Released backed-up archive folder {}:{} ({} files, {} freed)",
-                ev.storage_id,
-                ev.folder,
+                "Released backed-up archive folder {} ({} files, {} freed)",
+                fmt_vault_path(&ev.storage_id, &ev.folder),
                 cnt,
                 human_bytes(freed)
             );
@@ -12483,11 +12517,10 @@ fn cmd_quarantine(
                     println!("Active Quarantined Files ({}):", rows.len());
                     for r in &rows {
                         println!(
-                            "  - #{} [{}] {}:{} ({}, asset={:?}) -> {}",
+                            "  - #{} [{}] {} ({}, asset={:?}) -> {}",
                             r.id,
                             r.reason,
-                            r.orig_storage_id,
-                            r.orig_rel_path,
+                            fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path),
                             human_bytes(r.byte_size.max(0) as u64),
                             r.asset_id,
                             r.quarantine_path
@@ -13734,8 +13767,10 @@ fn cmd_sync_backup(
                     println!("Conflicts / Errors ({}):", issues.len());
                     for item in &issues {
                         println!(
-                            "  - [{}] {}:{} -> {}",
-                            item.status, item.src_storage_id, item.rel_path, report.dst_storage_id
+                            "  - [{}] {} -> {}",
+                            item.status,
+                            fmt_vault_path(&item.src_storage_id, &item.rel_path),
+                            report.dst_storage_id
                         );
                         if let Some(d) = item.detail.as_deref() {
                             if let Some((reason, diff)) = d.split_once(" | ") {
@@ -13764,8 +13799,11 @@ fn cmd_sync_backup(
                         .map(|d| format!(" ({d})"))
                         .unwrap_or_default();
                     println!(
-                        "  - [{:<17}] {}:{} -> {}{}",
-                        item.status, item.src_storage_id, item.rel_path, report.dst_storage_id, detail
+                        "  - [{:<17}] {} -> {}{}",
+                        item.status,
+                        fmt_vault_path(&item.src_storage_id, &item.rel_path),
+                        report.dst_storage_id,
+                        detail
                     );
                 }
                 if others.len() > 30 {
