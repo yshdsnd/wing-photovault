@@ -2235,6 +2235,7 @@ impl Database {
         }
 
         let mut raw_by_ts: HashMap<String, Vec<AssetBrief>> = HashMap::new();
+        let mut dng_only: Vec<AssetBrief> = Vec::new();
         let mut jpg_only: Vec<AssetBrief> = Vec::new();
 
         {
@@ -2284,6 +2285,12 @@ impl Database {
                 };
                 files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then_with(|| a.file_id.cmp(&b.file_id)));
                 let has_raw = files.iter().any(|f| f.media_kind == "raw");
+                let has_non_dng_raw = files
+                    .iter()
+                    .any(|f| f.media_kind == "raw" && !f.format.eq_ignore_ascii_case("dng"));
+                let has_dng = files
+                    .iter()
+                    .any(|f| f.format.eq_ignore_ascii_case("dng"));
                 let has_jpeg = files.iter().any(|f| f.format == "jpeg");
                 let has_video = files.iter().any(|f| f.media_kind == "video");
                 let pixel_area = width.unwrap_or(0).saturating_mul(height.unwrap_or(0));
@@ -2304,11 +2311,33 @@ impl Database {
                     has_video,
                     files,
                 };
-                if brief.has_raw {
+                if has_non_dng_raw {
                     raw_by_ts.entry(captured_at).or_default().push(brief);
+                } else if has_dng && !brief.has_video {
+                    dng_only.push(brief);
                 } else if brief.has_jpeg && !brief.has_video {
                     jpg_only.push(brief);
                 }
+            }
+        }
+
+        // Classify DNG-only assets safely:
+        // - If a non-DNG RAW original (CR3/CR2/NEF/ARW/etc.) exists at the same `captured_at`,
+        //   OR the DNG stem carries a Lightroom/ACR Enhanced suffix (`-Enhanced-NR`, `-強化-NR`, etc.),
+        //   treat it as a derivative candidate (Phase 1 RAW-anchored linking only).
+        // - Otherwise keep it in `raw_by_ts` as a native camera DNG original (e.g. Leica / Ricoh / DJI).
+        for dng in dng_only {
+            let has_enhanced_suffix = dng
+                .files
+                .iter()
+                .any(|f| is_enhanced_dng_stem(&f.file_stem));
+            if raw_by_ts.contains_key(&dng.captured_at) || has_enhanced_suffix {
+                jpg_only.push(dng);
+            } else {
+                raw_by_ts
+                    .entry(dng.captured_at.clone())
+                    .or_default()
+                    .push(dng);
             }
         }
 
@@ -2641,7 +2670,7 @@ impl Database {
         if opts.include_jpeg_to_jpeg {
             let mut rem_by_ts: HashMap<String, Vec<&AssetBrief>> = HashMap::new();
             for j in &jpg_only {
-                if !handled_ids.contains(&j.asset_id) {
+                if !handled_ids.contains(&j.asset_id) && !j.has_raw {
                     rem_by_ts.entry(j.captured_at.clone()).or_default().push(j);
                 }
             }
@@ -7895,6 +7924,31 @@ where
     found_conflict && !found_match
 }
 
+fn is_enhanced_dng_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "-enhanced-nr",
+        "_enhanced-nr",
+        "_enhanced_nr",
+        "-enhanced-sr",
+        "_enhanced-sr",
+        "_enhanced_sr",
+        "-enhanced",
+        "_enhanced",
+        "-denoise",
+        "_denoise",
+        "-強化-nr",
+        "_強化-nr",
+        "_強化_nr",
+        "-強化-sr",
+        "_強化-sr",
+        "_強化_sr",
+        "-強化",
+        "_強化",
+    ];
+    SUFFIXES.iter().any(|s| lower.ends_with(s) || lower.contains(s))
+}
+
 fn is_derivative_like_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     const KEYWORDS: &[&str] = &[
@@ -11411,5 +11465,165 @@ mod tests {
                 && !plan_joined.contains("USE TEMP B-TREE FOR GROUP BY"),
             "expected covering index scan without temp B-tree, got: {plan_joined}"
         );
+    }
+
+    #[test]
+    fn links_lightroom_enhanced_dng_derivatives_and_preserves_native_dng() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("h1", "Host", "windows").unwrap();
+        let hot = StorageConfig {
+            id: "ssd_hot".into(),
+            root: PathBuf::from("I:/Pictures"),
+            media: MediaType::Nvme,
+            tier: StorageTier::Hot,
+            priority: Some(100),
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&hot, "h1", StorageStatus::Online).unwrap();
+
+        let mk = |rel: &str, stem: &str, ext: &str, fmt: &str, hash: &str, cap: &str, sub: &str| {
+            UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: rel.into(),
+                file_name: format!("{stem}.{ext}"),
+                file_stem: stem.into(),
+                ext: ext.into(),
+                byte_size: 40_000_000,
+                mtime_ns: 1_700_000_000_000_000_000,
+                ctime_ns: None,
+                media_kind: MediaKind::Raw,
+                format: fmt.into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: hash.into(),
+                partial_hash: None,
+                metadata: Some(ExtractedMetadata {
+                    captured_at: Some(cap.into()),
+                    captured_subsec: Some(sub.into()),
+                    camera_model: Some("Canon EOS R5".into()),
+                    ..Default::default()
+                }),
+            }
+        };
+
+        let r = db.start_scan_run("ssd_hot", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[
+                // 1) Japanese Lightroom AI Denoise DNG (`-強化-NR`) alongside CR3 original
+                mk(
+                    "2024/2024_12_08/100EOSR5/1M5A9604.CR3",
+                    "1M5A9604",
+                    "cr3",
+                    "cr3",
+                    "h_cr3_9604",
+                    "2024-12-08T10:11:12",
+                    "42",
+                ),
+                mk(
+                    "2024/2024_12_08/100EOSR5/1M5A9604-強化-NR.dng",
+                    "1M5A9604-強化-NR",
+                    "dng",
+                    "dng",
+                    "h_dng_9604_nr",
+                    "2024-12-08T10:11:12",
+                    "42",
+                ),
+                // 2) English Lightroom Super Resolution DNG (`-Enhanced-SR`) alongside CR3 original
+                mk(
+                    "2024/2024_12_08/100EOSR5/1M5A9605.CR3",
+                    "1M5A9605",
+                    "cr3",
+                    "cr3",
+                    "h_cr3_9605",
+                    "2024-12-08T10:12:00",
+                    "15",
+                ),
+                mk(
+                    "2024/2024_12_08/100EOSR5/1M5A9605-Enhanced-SR.dng",
+                    "1M5A9605-Enhanced-SR",
+                    "dng",
+                    "dng",
+                    "h_dng_9605_sr",
+                    "2024-12-08T10:12:00",
+                    "15",
+                ),
+                // 3) Native camera DNG original + its Japanese Enhanced-NR DNG
+                mk(
+                    "2024/2024_12_08/Leica/L1000001.DNG",
+                    "L1000001",
+                    "dng",
+                    "dng",
+                    "h_leica_orig",
+                    "2024-12-08T11:00:00",
+                    "01",
+                ),
+                mk(
+                    "2024/2024_12_08/Leica/L1000001-強化-NR.dng",
+                    "L1000001-強化-NR",
+                    "dng",
+                    "dng",
+                    "h_leica_nr",
+                    "2024-12-08T11:00:00",
+                    "01",
+                ),
+                // 4) Standalone native DNG with no other RAW -> must stay untouched original!
+                mk(
+                    "2024/2024_12_08/Leica/L1000002.DNG",
+                    "L1000002",
+                    "dng",
+                    "dng",
+                    "h_leica_solo",
+                    "2024-12-08T11:05:00",
+                    "02",
+                ),
+            ],
+            r,
+        )
+        .unwrap();
+
+        let report = db
+            .link_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(report.linked_assets, 3);
+        assert!(report
+            .matches
+            .iter()
+            .all(|m| m.confidence == DerivativeConfidence::High));
+        assert!(report
+            .matches
+            .iter()
+            .any(|m| m.derivative_path.ends_with("1M5A9604-強化-NR.dng")
+                && m.target_path.ends_with("1M5A9604.CR3")));
+        assert!(report
+            .matches
+            .iter()
+            .any(|m| m.derivative_path.ends_with("1M5A9605-Enhanced-SR.dng")
+                && m.target_path.ends_with("1M5A9605.CR3")));
+        assert!(report
+            .matches
+            .iter()
+            .any(|m| m.derivative_path.ends_with("L1000001-強化-NR.dng")
+                && m.target_path.ends_with("L1000001.DNG")));
+
+        // Standalone native DNG remains an independent original!
+        let solo = db
+            .find(&FindFilter {
+                path_contains: Some("L1000002".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].role, "original");
     }
 }
