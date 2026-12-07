@@ -215,6 +215,7 @@
   - `wingpv jobs`（状態・進捗・速度・ETA・`--follow`・安全な `pause`/`resume`/`cancel`）およびスタートアップ連携 `wingpv jobs --resume-interrupted`（`operation_journal` 回復＋オンライン確認後の冪等自動再開、カード系は `manual`）。
   - ジョブ完了／失敗時の OS 標準通知（Windows トースト通知 / macOS / Linux、常駐プロセス不要、`[notifications]` 設定対応、ヘッドレス環境自動スキップ）。
 - **割り込み自動再開・スリープ復帰・時間バジェット・電源連動**: 割り込み `import`/`backup` 後の自動再開、PC スリープ復帰後の自動レジューム、一定時間実行して安全停止（`--max-duration` で日次 `verify` 消化）、ノート PC の AC 電源接続時のみ実行（`--ac-power-only`）。
+- **`scan` 時の外部リネーム・フォルダ移動の自動追従（Filesystem-first 快適化）**: エクスプローラー等での外部リネーム／同ストレージ内フォルダ移動に対し、`scan` 完了時に同一ストレージ内で「消えた旧パス（`missing`）」と「増えた新パス（`present`）」の `content_id` 一致を検知して自動統合（不要な `missing` 残存を解消）。
 - **タスクトレイ常駐の監視・運用コンソール UI（Phase 5-2）**: 構造化進捗イベントからプログレスバー＋対象ストレージ・件数・速度・ETA を常時モニター。
 - **Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター**: SMB 20 MB/s ボトルネックを避け、SSH 経由で NAS ローカル `wingpv` / `wingpv-agent`（~90 MB/s）を起動〜自動 `import-manifest`（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）。
 

@@ -74,6 +74,18 @@ WING PhotoVault は、すべての管理ストレージ（`hot` / `warm` / `arch
 | **異なる** | **同じ** | **重複（`duplicates`）**。バックアップ同期では同一 `backup_domain` 内の別パスに既存なら二重コピーしない | `duplicates`, `duplicates --quarantine` |
 | **異なる**（別拡張子・別名・`Export/` 等） | **異なる**（同一撮影由来） | **派生（`derivatives` / `role=exported`）**。原本 Asset へ紐付け可能 | `derivatives --candidates`, `derivatives --link` |
 
+### 3.2 外部ツールによるファイル操作の許容（Filesystem-first 原則）
+WING PhotoVault は写真ファイルを専用 DB や仮想 FS に閉じ込めず、**ファイルシステム上の実体を正（Source of Truth）** として扱う（詳細は [ADR-0011](adr/0011-filesystem-first-external-operations.md)）。
+
+- **外での通常操作は自由**: ローカル管理ストレージ（`hot` / `warm` / `archive`）に対して、エクスプローラー・Finder・Lightroom・Photoshop 等から通常の **追加・リネーム・フォルダ移動・削除** を行ってよい。次回の `wingpv scan`（将来は定期・バックグラウンド自動巡回）が差分を検知してカタログを追従させる。
+  - **追加**: 次回 `scan` で自動登録（既存と同一ハッシュなら同一 `content_id` / `asset_id` に合流）。
+  - **リネーム・移動**: 新パスが `present`・旧パスが一時 `missing` となるが、ハッシュ（`content_id`）一致により `asset_id`・評価・タグ・バックアップ済み判定は失われない（旧 `missing` は `missing --prune` で掃除可能）。
+  - **削除**: 次回 `scan` で即座に DB 消去せず `missing` にマークし、誤削除時に `backup --restore` で復元できる猶予を残す。
+- **`wingpv` コマンド経由を強く推奨する操作**:
+  - **初回取り込み（`wingpv import`）**: コピーと同時にストリーミング BLAKE3 ハッシュ検証・EXIF 抽出・DB 登録を 1 パスで完了するため、手動コピー＋後から `scan` より高速かつ安全。
+  - **ドライブ間の階層移動（`wingpv move`）**: 未バックアップ保護・Pin 保護・検証コピー完了後の削除・即時 DB 更新が効く。
+- **例外（原則直接触らない領域）**: `tier = "backup"` のバックアップ先ストレージは、冗長性・`conflict` 判定を保つため直接手動編集せず、`wingpv backup`（または External Backup の専用同期ツール）に委ねる。
+
 ## 4. 技術要件
 WING-CLI / WING-Core: Windows 11 x64（主対象）、Rust Stable、Cargo、ネイティブCLI（`wingpv`）、SQLite WAL、TOML、JSON/JSONL、構造化ログ。同期I/Oとワーカースレッドを基本とし、unsafeは原則使用しない。
 
