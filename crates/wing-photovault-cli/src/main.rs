@@ -1759,7 +1759,7 @@ fn init_logging(verbose: bool, quiet: bool) {
 }
 
 /// Format a catalog storage + relative path in canonical UNIX-style `<storage>:/<rel_path>` notation.
-fn fmt_vault_path(storage_id: &str, rel_path: &str) -> String {
+pub(crate) fn fmt_vault_path(storage_id: &str, rel_path: &str) -> String {
     let clean = rel_path.replace('\\', "/");
     let trimmed = clean.trim_start_matches('/');
     format!("{storage_id}:/{trimmed}")
@@ -3253,7 +3253,7 @@ fn cmd_derivatives_list(
                     .display()
                     .to_string()
             })
-            .unwrap_or_else(|| format!("{sid}:{rel_path}"))
+            .unwrap_or_else(|| fmt_vault_path(sid, rel_path))
     };
 
     let collapse_copies = |mut files: Vec<wing_photovault_db::FindRow>| -> Vec<LinkedDerivativeFileItem> {
@@ -3365,9 +3365,8 @@ fn cmd_derivatives_list(
                                 String::new()
                             };
                             println!(
-                                "  - [original] {:<16} {} ({}){}",
-                                o.storage_id,
-                                o.full_path,
+                                "  - [original] {} ({}){}",
+                                fmt_vault_path(&o.storage_id, &o.rel_path),
                                 human_bytes(o.byte_size.max(0) as u64),
                                 copies
                             );
@@ -3380,9 +3379,8 @@ fn cmd_derivatives_list(
                             String::new()
                         };
                         println!(
-                            "  - [exported] {:<16} {} ({}, file #{}){}",
-                            d.storage_id,
-                            d.full_path,
+                            "  - [exported] {} ({}, file #{}){}",
+                            fmt_vault_path(&d.storage_id, &d.rel_path),
                             human_bytes(d.byte_size.max(0) as u64),
                             d.file_id,
                             copies
@@ -3390,7 +3388,7 @@ fn cmd_derivatives_list(
                     }
                 }
                 println!(
-                    "\nTip: Use `wingpv derivatives <storage>:<rel_path> --unlink -n` (or `--file-id <ID>`) to unlink a mis-linked derivative."
+                    "\nTip: Use `wingpv derivatives <storage>:/<rel_path> --unlink -n` (or `--file-id <ID>`) to unlink a mis-linked derivative."
                 );
             }
         }
@@ -3444,26 +3442,28 @@ fn cmd_derivatives_unlink(
             "`derivatives --unlink` requires `<storage>:<rel_path>` or `--file-id <ID>`",
         )?;
         let rp = rel_path.context(
-            "`derivatives --unlink` requires `<storage>:<rel_path>` or `--file-id <ID>`",
+            "`derivatives --unlink` requires `<storage>:/<rel_path>` or `--file-id <ID>`",
         )?;
         let detail = db
             .get_file_conflict_detail(st, rp)?
-            .with_context(|| format!("file '{st}:{rp}' not found in catalog"))?;
+            .with_context(|| format!("file '{}' not found in catalog", fmt_vault_path(st, rp)))?;
         if detail.presence != "present" {
             anyhow::bail!(
-                "file '{st}:{rp}' is not present (presence={})",
+                "file '{}' is not present (presence={})",
+                fmt_vault_path(st, rp),
                 detail.presence
             );
         }
         if detail.role != "exported" {
             anyhow::bail!(
-                "file '{st}:{rp}' is not a linked derivative (role={}); only `role = 'exported'` files can be unlinked",
+                "file '{}' is not a linked derivative (role={}); only `role = 'exported'` files can be unlinked",
+                fmt_vault_path(st, rp),
                 detail.role
             );
         }
         let aid = detail
             .asset_id
-            .with_context(|| format!("file '{st}:{rp}' has no parent asset_id"))?;
+            .with_context(|| format!("file '{}' has no parent asset_id", fmt_vault_path(st, rp)))?;
         (detail.file_id, detail.storage_id, detail.rel_path, aid)
     };
 
@@ -3517,15 +3517,16 @@ fn cmd_derivatives_unlink(
         OutputFormat::Text => {
             if report.dry_run {
                 println!(
-                    "[dry-run] Would unlink derivative file #{} ({}:{}) from asset #{} into a new independent original Asset (DB-only).",
-                    report.file_id, report.storage_id, report.rel_path, report.old_asset_id
+                    "[dry-run] Would unlink derivative file #{} ({}) from asset #{} into a new independent original Asset (DB-only).",
+                    report.file_id,
+                    fmt_vault_path(&report.storage_id, &report.rel_path),
+                    report.old_asset_id
                 );
             } else {
                 println!(
-                    "Unlinked derivative file #{} ({}:{}) from asset #{} -> new independent Asset #{} (role=original, DB-only).",
+                    "Unlinked derivative file #{} ({}) from asset #{} -> new independent Asset #{} (role=original, DB-only).",
                     report.file_id,
-                    report.storage_id,
-                    report.rel_path,
+                    fmt_vault_path(&report.storage_id, &report.rel_path),
                     report.old_asset_id,
                     report.new_asset_id.unwrap_or_default()
                 );
@@ -6126,12 +6127,12 @@ fn cmd_journal(config_path: &Path, filter: JournalFilter, format: OutputFormat) 
                     std::collections::BTreeMap::new();
                 for r in &rows {
                     let src = match (&r.src_storage_id, &r.src_rel_path) {
-                        (Some(s), Some(p)) => format!("{s}:{p}"),
+                        (Some(s), Some(p)) => fmt_vault_path(s, p),
                         (None, Some(p)) => p.clone(),
                         _ => "-".to_string(),
                     };
                     let dst = match (&r.dst_storage_id, &r.dst_rel_path) {
-                        (Some(s), Some(p)) => format!(" -> {s}:{p}"),
+                        (Some(s), Some(p)) => format!(" -> {}", fmt_vault_path(s, p)),
                         (None, Some(p)) => format!(" -> {p}"),
                         _ => String::new(),
                     };
@@ -8389,7 +8390,10 @@ fn cmd_resolve_conflict(
                     hash_algo: src_algo.as_str().to_string(),
                     hash_hex: src_disk_hash,
                     byte_size: src_detail.byte_size,
-                    reason: format!("resolve-conflict: replaced from {dst_st_id}:{dst_rel}"),
+                    reason: format!(
+                        "resolve-conflict: replaced from {}",
+                        fmt_vault_path(&dst_st_id, &dst_rel)
+                    ),
                 },
                 src_detail.file_id,
                 dst_detail.content_id,
@@ -9085,8 +9089,8 @@ fn cmd_resolve_conflict_batch(
                             hash_hex: src_disk_hash,
                             byte_size: src_detail.byte_size,
                             reason: format!(
-                                "resolve-conflict: replaced from {}:{}",
-                                dst_storage_id, dst_detail.rel_path
+                                "resolve-conflict: replaced from {}",
+                                fmt_vault_path(&dst_storage_id, &dst_detail.rel_path)
                             ),
                         },
                         src_detail.file_id,
@@ -12923,10 +12927,9 @@ fn cmd_quarantine(
                     .map(|d| format!(" — {d}"))
                     .unwrap_or_default();
                 println!(
-                    "  - [{:<16}] {}:{} -> {}{}{}",
+                    "  - [{:<16}] {} -> {}{}{}",
                     item.status,
-                    item.storage_id,
-                    item.rel_path,
+                    fmt_vault_path(&item.storage_id, &item.rel_path),
                     item.quarantine_path,
                     qid,
                     detail
@@ -13184,11 +13187,10 @@ fn cmd_restore(
                     .map(|d| format!(" — {d}"))
                     .unwrap_or_default();
                 println!(
-                    "  - [{:<13}] q#{} -> {}:{} (asset={:?}){}",
+                    "  - [{:<13}] q#{} -> {} (asset={:?}){}",
                     item.status,
                     item.quarantine_record_id,
-                    item.orig_storage_id,
-                    item.orig_rel_path,
+                    fmt_vault_path(&item.orig_storage_id, &item.orig_rel_path),
                     item.asset_id,
                     detail
                 );
@@ -14558,7 +14560,7 @@ fn run_verified_copy_to(
             Ok(p) => p,
             Err(err) => {
                 items.push(VerifiedCopyResult {
-                    src_path: format!("{}:{}", c.storage_id, c.rel_path),
+                    src_path: fmt_vault_path(&c.storage_id, &c.rel_path),
                     dst_path: dest_dir.to_string_lossy().into_owned(),
                     byte_size: c.byte_size.max(0) as u64,
                     status: CopyStatus::Failed,
@@ -14604,7 +14606,7 @@ fn run_verified_copy_to(
             Ok(p) => p,
             Err(err) => {
                 items.push(VerifiedCopyResult {
-                    src_path: format!("{}:{}", c.storage_id, c.rel_path),
+                    src_path: fmt_vault_path(&c.storage_id, &c.rel_path),
                     dst_path: dst.to_string_lossy().into_owned(),
                     byte_size: c.byte_size.max(0) as u64,
                     status: CopyStatus::Failed,

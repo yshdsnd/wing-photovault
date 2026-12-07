@@ -6984,7 +6984,9 @@ impl Database {
                     eligible_ids.push(file_id);
                 }
                 if sample_paths.len() < sample_cap {
-                    sample_paths.push(format!("{storage_id}:{rel_path}"));
+                    let trimmed = rel_path.replace('\\', "/");
+                    let clean = trimmed.trim_start_matches('/');
+                    sample_paths.push(format!("{storage_id}:/{clean}"));
                 }
             }
         }
@@ -10666,7 +10668,7 @@ mod tests {
         assert!(dry_report.dry_run);
         assert_eq!(dry_report.matched_files, 1);
         assert_eq!(dry_report.deleted_files, 0);
-        assert_eq!(dry_report.sample_paths, vec!["nas_bak:2026/._IMG_0001.JPG"]);
+        assert_eq!(dry_report.sample_paths, vec!["nas_bak:/2026/._IMG_0001.JPG"]);
 
         // Unlimited sample_limit (None) returns all matching missing paths
         let all_dry = ro_db

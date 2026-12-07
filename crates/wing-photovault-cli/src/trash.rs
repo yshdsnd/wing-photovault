@@ -227,12 +227,11 @@ fn print_trash_action_report(report: &TrashActionReport, format: OutputFormat) -
                     .map(|d| format!(" — {d}"))
                     .unwrap_or_default();
                 println!(
-                    "  - [{:<17}]{}{} {}:{} ({}){}{}",
+                    "  - [{:<17}]{}{} {} ({}){}{}",
                     item.status,
                     tid,
                     qid,
-                    item.storage_id,
-                    item.rel_path,
+                    crate::fmt_vault_path(&item.storage_id, &item.rel_path),
                     human_bytes(item.byte_size),
                     warn,
                     detail
@@ -373,11 +372,10 @@ fn cmd_trash_list(
                     .map(|e| e.get(..10).unwrap_or(e))
                     .unwrap_or("none");
                 println!(
-                    "  - #{} [{}] {}:{} ({}, expires={}){} -> {}",
+                    "  - #{} [{}] {} ({}, expires={}){} -> {}",
                     r.id,
                     r.reason,
-                    r.orig_storage_id,
-                    r.orig_rel_path,
+                    crate::fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path),
                     human_bytes(r.byte_size.max(0) as u64),
                     exp_str,
                     tag_str,
@@ -474,10 +472,9 @@ fn cmd_trash_put(
         if !st.allows_mutation() || st.tier == StorageTier::Backup {
             if is_explicit {
                 anyhow::bail!(
-                    "refusing to trash file #{} ({}:{}): storage '{}' is protected (tier={}, access_mode={}, backup_mode={})",
+                    "refusing to trash file #{} ({}): storage '{}' is protected (tier={}, access_mode={}, backup_mode={})",
                     cand.file_id,
-                    cand.storage_id,
-                    cand.rel_path,
+                    crate::fmt_vault_path(&cand.storage_id, &cand.rel_path),
                     st.id,
                     st.tier,
                     st.access_mode,
