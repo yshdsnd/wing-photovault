@@ -567,7 +567,7 @@ flowchart TD
 | **3** | 日常 UX・egui 管理 UI・AI 運用 | 完了（β 稼働中） | タスク型 CLI（`setup`/`check`/`import`/`backup`）・日英ヘルプ統一（`--help-expert`）、egui デスクトップ管理 UI（ホームダッシュボード・初回ウィザード・2 段階安全ガード付きタスク画面）、段階的導入ガイド＆日英 AI オペレータ規約（`AGENTS.md`/`AI_OPERATOR_GUIDE.md`） |
 | **4** | 本番運用基盤・応答性・階層移動 | 次期（最優先） | 本番／開発分離＆アップデートインストーラ（`%LOCALAPPDATA%` 標準配置・`db-backup`/`db-restore`・別障害ドメインへの DB+設定自動ミラー）、応答性改善（書き込み時事前集計スナップショット＋`catalog_generation` キャッシュ＋`stderr` スピナー）、運用ユーティリティ（`delete`・`sync-backup --skip-exported`・`WPV_<ASSETID>` 作業コピー命名）、イベント／フォルダ単位の `Hot ↔ Warm ↔ Archive` 階層移動（空き容量シミュレーション・Pin 固定）、`wingpv-agent` 増分スキャン（`--state-cache` / `ctime` 基準 `--changed-since`） |
 | **5** | 常駐バックグラウンド運用・自動化 | 計画中 | 非同期バックグラウンドジョブ実行＆制御（`status`/`pause`/`resume`/`stop`・割り込み `import`/`backup` 後の自動再開）、PC スリープ復帰自動再開・時間バジェット実行（`--max-duration` で日次 `verify` 消化）・ノート PC AC 電源連動（`--ac-power-only`）、タスクトレイ常駐監視コンソール UI、Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター |
-| **6** | 写真ブラウザー・選別・ビジュアル管理 UI | 計画中 | サムネイル生成＆高速ブラウザー、`link-derivatives` ビジュアル比較プレビュー・確信度フィルタ・別物マーク＆`unlink-derivative`、連写グルーピング・評価（レーティング）・タグ・重複ビジュアル比較、マルチターゲット配布パッケージ |
+| **6** | 写真ブラウザー・選別・ビジュアル管理 UI | 計画中 | サムネイル生成＆高速ブラウザー、`derivatives` ビジュアル比較プレビュー・確信度フィルタ・別物マーク＆`derivatives --unlink` UI 連携、連写グルーピング・評価（レーティング）・タグ・重複ビジュアル比較、マルチターゲット配布パッケージ |
 | **7** | 外部サービス連携・AI 発展機能 | 将来検討 | Google フォト縮小 JPEG 連携、外部現像／AI ツール連携（Photoshop ACR / Canon NNIP 等）、類似画像・ピント・ブレ判定、API・バインディング、iOS PhotoKit コンパニオン連携 |
 
 インターフェース確定後は WING-UI の並行開発も可能。
@@ -587,10 +587,10 @@ RAW現像、レタッチ、動画編集、AI完全自動削除、クラウド上
   - WING-UI で検索・選別した対象カットのみを Hot SSD 作業フォルダへ展開（原本・`read_only` NAS には非破壊）し、Photoshop（Adobe Camera Raw）や Canon Digital Photo Professional（DPP）／Neural network Image Processing Tool（NNIP）／Neural network Upscaling Tool へ安全に渡す連携構想（引数配列渡し、直接 CLI 起動可否は実機確認が必要）。
   - NNIP 処理済み RAW/DNG や現像・アップスケーリング出力を元の撮影 `Asset ID` に派生物（`role = 'exported'`、将来的に派生元参照）として紐付け、原本と多段階生成物の対応関係を維持する。
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・完了通知（Proposed / Phase 5）**:
-  - **既定バックグラウンド＆`--foreground`（`-f`）**: 長時間コマンド（`scan` / `verify` / `move` / `sync-backup` / `backup` / `ingest` / `import`）は既定でバックグラウンド実行とし、対話確認があるコマンドはプレビュー＆`y/N` 承認までを端末上で行い、承認直後に子プロセスをデタッチ起動して即プロンプトへ返却する（`--dry-run` は常にフォアグラウンドで即時返却）。バッチ連携（`&&` 等）向けに `--foreground`（`-f`）を提供し、`--quiet` で端末出力を抑えても DB の `background_jobs` テーブルへ進捗・速度・ETA を記録することで、別ターミナルの `wingpv jobs` からリアルタイム監視可能にする。
+  - **既定バックグラウンド＆`--foreground`（`-f`）**: 長時間コマンド（`scan` / `verify` / `move` / `backup` / `import`）は既定でバックグラウンド実行とし、対話確認があるコマンドはプレビュー＆`y/N` 承認までを端末上で行い、承認直後に子プロセスをデタッチ起動して即プロンプトへ返却する（`--dry-run` は常にフォアグラウンドで即時返却）。バッチ連携（`&&` 等）向けに `--foreground`（`-f`）を提供し、`--quiet` で端末出力を抑えても DB の `background_jobs` テーブルへ進捗・速度・ETA を記録することで、別ターミナルの `wingpv jobs` からリアルタイム監視可能にする。
   - **ストレージ単位キューイング＆キュー上限（バックプレッシャー）**: 同一ストレージを扱うジョブは自動で `queued` にして直列実行し（別ストレージ同士は並列許可）、`[performance].max_queued_jobs`（既定 10 件）に達している場合は新規投入を Fail Closed で拒否し、完了を待ってから再実行するよう案内する。
   - **ジョブ制御（`wingpv jobs`）**: 一覧・進捗・速度・ETA 表示、`--follow <ID>` によるログ追従、およびファイル単位・チャンク境界での安全な `pause` / `resume` / `cancel` 制御を提供する。
-  - **OS 再起動時の中断ジョブ自動再開**: `background_jobs` テーブルに元のコマンド引数（`args_json`）と `resume_policy`（`auto` / `manual`）を保持し、OS ログオン時スタートアップ（Windows タスクスケジューラ / Unix `@reboot`）から `wingpv jobs --resume-interrupted` を実行する。PID 不在の実行中ジョブを `interrupted` と判定して `operation_journal` を安全解消したのち、`auto` 対象（`move` / `sync-backup` / `verify` / `scan`）で対象ストレージがオンラインのもののみ冪等に再開する（`ingest`/`import` 等リムーバブルカード系は `manual`、オフラインストレージは保留の Fail Closed）。
+  - **OS 再起動時の中断ジョブ自動再開**: `background_jobs` テーブルに元のコマンド引数（`args_json`）と `resume_policy`（`auto` / `manual`）を保持し、OS ログオン時スタートアップ（Windows タスクスケジューラ / Unix `@reboot`）から `wingpv jobs --resume-interrupted` を実行する。PID 不在の実行中ジョブを `interrupted` と判定して `operation_journal` を安全解消したのち、`auto` 対象（`move` / `backup` / `verify` / `scan`）で対象ストレージがオンラインのもののみ冪等に再開する（`import` 等リムーバブルカード系は `manual`、オフラインストレージは保留の Fail Closed）。
   - **完了／失敗時の OS 標準通知**: Phase 5-1 では常駐プロセス不要の OS 標準デスクトップ通知（Windows トースト通知 / macOS 通知 / Linux `notify-send`、ヘッドレス環境は自動スキップ、`[notifications]` 設定で有効化・エラー時のみ通知を切替）を提供し、タスクトレイ常駐監視 UI は Phase 5-2 以降の拡張とする。
 - **長時間スキャン・検証への安全な割り込み中断＆自動再開（Proposed / Phase 5）**:
   - 長時間かかる `scan` / `verify` の実行中に、`import` や `backup` 等 DB 更新を伴う別操作をユーザーが行った場合、手動停止・手動再開を強いずに、現在のバッチ境界で安全に一時中断（チェックポイント保持・DB ロック解放）し、割り込み処理の完了後に自動で元のスキャン／検証を再開する協調的ジョブ制御機構。
@@ -603,11 +603,11 @@ RAW現像、レタッチ、動画編集、AI完全自動削除、クラウド上
 - **一般ユーザー向けインストーラー・標準データ配置・DB 簡単バックアップ（Proposed / Phase 4）**:
   - 管理者権限不要のインストールスクリプト等で `%LOCALAPPDATA%`（`USERPROFILE` 配下）等の標準領域へ配置し、設定ファイルと SQLite DB も標準のアプリデータ領域をデフォルト参照とすることで、通常利用時にファイル配置を意識させない構成にする（デバッグ・上級者向けの `--config` 等の上書きオプションは維持）。
   - DB 破損・環境移行時に長時間の再スキャンを避けるため、WAL 整合性を保った DB の簡単バックアップ／復元機能（SQLite Online Backup API / `VACUUM INTO` 等によるスナップショット＋世代管理）および別障害ドメインの管理対象ストレージへの自動ミラーを提供する。
-- **`link-derivatives` のビジュアル比較プレビュー・確信度フィルタ・除外マーク＆解除（再分離）機能（Proposed / Phase 6）**:
+- **`derivatives` のビジュアル比較プレビュー・確信度フィルタ・除外マーク＆解除 UI 連携（Proposed / Phase 6）**:
   - 大量候補を効率的に確認するため、マッチ確信度（`timestamp+stem` / `timestamp+subsec` / `timestamp_unique` 等）によるフィルタや、書き出しフォルダ単位のグループ表示・一括承認／一括除外をサポートする。
   - 確信度が低い少数候補のみ UI 上で元写真（RAW 埋め込みプレビュー等）と候補 JPEG を並べてサムネイル比較し、キーボード操作で高速に承認／別物マーク（除外）／保留できるようにする。
   - 「別物」とマークしたペア（または単独アセット）を DB に永続記録して次回以降の候補から除外し、誤って除外した場合でも指定して復活（除外解除）できるようにする。
-  - 誤って紐付けてしまった派生物を後から独立 Asset へ安全に再分離する **`unlink-derivative`（または `split-asset`）** コマンド（`content_metadata` から独立 `assets` 行を再作成し `role = 'original'` へ復元＋任意で除外リストへ同時登録、`--dry-run` 対応）を提供する。
+  - 誤って紐付けてしまった派生物を後から独立 Asset へ安全に再分離する **`wingpv derivatives --unlink`**（CLI 実装済み：`content_metadata` から独立 `assets` 行を再作成し `role = 'original'` へ復元、`--dry-run` 対応）を UI からも呼び出し、任意で除外リストへ同時登録できるようにする。
 
 ## 付録 A. 設計変更の理由
 ### A.1 原点と役割分担

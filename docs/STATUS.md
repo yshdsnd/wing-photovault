@@ -210,17 +210,17 @@
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:
-  - `scan` / `verify` / `move` / `sync-backup` / `backup` / `ingest` / `import` は既定でバックグラウンド実行（プレビュー＆`y/N` 承認後に即デタッチ返却、`--dry-run` は常にフォアグラウンド、バッチ連携向け `--foreground`/`-f` は `--quiet` 時も `background_jobs` 経由で別ターミナルの `wingpv jobs` から監視可能）。
+  - `scan` / `verify` / `move` / `backup` / `import` は既定でバックグラウンド実行（プレビュー＆`y/N` 承認後に即デタッチ返却、`--dry-run` は常にフォアグラウンド、バッチ連携向け `--foreground`/`-f` は `--quiet` 時も `background_jobs` 経由で別ターミナルの `wingpv jobs` から監視可能）。
   - 同一ストレージ競合を防ぐ自動キューイング（別ストレージは並列可）＋ `[performance].max_queued_jobs`（既定 10）のバックプレッシャー上限。
   - `wingpv jobs`（状態・進捗・速度・ETA・`--follow`・安全な `pause`/`resume`/`cancel`）およびスタートアップ連携 `wingpv jobs --resume-interrupted`（`operation_journal` 回復＋オンライン確認後の冪等自動再開、カード系は `manual`）。
   - ジョブ完了／失敗時の OS 標準通知（Windows トースト通知 / macOS / Linux、常駐プロセス不要、`[notifications]` 設定対応、ヘッドレス環境自動スキップ）。
 - **割り込み自動再開・スリープ復帰・時間バジェット・電源連動**: 割り込み `import`/`backup` 後の自動再開、PC スリープ復帰後の自動レジューム、一定時間実行して安全停止（`--max-duration` で日次 `verify` 消化）、ノート PC の AC 電源接続時のみ実行（`--ac-power-only`）。
 - **`scan` 時の外部リネーム・フォルダ移動の自動追従（Filesystem-first 快適化）**: エクスプローラー等での外部リネーム／同ストレージ内フォルダ移動に対し、`scan` 完了時に同一ストレージ内で「消えた旧パス（`missing`）」と「増えた新パス（`present`）」の `content_id` 一致を検知して自動統合（不要な `missing` 残存を解消）。
 - **タスクトレイ常駐の監視・運用コンソール UI（Phase 5-2）**: 構造化進捗イベントからプログレスバー＋対象ストレージ・件数・速度・ETA を常時モニター。
-- **Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター**: SMB 20 MB/s ボトルネックを避け、SSH 経由で NAS ローカル `wingpv` / `wingpv-agent`（~90 MB/s）を起動〜自動 `import-manifest`（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）。
+- **Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター**: SMB 20 MB/s ボトルネックを避け、SSH 経由で NAS ローカル `wingpv` / `wingpv-agent`（~90 MB/s）を起動〜自動 `manifest import`（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）。
 
 ### Phase 6〜7: 写真ブラウザー・ビジュアル選別 UI・外部連携（計画中 / 将来検討）
-- **Phase 6**: サムネイル生成＆高速ブラウザー、`link-derivatives` ビジュアル比較プレビュー・確信度フィルタ・別物マーク＆`unlink-derivative`、連写グルーピング・評価・タグ・重複ビジュアル比較、マルチターゲット静的ビルド配布。
+- **Phase 6**: サムネイル生成＆高速ブラウザー、`derivatives` ビジュアル比較プレビュー・確信度フィルタ・別物マーク＆`derivatives --unlink` UI 連携、連写グルーピング・評価・タグ・重複ビジュアル比較、マルチターゲット静的ビルド配布。
 - **Phase 7**: Google フォト縮小 JPEG 連携、外部現像／AI ツール連携（Photoshop ACR / Canon NNIP 等）、類似画像・ピント・ブレ判定、iOS PhotoKit コンパニオン連携。
 
 ---
