@@ -509,7 +509,7 @@ fn default_lang() -> String {
 
 fn default_image_exts() -> Vec<String> {
     vec![
-        ".jpg", ".jpeg", ".cr3", ".cr2", ".crw", ".hif", ".heif", ".heic",
+        ".jpg", ".jpeg", ".cr3", ".cr2", ".crw", ".dng", ".hif", ".heif", ".heic",
     ]
     .into_iter()
     .map(String::from)

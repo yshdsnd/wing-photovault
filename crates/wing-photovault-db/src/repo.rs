@@ -791,9 +791,14 @@ fn escape_like_prefix_dir(normalized_prefix: &str) -> String {
 }
 
 fn escape_like_contains(needle: &str) -> String {
-    let mut out = String::with_capacity(needle.len() + 2);
-    out.push('%');
-    for ch in needle.chars() {
+    let norm = needle.trim().replace('\\', "/");
+    let anchored = norm.starts_with('/');
+    let trimmed = norm.trim_start_matches('/');
+    let mut out = String::with_capacity(trimmed.len() + 2);
+    if !anchored {
+        out.push('%');
+    }
+    for ch in trimmed.chars() {
         match ch {
             '\\' | '%' | '_' => {
                 out.push('\\');
@@ -9492,6 +9497,15 @@ mod tests {
         assert!(!not_on_nas.iter().any(|r| r.rel_path.ends_with("IMG_1.CR3")));
         assert!(not_on_nas.iter().any(|r| r.rel_path.ends_with("IMG_1.JPG")));
         assert!(not_on_nas.iter().any(|r| r.rel_path.ends_with("IMG_2.JPG")));
+
+        // `--path /2025/` with leading slash anchors to root-relative prefix cleanly
+        let leading_slash = db
+            .find(&FindFilter {
+                path_contains: Some("/2025/".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!leading_slash.is_empty());
 
         // Wide aperture filter (max_f_number = 2.0)
         let wide = db
