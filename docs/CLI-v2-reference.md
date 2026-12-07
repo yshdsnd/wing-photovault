@@ -14,12 +14,13 @@
    - 日付範囲は **`--since` / `--until` / `--year`**（`--from` / `--to` は日付には使わない）
    - データの向き（元 → 先）は **`--from` / `--to`**
    - 件数上限は **`--limit`**（`0` で無制限）
-3. **`storage:path` 記法（`[TARGET]`）**
-   - ログ出力と同じ形式でそのまま指定できます：
+3. **`<storage>:/<path>` 記法（`[TARGET]`）**
+   - 出力はすべて UNIX 風の `<storage>:/<rel_path>` 形式に統一されており、そのままコピーして位置引数に指定できます：
      - ストレージ全体: `hdd_archive_f`
-     - フォルダ配下: `hdd_archive_f:2017/` または `hdd_archive_f:/2017/`（先頭 `/` や `\` は自動正規化）
-     - 単一ファイル: `hdd_archive_f:2017/2017_12_24/IMG_1044.CR2`
+     - フォルダ配下: `hdd_archive_f:/2017/`（手打ち時は `/` 省略の `hdd_archive_f:2017/` も可、`\` は自動正規化）
+     - 単一ファイル: `hdd_archive_f:/2017/2017_12_24/IMG_1044.CR2`
    - コロン前が 1 文字（`F:\Photos\...` 等）の場合は Windows のローカルパスとして区別します。
+   - `--path <TEXT>`（`find` / `derivatives` / `duplicates` / `missing` 共通）は、先頭 `/` 付き（例: `/2024/`）をルート前方一致、先頭 `/` なし（例: `2024/`）を部分一致として扱います。
 4. **変更系コマンドは必ず `-n`（`--dry-run`）で事前プレビュー可能**
    - `-n` / `--dry-run` はディスク実体・SQLite DB を一切変更しません。
    - `--yes` や `--allow-last-copy` / `--allow-larger-src` 等の安全ガード解除オプションには、誤爆防止のためショートオプションを付けません。
@@ -90,16 +91,16 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   ```
 
 ### `wingpv backup [TARGET]`（旧 `sync-backup` を統合）
-未バックアップのファイルを Managed Backup ストレージへハッシュ検証付きで同期します（`read_only` / `external` ストレージには絶対書き込みません）。`[TARGET]`（`storage:path`、実装予定）を指定すると特定フォルダだけ優先バックアップできます。
+未バックアップのファイルを Managed Backup ストレージへハッシュ検証付きで同期します（`read_only` / `external` ストレージには絶対書き込みません）。`[TARGET]`（`<storage>:/<path>`）を指定すると特定フォルダだけ優先バックアップできます。
 - 共通グループ: `[G]` `[M]` `[P]`
 - 固有オプション:
-  - `--from <STORAGE_ID>`: バックアップ元ストレージを 1 つに限定（省略時は全オンライン管理ストレージ）
-  - `--to <STORAGE_ID>`: バックアップ先 Managed Backup（または `--restore` 時の復元先管理ストレージ）を 1 つに限定（省略時は各 `backup_domain` のオンライン書込可能 Managed Backup）
-  - `--restore <BACKUP_STORAGE[:path]>` *(実装予定)*: 媒体故障・誤削除時に、バックアップストレージから `--to <DST_STORAGE>` へ元パス構造・Asset ID を維持したままハッシュ検証コピー復元＆DB 登録を実行（バックアップ側は非破壊、`-n` でプレビュー）
-  - `--skip-exported`: 親 Asset の原本が宛先障害ドメインにバックアップ済みの場合のみ、`role = 'exported'` 派生 JPEG を安全スキップ
+  - `--to <STORAGE_ID|hot|warm|archive>`: バックアップ先 Managed Backup（または `--restore` 時の復元先管理ストレージ／ティア自動選択）を指定（省略時は各 `backup_domain` のオンライン書込可能 Managed Backup）
+  - `--restore [BACKUP_STORAGE[:path]]`: 媒体故障・誤削除・作業用呼び戻し時に、バックアップストレージから `--to <DST|hot|warm|archive>` へ元パス構造・Asset ID を維持したまま非破壊コピー復元＆DB 登録を実行（日付指定時はターゲット省略でオンラインバックアップを自動選択、`-n` でプレビュー）
+  - `--date <DATE>` / `--since <DATE>` / `--until <DATE>`: `--restore` 時の撮影日絞り込み（`YYYY`, `YYYY-MM`, `YYYY-MM-DD`）
+  - `--skip-exported`: 親 Asset の原本が宛先障害ドメインにバックアップ済みの場合のみ、`role = 'exported'` 派生ファイルを安全スキップ
   - `--no-sidecars`: `.xmp` / `.thm` サイドカーを除外（既定: 同梱）
   - `--cooldown-every <N>` / `--cooldown-secs <N>`: HDD 温度保護のクールダウン設定
-- 複数 NAS 容量分割・安全ガード（`[[storages]]` 設定・実装予定）:
+- 複数 NAS 容量分割・安全ガード（`[[storages]]` 設定）:
   - `backup_domain = "<NAME>"`: 複数 NAS で 1 系統のバックアップを容量分割構成（同一ドメイン内のいずれかにコピーがあればバックアップ済みと判定し、過去分の重複コピーを防ぐ。`failure_domain` とは独立、省略時は `failure_domain` へフォールバック）
   - `sealed = true`: 満杯になった Managed Backup の新規書き込みを凍結（既存バックアップの参照・`--restore` 元・集計対象としては有効）
   - `min_free_gb = <GB>`: 空き容量下限ガード（下限到達時は同 `backup_domain` 内の次の空き Managed Backup へ自動切替、無ければ Fail Closed で安全停止）
@@ -107,33 +108,36 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   ```powershell
   wingpv backup -n
   wingpv backup --to nas_backup_eagle --skip-exported
-  wingpv backup ssd_hot_j:2026/2026_12_01_Tsuiki -n
-  wingpv backup --restore nas_backup_eagle:2024/ --to hdd_archive_f -n
+  wingpv backup ssd_hot_j:/2026/2026_12_01_Tsuiki -n
+  wingpv backup --restore nas_backup_eagle:/2024/ --to hdd_archive_f -n
+  wingpv backup --restore --date 2024-11-03 --to hot -n
   ```
 
 ### `wingpv find [TARGET]`
-カタログ内の写真を検索・抽出し、実フルパス付きで表示します。`--copy-to` で現像作業用コピーも安全に作成できます。
+カタログ内の写真を検索・抽出し、`#<file_id>` と `<storage>:/<rel_path>` 付きで表示します。`--details` / `--diagnose` で詳細・破損診断、`--copy-to` で現像作業用コピーも安全に作成できます。
 - 共通グループ: `[G]` `[D]` `[P]`（`--copy-to` 時は `[M]` の `-n`/`--dry-run` も有効）
 - 固有オプション:
-  - `--ext <EXT>`: 拡張子／フォーマット（例: `cr3`, `jpeg`, `mp4`）
-  - `--camera <TEXT>`: カメラ機種名の部分一致
-  - `--lens <TEXT>`: レンズ名の部分一致
-  - `--min-focal <MM>` / `--max-focal <MM>`: 焦点距離（mm）範囲
-  - `--min-iso <N>` / `--max-iso <N>`: ISO 感度範囲
-  - `--min-f <F>` / `--max-f <F>`: 絞り値（F 値）範囲
-  - `--asset-id <ID>`: 論理 Asset ID の完全一致
+  - `--ext <EXT>`: 拡張子／フォーマット（例: `cr3`, `dng`, `jpeg`, `mp4`）
+  - `--camera <TEXT>` / `--lens <TEXT>`: カメラ機種名・レンズ名の部分一致
+  - `--min-focal <MM>` / `--max-focal <MM>` / `--min-iso <N>` / `--max-iso <N>` / `--min-f <F>` / `--max-f <F>`: 撮影条件範囲
+  - `--path <TEXT>`: 相対パスフィルタ（先頭 `/` 付きはルート前方一致、なしは部分一致）
+  - `--file-id <ID>` / `--asset-id <ID>`: カタログ `file_id`（一覧の `#12345`）・論理 `asset_id` の完全一致
   - `--role <ROLE>`: `original` / `backup` / `exported` / `sidecar`
   - `--presence <STATE>`: `present`（既定） / `missing` / `corrupted` / `all`
   - `--unbacked`: バックアップ先が存在しないファイルのみ
+  - `--on <STORAGE>` / `--not-on <STORAGE>`: 同一コンテンツが指定ストレージに存在する／存在しないファイルに絞り込み（複数指定可、`stats storage --coverage` の特定行を掘り出す用途に最適）
+  - `--added-since <DUR|DATE>` / `--updated-since <DUR|DATE>`: 直近の `scan`/`import` で新規追加／更新されたファイルのみ抽出（例: `10m`, `24h`, `7d`, `2026-12-07`、新しい順表示）
+  - `--details`: 各ファイルの詳細メタデータ・OS 実フルパス（`disk`）・全ストレージの所在一覧（`copies`）を表示
+  - `--diagnose`: ヒットした実ファイルを読み取り専用で健全性診断（ゼロ埋め・CR2/TIFF/CR3/MP4/MOV/JPEG/PNG 構造整合性・EXIF・ハッシュ照合）
+  - `--full-path`: 通常一覧のパスを `<storage>:/<rel_path>` ではなく OS 実フルパスで表示
   - `--cursor <CURSOR>` / `--page-info`: Keyset ページング用
-  - `--copy-to <DIR>`: ヒットしたファイルをハッシュ検証付きで非破壊コピー
-  - `--with-companions`: `--copy-to` 時にペア RAW/JPEG・`.xmp`/`.thm` サイドカーも同梱
-  - `--flat`: `--copy-to` 時にサブフォルダを作らず直下へ配置
-  - `--unique-names`: `--copy-to` 時に `<PREFIX>_<ASSETID>_<元ファイル名>` 形式で連番衝突防止＆逆引き対応
-  - `--name-prefix <PREFIX>`: `--unique-names` の接頭辞（既定: `WPV`）
+  - `--copy-to <DIR>` / `--with-companions` / `--flat` / `--unique-names` / `--name-prefix <PREFIX>`: ハッシュ検証付き非破壊作業コピー
 - 使用例:
   ```powershell
-  wingpv find hdd_archive_f:2017/ --camera "R5" --since 2017-12-01
+  wingpv find hdd_archive_f:/2017/ --camera "R5" --since 2017-12-01
+  wingpv find ssd_hot_j --on nas_backup_eagle --not-on nas_backup_saturn
+  wingpv find --added-since 10m
+  wingpv find --file-id 123456 --diagnose
   wingpv find --year 2026 --min-focal 400 --copy-to D:\Work --unique-names -n
   ```
 
@@ -144,28 +148,34 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 すべて **引数なし（または `-l` / `--list`）で読み取り専用の一覧表示** になり、同じコマンドのアクションオプションで解決・適用します。
 
 ### `wingpv conflict [TARGET]`（旧 `resolve-conflict` を置換）
-ストレージ間の同パス内容衝突（例: HDD 側の Picasa 縮小版 vs NAS 側の原本）を自動検出し、エクスプローラー操作・再スキャン不要で 1 コマンド解決します。
+ストレージ間の同パス内容衝突（例: サイレントビット腐敗、HDD 側の Picasa 縮小版 vs NAS 側の原本）を自動検出・診断し、エクスプローラー操作・再スキャン不要で 1 コマンド解決します。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
-  - `-l`, `--list`: 衝突一覧をストレージ組・フォルダ別集計付きで表示（既定）
-  - `--resolve <use-backup|rename>`:
+  - `-l`, `--list`: 衝突一覧を DB ヒント（多数決コピー数 `copies=XvY`・正確なバイト差 `same-bytes`/`±B`・`[src:EXIF欠損]`）およびフォルダ別集計付きで表示（既定）
+  - `--diagnose`: 衝突ペア双方の実ファイルを読み取り専用で精密診断（`SRC CORRUPT` / `BAK CORRUPT` / `BOTH CORRUPT` / `RESIZED/SHRUNK` / `BOTH VALID (DIFF)` / `OFFLINE/MISSING`・先頭不一致オフセット・推奨コマンド表示）
+  - `--resolve <use-backup|rename|quarantine|trash>`:
     - `use-backup`: 元の管理側ファイルを隔離退避した上で、バックアップ側の原本をハッシュ検証コピー復元（一括時は既定で `src < dst` のみ対象とし、`src >= dst` は自動保護スキップ）
     - `rename`: 管理側ファイルを同フォルダ内で安全リネーム（上書き拒否）＋DB 即時更新
+    - `quarantine`: バックアップ側には触れず、管理側ファイルのみを隔離先へ退避
+    - `trash`: バックアップ側には触れず、管理側ファイルのみを同一ボリューム `.wing-photovault-trash/` へ退避
 - 絞り込み・詳細オプション:
-  - `--backup <STORAGE_ID>`: 原本側のバックアップストレージ ID（衝突組が 1 組だけなら省略可）
+  - `--backup <STORAGE_ID>`: 原本側のバックアップストレージ ID（衝突組が 1 組だけなら自動推定で省略可）
+  - `--only-corrupt`: `--diagnose` で `SRC CORRUPT` と判定された衝突のみに対象を限定
   - `--journal-id <ID>`: 特定の失敗ジャーナル ID の衝突のみ対象化
   - `--suffix <SUFFIX>`: `--resolve rename` 時の接尾辞（既定: `_conflict`）
-  - `--quarantine-dir <DIR>`: `--resolve use-backup` 時の元ファイル退避先（既定: 設定済み `tier = "quarantine"` ストレージ。`-n` 時は未指定でもプレビュー可）
+  - `--quarantine-dir <DIR>`: `--resolve use-backup` / `quarantine` 時の退避先（既定: `tier = "quarantine"` ストレージまたは管理ストレージ直下 `.wing-photovault-quarantine/`）
   - `--allow-larger-src`: 一括 `--resolve use-backup` 時に `src >= dst` のファイルも許可（安全ガード解除・ショートなし）
+  - `--allow-last-copy`: `--resolve trash` / `quarantine` で他に同一ハッシュのコピーがないファイル（`LAST COPY`）の退避を許可（安全ガード解除・ショートなし）
 - 使用例:
   ```powershell
   wingpv conflict
-  wingpv conflict hdd_archive_f:2017/ --resolve use-backup --quarantine-dir F:\Quarantine -n
-  wingpv conflict hdd_archive_f:2017/2017_12_30/IMG_1047.JPG --resolve rename --suffix _picasa
+  wingpv conflict hdd_archive_f:/2011/2011_09_17/_MG_3822.CR2 --diagnose
+  wingpv conflict hdd_archive_f:/2017/ --resolve use-backup -n
+  wingpv conflict hdd_archive_f --resolve trash --only-corrupt --allow-last-copy -n
   ```
 
 ### `wingpv derivatives [TARGET]`（旧 `link-derivatives` を置換＋`--unlink` 追加）
-レタッチ・縮小書き出し JPEG を元の論理 Asset へ紐付け（`role = 'exported'`）・解除・確認します。
+レタッチ・縮小書き出し JPEG および Lightroom Classic 由来強化 DNG（`-強化-NR` / `-Enhanced-NR` / `-Enhanced-SR` 等、ネイティブ DNG 原本は自動保護）を元の論理 Asset へ紐付け（`role = 'exported'`）・解除・確認します。
 - 共通グループ: `[G]` `[M]` `[D]` `[P]`
 - アクションオプション:
   - `-l`, `--list`: 現在リンク済みの派生物一覧を表示（既定）
@@ -173,37 +183,35 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--link`: 候補を元 Asset へリンク適用（`-n` でプレビュー）
   - `--unlink`: 誤ってリンクした派生物を独立 Asset（`role = 'original'`）へ切り離し（ディスク非変更）
 - 絞り込みオプション:
+  - `--path <TEXT>`: 相対パスフィルタ（先頭 `/` 付きはルート前方一致、なしは部分一致）
   - `--raw-only`: RAW を持つ元 Asset への紐付けのみ対象（JPEG 同士をスキップ）
-  - `--min-confidence <high|medium|low>`: 対象とする最小確証度（既定: `low`）
-  - `--confidence <high|medium|low>`: 特定の確証度ランクのみ抽出・適用
-  - `--evidence <TEXT>`: 一致根拠表記の部分一致フィルタ（例: `"j2j:"`, `"no-serial"`）
+  - `--min-confidence <high|medium|low>` / `--confidence <high|medium|low>` / `--evidence <TEXT>`
   - `--file-id <ID>`: `--unlink` 対象を `file_id` で直接指定
 - 使用例:
   ```powershell
-  wingpv derivatives --candidates --year 2006
+  wingpv derivatives --candidates --path /2024/
   wingpv derivatives --link --min-confidence high
-  wingpv derivatives --unlink hdd_archive_f:Export/IMG_1234_edit.jpg -n
+  wingpv derivatives --unlink hdd_archive_f:/Export/IMG_1234_edit.jpg -n
   ```
 
 ### `wingpv quarantine`（旧 `restore` を統合）
-隔離ボックス（`quarantine_records`）内のファイル一覧確認と、元パス・元 Asset ID への安全復元、不要確定分のゴミ箱送りを行います。重複ファイルの隔離移動自体は `wingpv duplicates --quarantine` から行います（`tier = "quarantine"` ストレージ未設定時は、実装予定として各管理ストレージ直下の隠しフォルダ `.wing-photovault-quarantine/` へ同一ボリューム内 O(1) リネーム退避）。
+隔離ボックス（`quarantine_records`）内のファイル一覧確認と、元パス・元 Asset ID への安全復元、不要確定分のゴミ箱送りを行います。重複ファイルの隔離移動自体は `wingpv duplicates --quarantine` から行います（`tier = "quarantine"` ストレージ未設定時は、各管理ストレージ直下の隠しフォルダ `.wing-photovault-quarantine/` へ同一ボリューム内 O(1) リネーム退避）。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
   - `-l`, `--list`: 現在隔離中のファイル一覧を表示（既定）
-  - `--restore <SPEC>`: 指定 ID の隔離ファイルを元パス・元 Asset ID へ復元（単一・範囲 `10-20`・カンマ指定対応予定、`-n` でプレビュー）
+  - `--restore <SPEC>`: 指定 ID（単一・範囲 `10-20`・カンマ可）の隔離ファイルを元パス・元 Asset ID へ復元（`-n` でプレビュー）
   - `--restore-all`: 隔離中の全ファイルを復元（`-n` でプレビュー）
-  - `--trash <SPEC>` *(実装予定)*: 確認済みの不要な隔離ファイルをゴミ箱（`trash`）へ移動（単一・範囲 `10-20`・カンマ指定可、`-n` でプレビュー）
-  - `--trash-all` *(実装予定)*: 隔離中の全ファイルをまとめてゴミ箱（`trash`）へ移動（`-n` でプレビュー）
+  - `--trash <SPEC>`: 確認済みの不要な隔離ファイルをゴミ箱（`trash`）へ移動（単一・範囲 `10-20`・カンマ可、`-n` でプレビュー）
+  - `--trash-all`: 隔離中の全ファイルをまとめてゴミ箱（`trash`）へ移動（`-n` でプレビュー）
 - 例:
   ```powershell
   wingpv quarantine
   wingpv quarantine --restore 12 -n
-  wingpv quarantine --restore-all
   wingpv quarantine --trash 1-5 -n
   wingpv quarantine --trash-all -n
   ```
 
-### `wingpv trash [TARGET]` *(実装予定・旧 `delete` を置換・廃止)*
+### `wingpv trash [TARGET]`（旧 `delete` を置換・廃止）
 本当に不要と判断した管理対象ファイルを、同一ストレージ内の隠しフォルダ（`<storage_root>/.wing-photovault-trash/`）へ O(1) リネーム移動して安全に一時保管し、保持期限や明示操作で完全削除します（`read_only`/`external`/`backup` は絶対拒否）。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
@@ -254,29 +262,29 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `-l`, `--list`: `missing` レコード一覧を表示（既定）
   - `--prune`: 該当 `missing` レコードを DB から安全削除＆孤児 Asset/Content 掃除（`-n` でプレビュー、`--limit <N>` で最大削除件数を制限可能）
 - 固有オプション:
-  - `--path-contains <TEXT>`: 相対パスの部分一致フィルタ（ストレージ未指定でも全ストレージ横断で適用可、例: `._`）
+  - `--path <TEXT>`: 相対パスフィルタ（先頭 `/` 付きはルート前方一致、なしは部分一致、ストレージ未指定でも全ストレージ横断で適用可、例: `._`）
 
 ### `wingpv duplicates [TARGET]`
-完全同一ハッシュの重複ファイルグループを検出・表示し、必要に応じて管理対象ストレージ上の冗長コピーを安全に隔離ボックスへ移動します（意図的な階層間バックアップ・最後の 1 コピーは絶対保護）。
+完全同一ハッシュの重複ファイルグループを検出・表示し、必要に応じて管理対象ストレージ上の冗長コピーを安全に隔離ボックスへ移動します（意図的な階層間バックアップ・最後の 1 コピーは絶対保護）。`[TARGET]`（`<storage>:/<path>`）および `--path` での絞り込みに対応。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
   - `-l`, `--list`: 重複グループ一覧を表示（既定・読み取り専用）
-  - `--quarantine`: 冗長な管理対象重複コピーを隔離ボックスへ安全移動（`-n` でプレビュー）
+  - `--quarantine`: 冗長な管理対象重複コピーを隔離ボックスへ安全移動（`-n` でプレビュー、パス絞り込み時は該当コピーのみ対象）
 - 固有オプション:
-  - `--quarantine-dir <DIR>`: `--quarantine` 時の隔離先ディレクトリを明示指定（既定: 設定済み `tier = "quarantine"` ストレージ）
+  - `--path <TEXT>`: 相対パスフィルタ（先頭 `/` 付きはルート前方一致、なしは部分一致）
+  - `--quarantine-dir <DIR>`: `--quarantine` 時の隔離先ディレクトリを明示指定（既定: `tier = "quarantine"` ストレージまたは `.wing-photovault-quarantine/`）
   - `--min-bytes <N>`: 対象とする単一ファイルの最小サイズ（バイト）
   - `--include-backups`: `read_only` / バックアップストレージ内の同一ストレージ重複も含める（保護マーク付き・一覧のみ）
   - `--include-sidecars`: `.xmp` / `.thm` サイドカーも含める（一覧のみ）
 - 例:
   ```powershell
-  wingpv duplicates hdd_archive_f
-  wingpv duplicates hdd_archive_f --quarantine -n
-  wingpv duplicates hdd_archive_f --quarantine --quarantine-dir F:\Quarantine
+  wingpv duplicates hdd_archive_f:/2017/
+  wingpv duplicates --path /2024/ --quarantine -n
   ```
 
 ---
 
-## 5. C. ストレージ操作・統計（5 コマンド）
+## 5. C. ストレージ操作・統計（4 コマンド）
 
 ### `wingpv scan [TARGET]`
 ストレージを非破壊スキャンし、ハッシュ計算・EXIF 抽出・ペアリングを行って DB を更新します。
@@ -294,30 +302,27 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--older-than-days <N>`: 最終検証から指定日数以上経過したファイルのみ検証
   - `--cooldown-every <N>` / `--cooldown-secs <N>`: HDD 温度保護のクールダウン設定
 
-### `wingpv move <SRC_TARGET> [DST_STORAGE]`
-イベント／フォルダ単位で `Hot ↔ Warm ↔ Archive` 間の階層移動を行います（Asset ID・評価・タグ・Pin 完全維持、検証コピー完了後にのみ元削除）。
+### `wingpv move [SRC_TARGET] [DST_STORAGE]`
+イベント／フォルダ単位で `Hot ↔ Warm ↔ Archive` 間の階層移動（降格・昇格・容量確保カスケード順送り）を行います（Asset ID・評価・タグ・Pin 完全維持、検証コピー完了後にのみ元削除。バックアップからの呼び戻しは非破壊コピーの `wingpv backup --restore` を使用）。
 - 共通グループ: `[G]` `[M]` `[D]`
 - 固有オプション:
-  - `--list-folders`: 移動候補フォルダ一覧を古い順・容量・バックアップ率・Pin 数付きで表示
+  - `-l`, `--list`（旧 `--list-folders`）: 移動候補フォルダ一覧を古い順・容量・バックアップ率・Pin 数付きで表示（移動元省略時は `HOT`/`WARM`/`ARCHIVE` 全ティア横断サマリーを表示）
+  - `--to <STORAGE|hot|warm|archive>`: 移動先ストレージ ID またはティア名（ティア指定時は優先度・空き容量・`!sealed`・`min_free_gb` を考慮して自動選択）
+  - `--demote [1|2]`: 1〜2 段階下のティアへ自動降格（`1`: `hot→warm` / `warm→archive`、`2`: `hot→archive`）
+  - `--date <DATE>`: 特定の撮影日で絞り込み（`YYYY`, `YYYY-MM`, `YYYY-MM-DD`）
   - `--older-than-days <N>`: 最終撮影日から指定日数以上古いフォルダのみ対象
-  - `--free-gb <GB>`: 移動元から指定 GB 以上空くまで古いフォルダを自動選定
-  - `--allow-unbacked`: 未バックアップファイルも移動許可（安全ガード解除・ショートなし）
-  - `--include-pinned`: `hot_pinned` 固定アセットも移動許可（安全ガード解除・ショートなし）
-  - `--workers <N>`: 並列移動ワーカー数
+  - `--free <SIZE>` / `--free-gb <GB>`: 指定容量（例: `1TB`, `500GB`, `200GiB`）が空くまで古いフォルダを自動選定（移動先省略時は自動カスケード順送り）
+  - `--cascade`: 下流ティア（`WARM → ARCHIVE`）を先に押し出してから上流（`HOT → WARM`）を移動する順送り計画・空き容量シミュレーションを実行
+  - `--evict-backed-archive`: `--cascade` で `ARCHIVE` が満杯の際、バックアップ済みの古い `ARCHIVE` フォルダをローカルから解放することを許可（未バックアップは絶対解放しない・安全ガード解除・ショートなし）
+  - `--allow-unbacked` / `--include-pinned` / `--workers <N>`
 - 使用例:
   ```powershell
-  wingpv move ssd_hot_j --list-folders
-  wingpv move ssd_hot_j:2024/ hdd_archive_f -n
-  wingpv move ssd_hot_j hdd_archive_f --free-gb 200 -n
+  wingpv move -l --year 2024
+  wingpv move --date 2024-11-03 --to archive -n
+  wingpv move hot --demote 1 --year 2024 -n
+  wingpv move archive --date 2024-11-03 --to hot -n
+  wingpv move ssd_hot_i --free 1TB -n
   ```
-
-### `wingpv delete [TARGET]` *(⚠️ 廃止予定 → `wingpv trash` へ移行)*
-失敗写真などの不要な管理対象ファイルを、実ファイル＋DB＋孤児レコード込みで安全に 1 コマンド削除します（`read_only`/`external`/`backup` は絶対拒否）。可逆なゴミ箱方式（`wingpv trash`）へ置換・廃止予定です。
-- 共通グループ: `[G]` `[M]`
-- 固有オプション:
-  - `--file-id <ID>`: 削除対象を `file_id` で指定（複数指定可）
-  - `--asset-id <ID>`: 論理 Asset 単位（RAW+JPEG+サイドカー一括）で指定（複数指定可）
-  - `--allow-last-copy`: 最後の 1 コピーの削除を許可（実行時に確認語 `DELETE` の手入力必須・ショートなし）
 
 ### `wingpv stats [storage | gear | photos]`
 統計・機材年表・焦点距離分布・SVG グラフをジャンル別に整理して表示します。
@@ -370,7 +375,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 | `wingpv prune-missing ...` | `wingpv missing --prune ...` |
 | `wingpv init` / `status` / `db-backup` / `db-restore` / `normalize-lenses` | `wingpv db init` / `status` / `backup` / `restore` / `normalize-lenses` |
 | `wingpv export-manifest` / `emit-manifest` / `import-manifest` | `wingpv manifest export` / `emit` / `import` |
-| `wingpv delete ...` *(廃止予定)* | `wingpv trash --put ...` / `wingpv trash --clean` / `--delete <SPEC>` |
+| `wingpv delete ...` | `wingpv trash --put ...` / `wingpv trash --clean` / `--delete <SPEC>` |
 | `wingpv stats --by-camera --gear-history --export-timeline-svg ...` | `wingpv stats gear --history --export-svg ...` |
 | `wingpv stats --focal-dist --focal-35mm --by-year` | `wingpv stats photos --focal --35mm --by-year` |
 | `wingpv stats --coverage --export-coverage-svg ...` | `wingpv stats storage --coverage --export-svg ...` |

@@ -231,7 +231,7 @@ flowchart TD
    - `--from` / `--to`: データの移動・同期の向き（元 → 先）のみ。
    - `--limit <N>`: 表示・処理件数上限（`--show` は廃止）。
    - `--dry-run` / `--yes`: 変更前プレビュー / 確認プロンプト省略（全変更系共通）。
-3. **`storage:path` 記法の共通採用**: ログ出力と同じ `hdd_archive_f:2017/2017_12_24/IMG_1044.CR2`（または `hdd_archive_f:2017/`、`hdd_archive_f` 単体）を位置引数ターゲットとして直接受け付ける（コロン前 1 文字の Windows ドライブレター `F:\...` とは設定ストレージ ID 照合で明確に区別し、コロン直後の先頭 `/` は自動正規化）。
+3. **`<storage>:/<path>` 記法の共通採用**: 全コマンドの表示を UNIX 風の `hdd_archive_f:/2017/2017_12_24/IMG_1044.CR2` 形式に統一し、位置引数ターゲットとしてそのままコピペ指定可能とする（入力時は先頭 `/` 省略の `hdd_archive_f:2017/` や `hdd_archive_f` 単体も許容。コロン前 1 文字の Windows ドライブレター `F:\...` とは設定ストレージ ID 照合で明確に区別）。また `--path <TEXT>` は先頭 `/` 付き（例: `/2024/`）をルート前方一致、先頭 `/` なしを部分一致として全コマンド共通で扱う。
 4. **サブコマンド前方一致省略＆安全なショートオプション**:
    - `clap` の `infer_subcommands = true` をトップレベルおよびネストサブコマンド（`stats` / `db` / `manifest`）へ適用し、一意に区別できる最短接頭辞での省略入力を許可する（例: `derivatives` → `der`、`conflict` → `co`、`quarantine` → `q`、`stats gear` → `st g`。曖昧な接頭辞は Fail Closed で候補一覧エラー）。
    - 危険性の低い頻出オプションに統一ショートオプションを付与する（全コマンド共通、衝突禁止）：
@@ -251,26 +251,26 @@ flowchart TD
 | `setup` | [基本] 対話式の設定ウィザード（新規作成・コメント保持差分編集） | — |
 | `check` | [基本] 全体の状態・バックアップ達成率・注意項目を 1 画面で確認（読み取り専用） | — |
 | `import` | [基本] カード／フォルダからの安全取り込み（おすすめ既定＋詳細レイアウト等） | `ingest` を統合・廃止 |
-| `backup` | [基本] バックアップ同期（`[storage:path]` 優先指定、`backup_domain` 分割対応、`--restore` で本復元予定） | `sync-backup` を統合・廃止 |
-| `find` | [基本] 検索・抽出・作業コピー（`[storage:path]`、`--since`/`--until`/`--year`/`--copy-to`） | `--from`/`--to` → `--since`/`--until` |
+| `backup` | [基本] バックアップ同期（`[storage:/path]` 優先指定、`backup_domain` 分割対応、`--restore` でティア自動選択・日付指定の非破壊コピー復元） | `sync-backup` を統合・廃止 |
+| `find` | [基本] 検索・詳細・破損診断・作業コピー（`[storage:/path]`、`--file-id`/`--on`/`--not-on`/`--added-since`/`--updated-since`/`--details`/`--diagnose`/`--full-path`/`--copy-to`） | `--from`/`--to` → `--since`/`--until` |
 
 #### 状態確認＋整理（名詞ベース・既定＝読み取り専用一覧：7 コマンド）
 | コマンド | 確認系（読み取り専用） | 実行系 | 旧コマンドからの移行 |
 |---|---|---|---|
-| `conflict` | `[--list]`（全同パス衝突をストレージ組・フォルダ別に一覧） | `--resolve use-backup\|rename` | `resolve-conflict` を置換 |
-| `derivatives` | `[--list]`（リンク済み一覧） / `--candidates`（確証度・根拠付き候補一覧） | `--link` / `--unlink` | `link-derivatives` を置換＋`--unlink` 追加 |
-| `quarantine` | `[--list]`（隔離中一覧） | `--restore <SPEC>`・`--restore-all` / `--trash <SPEC>`・`--trash-all`（予定） | `restore` を統合・廃止 |
-| `trash` | `[--list]`（ゴミ箱一覧・期限切れ通知・`LAST COPY` 表示・実装予定） | `--put` / `--restore` / `--delete <SPEC>` / `--clean [--expired]` | `delete` を置換・廃止 |
+| `conflict` | `[--list]`（DB ヒント付き一覧） / `--diagnose`（実ファイル破損診断） | `--resolve use-backup\|rename\|quarantine\|trash`（`--only-corrupt` / `--allow-last-copy`） | `resolve-conflict` を置換 |
+| `derivatives` | `[--list]`（リンク済み一覧） / `--candidates`（確証度・根拠付き候補一覧、Lightroom 強化 DNG `-強化-NR`/`-Enhanced-NR` 等対応） | `--link` / `--unlink` | `link-derivatives` を置換＋`--unlink` 追加 |
+| `quarantine` | `[--list]`（隔離中一覧） | `--restore <SPEC>`・`--restore-all` / `--trash <SPEC>`・`--trash-all` | `restore` を統合・廃止 |
+| `trash` | `[--list]`（ゴミ箱一覧・期限切れ通知・`LAST COPY` 表示） | `--put` / `--restore` / `--delete <SPEC>` / `--clean [--expired]` | `delete` を置換・廃止 |
 | `journal` | `[--list]`（操作履歴・`failed` 原因診断） | `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp` | `recover` を統合・廃止 |
 | `missing` | `[--list]`（`missing` レコード一覧） | `--prune`（DB から安全削除・孤児掃除） | `prune-missing` を置換 |
-| `duplicates` | `[--list]`（完全一致ハッシュ重複の検出） | `--quarantine`（冗長コピーを安全隔離） | — |
+| `duplicates` | `[--list]`（完全一致ハッシュ重複の検出、`[storage:/path]`・`--path` 絞り込み対応） | `--quarantine`（冗長コピーを安全隔離） | — |
 
 #### ストレージ操作・統計（4 コマンド）
 | コマンド | 機能 | 主な記法 |
 |---|---|---|
 | `scan` | ストレージ非破壊スキャン・DB 更新 | `wingpv scan [storage]` |
 | `verify` | ハッシュ再計算によるビットロット・欠損検証 | `wingpv verify [storage]` |
-| `move` | Hot ↔ Warm ↔ Archive 階層移動（Asset ID 維持・`--list-folders` / `--free-gb`） | `wingpv move <src[:path]> <dst>` |
+| `move` | Hot ↔ Warm ↔ Archive 階層移動（Asset ID 維持・ティア横断 `-l`・`--to hot\|warm\|archive`・`--demote 1\|2`・`--date`/`--since`/`--until`・`--free 1TB --cascade` 自動順送り） | `wingpv move [src\|tier] [--to dst\|tier]` |
 | `stats` | 統計・可視化（引数なし＝全体サマリー、`storage` / `gear` / `photos` サブコマンド） | `wingpv stats [storage\|gear\|photos]` |
 
 - `stats storage`: ドメイン別・フォーマット別・網羅マトリクス・`--export-svg <FILE>`
@@ -296,7 +296,7 @@ CLIから検索・統計・進捗・結果・エラーを構造化出力し、�
 [general]
 db_path = "./wing-photovault.db"
 log_dir = "./logs"
-image_exts = [".jpg", ".jpeg", ".cr3", ".cr2", ".crw", ".hif", ".heif", ".heic"]
+image_exts = [".jpg", ".jpeg", ".cr3", ".cr2", ".crw", ".dng", ".hif", ".heif", ".heic"]
 video_exts = [".mp4", ".mov", ".m4v", ".avi"]
 [paths]
 quarantine_dir = 'G:\PhotoVault\_Quarantine'
