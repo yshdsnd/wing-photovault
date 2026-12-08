@@ -248,8 +248,12 @@ where
             let effective_ts = f.ctime_ns.unwrap_or(f.mtime_ns).max(f.mtime_ns);
             if effective_ts < cutoff_ns {
                 summary.files_skipped_unchanged += 1;
-                if let Some(ns) = next_state.as_mut() {
-                    ns.insert(f.rel_path, (f.byte_size, f.mtime_ns));
+                // Only preserve entries that were already emitted in `prev_state`;
+                // never poison `--state-cache` with files skipped solely by `--changed-since`.
+                if let (Some(prev), Some(ns)) = (prev_state.as_ref(), next_state.as_mut()) {
+                    if prev.get(&f.rel_path) == Some(&(f.byte_size, f.mtime_ns)) {
+                        ns.insert(f.rel_path, (f.byte_size, f.mtime_ns));
+                    }
                 }
                 if summary.files_skipped_unchanged.is_multiple_of(256) {
                     on_progress(EmitProgress {
@@ -487,5 +491,44 @@ mod tests {
         let s4 = emit_manifest_jsonl(&opts_since, &mut buf4, |_| {}).unwrap();
         assert_eq!(s4.files_emitted, 0);
         assert_eq!(s4.files_skipped_unchanged, 3);
+    }
+
+    #[test]
+    fn changed_since_skip_does_not_poison_state_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("2026");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("IMG_0001.JPG"), b"photo-one").unwrap();
+        fs::write(sub.join("IMG_0002.JPG"), b"photo-two").unwrap();
+        let cache_path = tmp.path().join("state.tsv");
+
+        // Run 1: combined --changed-since (future cutoff) + --state-cache skips both files
+        let opts_combined = EmitManifestOptions {
+            storage_id: "nas_backup_saturn".into(),
+            root: sub.clone(),
+            hash_algo: HashAlgorithm::Blake3,
+            partial_hash: true,
+            native_exif: false,
+            follow_symlinks: false,
+            exclude_paths: vec![],
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            allowed_exts: None,
+            state_cache: Some(cache_path.clone()),
+            changed_since_ns: Some(i64::MAX),
+        };
+        let mut buf1 = Vec::new();
+        let s1 = emit_manifest_jsonl(&opts_combined, &mut buf1, |_| {}).unwrap();
+        assert_eq!(s1.files_emitted, 0);
+        assert_eq!(s1.files_skipped_unchanged, 2);
+
+        // Run 2: subsequent --state-cache run WITHOUT --changed-since must STILL emit both files
+        let mut opts_cache_only = opts_combined;
+        opts_cache_only.changed_since_ns = None;
+        let mut buf2 = Vec::new();
+        let s2 = emit_manifest_jsonl(&opts_cache_only, &mut buf2, |_| {}).unwrap();
+        assert_eq!(s2.files_emitted, 2);
+        assert_eq!(s2.files_skipped_unchanged, 0);
     }
 }

@@ -140,11 +140,7 @@ pub fn walk_storage_files<F>(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
             .unwrap_or(0);
-        let ctime_ns = meta
-            .created()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+        let ctime_ns = extract_ctime_ns(&meta);
 
         let (media_kind, format) = classify_extension(&ext);
 
@@ -182,6 +178,33 @@ pub fn discover_storage_files(
         ControlFlow::Continue(())
     });
     report
+}
+
+fn extract_ctime_ns(meta: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        // Use POSIX `st_ctime` (inode status change time) rather than `meta.created()`
+        // (birth time / `statx`), which is unsupported on older kernels such as Linux 3.10
+        // and does not reflect `rsync -a` writes onto a backup volume.
+        use std::os::unix::fs::MetadataExt;
+        let secs = meta.ctime();
+        let nsecs = meta.ctime_nsec();
+        if secs >= 0 {
+            Some(
+                secs.saturating_mul(1_000_000_000)
+                    .saturating_add(nsecs.clamp(0, 999_999_999)),
+            )
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        meta.created()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+    }
 }
 
 fn to_forward_slash_path(path: &Path) -> String {
