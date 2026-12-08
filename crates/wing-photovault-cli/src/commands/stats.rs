@@ -1,0 +1,1140 @@
+use crate::cli::*;
+use crate::common::*;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use wing_photovault_core::config::StatsConfig;
+use wing_photovault_core::coverage_svg::{
+    render_coverage_svg, CoverageSvgInput, CoverageSvgMetric, CoverageSvgSegment,
+    CoverageSvgStorage,
+};
+use wing_photovault_core::timeline_svg::{
+    render_timeline_svg, AnnualBar, TimelineBar, TimelineSvgInput,
+};
+use wing_photovault_db::{
+    Database, FocalDistributionReport, StatsFilter,
+    StorageCoverageReport,
+};
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StatsOpts {
+    pub(crate) show_percent: bool,
+    pub(crate) show_by_domain: bool,
+    pub(crate) show_by_format: bool,
+    pub(crate) show_by_camera: bool,
+    pub(crate) show_by_lens: bool,
+    pub(crate) show_all: bool,
+    pub(crate) show_by_year: bool,
+    pub(crate) show_gear_history: bool,
+    pub(crate) show_cost_per_shot: bool,
+    pub(crate) split_extenders: bool,
+    pub(crate) show_focal_dist: bool,
+    pub(crate) show_focal_35mm: bool,
+    pub(crate) year: Option<String>,
+    pub(crate) camera: Option<String>,
+    pub(crate) lens: Option<String>,
+    pub(crate) export_timeline_svg: Option<PathBuf>,
+    pub(crate) min_shots: i64,
+    pub(crate) exclude_camera: Vec<String>,
+    pub(crate) show_coverage: bool,
+    pub(crate) export_coverage_svg: Option<PathBuf>,
+    pub(crate) coverage_by_bytes: bool,
+    pub(crate) no_cache: bool,
+    pub(crate) quiet: bool,
+}
+
+pub(crate) fn calc_percent(part: i64, total: i64) -> f64 {
+    if total <= 0 || part <= 0 {
+        0.0
+    } else {
+        (part as f64 / total as f64) * 100.0
+    }
+}
+
+/// Never round partial backup coverage (e.g. 400,959 / 400,960) up to 100.00%.
+pub(crate) fn calc_backup_percent(backed_up: i64, total: i64) -> f64 {
+    let pct = calc_percent(backed_up, total);
+    if total > 0 && backed_up < total && pct >= 99.995 {
+        99.99
+    } else {
+        pct
+    }
+}
+
+pub(crate) fn round_pct2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+pub(crate) fn calc_cost_per_shot(price: Option<f64>, count: i64) -> Option<f64> {
+    let p = price?;
+    if count > 0 {
+        Some(p / count as f64)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn format_cost_per_shot(cost: f64, currency: &str) -> String {
+    if cost >= 100.0 {
+        format!("{cost:.0} {currency}/shot")
+    } else {
+        format!("{cost:.1} {currency}/shot")
+    }
+}
+
+pub(crate) fn format_stats_text(
+    report: &wing_photovault_db::StatsReport,
+    by_year: Option<&[wing_photovault_db::YearStatsRow]>,
+    gear_history: Option<&wing_photovault_db::GearHistoryReport>,
+    focal_dist: Option<&FocalDistributionReport>,
+    stats_cfg: &StatsConfig,
+    opts: &StatsOpts,
+) -> String {
+    use std::fmt::Write as _;
+
+    let show_percent = opts.show_percent;
+    let show_cost = opts.show_cost_per_shot;
+    let show_domain = opts.show_by_domain || opts.show_all;
+    let show_format = opts.show_by_format || opts.show_all;
+    let show_camera =
+        opts.show_by_camera || opts.show_all || (opts.show_cost_per_shot && !opts.show_gear_history);
+    let show_lens = opts.show_by_lens
+        || opts.show_all
+        || (opts.show_cost_per_shot && !opts.show_gear_history)
+        || (opts.split_extenders && !opts.show_gear_history);
+    let currency = if stats_cfg.currency.trim().is_empty() {
+        "JPY"
+    } else {
+        stats_cfg.currency.trim()
+    };
+
+    let mut out = String::new();
+    let mut filter_parts: Vec<String> = Vec::new();
+    if let Some(y) = &opts.year {
+        filter_parts.push(format!("year={y}"));
+    }
+    if let Some(c) = &opts.camera {
+        filter_parts.push(format!("camera~\"{c}\""));
+    }
+    if let Some(l) = &opts.lens {
+        filter_parts.push(format!("lens~\"{l}\""));
+    }
+    if !filter_parts.is_empty() {
+        let _ = writeln!(out, "Filter            : {}", filter_parts.join(", "));
+    }
+    let _ = writeln!(out, "Logical Assets    : {}", report.total_assets);
+    let _ = writeln!(out, "Unique Contents   : {}", report.total_contents);
+    let unbacked = (report.total_contents - report.backed_up_contents).max(0);
+    if show_percent {
+        let bp = calc_backup_percent(report.backed_up_contents, report.total_contents);
+        if unbacked > 0 {
+            let _ = writeln!(
+                out,
+                "Backed-up Contents: {} / {} ({:.2}%, unbacked: {})",
+                report.backed_up_contents, report.total_contents, bp, unbacked
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Backed-up Contents: {} / {} ({:.2}%)",
+                report.backed_up_contents, report.total_contents, bp
+            );
+        }
+    } else if unbacked > 0 {
+        let _ = writeln!(
+            out,
+            "Backed-up Contents: {} / {} (unbacked: {})",
+            report.backed_up_contents, report.total_contents, unbacked
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Backed-up Contents: {} / {}",
+            report.backed_up_contents, report.total_contents
+        );
+    }
+    let _ = writeln!(
+        out,
+        "Physical Files    : {} ({})",
+        report.total_present_files,
+        human_bytes(report.total_present_bytes.max(0) as u64)
+    );
+    if report.by_backup_domain.len() >= 2 || report.backed_up_2plus_domains > 0 {
+        if show_percent {
+            let p2 = calc_backup_percent(report.backed_up_2plus_domains, report.total_contents);
+            let _ = writeln!(
+                out,
+                "2+ Backup Domains : {} / {} ({:.2}%)",
+                report.backed_up_2plus_domains, report.total_contents, p2
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "2+ Backup Domains : {} / {}",
+                report.backed_up_2plus_domains, report.total_contents
+            );
+        }
+        if show_domain {
+            let _ = writeln!(out, "\nBy Backup Domain (Unique Contents):");
+            for d in &report.by_backup_domain {
+                let pct_col = if show_percent {
+                    format!(
+                        " ({:>6.2}%)",
+                        calc_backup_percent(d.count, report.total_contents)
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    out,
+                    "  - {:<20} {:>8} contents{}  ({})",
+                    d.label,
+                    d.count,
+                    pct_col,
+                    human_bytes(d.total_bytes.max(0) as u64)
+                );
+            }
+        }
+    }
+
+    if show_format {
+        let _ = writeln!(out, "\nBy Format:");
+        for b in &report.by_format {
+            if show_percent {
+                let cnt_p = calc_percent(b.count, report.total_present_files);
+                let bytes_p = calc_percent(b.total_bytes, report.total_present_bytes);
+                let _ = writeln!(
+                    out,
+                    "  - {:<10} {:>8} files ({:>6.2}%)  ({}, {:>6.2}%)",
+                    b.label,
+                    b.count,
+                    cnt_p,
+                    human_bytes(b.total_bytes.max(0) as u64),
+                    bytes_p
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  - {:<10} {:>8} files  ({})",
+                    b.label,
+                    b.count,
+                    human_bytes(b.total_bytes.max(0) as u64)
+                );
+            }
+        }
+    }
+
+    if show_camera {
+        let _ = writeln!(out, "\nBy Camera (Assets):");
+        for b in &report.by_camera {
+            let pct_col = if show_percent {
+                format!("  ({:>6.2}%)", calc_percent(b.count, report.total_assets))
+            } else {
+                String::new()
+            };
+            let cost_col = if show_cost {
+                calc_cost_per_shot(stats_cfg.camera_prices.get(&b.label).copied(), b.count)
+                    .map(|c| format!("  [{}]", format_cost_per_shot(c, currency)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "  - {:<32} {:>8}{}{}", b.label, b.count, pct_col, cost_col);
+        }
+    }
+
+    if show_lens {
+        if opts.split_extenders {
+            let _ = writeln!(out, "\nBy Lens (Assets, split extenders):");
+        } else {
+            let _ = writeln!(out, "\nBy Lens (Assets):");
+        }
+        for b in &report.by_lens {
+            let pct_col = if show_percent {
+                format!("  ({:>6.2}%)", calc_percent(b.count, report.total_assets))
+            } else {
+                String::new()
+            };
+            let cost_col = if show_cost {
+                calc_cost_per_shot(stats_cfg.lens_prices.get(&b.label).copied(), b.count)
+                    .map(|c| format!("  [{}]", format_cost_per_shot(c, currency)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "  - {:<32} {:>8}{}{}", b.label, b.count, pct_col, cost_col);
+        }
+    }
+
+    if let Some(years) = by_year {
+        let _ = writeln!(out, "\nBy Year (Assets):");
+        for y in years {
+            let pct_col = if show_percent {
+                format!(" ({:>6.2}%)", calc_percent(y.assets, report.total_assets))
+            } else {
+                String::new()
+            };
+            let cam = y.top_camera.as_deref().unwrap_or("-");
+            let lens = y.top_lens.as_deref().unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "  - {:<9} {:>8}{}  ({:>3} days)  top_camera={:<22}  top_lens={}",
+                y.year, y.assets, pct_col, y.active_days, cam, lens
+            );
+        }
+    }
+
+    if let Some(gh) = gear_history {
+        let _ = writeln!(out, "\nCamera Timeline (by first capture):");
+        for c in &gh.cameras {
+            let span = format!(
+                "{} .. {}",
+                c.first_captured.as_deref().unwrap_or("----------"),
+                c.last_captured.as_deref().unwrap_or("----------")
+            );
+            let pct_col = if show_percent {
+                format!(" ({:>6.2}%)", calc_percent(c.assets, report.total_assets))
+            } else {
+                String::new()
+            };
+            let cost_col = if show_cost {
+                calc_cost_per_shot(stats_cfg.camera_prices.get(&c.name).copied(), c.assets)
+                    .map(|cost| format!("  [{}]", format_cost_per_shot(cost, currency)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let partner = c.top_partner.as_deref().unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "  - {:<26}  {}  {:>8}{}  ({:>4} days)  top_lens={}{}",
+                c.name, span, c.assets, pct_col, c.active_days, partner, cost_col
+            );
+        }
+
+        if opts.split_extenders {
+            let _ = writeln!(out, "\nLens Timeline (by first capture, split extenders):");
+        } else {
+            let _ = writeln!(out, "\nLens Timeline (by first capture):");
+        }
+        for l in &gh.lenses {
+            let span = format!(
+                "{} .. {}",
+                l.first_captured.as_deref().unwrap_or("----------"),
+                l.last_captured.as_deref().unwrap_or("----------")
+            );
+            let pct_col = if show_percent {
+                format!(" ({:>6.2}%)", calc_percent(l.assets, report.total_assets))
+            } else {
+                String::new()
+            };
+            let cost_col = if show_cost {
+                calc_cost_per_shot(stats_cfg.lens_prices.get(&l.name).copied(), l.assets)
+                    .map(|cost| format!("  [{}]", format_cost_per_shot(cost, currency)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let partner = l.top_partner.as_deref().unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "  - {:<44}  {}  {:>8}{}  ({:>4} days)  top_camera={}{}",
+                l.name, span, l.assets, pct_col, l.active_days, partner, cost_col
+            );
+        }
+    }
+
+    if show_cost {
+        let mut priced_items: Vec<(&str, &str, f64, i64, f64)> = Vec::new();
+        for b in &report.by_camera {
+            if let Some(&price) = stats_cfg.camera_prices.get(&b.label) {
+                if let Some(cps) = calc_cost_per_shot(Some(price), b.count) {
+                    priced_items.push(("camera", &b.label, price, b.count, cps));
+                }
+            }
+        }
+        for b in &report.by_lens {
+            if let Some(&price) = stats_cfg.lens_prices.get(&b.label) {
+                if let Some(cps) = calc_cost_per_shot(Some(price), b.count) {
+                    priced_items.push(("lens", &b.label, price, b.count, cps));
+                }
+            }
+        }
+        let _ = writeln!(out, "\nCost Per Shot Summary ({currency}):");
+        if priced_items.is_empty() {
+            let _ = writeln!(
+                out,
+                "  (no matching gear prices configured in [stats.camera_prices] / [stats.lens_prices])"
+            );
+        } else {
+            priced_items.sort_by(|a, b| a.4.total_cmp(&b.4));
+            let total_spend: f64 = priced_items.iter().map(|x| x.2).sum();
+            let best = priced_items.first().unwrap();
+            let priciest = priced_items.last().unwrap();
+            let _ = writeln!(
+                out,
+                "  - Matched priced gear : {} items (total {:.0} {currency})",
+                priced_items.len(),
+                total_spend
+            );
+            let _ = writeln!(
+                out,
+                "  - Best value          : [{}] {} — {} ({} assets)",
+                best.0,
+                best.1,
+                format_cost_per_shot(best.4, currency),
+                best.3
+            );
+            let _ = writeln!(
+                out,
+                "  - Priciest per shot   : [{}] {} — {} ({} assets)",
+                priciest.0,
+                priciest.1,
+                format_cost_per_shot(priciest.4, currency),
+                priciest.3
+            );
+        }
+    }
+
+    if let Some(fd) = focal_dist {
+        if opts.show_focal_dist {
+            let _ = writeln!(
+                out,
+                "\nFocal Length Distribution (Actual mm, Assets with EXIF focal length: {}):",
+                fd.total_with_focal
+            );
+            if let (Some(mn), Some(mx), Some(avg)) = (fd.min_mm, fd.max_mm, fd.avg_mm) {
+                let _ = writeln!(out, "  Range: {mn:.0}mm .. {mx:.0}mm  (avg: {avg:.1}mm)");
+            }
+            let max_bucket = fd.buckets.iter().map(|b| b.count).max().unwrap_or(0).max(1);
+            for b in &fd.buckets {
+                if b.count == 0 {
+                    continue;
+                }
+                let bar_len = ((b.count as f64 / max_bucket as f64) * 28.0).round() as usize;
+                let bar = "#".repeat(bar_len.max(1));
+                let pct_col = if show_percent {
+                    format!(" ({:>6.2}%)", calc_percent(b.count, fd.total_with_focal))
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(out, "  - {:<10} {:>8}{}  {}", b.label, b.count, pct_col, bar);
+            }
+            if !fd.top_exact_mm.is_empty() {
+                let _ = writeln!(out, "\nTop Exact Focal Lengths (rounded mm):");
+                for e in &fd.top_exact_mm {
+                    let pct_col = if show_percent {
+                        format!(" ({:>6.2}%)", calc_percent(e.count, fd.total_with_focal))
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(out, "  - {:>4}mm     {:>8}{}", e.focal_mm, e.count, pct_col);
+                }
+            }
+        }
+
+        if let Some(eq) = &fd.equiv_35mm {
+            if opts.show_focal_35mm || eq.converted_non_ff_count > 0 {
+                let _ = writeln!(
+                    out,
+                    "\nFocal Length Distribution (35mm Equivalent, resolved: {} / {}, non-FF converted: {}):",
+                    eq.resolved_count, fd.total_with_focal, eq.converted_non_ff_count
+                );
+                if let (Some(mn), Some(mx), Some(avg)) = (eq.min_mm, eq.max_mm, eq.avg_mm) {
+                    let _ = writeln!(out, "  Range: {mn:.0}mm .. {mx:.0}mm  (avg: {avg:.1}mm eq)");
+                }
+                let max_bucket = eq.buckets.iter().map(|b| b.count).max().unwrap_or(0).max(1);
+                for b in &eq.buckets {
+                    if b.count == 0 {
+                        continue;
+                    }
+                    let bar_len = ((b.count as f64 / max_bucket as f64) * 28.0).round() as usize;
+                    let bar = "#".repeat(bar_len.max(1));
+                    let pct_col = if show_percent {
+                        format!(" ({:>6.2}%)", calc_percent(b.count, eq.resolved_count))
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(out, "  - {:<10} {:>8}{}  {}", b.label, b.count, pct_col, bar);
+                }
+                if !eq.top_exact_mm.is_empty() {
+                    let _ = writeln!(out, "\nTop Exact 35mm-Equivalent Focal Lengths (rounded mm):");
+                    for e in &eq.top_exact_mm {
+                        let pct_col = if show_percent {
+                            format!(" ({:>6.2}%)", calc_percent(e.count, eq.resolved_count))
+                        } else {
+                            String::new()
+                        };
+                        let _ = writeln!(out, "  - {:>4}mm eq  {:>8}{}", e.focal_mm, e.count, pct_col);
+                    }
+                }
+                if !eq.applied_crop_factors.is_empty() {
+                    let _ = writeln!(out, "\nNon-Full-Frame Crop Factors Applied:");
+                    for c in eq.applied_crop_factors.iter().take(12) {
+                        let _ = writeln!(
+                            out,
+                            "  - {:<28} {:>5.2}x  ({:<7} {:>8} assets)",
+                            c.camera,
+                            c.crop_factor,
+                            format!("{},", c.source),
+                            c.count
+                        );
+                    }
+                    if eq.applied_crop_factors.len() > 12 {
+                        let _ = writeln!(
+                            out,
+                            "  ... and {} more non-FF camera(s)",
+                            eq.applied_crop_factors.len() - 12
+                        );
+                    }
+                }
+                if eq.unresolved_count > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  Note: {} asset(s) excluded from 35mm eq (unknown crop factor: {}; set [stats.camera_crop_factors] to include)",
+                        eq.unresolved_count,
+                        eq.unresolved_cameras.join(", ")
+                    );
+                }
+            } else if opts.show_focal_dist && eq.resolved_count > 0 {
+                let _ = writeln!(
+                    out,
+                    "\n35mm Equivalent: all {} resolved asset(s) are Full Frame (1.0x)",
+                    eq.resolved_count
+                );
+            }
+        }
+    }
+
+    out
+}
+
+pub(crate) fn is_extender_label(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("extender ")
+        || lower.starts_with("teleconverter ")
+        || lower.starts_with("tc-")
+        || lower.starts_with("tc ")
+}
+
+pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Result<()> {
+    let cfg = load_config_or_default(config_path)?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+    let db = Database::open_read_only(&cfg.general.db_path)?;
+    let db_gen = db.catalog_generation().unwrap_or(0);
+    let filter = StatsFilter {
+        year: opts.year.clone(),
+        camera: opts.camera.clone(),
+        lens: opts.lens.clone(),
+        split_extenders: opts.split_extenders,
+    };
+
+    let stats_key = filter.cache_key("stats", "");
+    let report = if !opts.no_cache {
+        if let Some(cached) = db.read_summary_cache::<wing_photovault_db::StatsReport>(&stats_key)? {
+            cached
+        } else {
+            let sp = start_spinner(opts.quiet, "統計を集計中...");
+            let computed = db.stats_filtered_uncached(&filter)?;
+            sp.finish_and_clear();
+            Database::try_cache_summary_at_path(&cfg.general.db_path, &stats_key, db_gen, &computed);
+            computed
+        }
+    } else {
+        let sp = start_spinner(opts.quiet, "統計を再計算中...");
+        let computed = db.stats_filtered_uncached(&filter)?;
+        sp.finish_and_clear();
+        computed
+    };
+
+    let need_year = opts.show_by_year || opts.export_timeline_svg.is_some();
+    let need_gear = opts.show_gear_history || opts.export_timeline_svg.is_some();
+    let by_year = if need_year {
+        let key = filter.cache_key("by_year", "");
+        let val = if !opts.no_cache {
+            if let Some(cached) = db.read_summary_cache::<Vec<wing_photovault_db::YearStatsRow>>(&key)? {
+                cached
+            } else {
+                let sp = start_spinner(opts.quiet, "年別統計を集計中...");
+                let computed = db.stats_by_year_filtered(&filter)?;
+                sp.finish_and_clear();
+                Database::try_cache_summary_at_path(&cfg.general.db_path, &key, db_gen, &computed);
+                computed
+            }
+        } else {
+            let sp = start_spinner(opts.quiet, "年別統計を再計算中...");
+            let computed = db.stats_by_year_filtered(&filter)?;
+            sp.finish_and_clear();
+            computed
+        };
+        Some(val)
+    } else {
+        None
+    };
+
+    let gear_history = if need_gear {
+        let key = filter.cache_key("gear_history", "");
+        let val = if !opts.no_cache {
+            if let Some(cached) = db.read_summary_cache::<wing_photovault_db::GearHistoryReport>(&key)? {
+                cached
+            } else {
+                let sp = start_spinner(opts.quiet, "機材タイムラインを集計中...");
+                let computed = db.gear_history_filtered(&filter)?;
+                sp.finish_and_clear();
+                Database::try_cache_summary_at_path(&cfg.general.db_path, &key, db_gen, &computed);
+                computed
+            }
+        } else {
+            let sp = start_spinner(opts.quiet, "機材タイムラインを再計算中...");
+            let computed = db.gear_history_filtered(&filter)?;
+            sp.finish_and_clear();
+            computed
+        };
+        Some(val)
+    } else {
+        None
+    };
+
+    let focal_dist = if opts.show_focal_dist || opts.show_focal_35mm {
+        let mut crop_pairs: Vec<String> = cfg
+            .stats
+            .camera_crop_factors
+            .iter()
+            .map(|(k, v)| format!("{k}={v:.4}"))
+            .collect();
+        crop_pairs.sort();
+        let crop_sig = crop_pairs.join(",");
+        let key = filter.cache_key("focal_dist", &crop_sig);
+        let val = if !opts.no_cache {
+            if let Some(cached) =
+                db.read_summary_cache::<wing_photovault_db::FocalDistributionReport>(&key)?
+            {
+                cached
+            } else {
+                let sp = start_spinner(opts.quiet, "焦点距離分布を集計中...");
+                let computed =
+                    db.focal_distribution_with_crops(&filter, &cfg.stats.camera_crop_factors)?;
+                sp.finish_and_clear();
+                Database::try_cache_summary_at_path(&cfg.general.db_path, &key, db_gen, &computed);
+                computed
+            }
+        } else {
+            let sp = start_spinner(opts.quiet, "焦点距離分布を再計算中...");
+            let computed =
+                db.focal_distribution_with_crops(&filter, &cfg.stats.camera_crop_factors)?;
+            sp.finish_and_clear();
+            computed
+        };
+        Some(val)
+    } else {
+        None
+    };
+
+    let coverage = if opts.show_coverage || opts.export_coverage_svg.is_some() {
+        let val = if !opts.no_cache {
+            if let Some(cached) =
+                db.read_summary_cache::<wing_photovault_db::StorageCoverageReport>("coverage")?
+            {
+                cached
+            } else {
+                let sp = start_spinner(opts.quiet, "ストレージカバレッジを集計中...");
+                let computed = db.storage_coverage_matrix_uncached()?;
+                sp.finish_and_clear();
+                Database::try_cache_summary_at_path(
+                    &cfg.general.db_path,
+                    "coverage",
+                    db_gen,
+                    &computed,
+                );
+                computed
+            }
+        } else {
+            let sp = start_spinner(opts.quiet, "ストレージカバレッジを再計算中...");
+            let computed = db.storage_coverage_matrix_uncached()?;
+            sp.finish_and_clear();
+            computed
+        };
+        Some(val)
+    } else {
+        None
+    };
+
+    let mut coverage_svg_written_path: Option<String> = None;
+    if let (Some(cov_svg_path), Some(cov)) = (&opts.export_coverage_svg, &coverage) {
+        let metric = if opts.coverage_by_bytes {
+            CoverageSvgMetric::Bytes
+        } else {
+            CoverageSvgMetric::Count
+        };
+        let svg_input = CoverageSvgInput {
+            title: "WING PhotoVault — Storage Coverage & Overlap Map".to_string(),
+            subtitle: String::new(),
+            metric,
+            total_contents: cov.total_contents,
+            total_bytes: cov.total_bytes,
+            backed_up_contents: cov.backed_up_contents,
+            backed_up_bytes: cov.backed_up_bytes,
+            backed_up_2plus_contents: cov.backed_up_2plus_contents,
+            unbacked_contents: cov.unbacked_contents,
+            unbacked_bytes: cov.unbacked_bytes,
+            local_overlap_contents: cov.local_overlap_contents,
+            local_overlap_bytes: cov.local_overlap_bytes,
+            storages: cov
+                .storages
+                .iter()
+                .map(|s| CoverageSvgStorage {
+                    storage_id: s.storage_id.clone(),
+                    tier: s.tier.clone(),
+                    media_type: s.media_type.clone(),
+                    priority: s.priority,
+                    is_backup: s.is_backup,
+                    present_contents: s.present_contents,
+                    total_bytes: s.total_bytes,
+                })
+                .collect(),
+            segments: cov
+                .segments
+                .iter()
+                .map(|seg| CoverageSvgSegment {
+                    storage_ids: seg.storage_ids.clone(),
+                    content_count: seg.content_count,
+                    total_bytes: seg.total_bytes,
+                    has_backup: seg.has_backup,
+                    backup_domains: seg.backup_domains,
+                    local_copy_count: seg.local_copy_count,
+                })
+                .collect(),
+        };
+        let svg_content = render_coverage_svg(&svg_input);
+        if let Some(parent) = cov_svg_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(cov_svg_path, svg_content)
+            .with_context(|| format!("failed to write coverage SVG: {}", cov_svg_path.display()))?;
+        let path_str = cov_svg_path.to_string_lossy().into_owned();
+        eprintln!(
+            "Exported storage coverage SVG ({}): {} ({} storages, {} segments)",
+            metric.label_ja(),
+            path_str,
+            cov.storages.len(),
+            cov.segments.len()
+        );
+        coverage_svg_written_path = Some(path_str);
+    }
+
+    let mut svg_written_path: Option<String> = None;
+    if let Some(svg_path) = &opts.export_timeline_svg {
+        let gh = gear_history.as_ref().unwrap();
+        let ys = by_year.as_deref().unwrap_or(&[]);
+        let min_shots = opts.min_shots.max(1);
+        let excluded: Vec<String> = opts
+            .exclude_camera
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+
+        let cameras: Vec<TimelineBar> = gh
+            .cameras
+            .iter()
+            .filter(|c| c.assets >= min_shots && c.first_captured.is_some())
+            .filter(|c| {
+                let lower = c.name.to_ascii_lowercase();
+                !excluded.iter().any(|ex| lower.contains(ex))
+            })
+            .map(|c| TimelineBar {
+                name: c.name.clone(),
+                first_date: c.first_captured.clone().unwrap_or_default(),
+                last_date: c.last_captured.clone().unwrap_or_default(),
+                shots: c.assets,
+                active_days: c.active_days,
+            })
+            .collect();
+
+        let mut lenses: Vec<TimelineBar> = Vec::new();
+        let mut extenders: Vec<TimelineBar> = Vec::new();
+        for l in &gh.lenses {
+            if l.assets < min_shots || l.first_captured.is_none() {
+                continue;
+            }
+            let bar = TimelineBar {
+                name: l.name.clone(),
+                first_date: l.first_captured.clone().unwrap_or_default(),
+                last_date: l.last_captured.clone().unwrap_or_default(),
+                shots: l.assets,
+                active_days: l.active_days,
+            };
+            if opts.split_extenders && is_extender_label(&l.name) {
+                extenders.push(bar);
+            } else {
+                lenses.push(bar);
+            }
+        }
+
+        let annual: Vec<AnnualBar> = ys
+            .iter()
+            .filter_map(|y| {
+                let yr = y.year.parse::<i32>().ok()?;
+                Some(AnnualBar {
+                    year: yr,
+                    shots: y.assets,
+                })
+            })
+            .collect();
+
+        let (min_y, max_y) = annual
+            .iter()
+            .fold((i32::MAX, i32::MIN), |(mn, mx), a| (mn.min(a.year), mx.max(a.year)));
+        let title = if min_y <= max_y {
+            format!("Camera & Lens History ({min_y} - {max_y})")
+        } else {
+            "Camera & Lens History".to_string()
+        };
+        let subtitle = format!(
+            "{} assets / {} files ({})  |  min_shots >= {}{}",
+            report.total_assets,
+            report.total_present_files,
+            human_bytes(report.total_present_bytes.max(0) as u64),
+            min_shots,
+            if opts.split_extenders { "  |  --split-extenders" } else { "" }
+        );
+
+        let svg = render_timeline_svg(&TimelineSvgInput {
+            title,
+            subtitle,
+            cameras,
+            lenses,
+            extenders,
+            annual,
+        });
+        if let Some(parent) = svg_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(svg_path, svg)?;
+        svg_written_path = Some(svg_path.to_string_lossy().into_owned());
+        eprintln!("Exported SVG timeline -> {}", svg_path.display());
+    }
+
+    let show_percent = opts.show_percent;
+    let show_cost = opts.show_cost_per_shot;
+    let split_extenders = opts.split_extenders;
+    let currency = if cfg.stats.currency.trim().is_empty() {
+        "JPY"
+    } else {
+        cfg.stats.currency.trim()
+    };
+
+    let by_year_out = if opts.show_by_year {
+        by_year.as_deref()
+    } else {
+        None
+    };
+    let gear_history_out = if opts.show_gear_history {
+        gear_history.as_ref()
+    } else {
+        None
+    };
+
+    match format {
+        OutputFormat::Json | OutputFormat::Jsonl => {
+            if !show_percent
+                && !show_cost
+                && !split_extenders
+                && by_year_out.is_none()
+                && gear_history_out.is_none()
+                && focal_dist.is_none()
+                && svg_written_path.is_none()
+                && coverage.is_none()
+                && coverage_svg_written_path.is_none()
+            {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                #[derive(Serialize)]
+                struct FormatBucketJson<'a> {
+                    label: &'a str,
+                    count: i64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    count_percent: Option<f64>,
+                    total_bytes: i64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    bytes_percent: Option<f64>,
+                }
+                #[derive(Serialize)]
+                struct AssetBucketJson<'a> {
+                    label: &'a str,
+                    count: i64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    percent: Option<f64>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    purchase_price: Option<f64>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    cost_per_shot: Option<f64>,
+                }
+                #[derive(Serialize)]
+                struct YearStatsJson<'a> {
+                    year: &'a str,
+                    assets: i64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    percent: Option<f64>,
+                    active_days: i64,
+                    top_camera: Option<&'a str>,
+                    top_lens: Option<&'a str>,
+                }
+                #[derive(Serialize)]
+                struct GearTimelineJson<'a> {
+                    name: &'a str,
+                    assets: i64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    percent: Option<f64>,
+                    active_days: i64,
+                    first_captured: Option<&'a str>,
+                    last_captured: Option<&'a str>,
+                    top_partner: Option<&'a str>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    purchase_price: Option<f64>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    cost_per_shot: Option<f64>,
+                }
+                #[derive(Serialize)]
+                struct GearHistoryJson<'a> {
+                    cameras: Vec<GearTimelineJson<'a>>,
+                    lenses: Vec<GearTimelineJson<'a>>,
+                }
+                #[derive(Serialize)]
+                struct StatsReportExtended<'a> {
+                    total_assets: i64,
+                    total_contents: i64,
+                    total_present_files: i64,
+                    total_present_bytes: i64,
+                    backed_up_contents: i64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    backed_up_percent: Option<f64>,
+                    backed_up_2plus_domains: i64,
+                    by_backup_domain: &'a [wing_photovault_db::BucketCount],
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    currency: Option<&'a str>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    split_extenders: Option<bool>,
+                    by_format: Vec<FormatBucketJson<'a>>,
+                    by_camera: Vec<AssetBucketJson<'a>>,
+                    by_lens: Vec<AssetBucketJson<'a>>,
+                    by_storage: &'a [wing_photovault_db::StorageStatsRow],
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    by_year: Option<Vec<YearStatsJson<'a>>>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    gear_history: Option<GearHistoryJson<'a>>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    focal_distribution: Option<&'a FocalDistributionReport>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    timeline_svg_path: Option<&'a str>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    storage_coverage: Option<&'a StorageCoverageReport>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    coverage_svg_path: Option<&'a str>,
+                }
+
+                let enriched = StatsReportExtended {
+                    total_assets: report.total_assets,
+                    total_contents: report.total_contents,
+                    total_present_files: report.total_present_files,
+                    total_present_bytes: report.total_present_bytes,
+                    backed_up_contents: report.backed_up_contents,
+                    backed_up_percent: show_percent.then(|| {
+                        round_pct2(calc_backup_percent(
+                            report.backed_up_contents,
+                            report.total_contents,
+                        ))
+                    }),
+                    backed_up_2plus_domains: report.backed_up_2plus_domains,
+                    by_backup_domain: &report.by_backup_domain,
+                    currency: show_cost.then_some(currency),
+                    split_extenders: split_extenders.then_some(true),
+                    by_format: report
+                        .by_format
+                        .iter()
+                        .map(|b| FormatBucketJson {
+                            label: &b.label,
+                            count: b.count,
+                            count_percent: show_percent.then(|| {
+                                round_pct2(calc_percent(b.count, report.total_present_files))
+                            }),
+                            total_bytes: b.total_bytes,
+                            bytes_percent: show_percent.then(|| {
+                                round_pct2(calc_percent(b.total_bytes, report.total_present_bytes))
+                            }),
+                        })
+                        .collect(),
+                    by_camera: report
+                        .by_camera
+                        .iter()
+                        .map(|b| {
+                            let price = show_cost
+                                .then(|| cfg.stats.camera_prices.get(&b.label).copied())
+                                .flatten();
+                            AssetBucketJson {
+                                label: &b.label,
+                                count: b.count,
+                                percent: show_percent.then(|| {
+                                    round_pct2(calc_percent(b.count, report.total_assets))
+                                }),
+                                purchase_price: price,
+                                cost_per_shot: calc_cost_per_shot(price, b.count).map(round_pct2),
+                            }
+                        })
+                        .collect(),
+                    by_lens: report
+                        .by_lens
+                        .iter()
+                        .map(|b| {
+                            let price = show_cost
+                                .then(|| cfg.stats.lens_prices.get(&b.label).copied())
+                                .flatten();
+                            AssetBucketJson {
+                                label: &b.label,
+                                count: b.count,
+                                percent: show_percent.then(|| {
+                                    round_pct2(calc_percent(b.count, report.total_assets))
+                                }),
+                                purchase_price: price,
+                                cost_per_shot: calc_cost_per_shot(price, b.count).map(round_pct2),
+                            }
+                        })
+                        .collect(),
+                    by_storage: &report.by_storage,
+                    by_year: by_year_out.map(|list| {
+                        list.iter()
+                            .map(|y| YearStatsJson {
+                                year: &y.year,
+                                assets: y.assets,
+                                percent: show_percent.then(|| {
+                                    round_pct2(calc_percent(y.assets, report.total_assets))
+                                }),
+                                active_days: y.active_days,
+                                top_camera: y.top_camera.as_deref(),
+                                top_lens: y.top_lens.as_deref(),
+                            })
+                            .collect()
+                    }),
+                    gear_history: gear_history_out.map(|gh| GearHistoryJson {
+                        cameras: gh
+                            .cameras
+                            .iter()
+                            .map(|c| {
+                                let price = show_cost
+                                    .then(|| cfg.stats.camera_prices.get(&c.name).copied())
+                                    .flatten();
+                                GearTimelineJson {
+                                    name: &c.name,
+                                    assets: c.assets,
+                                    percent: show_percent.then(|| {
+                                        round_pct2(calc_percent(c.assets, report.total_assets))
+                                    }),
+                                    active_days: c.active_days,
+                                    first_captured: c.first_captured.as_deref(),
+                                    last_captured: c.last_captured.as_deref(),
+                                    top_partner: c.top_partner.as_deref(),
+                                    purchase_price: price,
+                                    cost_per_shot: calc_cost_per_shot(price, c.assets)
+                                        .map(round_pct2),
+                                }
+                            })
+                            .collect(),
+                        lenses: gh
+                            .lenses
+                            .iter()
+                            .map(|l| {
+                                let price = show_cost
+                                    .then(|| cfg.stats.lens_prices.get(&l.name).copied())
+                                    .flatten();
+                                GearTimelineJson {
+                                    name: &l.name,
+                                    assets: l.assets,
+                                    percent: show_percent.then(|| {
+                                        round_pct2(calc_percent(l.assets, report.total_assets))
+                                    }),
+                                    active_days: l.active_days,
+                                    first_captured: l.first_captured.as_deref(),
+                                    last_captured: l.last_captured.as_deref(),
+                                    top_partner: l.top_partner.as_deref(),
+                                    purchase_price: price,
+                                    cost_per_shot: calc_cost_per_shot(price, l.assets)
+                                        .map(round_pct2),
+                                }
+                            })
+                            .collect(),
+                    }),
+                    focal_distribution: focal_dist.as_ref(),
+                    timeline_svg_path: svg_written_path.as_deref(),
+                    storage_coverage: coverage.as_ref(),
+                    coverage_svg_path: coverage_svg_written_path.as_deref(),
+                };
+                println!("{}", serde_json::to_string_pretty(&enriched)?);
+            }
+        }
+        OutputFormat::Text => {
+            print!(
+                "{}",
+                format_stats_text(
+                    &report,
+                    by_year_out,
+                    gear_history_out,
+                    focal_dist.as_ref(),
+                    &cfg.stats,
+                    &opts
+                )
+            );
+            if opts.show_coverage {
+                if let Some(cov) = &coverage {
+                    println!("\nStorage Coverage & Overlap Matrix:");
+                    println!(
+                        "  Total: {} contents ({}) | Backed-up: {} ({}) | 2+ Domains: {} | Local Overlap: {} ({}) | Unbacked: {} ({})",
+                        cov.total_contents,
+                        human_bytes(cov.total_bytes),
+                        cov.backed_up_contents,
+                        human_bytes(cov.backed_up_bytes),
+                        cov.backed_up_2plus_contents,
+                        cov.local_overlap_contents,
+                        human_bytes(cov.local_overlap_bytes),
+                        cov.unbacked_contents,
+                        human_bytes(cov.unbacked_bytes),
+                    );
+                    for seg in &cov.segments {
+                        let tag = if !seg.has_backup {
+                            "UNBACKED"
+                        } else if seg.backup_domains >= 2 && seg.local_copy_count >= 2 {
+                            "3-2-1+OVERLAP"
+                        } else if seg.backup_domains >= 2 {
+                            "3-2-1"
+                        } else if seg.local_copy_count >= 2 {
+                            "OVERLAP"
+                        } else {
+                            "BACKED"
+                        };
+                        let pct_val = if cov.total_contents > 0 {
+                            (seg.content_count as f64 / cov.total_contents as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        println!(
+                            "  - [{:<13}] {:>8} contents ({:>5.1}%, {:>10})  {}",
+                            tag,
+                            seg.content_count,
+                            pct_val,
+                            human_bytes(seg.total_bytes),
+                            seg.storage_ids.join(" + "),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+

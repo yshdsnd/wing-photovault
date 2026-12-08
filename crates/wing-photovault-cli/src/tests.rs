@@ -1,0 +1,3607 @@
+use std::path::{Path, PathBuf};
+
+use crate::trash::parse_id_spec;
+use crate::*;
+use clap::{CommandFactory, Parser};
+use wing_photovault_core::config::{Config, StatsConfig, StorageConfig};
+use wing_photovault_core::hashing::hash_file;
+use wing_photovault_core::model::{
+    AccessMode, BackupMode, FileRole, HashAlgorithm, MediaType, ScanManifestRecord,
+    StorageStatus, StorageTier,
+};
+use wing_photovault_core::platform::{META_BACKUP_DIR_NAME, QUARANTINE_DIR_NAME, TRASH_DIR_NAME};
+use wing_photovault_db::{
+    Database, DerivativeLinkOptions, FindFilter,
+    FocalDistributionReport, JournalEntryInput, JournalFilter, UpsertFileInput,
+};
+use tempfile::tempdir;
+use wing_photovault_core::model::{ExtractedMetadata, MediaKind};
+
+#[test]
+fn import_manifest_applies_lens_aliases_and_normalize_lenses_respects_dry_run() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("test.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let manifest_path = dir.path().join("nas.jsonl");
+
+    let db_path_toml = db_path.to_string_lossy().replace('\\', "\\\\");
+    let root_toml = dir.path().to_string_lossy().replace('\\', "\\\\");
+
+    let write_cfg = |extra_aliases: &str| {
+        let content = format!(
+            r#"
+[host]
+id = "test-pc"
+name = "Test PC"
+
+[general]
+db_path = "{db_path_toml}"
+
+[exif.lens_aliases]
+"Unknown 90mm" = "TAMRON SP AF90mm F/2.8 Di MACRO 1:1"
+{extra_aliases}
+
+[[storages]]
+id = "nas_backup_eagle"
+root = "{root_toml}"
+media = "nas"
+tier = "backup"
+access_mode = "read_only"
+backup_mode = "external"
+"#
+        );
+        std::fs::write(&cfg_path, content).unwrap();
+    };
+
+    write_cfg("");
+
+    // 1. Dry-run before DB exists must fail closed and NOT create a DB file
+    assert!(cmd_normalize_lenses(&cfg_path, true, OutputFormat::Json).is_err());
+    assert!(!db_path.exists());
+
+    // 2. Write manifest with two raw lens names (one aliased now, one aliased later)
+    let rec1 = ScanManifestRecord {
+        storage_id: "nas_backup_eagle".into(),
+        rel_path: "2007/IMG_0001.CR2".into(),
+        file_name: "IMG_0001.CR2".into(),
+        file_stem: "IMG_0001".into(),
+        ext: ".cr2".into(),
+        byte_size: 1024,
+        mtime_ns: 1000,
+        ctime_ns: None,
+        media_kind: MediaKind::Raw,
+        format: "cr2".into(),
+        hash_algo: HashAlgorithm::Blake3,
+        hash_hex: "0123456789abcdef0123456789abcdef".into(),
+        partial_hash: None,
+        metadata: Some(ExtractedMetadata {
+            extractor: "exiftool-stay-open".into(),
+            captured_at: Some("2007-05-01T10:00:00".into()),
+            camera_model: Some("Canon EOS 20D".into()),
+            lens_model_raw: Some("Unknown 90mm".into()),
+            lens_model: Some("Unknown 90mm".into()),
+            ..Default::default()
+        }),
+    };
+    let rec2 = ScanManifestRecord {
+        storage_id: "nas_backup_eagle".into(),
+        rel_path: "2014/IMG_0002.CR2".into(),
+        file_name: "IMG_0002.CR2".into(),
+        file_stem: "IMG_0002".into(),
+        ext: ".cr2".into(),
+        byte_size: 2048,
+        mtime_ns: 2000,
+        ctime_ns: None,
+        media_kind: MediaKind::Raw,
+        format: "cr2".into(),
+        hash_algo: HashAlgorithm::Blake3,
+        hash_hex: "fedcba9876543210fedcba9876543210".into(),
+        partial_hash: None,
+        metadata: Some(ExtractedMetadata {
+            extractor: "native".into(),
+            captured_at: Some("2014-06-01T10:00:00".into()),
+            camera_model: Some("Canon EOS 6D".into()),
+            lens_model_raw: Some("15-30mm".into()),
+            lens_model: Some("15-30mm".into()),
+            ..Default::default()
+        }),
+    };
+    let manifest_body = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&rec1).unwrap(),
+        serde_json::to_string(&rec2).unwrap()
+    );
+    std::fs::write(&manifest_path, manifest_body).unwrap();
+
+    cmd_import_manifest(&cfg_path, &manifest_path, None, true, OutputFormat::Json).unwrap();
+
+    {
+        let db = Database::open_read_only(&db_path).unwrap();
+        let rows = db
+            .find(&FindFilter {
+                lens: Some("TAMRON SP AF90mm".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].lens_model.as_deref(),
+            Some("TAMRON SP AF90mm F/2.8 Di MACRO 1:1")
+        );
+    }
+
+    // 3. Add a new alias to config, run dry-run first (must not mutate DB), then real apply
+    write_cfg(r#""15-30mm" = "SIGMA 15-30mm F3.5-4.5 EX DG ASPHERICAL""#);
+
+    cmd_normalize_lenses(&cfg_path, true, OutputFormat::Json).unwrap();
+    {
+        let db = Database::open_read_only(&db_path).unwrap();
+        let rows = db
+            .find(&FindFilter {
+                lens: Some("SIGMA 15-30mm".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 0);
+    }
+
+    cmd_normalize_lenses(&cfg_path, false, OutputFormat::Json).unwrap();
+    {
+        let db = Database::open_read_only(&db_path).unwrap();
+        let rows = db
+            .find(&FindFilter {
+                lens: Some("SIGMA 15-30mm".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].lens_model.as_deref(),
+            Some("SIGMA 15-30mm F3.5-4.5 EX DG ASPHERICAL")
+        );
+    }
+}
+
+#[test]
+fn stats_text_formatting_toggles_percentages_cleanly_and_handles_zero_totals() {
+    use wing_photovault_db::repo::BucketCount;
+    use wing_photovault_db::StatsReport;
+
+    let report = StatsReport {
+        total_assets: 100,
+        total_contents: 200,
+        total_present_files: 200,
+        total_present_bytes: 1_000_000,
+        backed_up_contents: 150,
+        backed_up_2plus_domains: 0,
+        by_backup_domain: vec![],
+        by_format: vec![
+            BucketCount {
+                label: "cr3".into(),
+                count: 100,
+                total_bytes: 800_000,
+            },
+            BucketCount {
+                label: "jpeg".into(),
+                count: 100,
+                total_bytes: 200_000,
+            },
+        ],
+        by_camera: vec![BucketCount {
+            label: "Canon EOS R5m2".into(),
+            count: 75,
+            total_bytes: 0,
+        }],
+        by_lens: vec![BucketCount {
+            label: "RF100-500mm F4.5-7.1 L IS USM".into(),
+            count: 50,
+            total_bytes: 0,
+        }],
+        by_storage: vec![],
+    };
+
+    let mut stats_cfg = StatsConfig::default();
+    stats_cfg
+        .camera_prices
+        .insert("Canon EOS R5m2".into(), 600_000.0);
+    stats_cfg
+        .lens_prices
+        .insert("RF100-500mm F4.5-7.1 L IS USM".into(), 360_000.0);
+
+    let plain = format_stats_text(&report, None, None, None, &stats_cfg, &StatsOpts::default());
+    assert!(plain.contains("Backed-up Contents: 150 / 200 (unbacked: 50)\n"));
+    assert!(!plain.contains('%'));
+    assert!(!plain.contains("JPY/shot"));
+
+    let yearly = vec![wing_photovault_db::YearStatsRow {
+        year: "2025".into(),
+        assets: 75,
+        active_days: 12,
+        top_camera: Some("Canon EOS R5m2".into()),
+        top_lens: Some("RF100-500mm F4.5-7.1 L IS USM".into()),
+    }];
+    let gh = wing_photovault_db::GearHistoryReport {
+        cameras: vec![wing_photovault_db::GearTimelineRow {
+            name: "Canon EOS R5m2".into(),
+            assets: 75,
+            active_days: 12,
+            first_captured: Some("2025-01-05".into()),
+            last_captured: Some("2025-11-20".into()),
+            top_partner: Some("RF100-500mm F4.5-7.1 L IS USM".into()),
+        }],
+        lenses: vec![wing_photovault_db::GearTimelineRow {
+            name: "RF100-500mm F4.5-7.1 L IS USM".into(),
+            assets: 50,
+            active_days: 10,
+            first_captured: Some("2025-01-05".into()),
+            last_captured: Some("2025-11-20".into()),
+            top_partner: Some("Canon EOS R5m2".into()),
+        }],
+    };
+    let fd = FocalDistributionReport {
+        total_with_focal: 50,
+        min_mm: Some(100.0),
+        max_mm: Some(500.0),
+        avg_mm: Some(420.0),
+        buckets: vec![wing_photovault_db::FocalBucketRow {
+            label: "401-500mm".into(),
+            count: 40,
+        }],
+        top_exact_mm: vec![wing_photovault_db::FocalExactRow {
+            focal_mm: 500,
+            count: 35,
+        }],
+        equiv_35mm: Some(wing_photovault_db::Focal35DistributionReport {
+            resolved_count: 50,
+            converted_non_ff_count: 10,
+            exif_35mm_count: 0,
+            crop_calculated_count: 50,
+            unresolved_count: 0,
+            unresolved_cameras: vec![],
+            applied_crop_factors: vec![wing_photovault_db::CameraCropSummary {
+                camera: "Canon EOS R7".into(),
+                crop_factor: 1.6,
+                source: "builtin".into(),
+                count: 10,
+            }],
+            min_mm: Some(100.0),
+            max_mm: Some(800.0),
+            avg_mm: Some(480.0),
+            buckets: vec![wing_photovault_db::FocalBucketRow {
+                label: "601-800mm".into(),
+                count: 10,
+            }],
+            top_exact_mm: vec![wing_photovault_db::FocalExactRow {
+                focal_mm: 800,
+                count: 10,
+            }],
+        }),
+    };
+
+    // Default (no breakdown flags) prints only the concise summary
+    let concise = format_stats_text(&report, None, None, None, &stats_cfg, &StatsOpts::default());
+    assert!(concise.contains("Logical Assets    : 100"));
+    assert!(concise.contains("Unique Contents   : 200"));
+    assert!(!concise.contains("By Format:"));
+    assert!(!concise.contains("By Camera (Assets):"));
+    assert!(!concise.contains("By Lens (Assets)"));
+    assert!(!concise.contains("By Backup Domain"));
+
+    let with_pct = format_stats_text(
+        &report,
+        Some(&yearly),
+        Some(&gh),
+        Some(&fd),
+        &stats_cfg,
+        &StatsOpts {
+            show_percent: true,
+            show_all: true,
+            show_by_year: true,
+            show_gear_history: true,
+            show_cost_per_shot: true,
+            split_extenders: true,
+            show_focal_dist: true,
+            year: Some("2025".into()),
+            ..Default::default()
+        },
+    );
+    assert!(with_pct.contains("Filter            : year=2025"));
+    assert!(with_pct.contains("Backed-up Contents: 150 / 200 (75.00%, unbacked: 50)"));
+    assert!((calc_backup_percent(400_959, 400_960) - 99.99).abs() < 1e-9);
+    assert!((calc_backup_percent(400_960, 400_960) - 100.0).abs() < 1e-9);
+    assert!(with_pct.contains("50.00%"));
+    assert!(with_pct.contains("80.00%"));
+    assert!(with_pct.contains("75.00%)"));
+    assert!(with_pct.contains("By Lens (Assets, split extenders):"));
+    assert!(with_pct.contains("By Year (Assets):"));
+    assert!(with_pct.contains("2025"));
+    assert!(with_pct.contains("Camera Timeline (by first capture):"));
+    assert!(with_pct.contains("2025-01-05 .. 2025-11-20"));
+    assert!(with_pct.contains("Lens Timeline (by first capture, split extenders):"));
+    assert!(with_pct.contains("[8000 JPY/shot]"));
+    assert!(with_pct.contains("[7200 JPY/shot]"));
+    assert!(with_pct.contains("Cost Per Shot Summary (JPY):"));
+    assert!(with_pct.contains("Focal Length Distribution"));
+    assert!(with_pct.contains("500mm"));
+    assert!(with_pct.contains("Focal Length Distribution (35mm Equivalent"));
+    assert!(with_pct.contains("800mm eq"));
+    assert!(with_pct.contains("Canon EOS R7"));
+
+    // Zero-division guard on empty DB
+    let empty = StatsReport {
+        total_assets: 0,
+        total_contents: 0,
+        total_present_files: 0,
+        total_present_bytes: 0,
+        backed_up_contents: 0,
+        backed_up_2plus_domains: 0,
+        by_backup_domain: vec![],
+        by_format: vec![],
+        by_camera: vec![],
+        by_lens: vec![],
+        by_storage: vec![],
+    };
+    let empty_pct = format_stats_text(
+        &empty,
+        None,
+        None,
+        None,
+        &stats_cfg,
+        &StatsOpts {
+            show_percent: true,
+            show_cost_per_shot: true,
+            ..Default::default()
+        },
+    );
+    assert!(empty_pct.contains("Backed-up Contents: 0 / 0 (0.00%)"));
+}
+
+#[test]
+fn check_report_and_default_import_target_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let hot_root = dir.path().join("hot_j");
+    let warm_root = dir.path().join("warm_d");
+    let bak_root = dir.path().join("nas_eagle");
+    std::fs::create_dir_all(&hot_root).unwrap();
+    std::fs::create_dir_all(&warm_root).unwrap();
+    std::fs::create_dir_all(&bak_root).unwrap();
+
+    let db_path = dir.path().join("check_test.db");
+    let cfg = Config {
+        host: wing_photovault_core::config::HostConfig {
+            id: "ikaros".into(),
+            name: "Ikaros".into(),
+        },
+        general: wing_photovault_core::config::GeneralConfig {
+            db_path: db_path.clone(),
+            ..Default::default()
+        },
+        scan: Default::default(),
+        hash: Default::default(),
+        performance: Default::default(),
+        exif: Default::default(),
+        stats: Default::default(),
+        trash: Default::default(),
+        storages: vec![
+            StorageConfig {
+                id: "ssd_warm_d".into(),
+                root: warm_root.clone(),
+                media: MediaType::Ssd,
+                tier: StorageTier::Warm,
+                access_mode: AccessMode::Managed,
+                backup_mode: BackupMode::None,
+                failure_domain: Some("ikaros-sata-d".into()),
+                backup_domain: None,
+                sealed: false,
+                min_free_gb: None,
+                volume_id: None,
+                priority: Some(65),
+                io_workers: None,
+                exclude_paths: vec![],
+            },
+            StorageConfig {
+                id: "ssd_hot_j".into(),
+                root: hot_root.clone(),
+                media: MediaType::Nvme,
+                tier: StorageTier::Hot,
+                access_mode: AccessMode::Managed,
+                backup_mode: BackupMode::None,
+                failure_domain: Some("ikaros-nvme-j".into()),
+                backup_domain: None,
+                sealed: false,
+                min_free_gb: None,
+                volume_id: None,
+                priority: Some(110),
+                io_workers: None,
+                exclude_paths: vec![],
+            },
+            StorageConfig {
+                id: "nas_backup_eagle".into(),
+                root: bak_root.clone(),
+                media: MediaType::Nas,
+                tier: StorageTier::Backup,
+                access_mode: AccessMode::Managed,
+                backup_mode: BackupMode::Managed,
+                failure_domain: Some("nas-eagle".into()),
+                backup_domain: None,
+                sealed: false,
+                min_free_gb: None,
+                volume_id: None,
+                priority: Some(20),
+                io_workers: Some(4),
+                exclude_paths: vec![],
+            },
+        ],
+    };
+
+    // Highest-priority online hot storage should be auto-selected for `wingpv import`
+    let chosen = ux::select_default_import_target(&cfg).unwrap();
+    assert_eq!(chosen.id, "ssd_hot_j");
+
+    // Populate 1 unbacked file in DB and verify `build_check_report`
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host("ikaros", "Ikaros", "windows").unwrap();
+    for s in &cfg.storages {
+        db.upsert_storage(s, "ikaros", StorageStatus::Online).unwrap();
+    }
+    let run_id = db.start_scan_run("ssd_hot_j", "full").unwrap();
+    db.upsert_scanned_batch(
+        &[UpsertFileInput {
+            storage_id: "ssd_hot_j".into(),
+            rel_path: "2026/IMG_0001.JPG".into(),
+            file_name: "IMG_0001.JPG".into(),
+            file_stem: "IMG_0001".into(),
+            ext: ".jpg".into(),
+            byte_size: 8192,
+            mtime_ns: 100,
+            ctime_ns: None,
+            media_kind: wing_photovault_core::model::MediaKind::Image,
+            format: "jpeg".into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: "abc123".into(),
+            partial_hash: None,
+            metadata: None,
+        }],
+        run_id,
+    )
+    .unwrap();
+
+    let report = ux::build_check_report(&cfg, &db).unwrap();
+    assert_eq!(report.unbacked_contents, 1);
+    assert_eq!(report.unbacked_bytes, 8192);
+    assert_eq!(report.unbacked_by_storage.len(), 1);
+    assert_eq!(report.unbacked_by_storage[0].storage_id, "ssd_hot_j");
+    assert!(report
+        .recommendations
+        .iter()
+        .any(|r| r.command == "wingpv backup"));
+}
+
+#[test]
+fn all_subcommands_and_options_have_japanese_translations() {
+    let cmd = ux::localize_cli_command(
+        Cli::command(),
+        wing_photovault_core::config::UiLang::Ja,
+        true,
+    );
+    let has_non_ascii = |s: &str| !s.is_ascii();
+
+    for arg in cmd.get_arguments() {
+        let h = arg.get_help().map(|s| s.to_string()).unwrap_or_default();
+        assert!(
+            has_non_ascii(&h),
+            "root option '{}' is missing Japanese help: {:?}",
+            arg.get_id(),
+            h
+        );
+    }
+
+    for sub in cmd.get_subcommands() {
+        let about = sub.get_about().map(|s| s.to_string()).unwrap_or_default();
+        assert!(
+            has_non_ascii(&about),
+            "subcommand '{}' is missing Japanese about: {:?}",
+            sub.get_name(),
+            about
+        );
+        for arg in sub.get_arguments() {
+            let h = arg.get_help().map(|s| s.to_string()).unwrap_or_default();
+            assert!(
+                has_non_ascii(&h),
+                "subcommand '{}' option '{}' is missing Japanese help: {:?}",
+                sub.get_name(),
+                arg.get_id(),
+                h
+            );
+        }
+        for nested in sub.get_subcommands() {
+            let n_about = nested.get_about().map(|s| s.to_string()).unwrap_or_default();
+            assert!(
+                has_non_ascii(&n_about),
+                "nested subcommand '{} {}' is missing Japanese about: {:?}",
+                sub.get_name(),
+                nested.get_name(),
+                n_about
+            );
+            for arg in nested.get_arguments() {
+                let h = arg.get_help().map(|s| s.to_string()).unwrap_or_default();
+                assert!(
+                    has_non_ascii(&h),
+                    "nested subcommand '{} {}' option '{}' is missing Japanese help: {:?}",
+                    sub.get_name(),
+                    nested.get_name(),
+                    arg.get_id(),
+                    h
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
+    let dir = tempfile::tempdir().unwrap();
+    let hot_root = dir.path().join("hot");
+    let ro_root = dir.path().join("ro_nas");
+    std::fs::create_dir_all(&hot_root).unwrap();
+    std::fs::create_dir_all(&ro_root).unwrap();
+
+    let db_path = dir.path().join("test.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let cfg = Config {
+        host: wing_photovault_core::config::HostConfig {
+            id: "test-host".into(),
+            name: "Test Host".into(),
+        },
+        general: wing_photovault_core::config::GeneralConfig {
+            db_path: db_path.clone(),
+            ..Default::default()
+        },
+        storages: vec![
+            StorageConfig {
+                id: "ssd_hot".into(),
+                root: hot_root.clone(),
+                media: wing_photovault_core::model::MediaType::Nvme,
+                tier: StorageTier::Hot,
+                access_mode: AccessMode::Managed,
+                backup_mode: BackupMode::None,
+                failure_domain: Some("dom-hot".into()),
+                backup_domain: None,
+                sealed: false,
+                min_free_gb: None,
+                volume_id: None,
+                priority: None,
+                io_workers: None,
+                exclude_paths: vec![],
+            },
+            StorageConfig {
+                id: "nas_ro".into(),
+                root: ro_root.clone(),
+                media: wing_photovault_core::model::MediaType::Nas,
+                tier: StorageTier::Backup,
+                access_mode: AccessMode::ReadOnly,
+                backup_mode: BackupMode::External,
+                failure_domain: Some("dom-nas".into()),
+                backup_domain: None,
+                sealed: false,
+                min_free_gb: None,
+                volume_id: None,
+                priority: None,
+                io_workers: None,
+                exclude_paths: vec![],
+            },
+        ],
+        ..Default::default()
+    };
+    wing_photovault_core::config_edit::save_config_safely(&cfg_path, None, &cfg).unwrap();
+
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host("test-host", "Test Host", "windows").unwrap();
+    for s in &cfg.storages {
+        db.upsert_storage(s, "test-host", StorageStatus::Online)
+            .unwrap();
+    }
+    let run_id = db.start_scan_run("ssd_hot", "full").unwrap();
+    db.upsert_scanned_batch(
+        &[UpsertFileInput {
+            storage_id: "ssd_hot".into(),
+            rel_path: "2026/IMG_0001.JPG".into(),
+            file_name: "IMG_0001.JPG".into(),
+            file_stem: "IMG_0001".into(),
+            ext: ".jpg".into(),
+            byte_size: 1024,
+            mtime_ns: 100,
+            ctime_ns: None,
+            media_kind: wing_photovault_core::model::MediaKind::Image,
+            format: "jpeg".into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: "hash001".into(),
+            partial_hash: None,
+            metadata: None,
+        }],
+        run_id,
+    )
+    .unwrap();
+
+    // Insert 2 incomplete journal rows: one superseded (dst present), one interrupted
+    db.insert_journal_entry(&JournalEntryInput {
+        op_group_id: "g1".into(),
+        op_type: "ingest".into(),
+        state: "planned".into(),
+        host_id: Some("test-host".into()),
+        asset_id: None,
+        file_id: None,
+        src_storage_id: None,
+        src_rel_path: Some("L:\\DCIM\\IMG_0001.JPG".into()),
+        dst_storage_id: Some("ssd_hot".into()),
+        dst_rel_path: Some("2026/IMG_0001.JPG".into()),
+        expected_algo: Some("blake3".into()),
+        expected_hash: Some("hash001".into()),
+        actual_hash: None,
+        byte_size: Some(1024),
+        error_message: None,
+    })
+    .unwrap();
+    db.insert_journal_entry(&JournalEntryInput {
+        op_group_id: "g2".into(),
+        op_type: "backup".into(),
+        state: "planned".into(),
+        host_id: Some("test-host".into()),
+        asset_id: None,
+        file_id: None,
+        src_storage_id: Some("ssd_hot".into()),
+        src_rel_path: Some("2026/IMG_0002.JPG".into()),
+        dst_storage_id: Some("nas_ro".into()),
+        dst_rel_path: Some("2026/IMG_0002.JPG".into()),
+        expected_algo: None,
+        expected_hash: None,
+        actual_hash: None,
+        byte_size: Some(2048),
+        error_message: None,
+    })
+    .unwrap();
+    drop(db);
+
+    let hot_photo = hot_root.join("IMG_0001.JPG");
+    let hot_tmp = hot_root.join(".wingpv-copy-999999-1.tmp");
+    let ro_tmp = ro_root.join(".wingpv-copy-999999-2.tmp");
+    std::fs::write(&hot_photo, b"real-photo").unwrap();
+    std::fs::write(&hot_tmp, b"partial-tmp").unwrap();
+    std::fs::write(&ro_tmp, b"ro-tmp").unwrap();
+
+    // 1. Dry-run must leave DB and files completely untouched
+    cmd_recover(
+        &cfg_path,
+        RecoverOpts {
+            reconcile_incomplete: true,
+            cleanup_tmp: true,
+            storage_filter: None,
+            min_age_mins: 0,
+            limit: None,
+            resolve_failed: false,
+            ack_ids: &[],
+            ignore_ids: &[],
+            reason: None,
+            dry_run: true,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    let db = Database::open_read_only(&db_path).unwrap();
+    assert_eq!(
+        db.list_journal_entries(&JournalFilter {
+            op_type: None,
+            state: None,
+            incomplete_only: true,
+            limit: None,
+        })
+        .unwrap()
+        .len(),
+        2
+    );
+    drop(db);
+    assert!(hot_tmp.exists());
+    assert!(ro_tmp.exists());
+
+    // 2. Apply recovery: reconciles both journal entries, removes managed tmp, preserves real photo & read_only tmp
+    cmd_recover(
+        &cfg_path,
+        RecoverOpts {
+            reconcile_incomplete: true,
+            cleanup_tmp: true,
+            storage_filter: None,
+            min_age_mins: 0,
+            limit: None,
+            resolve_failed: false,
+            ack_ids: &[],
+            ignore_ids: &[],
+            reason: None,
+            dry_run: false,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    let db = Database::open_read_only(&db_path).unwrap();
+    assert!(db
+        .list_journal_entries(&JournalFilter {
+            op_type: None,
+            state: None,
+            incomplete_only: true,
+            limit: None,
+        })
+        .unwrap()
+        .is_empty());
+    let rolled = db
+        .list_journal_entries(&JournalFilter {
+            op_type: None,
+            state: Some("rolled_back".into()),
+            incomplete_only: false,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(rolled.len(), 2);
+    assert!(hot_photo.exists());
+    assert!(!hot_tmp.exists());
+    assert!(ro_tmp.exists()); // read_only / external backup MUST stay untouched
+    drop(db);
+
+    // 3. Failed journal resolution: --resolve-failed auto-resolves removed source, --ack closes conflict
+    let db = Database::open(&db_path).unwrap();
+    let failed_removed_src_id = db
+        .insert_journal_entry(&JournalEntryInput {
+            op_group_id: "g-fail".into(),
+            op_type: "backup".into(),
+            state: "failed".into(),
+            host_id: Some("test-host".into()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("ssd_hot".into()),
+            src_rel_path: Some("2026/GONE.JPG".into()),
+            dst_storage_id: Some("nas_ro".into()),
+            dst_rel_path: Some("2026/GONE.JPG".into()),
+            expected_algo: Some("blake3".into()),
+            expected_hash: Some("deadbeef".into()),
+            actual_hash: None,
+            byte_size: Some(512),
+            error_message: Some("destination offline".into()),
+        })
+        .unwrap();
+    let failed_conflict_id = db
+        .insert_journal_entry(&JournalEntryInput {
+            op_group_id: "g-fail".into(),
+            op_type: "ingest".into(),
+            state: "failed".into(),
+            host_id: Some("test-host".into()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: None,
+            src_rel_path: Some("L:\\DCIM\\IMG_0009.JPG".into()),
+            dst_storage_id: Some("ssd_hot".into()),
+            dst_rel_path: Some("2026/IMG_0009.JPG".into()),
+            expected_algo: Some("blake3".into()),
+            expected_hash: Some("cafebabe".into()),
+            actual_hash: None,
+            byte_size: Some(1024),
+            error_message: Some(
+                "destination exists with different size/content (refusing overwrite)".into(),
+            ),
+        })
+        .unwrap();
+    drop(db);
+
+    // Auto-resolve removed source only (conflict stays failed)
+    cmd_recover(
+        &cfg_path,
+        RecoverOpts {
+            reconcile_incomplete: false,
+            cleanup_tmp: false,
+            storage_filter: None,
+            min_age_mins: 30,
+            limit: None,
+            resolve_failed: true,
+            ack_ids: &[],
+            ignore_ids: &[],
+            reason: None,
+            dry_run: false,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    let db = Database::open_read_only(&db_path).unwrap();
+    assert_eq!(
+        db.get_journal_entry(failed_removed_src_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "resolved"
+    );
+    assert_eq!(
+        db.get_journal_entry(failed_conflict_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "failed"
+    );
+    drop(db);
+
+    // Manual --ignore with group:<op_group_id> closes the remaining conflict as 'ignored' with audit reason
+    cmd_recover(
+        &cfg_path,
+        RecoverOpts {
+            reconcile_incomplete: false,
+            cleanup_tmp: false,
+            storage_filter: None,
+            min_age_mins: 30,
+            limit: None,
+            resolve_failed: false,
+            ack_ids: &[],
+            ignore_ids: &["group:g-fail".to_string()],
+            reason: Some("intentional test conflict"),
+            dry_run: false,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    let db = Database::open_read_only(&db_path).unwrap();
+    let ignored_row = db.get_journal_entry(failed_conflict_id).unwrap().unwrap();
+    assert_eq!(ignored_row.state, "ignored");
+    assert!(ignored_row
+        .error_message
+        .as_deref()
+        .unwrap_or("")
+        .contains("intentional test conflict"));
+    // Verify range & comma target parsing
+    let parsed = parse_journal_target_specs(
+        &db,
+        &["#1,3-5".to_string(), "4".to_string()],
+    )
+    .unwrap();
+    assert_eq!(parsed, vec![(1, true), (3, false), (4, false), (5, false)]);
+    assert!(db
+        .list_journal_entries(&JournalFilter {
+            op_type: None,
+            state: None,
+            incomplete_only: true,
+            limit: None,
+        })
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn db_backup_mirror_and_restore_work_with_read_only_protection() {
+    let dir = tempfile::tempdir().unwrap();
+    let managed_root = dir.path().join("managed_nas");
+    let ro_root = dir.path().join("external_ro");
+    std::fs::create_dir_all(&managed_root).unwrap();
+    std::fs::create_dir_all(&ro_root).unwrap();
+
+    let db_path = dir.path().join("prod.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let cfg = Config {
+        host: wing_photovault_core::config::HostConfig {
+            id: "ikaros".into(),
+            name: "Ikaros".into(),
+        },
+        general: wing_photovault_core::config::GeneralConfig {
+            db_path: db_path.clone(),
+            ..Default::default()
+        },
+        storages: vec![
+            StorageConfig {
+                id: "nas_managed".into(),
+                root: managed_root.clone(),
+                media: MediaType::Nas,
+                tier: StorageTier::Backup,
+                access_mode: AccessMode::Managed,
+                backup_mode: BackupMode::Managed,
+                failure_domain: Some("nas-eagle".into()),
+                backup_domain: None,
+                sealed: false,
+                min_free_gb: None,
+                volume_id: None,
+                priority: None,
+                io_workers: None,
+                exclude_paths: vec![],
+            },
+            StorageConfig {
+                id: "nas_external".into(),
+                root: ro_root.clone(),
+                media: MediaType::Nas,
+                tier: StorageTier::Backup,
+                access_mode: AccessMode::ReadOnly,
+                backup_mode: BackupMode::External,
+                failure_domain: Some("nas-saturn".into()),
+                backup_domain: None,
+                sealed: false,
+                min_free_gb: None,
+                volume_id: None,
+                priority: None,
+                io_workers: None,
+                exclude_paths: vec![],
+            },
+        ],
+        ..Default::default()
+    };
+    wing_photovault_core::config_edit::save_config_safely(&cfg_path, None, &cfg).unwrap();
+
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host("ikaros", "Ikaros", "windows").unwrap();
+    for s in &cfg.storages {
+        db.upsert_storage(s, "ikaros", StorageStatus::Online)
+            .unwrap();
+    }
+    let run_id = db.start_scan_run("nas_managed", "full").unwrap();
+    db.upsert_scanned_batch(
+        &[UpsertFileInput {
+            storage_id: "nas_managed".into(),
+            rel_path: "2026/IMG_9999.CR3".into(),
+            file_name: "IMG_9999.CR3".into(),
+            file_stem: "IMG_9999".into(),
+            ext: ".cr3".into(),
+            byte_size: 4096,
+            mtime_ns: 100,
+            ctime_ns: None,
+            media_kind: wing_photovault_core::model::MediaKind::Raw,
+            format: "cr3".into(),
+            role: FileRole::Backup,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: "snap_hash_9999".into(),
+            partial_hash: None,
+            metadata: None,
+        }],
+        run_id,
+    )
+    .unwrap();
+    drop(db);
+
+    // 1. Explicit read_only/external mirror target MUST fail closed
+    let err = cmd_db_backup(
+        &cfg_path,
+        DbBackupOpts {
+            output: None,
+            keep: 5,
+            mirror: true,
+            mirror_storage: Some("nas_external"),
+            dry_run: false,
+        },
+        OutputFormat::Json,
+    );
+    assert!(err.is_err());
+    assert!(!ro_root.join(META_BACKUP_DIR_NAME).exists());
+
+    // 2. Dry-run must not write anything
+    let snap_out = dir.path().join("snap.db");
+    cmd_db_backup(
+        &cfg_path,
+        DbBackupOpts {
+            output: Some(&snap_out),
+            keep: 5,
+            mirror: true,
+            mirror_storage: None,
+            dry_run: true,
+        },
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(!snap_out.exists());
+    assert!(!managed_root.join(META_BACKUP_DIR_NAME).exists());
+
+    // 3. Real db-backup with separate-domain mirror succeeds
+    cmd_db_backup(
+        &cfg_path,
+        DbBackupOpts {
+            output: Some(&snap_out),
+            keep: 5,
+            mirror: true,
+            mirror_storage: None,
+            dry_run: false,
+        },
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(snap_out.is_file());
+    let meta_dir = managed_root.join(META_BACKUP_DIR_NAME);
+    assert!(meta_dir.join("wing-photovault.toml").is_file());
+
+    // 4. Corrupt snapshot MUST fail closed on db-restore
+    let bad_snap = dir.path().join("corrupt.db");
+    std::fs::write(&bad_snap, b"not-a-sqlite-database").unwrap();
+    assert!(cmd_db_restore(
+        &cfg_path,
+        DbRestoreOpts {
+            backup_db: &bad_snap,
+            to_db: Some(&dir.path().join("restored_bad.db")),
+            config_from: None,
+            dry_run: false,
+        },
+        OutputFormat::Json,
+    )
+    .is_err());
+
+    // 5. Valid db-restore recovers full catalog cleanly
+    let restored_path = dir.path().join("restored.db");
+    cmd_db_restore(
+        &cfg_path,
+        DbRestoreOpts {
+            backup_db: &snap_out,
+            to_db: Some(&restored_path),
+            config_from: None,
+            dry_run: false,
+        },
+        OutputFormat::Json,
+    )
+    .unwrap();
+    let restored_db = Database::open_read_only(&restored_path).unwrap();
+    assert_eq!(restored_db.status().unwrap().total_assets, 1);
+}
+
+#[test]
+fn delete_protects_backups_enforces_last_copy_guard_and_cleans_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let hot_root = dir.path().join("hot");
+    let bak_root = dir.path().join("bak");
+    std::fs::create_dir_all(&hot_root).unwrap();
+    std::fs::create_dir_all(&bak_root).unwrap();
+    let db_path = dir.path().join("test.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+
+    let toml = format!(
+        r#"[host]
+id = "test-host"
+name = "Test Host"
+
+[general]
+db_path = "{}"
+
+[[storages]]
+id = "ssd_hot"
+root = "{}"
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+
+[[storages]]
+id = "nas_bak"
+root = "{}"
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+"#,
+        db_path.to_string_lossy().replace('\\', "/"),
+        hot_root.to_string_lossy().replace('\\', "/"),
+        bak_root.to_string_lossy().replace('\\', "/"),
+    );
+    std::fs::write(&cfg_path, toml).unwrap();
+
+    let p_only = hot_root.join("bad_shot.jpg");
+    let p_hot_dup = hot_root.join("backed.jpg");
+    let p_bak_dup = bak_root.join("backed.jpg");
+    std::fs::write(&p_only, b"only-copy-bytes").unwrap();
+    std::fs::write(&p_hot_dup, b"backed-up-bytes").unwrap();
+    std::fs::write(&p_bak_dup, b"backed-up-bytes").unwrap();
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host("test-host", "Test Host", "windows").unwrap();
+    for st in &cfg.storages {
+        db.upsert_storage(st, "test-host", StorageStatus::Online).unwrap();
+    }
+    let r1 = db.start_scan_run("ssd_hot", "full").unwrap();
+    let r2 = db.start_scan_run("nas_bak", "full").unwrap();
+    db.upsert_scanned_batch(
+        &[
+            UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "bad_shot.jpg".into(),
+                file_name: "bad_shot.jpg".into(),
+                file_stem: "bad_shot".into(),
+                ext: "jpg".into(),
+                byte_size: 15,
+                mtime_ns: 1,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "h_only".into(),
+                partial_hash: None,
+                metadata: None,
+            },
+            UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "backed.jpg".into(),
+                file_name: "backed.jpg".into(),
+                file_stem: "backed".into(),
+                ext: "jpg".into(),
+                byte_size: 15,
+                mtime_ns: 2,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "h_backed".into(),
+                partial_hash: None,
+                metadata: None,
+            },
+        ],
+        r1,
+    )
+    .unwrap();
+    db.upsert_scanned_batch(
+        &[UpsertFileInput {
+            storage_id: "nas_bak".into(),
+            rel_path: "backed.jpg".into(),
+            file_name: "backed.jpg".into(),
+            file_stem: "backed".into(),
+            ext: "jpg".into(),
+            byte_size: 15,
+            mtime_ns: 2,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role: FileRole::Backup,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: "h_backed".into(),
+            partial_hash: None,
+            metadata: None,
+        }],
+        r2,
+    )
+    .unwrap();
+    drop(db);
+
+    // 1. Refuses explicit trash --put on backup storage (Fail Closed)
+    let mk_put = |target: &str, allow_last_copy: bool, yes: bool, dry_run: bool| TrashArgs {
+        target: Some(target.into()),
+        list: false,
+        put: true,
+        restore: None,
+        restore_all: false,
+        delete: None,
+        clean: false,
+        expired: false,
+        file_ids: vec![],
+        asset_ids: vec![],
+        allow_last_copy,
+        limit: 50,
+        yes,
+        dry_run,
+    };
+    assert!(cmd_trash(
+        &cfg_path,
+        &mk_put("nas_bak:backed.jpg", true, true, false),
+        true,
+        OutputFormat::Json,
+    )
+    .is_err());
+    assert!(p_bak_dup.exists());
+
+    // 2. Dry-run leaves last-copy file untouched
+    cmd_trash(
+        &cfg_path,
+        &mk_put("ssd_hot:bad_shot.jpg", false, true, true),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(p_only.exists());
+
+    // 3. Refuses last-copy trash --put without --allow-last-copy even with --yes
+    assert!(cmd_trash(
+        &cfg_path,
+        &mk_put("ssd_hot:bad_shot.jpg", false, true, false),
+        true,
+        OutputFormat::Json,
+    )
+    .is_err());
+    assert!(p_only.exists());
+
+    // 4. Succeeds on last copy with --allow-last-copy --yes (O(1) rename into .wing-photovault-trash/)
+    cmd_trash(
+        &cfg_path,
+        &mk_put("ssd_hot:bad_shot.jpg", true, true, false),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(!p_only.exists());
+
+    // 4b. Restore brings it back with preserved Asset ID, then re-trash it
+    let restore_args = TrashArgs {
+        target: None,
+        list: false,
+        put: false,
+        restore: Some("1".into()),
+        restore_all: false,
+        delete: None,
+        clean: false,
+        expired: false,
+        file_ids: vec![],
+        asset_ids: vec![],
+        allow_last_copy: false,
+        limit: 50,
+        yes: true,
+        dry_run: false,
+    };
+    cmd_trash(&cfg_path, &restore_args, true, OutputFormat::Json).unwrap();
+    assert!(p_only.exists());
+
+    cmd_trash(
+        &cfg_path,
+        &mk_put("ssd_hot:bad_shot.jpg", true, true, false),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(!p_only.exists());
+
+    // 5. Non-last copy trashes with --yes without needing --allow-last-copy, keeping backup copy intact
+    cmd_trash(
+        &cfg_path,
+        &mk_put("ssd_hot:backed.jpg", false, true, false),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(!p_hot_dup.exists());
+    assert!(p_bak_dup.exists());
+
+    // 6. Clean permanently deletes both trashed items (including LAST COPY without zombie-blocking) & cleans orphans
+    let clean_args = TrashArgs {
+        target: None,
+        list: false,
+        put: false,
+        restore: None,
+        restore_all: false,
+        delete: None,
+        clean: true,
+        expired: false,
+        file_ids: vec![],
+        asset_ids: vec![],
+        allow_last_copy: false,
+        limit: 50,
+        yes: true,
+        dry_run: false,
+    };
+    cmd_trash(&cfg_path, &clean_args, true, OutputFormat::Json).unwrap();
+    assert!(p_bak_dup.exists());
+
+    let db = Database::open_read_only(&db_path).unwrap();
+    let st = db.status().unwrap();
+    assert_eq!(st.total_present_files, 1);
+    assert_eq!(st.total_assets, 1);
+    assert_eq!(st.total_contents, 1);
+    let j_put = db
+        .list_journal_entries(&JournalFilter {
+            op_type: Some("trash_put".into()),
+            state: Some("committed".into()),
+            incomplete_only: false,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(j_put.len(), 3);
+    let j_del = db
+        .list_journal_entries(&JournalFilter {
+            op_type: Some("trash_delete".into()),
+            state: Some("committed".into()),
+            incomplete_only: false,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(j_del.len(), 2);
+
+    // Verify parse_id_spec supports single, range, and comma-separated lists and rejects invalid specs
+    assert_eq!(parse_id_spec("12").unwrap(), vec![12]);
+    assert_eq!(parse_id_spec("1-3,7,2-4").unwrap(), vec![1, 2, 3, 4, 7]);
+    assert!(parse_id_spec("5-2").is_err());
+    assert!(parse_id_spec("0").is_err());
+    assert!(parse_id_spec("").is_err());
+}
+
+#[test]
+fn move_preserves_asset_id_protects_unbacked_and_pinned_and_supports_free_gb() {
+    let dir = tempfile::tempdir().unwrap();
+    let hot_root = dir.path().join("hot");
+    let warm_root = dir.path().join("warm");
+    let bak_root = dir.path().join("bak");
+    std::fs::create_dir_all(hot_root.join("2024/2024_01_01")).unwrap();
+    std::fs::create_dir_all(hot_root.join("2025/2025_06_01")).unwrap();
+    std::fs::create_dir_all(&warm_root).unwrap();
+    std::fs::create_dir_all(&bak_root).unwrap();
+    let db_path = dir.path().join("test.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+
+    let toml = format!(
+        r#"[host]
+id = "test-host"
+name = "Test Host"
+
+[general]
+db_path = "{}"
+
+[[storages]]
+id = "ssd_hot"
+root = "{}"
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+
+[[storages]]
+id = "ssd_warm"
+root = "{}"
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+
+[[storages]]
+id = "nas_bak"
+root = "{}"
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+"#,
+        db_path.to_string_lossy().replace('\\', "/"),
+        hot_root.to_string_lossy().replace('\\', "/"),
+        warm_root.to_string_lossy().replace('\\', "/"),
+        bak_root.to_string_lossy().replace('\\', "/"),
+    );
+    std::fs::write(&cfg_path, toml).unwrap();
+
+    let p_old_backed = hot_root.join("2024/2024_01_01/old.jpg");
+    let p_old_pinned = hot_root.join("2024/2024_01_01/pinned.jpg");
+    let p_new_unbacked = hot_root.join("2025/2025_06_01/unbacked.jpg");
+    std::fs::write(&p_old_backed, b"old-backed-photo").unwrap();
+    std::fs::write(&p_old_pinned, b"old-pinned-photo").unwrap();
+    std::fs::write(&p_new_unbacked, b"new-unbacked-pic").unwrap();
+
+    let h_old = wing_photovault_core::hashing::hash_file(
+        &p_old_backed,
+        HashAlgorithm::Blake3,
+        false,
+    )
+    .unwrap()
+    .hash_hex;
+    let h_pin = wing_photovault_core::hashing::hash_file(
+        &p_old_pinned,
+        HashAlgorithm::Blake3,
+        false,
+    )
+    .unwrap()
+    .hash_hex;
+    let h_unb = wing_photovault_core::hashing::hash_file(
+        &p_new_unbacked,
+        HashAlgorithm::Blake3,
+        false,
+    )
+    .unwrap()
+    .hash_hex;
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host("test-host", "Test Host", "windows").unwrap();
+    for st in &cfg.storages {
+        db.upsert_storage(st, "test-host", StorageStatus::Online).unwrap();
+    }
+    let r_hot = db.start_scan_run("ssd_hot", "full").unwrap();
+    let r_bak = db.start_scan_run("nas_bak", "full").unwrap();
+    let mk_meta = |ts: &str| {
+        Some(wing_photovault_core::model::ExtractedMetadata {
+            extractor: "native".into(),
+            captured_at: Some(ts.into()),
+            ..Default::default()
+        })
+    };
+    db.upsert_scanned_batch(
+        &[
+            UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "2024/2024_01_01/old.jpg".into(),
+                file_name: "old.jpg".into(),
+                file_stem: "old".into(),
+                ext: "jpg".into(),
+                byte_size: 16,
+                mtime_ns: 1,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h_old.clone(),
+                partial_hash: None,
+                metadata: mk_meta("2024-01-01T10:00:00"),
+            },
+            UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "2024/2024_01_01/pinned.jpg".into(),
+                file_name: "pinned.jpg".into(),
+                file_stem: "pinned".into(),
+                ext: "jpg".into(),
+                byte_size: 16,
+                mtime_ns: 2,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h_pin.clone(),
+                partial_hash: None,
+                metadata: mk_meta("2024-01-01T10:01:00"),
+            },
+            UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "2025/2025_06_01/unbacked.jpg".into(),
+                file_name: "unbacked.jpg".into(),
+                file_stem: "unbacked".into(),
+                ext: "jpg".into(),
+                byte_size: 16,
+                mtime_ns: 3,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h_unb,
+                partial_hash: None,
+                metadata: mk_meta("2025-06-01T10:00:00"),
+            },
+        ],
+        r_hot,
+    )
+    .unwrap();
+    // Back up old.jpg and pinned.jpg on nas_bak (unbacked.jpg has NO backup)
+    db.upsert_scanned_batch(
+        &[
+            UpsertFileInput {
+                storage_id: "nas_bak".into(),
+                rel_path: "2024/2024_01_01/old.jpg".into(),
+                file_name: "old.jpg".into(),
+                file_stem: "old".into(),
+                ext: "jpg".into(),
+                byte_size: 16,
+                mtime_ns: 1,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Backup,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h_old,
+                partial_hash: None,
+                metadata: mk_meta("2024-01-01T10:00:00"),
+            },
+            UpsertFileInput {
+                storage_id: "nas_bak".into(),
+                rel_path: "2024/2024_01_01/pinned.jpg".into(),
+                file_name: "pinned.jpg".into(),
+                file_stem: "pinned".into(),
+                ext: "jpg".into(),
+                byte_size: 16,
+                mtime_ns: 2,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Backup,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h_pin,
+                partial_hash: None,
+                metadata: mk_meta("2024-01-01T10:01:00"),
+            },
+        ],
+        r_bak,
+    )
+    .unwrap();
+
+    // Record original Asset ID of old.jpg and pin pinned.jpg
+    let old_rows = db
+        .find(&FindFilter {
+            storage_id: Some("ssd_hot".into()),
+            path_contains: Some("old.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let orig_old_asset_id = old_rows[0].asset_id.unwrap();
+    let pin_rows = db
+        .find(&FindFilter {
+            storage_id: Some("ssd_hot".into()),
+            path_contains: Some("pinned.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    db.set_asset_hot_pinned(&[pin_rows[0].asset_id.unwrap()], true)
+        .unwrap();
+    drop(db);
+
+    // 1. Refuse moving to/from backup tier
+    assert!(cmd_move(
+        &cfg_path,
+        MoveOpts {
+            from_storage_id: "ssd_hot",
+            to_storage_id: Some("nas_bak"),
+            list_folders: false,
+            path_prefix: Some("2024/2024_01_01"),
+            year: None,
+            from_date: None,
+            to_date: None,
+            older_than_days: None,
+            free_gb: None,
+            allow_unbacked: false,
+            include_pinned: false,
+            workers_override: Some(2),
+            yes: true,
+            dry_run: false,
+            quiet: true,
+        },
+        OutputFormat::Json,
+    )
+    .is_err());
+
+    // 2. Move with --free-gb 0.000001 (oldest-first): moves ONLY old.jpg; protects pinned.jpg and unbacked.jpg!
+    cmd_move(
+        &cfg_path,
+        MoveOpts {
+            from_storage_id: "ssd_hot",
+            to_storage_id: Some("ssd_warm"),
+            list_folders: false,
+            path_prefix: None,
+            year: None,
+            from_date: None,
+            to_date: None,
+            older_than_days: None,
+            free_gb: Some(0.000_001),
+            allow_unbacked: false,
+            include_pinned: false,
+            workers_override: Some(2),
+            yes: true,
+            dry_run: false,
+            quiet: true,
+        },
+        OutputFormat::Json,
+    )
+    .unwrap();
+
+    assert!(!p_old_backed.exists());
+    assert!(warm_root.join("2024/2024_01_01/old.jpg").exists());
+    assert!(p_old_pinned.exists()); // hot_pinned protected!
+    assert!(p_new_unbacked.exists()); // unbacked protected!
+
+    // Verify Asset ID was strictly preserved on ssd_warm and journal committed
+    let db = Database::open_read_only(&db_path).unwrap();
+    let moved_rows = db
+        .find(&FindFilter {
+            storage_id: Some("ssd_warm".into()),
+            path_contains: Some("old.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(moved_rows.len(), 1);
+    assert_eq!(moved_rows[0].asset_id, Some(orig_old_asset_id));
+    let j = db
+        .list_journal_entries(&JournalFilter {
+            op_type: Some("move".into()),
+            state: Some("committed".into()),
+            incomplete_only: false,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(j.len(), 1);
+}
+
+#[test]
+fn resolve_conflict_use_backup_and_rename_src_preserve_invariants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("vault.db");
+    let cfg_path = tmp.path().join("wing-photovault.toml");
+    let hot_root = tmp.path().join("hot");
+    let bak_root = tmp.path().join("bak");
+    let q_root = tmp.path().join("quarantine");
+    std::fs::create_dir_all(hot_root.join("2017/2017_12_24")).unwrap();
+    std::fs::create_dir_all(bak_root.join("2017/2017_12_24")).unwrap();
+
+    let p_hot_cr2 = hot_root.join("2017/2017_12_24/IMG_1044.CR2");
+    let p_bak_cr2 = bak_root.join("2017/2017_12_24/IMG_1044.CR2");
+    let p_hot_jpg = hot_root.join("2017/2017_12_24/IMG_1047.JPG");
+    let p_bak_jpg = bak_root.join("2017/2017_12_24/IMG_1047.JPG");
+
+    std::fs::write(&p_hot_cr2, b"picasa-small-cr2").unwrap();
+    std::fs::write(&p_bak_cr2, b"full-original-29mb-cr2-content").unwrap();
+    std::fs::write(&p_hot_jpg, b"picasa-small-jpg").unwrap();
+    std::fs::write(&p_bak_jpg, b"full-original-9mb-jpg-content").unwrap();
+
+    let cfg_text = format!(
+        r#"[general]
+db_path = "{}"
+
+[host]
+id = "h1"
+name = "TestHost"
+
+[[storages]]
+id = "hdd_archive"
+root = "{}"
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "local"
+
+[[storages]]
+id = "nas_bak"
+root = "{}"
+media = "nas"
+tier = "backup"
+access_mode = "read_only"
+backup_mode = "external"
+failure_domain = "nas"
+
+[[storages]]
+id = "q_local"
+root = "{}"
+media = "ssd"
+tier = "quarantine"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "local"
+"#,
+        db_path.display().to_string().replace('\\', "\\\\"),
+        hot_root.display().to_string().replace('\\', "\\\\"),
+        bak_root.display().to_string().replace('\\', "\\\\"),
+        q_root.display().to_string().replace('\\', "\\\\"),
+    );
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+    std::fs::create_dir_all(&q_root).unwrap();
+
+    cmd_init(&cfg_path, false, OutputFormat::Json).unwrap();
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: None,
+            full: true,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+
+    // Insert a failed conflict journal entry for IMG_1044.CR2 and IMG_1047.JPG
+    let db = Database::open(&db_path).unwrap();
+    let bak_cr2_detail = db
+        .get_file_conflict_detail("nas_bak", "2017/2017_12_24/IMG_1044.CR2")
+        .unwrap()
+        .unwrap();
+    let hot_jpg_detail = db
+        .get_file_conflict_detail("hdd_archive", "2017/2017_12_24/IMG_1047.JPG")
+        .unwrap()
+        .unwrap();
+    let jid_cr2 = db
+        .insert_journal_entry(&JournalEntryInput {
+            op_group_id: "g-conf".into(),
+            op_type: "backup".into(),
+            state: "failed".into(),
+            host_id: Some("h1".into()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("hdd_archive".into()),
+            src_rel_path: Some("2017/2017_12_24/IMG_1044.CR2".into()),
+            dst_storage_id: Some("nas_bak".into()),
+            dst_rel_path: Some("2017/2017_12_24/IMG_1044.CR2".into()),
+            expected_algo: Some("blake3".into()),
+            expected_hash: None,
+            actual_hash: None,
+            byte_size: Some(16),
+            error_message: Some("destination exists with different size/content".into()),
+        })
+        .unwrap();
+    let jid_jpg = db
+        .insert_journal_entry(&JournalEntryInput {
+            op_group_id: "g-conf".into(),
+            op_type: "backup".into(),
+            state: "failed".into(),
+            host_id: Some("h1".into()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("hdd_archive".into()),
+            src_rel_path: Some("2017/2017_12_24/IMG_1047.JPG".into()),
+            dst_storage_id: Some("nas_bak".into()),
+            dst_rel_path: Some("2017/2017_12_24/IMG_1047.JPG".into()),
+            expected_algo: Some("blake3".into()),
+            expected_hash: None,
+            actual_hash: None,
+            byte_size: Some(16),
+            error_message: Some("destination exists with different size/content".into()),
+        })
+        .unwrap();
+    drop(db);
+
+    // 1. Fail Closed: refusing to mutate read_only backup storage as --storage
+    let ro_err = cmd_resolve_conflict(
+        &cfg_path,
+        &ResolveConflictArgs {
+            journal_id: None,
+            storage: Some("nas_bak".into()),
+            path: Some("2017/2017_12_24/IMG_1044.CR2".into()),
+            path_prefix: None,
+            all: false,
+            from: Some("hdd_archive".into()),
+            mode: ResolveConflictMode::UseBackup,
+            suffix: "_conflict".into(),
+            quarantine_to: None,
+            allow_larger_src: false,
+            limit: 30,
+            dry_run: false,
+            yes: true,
+        },
+        true,
+        OutputFormat::Json,
+    );
+    assert!(ro_err.is_err());
+
+    // 2. Dry-run use-backup must NOT mutate disk or DB
+    cmd_resolve_conflict(
+        &cfg_path,
+        &ResolveConflictArgs {
+            journal_id: Some(jid_cr2),
+            storage: None,
+            path: None,
+            path_prefix: None,
+            all: false,
+            from: None,
+            mode: ResolveConflictMode::UseBackup,
+            suffix: "_conflict".into(),
+            quarantine_to: None,
+            allow_larger_src: false,
+            limit: 30,
+            dry_run: true,
+            yes: true,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&p_hot_cr2).unwrap(), b"picasa-small-cr2");
+
+    // 3. Apply use-backup: old src is quarantined, src is replaced with backup original, journal resolved
+    cmd_resolve_conflict(
+        &cfg_path,
+        &ResolveConflictArgs {
+            journal_id: Some(jid_cr2),
+            storage: None,
+            path: None,
+            path_prefix: None,
+            all: false,
+            from: None,
+            mode: ResolveConflictMode::UseBackup,
+            suffix: "_conflict".into(),
+            quarantine_to: None,
+            allow_larger_src: false,
+            limit: 30,
+            dry_run: false,
+            yes: true,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&p_hot_cr2).unwrap(),
+        b"full-original-29mb-cr2-content"
+    );
+    assert_eq!(
+        std::fs::read(&p_bak_cr2).unwrap(),
+        b"full-original-29mb-cr2-content"
+    );
+    let db = Database::open_read_only(&db_path).unwrap();
+    let replaced = db
+        .get_file_conflict_detail("hdd_archive", "2017/2017_12_24/IMG_1044.CR2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(replaced.content_id, bak_cr2_detail.content_id);
+    assert_eq!(replaced.asset_id, bak_cr2_detail.asset_id);
+    assert_eq!(
+        db.get_journal_entry(jid_cr2).unwrap().unwrap().state,
+        "resolved"
+    );
+    let qrecs = db.list_quarantine_records(true, None).unwrap();
+    assert_eq!(qrecs.len(), 1);
+    assert_eq!(
+        std::fs::read(&qrecs[0].quarantine_path).unwrap(),
+        b"picasa-small-cr2"
+    );
+    let qid_str = qrecs[0].id.to_string();
+    drop(db);
+
+    // 3b. Regression guard: moving the replaced quarantined file to trash and cleaning trash
+    //     must succeed without `--allow-last-copy` AND MUST NOT delete or corrupt the healthy
+    //     restored `files` row at `hdd_archive:/2017/2017_12_24/IMG_1044.CR2`!
+    cmd_quarantine_to_trash(
+        &cfg_path,
+        Some(&qid_str),
+        false,
+        false,
+        false,
+        true,
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    cmd_trash(
+        &cfg_path,
+        &TrashArgs {
+            target: None,
+            list: false,
+            put: false,
+            restore: None,
+            restore_all: false,
+            delete: None,
+            clean: true,
+            expired: false,
+            file_ids: vec![],
+            asset_ids: vec![],
+            allow_last_copy: false,
+            limit: 100,
+            yes: true,
+            dry_run: false,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&p_hot_cr2).unwrap(),
+        b"full-original-29mb-cr2-content"
+    );
+    let db = Database::open_read_only(&db_path).unwrap();
+    let still_present = db
+        .get_file_conflict_detail("hdd_archive", "2017/2017_12_24/IMG_1044.CR2")
+        .unwrap()
+        .expect("restored healthy files row must remain in DB after trash --clean");
+    assert_eq!(still_present.presence, "present");
+    assert_eq!(still_present.role, "original");
+    assert_eq!(still_present.content_id, bak_cr2_detail.content_id);
+    drop(db);
+
+    // 4. Apply rename-src: IMG_1047.JPG -> IMG_1047_picasa.JPG on disk + DB (preserving file_id & asset_id)
+    cmd_resolve_conflict(
+        &cfg_path,
+        &ResolveConflictArgs {
+            journal_id: Some(jid_jpg),
+            storage: None,
+            path: None,
+            path_prefix: None,
+            all: false,
+            from: None,
+            mode: ResolveConflictMode::Rename,
+            suffix: "_picasa".into(),
+            quarantine_to: None,
+            allow_larger_src: false,
+            limit: 30,
+            dry_run: false,
+            yes: true,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(!p_hot_jpg.exists());
+    let p_hot_jpg_renamed = hot_root.join("2017/2017_12_24/IMG_1047_picasa.JPG");
+    assert_eq!(std::fs::read(&p_hot_jpg_renamed).unwrap(), b"picasa-small-jpg");
+    let db = Database::open_read_only(&db_path).unwrap();
+    let renamed = db
+        .get_file_conflict_detail("hdd_archive", "2017/2017_12_24/IMG_1047_picasa.JPG")
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.file_id, hot_jpg_detail.file_id);
+    assert_eq!(renamed.asset_id, hot_jpg_detail.asset_id);
+    assert_eq!(
+        db.get_journal_entry(jid_jpg).unwrap().unwrap().state,
+        "resolved"
+    );
+    drop(db);
+
+    // 5. Batch mode with `--path "2018/*"`: replaces src < dst, skips src >= dst (Fail Closed)
+    std::fs::create_dir_all(hot_root.join("2018/2018_01_01")).unwrap();
+    std::fs::create_dir_all(bak_root.join("2018/2018_01_01")).unwrap();
+    let p_hot_small = hot_root.join("2018/2018_01_01/A.JPG");
+    let p_bak_big = bak_root.join("2018/2018_01_01/A.JPG");
+    let p_hot_bigger = hot_root.join("2018/2018_01_01/B.JPG");
+    let p_bak_smaller = bak_root.join("2018/2018_01_01/B.JPG");
+    std::fs::write(&p_hot_small, b"small").unwrap();
+    std::fs::write(&p_bak_big, b"much-larger-original-A").unwrap();
+    std::fs::write(&p_hot_bigger, b"larger-src-B-must-not-be-overwritten").unwrap();
+    std::fs::write(&p_bak_smaller, b"tiny-bak").unwrap();
+
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: None,
+            full: true,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+
+    cmd_resolve_conflict(
+        &cfg_path,
+        &ResolveConflictArgs {
+            journal_id: None,
+            storage: Some("hdd_archive".into()),
+            path: Some("2018/*".into()),
+            path_prefix: None,
+            all: false,
+            from: Some("nas_bak".into()),
+            mode: ResolveConflictMode::UseBackup,
+            suffix: "_conflict".into(),
+            quarantine_to: None,
+            allow_larger_src: false,
+            limit: 30,
+            dry_run: false,
+            yes: true,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+
+    // A.JPG (src < dst) was replaced with backup original; B.JPG (src > dst) was protected!
+    assert_eq!(std::fs::read(&p_hot_small).unwrap(), b"much-larger-original-A");
+    assert_eq!(
+        std::fs::read(&p_hot_bigger).unwrap(),
+        b"larger-src-B-must-not-be-overwritten"
+    );
+}
+
+#[test]
+fn cli_v2_target_parser_and_subcommand_inference_work() {
+    let storages = vec![
+        StorageConfig {
+            id: "hdd_archive_f".into(),
+            root: PathBuf::from(r"F:\Photos"),
+            media: MediaType::Hdd,
+            tier: StorageTier::Archive,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("local".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: Some(20),
+            io_workers: None,
+            exclude_paths: vec![],
+        },
+        StorageConfig {
+            id: "ssd_hot_j".into(),
+            root: PathBuf::from(r"J:\Photos"),
+            media: MediaType::Ssd,
+            tier: StorageTier::Hot,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("local".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: Some(10),
+            io_workers: None,
+            exclude_paths: vec![],
+        },
+    ];
+
+    assert_eq!(
+        parse_storage_target("hdd_archive_f", &storages).unwrap(),
+        ("hdd_archive_f".to_string(), None)
+    );
+    assert_eq!(
+        parse_storage_target("hdd_archive_f:2017/2017_12_24/IMG_1044.CR2", &storages).unwrap(),
+        (
+            "hdd_archive_f".to_string(),
+            Some("2017/2017_12_24/IMG_1044.CR2".to_string())
+        )
+    );
+    assert_eq!(
+        parse_storage_target(r"hdd_archive_f:/2017\2017_12_24/", &storages).unwrap(),
+        (
+            "hdd_archive_f".to_string(),
+            Some("2017/2017_12_24/".to_string())
+        )
+    );
+    // Windows drive letter must be rejected cleanly (not misread as storage ID 'F')
+    assert!(parse_storage_target(r"F:\Photos\2017", &storages).is_err());
+    // Unknown storage ID must fail closed
+    assert!(parse_storage_target("unknown_st:2017/", &storages).is_err());
+
+    // Subcommand prefix inference + safe short options (`-n`, `-c`, `-q`)
+    let parsed = Cli::try_parse_from([
+        "wingpv",
+        "-q",
+        "f",
+        "hdd_archive_f:2017/",
+        "--since",
+        "2017-01-01",
+        "--until",
+        "2017-12-31",
+        "--ext",
+        "cr2",
+        "-n",
+    ])
+    .unwrap();
+    assert!(parsed.quiet);
+    match parsed.command {
+        Commands::Find(args) => {
+            assert_eq!(args.target.as_deref(), Some("hdd_archive_f:2017/"));
+            assert_eq!(args.since.as_deref(), Some("2017-01-01"));
+            assert_eq!(args.until.as_deref(), Some("2017-12-31"));
+            assert_eq!(args.ext.as_deref(), Some("cr2"));
+            assert!(args.dry_run);
+        }
+        other => panic!("expected Find, got {other:?}"),
+    }
+
+    // Ambiguous prefix (`d` -> delete / duplicates / db-backup / db-restore) must fail closed
+    assert!(Cli::try_parse_from(["wingpv", "d"]).is_err());
+
+    // `-y` must NOT be accepted on `--yes` (dangerous confirmation bypass stays long-only)
+    assert!(Cli::try_parse_from(["wingpv", "trash", "-y"]).is_err());
+}
+
+#[test]
+fn step_c2_cli_commands_parse_and_abbreviate_cleanly() {
+    // conflict (`co`)
+    let c = Cli::try_parse_from(["wingpv", "co", "hdd_archive_f:2017/", "--resolve", "use-backup", "-n"])
+        .unwrap();
+    match c.command {
+        Commands::Conflict(args) => {
+            assert_eq!(args.target.as_deref(), Some("hdd_archive_f:2017/"));
+            assert_eq!(args.resolve, Some(ResolveConflictMode::UseBackup));
+            assert!(args.dry_run);
+        }
+        other => panic!("expected Conflict, got {other:?}"),
+    }
+
+    // derivatives (`der`)
+    let d = Cli::try_parse_from(["wingpv", "der", "hdd_archive_f:2017/", "--candidates", "--year", "2017"])
+        .unwrap();
+    match d.command {
+        Commands::Derivatives(args) => {
+            assert_eq!(args.target.as_deref(), Some("hdd_archive_f:2017/"));
+            assert!(args.candidates);
+            assert_eq!(args.year, Some(2017));
+        }
+        other => panic!("expected Derivatives, got {other:?}"),
+    }
+
+    // duplicates (`dup`) with `--quarantine -n`
+    let dup = Cli::try_parse_from(["wingpv", "dup", "hdd_archive_f", "--quarantine", "-n"]).unwrap();
+    match dup.command {
+        Commands::Duplicates { target, quarantine, dry_run, .. } => {
+            assert_eq!(target.as_deref(), Some("hdd_archive_f"));
+            assert!(quarantine);
+            assert!(dry_run);
+        }
+        other => panic!("expected Duplicates, got {other:?}"),
+    }
+
+    // quarantine (`q`) with `--restore`
+    let q = Cli::try_parse_from(["wingpv", "q", "--restore", "42", "-n"]).unwrap();
+    match q.command {
+        Commands::Quarantine { restore, dry_run, .. } => {
+            assert_eq!(restore.as_deref(), Some("42"));
+            assert!(dry_run);
+        }
+        other => panic!("expected Quarantine, got {other:?}"),
+    }
+
+    // quarantine (`q`) with `--trash` range/comma
+    let qt = Cli::try_parse_from(["wingpv", "q", "--trash", "1-5,10", "-n"]).unwrap();
+    match qt.command {
+        Commands::Quarantine { trash, dry_run, .. } => {
+            assert_eq!(trash.as_deref(), Some("1-5,10"));
+            assert!(dry_run);
+        }
+        other => panic!("expected Quarantine, got {other:?}"),
+    }
+
+    // trash (`tr`) with `--put`, `--delete`, `--clean --expired`
+    let tr = Cli::try_parse_from(["wingpv", "tr", "--clean", "--expired", "-n"]).unwrap();
+    match tr.command {
+        Commands::Trash(args) => {
+            assert!(args.clean);
+            assert!(args.expired);
+            assert!(args.dry_run);
+        }
+        other => panic!("expected Trash, got {other:?}"),
+    }
+
+    // journal (`j`) with `--resolve-failed -n`
+    let j = Cli::try_parse_from(["wingpv", "j", "--resolve-failed", "-n"]).unwrap();
+    match j.command {
+        Commands::Journal { resolve_failed, dry_run, .. } => {
+            assert!(resolve_failed);
+            assert!(dry_run);
+        }
+        other => panic!("expected Journal, got {other:?}"),
+    }
+
+    // missing (`mi`) with `--prune -n`
+    let m = Cli::try_parse_from(["wingpv", "mi", "hdd_archive_f:._", "--prune", "-n"]).unwrap();
+    match m.command {
+        Commands::Missing { target, prune, dry_run, .. } => {
+            assert_eq!(target.as_deref(), Some("hdd_archive_f:._"));
+            assert!(prune);
+            assert!(dry_run);
+        }
+        other => panic!("expected Missing, got {other:?}"),
+    }
+
+    // Step C-3: import (`im`, unambiguous after Step C-5) & backup (`ba`) with merged options
+    let im = Cli::try_parse_from([
+        "wingpv",
+        "im",
+        r"L:\DCIM",
+        "--to",
+        "ssd_hot_j",
+        "--event",
+        "Tsuiki",
+        "--layout",
+        "YYYY-MM-DD",
+        "--no-camera-dir",
+        "--no-sidecars",
+        "--workers",
+        "8",
+        "-n",
+    ])
+    .unwrap();
+    match im.command {
+        Commands::Import(args) => {
+            assert_eq!(args.to.as_deref(), Some("ssd_hot_j"));
+            assert_eq!(args.event.as_deref(), Some("Tsuiki"));
+            assert_eq!(args.layout, "YYYY-MM-DD");
+            assert!(args.no_camera_dir);
+            assert!(args.no_sidecars);
+            assert_eq!(args.workers, Some(8));
+            assert!(args.dry_run);
+        }
+        other => panic!("expected Import, got {other:?}"),
+    }
+
+    let ba = Cli::try_parse_from([
+        "wingpv",
+        "ba",
+        "ssd_hot_j:2026/",
+        "--to",
+        "nas_backup",
+        "--skip-exported",
+        "--no-sidecars",
+        "--limit",
+        "100",
+        "--cooldown-every",
+        "50",
+        "--cooldown-secs",
+        "5",
+        "-n",
+    ])
+    .unwrap();
+    match ba.command {
+        Commands::Backup(args) => {
+            assert_eq!(args.target.as_deref(), Some("ssd_hot_j:2026/"));
+            assert_eq!(args.to.as_deref(), Some("nas_backup"));
+            assert!(args.skip_exported);
+            assert!(args.no_sidecars);
+            assert_eq!(args.limit, 100);
+            assert_eq!(args.cooldown_every, 50);
+            assert_eq!(args.cooldown_secs, 5);
+            assert!(args.dry_run);
+        }
+        other => panic!("expected Backup, got {other:?}"),
+    }
+
+    // Batch A: duplicates supports `<storage>:<path>` + `--path`, and redundant `--storage`/`--from` are removed
+    let dup_p = Cli::try_parse_from([
+        "wingpv",
+        "dup",
+        "hdd_archive_f:2017/",
+        "--path",
+        "2017_05",
+        "--quarantine",
+        "-n",
+    ])
+    .unwrap();
+    match dup_p.command {
+        Commands::Duplicates {
+            target,
+            path,
+            quarantine,
+            dry_run,
+            ..
+        } => {
+            assert_eq!(target.as_deref(), Some("hdd_archive_f:2017/"));
+            assert_eq!(path.as_deref(), Some("2017_05"));
+            assert!(quarantine);
+            assert!(dry_run);
+        }
+        other => panic!("expected Duplicates, got {other:?}"),
+    }
+    assert!(Cli::try_parse_from(["wingpv", "dup", "--storage", "hdd_archive_f"]).is_err());
+    assert!(Cli::try_parse_from(["wingpv", "scan", "--storage", "hdd_archive_f"]).is_err());
+    assert!(Cli::try_parse_from(["wingpv", "backup", "--from", "ssd_hot_j"]).is_err());
+
+    // Removed redundant commands must be rejected cleanly
+    assert!(Cli::try_parse_from(["wingpv", "ingest", r"L:\DCIM"]).is_err());
+    assert!(Cli::try_parse_from(["wingpv", "sync-backup", "--to", "nas"]).is_err());
+
+    // Step C-4: stats nested subcommands (`storage` / `gear` / `photos`) + abbreviations
+    let st_summary = Cli::try_parse_from(["wingpv", "stats", "--percent"]).unwrap();
+    match st_summary.command {
+        Commands::Stats(args) => {
+            assert!(args.subcommand.is_none());
+            assert!(args.percent);
+        }
+        other => panic!("expected Stats, got {other:?}"),
+    }
+
+    let st_storage = Cli::try_parse_from([
+        "wingpv",
+        "stats",
+        "s",
+        "--coverage",
+        "--coverage-metric",
+        "bytes",
+        "--export-svg",
+        "cov.svg",
+    ])
+    .unwrap();
+    match st_storage.command {
+        Commands::Stats(args) => match args.subcommand {
+            Some(StatsSubcommand::Storage {
+                coverage,
+                coverage_metric,
+                export_svg,
+                ..
+            }) => {
+                assert!(coverage);
+                assert_eq!(coverage_metric, CoverageMetric::Bytes);
+                assert_eq!(export_svg.as_deref(), Some(Path::new("cov.svg")));
+            }
+            other => panic!("expected StatsSubcommand::Storage, got {other:?}"),
+        },
+        other => panic!("expected Stats, got {other:?}"),
+    }
+
+    let st_gear = Cli::try_parse_from([
+        "wingpv",
+        "stats",
+        "g",
+        "--history",
+        "--cost",
+        "--split-extenders",
+        "--year",
+        "2025",
+        "--export-svg",
+        "gear.svg",
+    ])
+    .unwrap();
+    match st_gear.command {
+        Commands::Stats(args) => {
+            assert_eq!(args.year.as_deref(), Some("2025"));
+            match args.subcommand {
+                Some(StatsSubcommand::Gear {
+                    history,
+                    cost,
+                    split_extenders,
+                    export_svg,
+                    ..
+                }) => {
+                    assert!(history);
+                    assert!(cost);
+                    assert!(split_extenders);
+                    assert_eq!(export_svg.as_deref(), Some(Path::new("gear.svg")));
+                }
+                other => panic!("expected StatsSubcommand::Gear, got {other:?}"),
+            }
+        }
+        other => panic!("expected Stats, got {other:?}"),
+    }
+
+    let st_photos = Cli::try_parse_from([
+        "wingpv",
+        "stats",
+        "p",
+        "--by-year",
+        "--focal",
+        "--35mm",
+        "--camera",
+        "R5",
+    ])
+    .unwrap();
+    match st_photos.command {
+        Commands::Stats(args) => {
+            assert_eq!(args.camera.as_deref(), Some("R5"));
+            match args.subcommand {
+                Some(StatsSubcommand::Photos {
+                    by_year,
+                    focal,
+                    focal_35mm,
+                }) => {
+                    assert!(by_year);
+                    assert!(focal);
+                    assert!(focal_35mm);
+                }
+                other => panic!("expected StatsSubcommand::Photos, got {other:?}"),
+            }
+        }
+        other => panic!("expected Stats, got {other:?}"),
+    }
+
+    // Step C-5: db & manifest nested subcommands + abbreviations
+    let db_init = Cli::try_parse_from(["wingpv", "db", "i", "--write-config"]).unwrap();
+    match db_init.command {
+        Commands::Db(args) => match args.subcommand {
+            DbSubcommand::Init { write_config } => assert!(write_config),
+            other => panic!("expected DbSubcommand::Init, got {other:?}"),
+        },
+        other => panic!("expected Db, got {other:?}"),
+    }
+
+    let db_norm = Cli::try_parse_from(["wingpv", "db", "n", "-n"]).unwrap();
+    match db_norm.command {
+        Commands::Db(args) => match args.subcommand {
+            DbSubcommand::NormalizeLenses { dry_run } => assert!(dry_run),
+            other => panic!("expected DbSubcommand::NormalizeLenses, got {other:?}"),
+        },
+        other => panic!("expected Db, got {other:?}"),
+    }
+
+    let man_imp =
+        Cli::try_parse_from(["wingpv", "man", "i", "-", "--storage", "nas_backup"]).unwrap();
+    match man_imp.command {
+        Commands::Manifest(args) => match args.subcommand {
+            ManifestSubcommand::Import { input, storage } => {
+                assert_eq!(input, PathBuf::from("-"));
+                assert_eq!(storage.as_deref(), Some("nas_backup"));
+            }
+            other => panic!("expected ManifestSubcommand::Import, got {other:?}"),
+        },
+        other => panic!("expected Manifest, got {other:?}"),
+    }
+
+    // Old flat maintenance commands must be rejected cleanly
+    assert!(Cli::try_parse_from(["wingpv", "init"]).is_err());
+    assert!(Cli::try_parse_from(["wingpv", "status"]).is_err());
+    assert!(Cli::try_parse_from(["wingpv", "import-manifest", "-"]).is_err());
+}
+
+#[test]
+fn derivatives_unlink_restores_independent_original_asset() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("test.db");
+    let root = dir.path().join("hot");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let toml_text = format!(
+        r#"[general]
+db_path = "{}"
+[host]
+id = "host1"
+name = "Host 1"
+[[storages]]
+id = "hot"
+root = "{}"
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+"#,
+        db_path.to_string_lossy().replace('\\', "/"),
+        root.to_string_lossy().replace('\\', "/")
+    );
+    std::fs::write(&cfg_path, toml_text).unwrap();
+
+    let p_raw = root.join("IMG_0001.CR3");
+    std::fs::write(&p_raw, b"raw-bytes-original").unwrap();
+
+    // Seed RAW with captured_at via manifest import so link_derivative_jpegs sees it
+    let manifest1 = dir.path().join("m1.jsonl");
+    let rec_raw = ScanManifestRecord {
+        storage_id: "hot".into(),
+        rel_path: "IMG_0001.CR3".into(),
+        file_name: "IMG_0001.CR3".into(),
+        file_stem: "IMG_0001".into(),
+        ext: ".cr3".into(),
+        byte_size: 18,
+        mtime_ns: 1_700_000_000,
+        ctime_ns: None,
+        media_kind: MediaKind::Raw,
+        format: "cr3".into(),
+        hash_algo: HashAlgorithm::Blake3,
+        hash_hex: "a".repeat(64),
+        partial_hash: None,
+        metadata: Some(ExtractedMetadata {
+            extractor: "native-exif".into(),
+            captured_at: Some("2025-05-01T10:00:00".into()),
+            camera_model: Some("Canon EOS R5".into()),
+            ..Default::default()
+        }),
+    };
+    std::fs::write(&manifest1, format!("{}\n", serde_json::to_string(&rec_raw).unwrap()))
+        .unwrap();
+    cmd_import_manifest(&cfg_path, &manifest1, Some("hot"), true, OutputFormat::Json).unwrap();
+
+    let db = Database::open_read_only(&db_path).unwrap();
+    let raw_asset_id = db
+        .get_file_conflict_detail("hot", "IMG_0001.CR3")
+        .unwrap()
+        .unwrap()
+        .asset_id
+        .unwrap();
+    drop(db);
+
+    // Add a WPV_<ASSETID>_ derivative JPEG with matching captured_at and link it
+    let jpg_name = format!("WPV_{raw_asset_id:06}_IMG_0001.JPG");
+    let jpg_stem = format!("WPV_{raw_asset_id:06}_IMG_0001");
+    let p_jpg = root.join(&jpg_name);
+    std::fs::write(&p_jpg, b"exported-jpeg-bytes").unwrap();
+    let rec_jpg = ScanManifestRecord {
+        storage_id: "hot".into(),
+        rel_path: jpg_name.clone(),
+        file_name: jpg_name.clone(),
+        file_stem: jpg_stem,
+        ext: ".jpg".into(),
+        byte_size: 19,
+        mtime_ns: 1_700_000_001,
+        ctime_ns: None,
+        media_kind: MediaKind::Image,
+        format: "jpeg".into(),
+        hash_algo: HashAlgorithm::Blake3,
+        hash_hex: "b".repeat(64),
+        partial_hash: None,
+        metadata: Some(ExtractedMetadata {
+            extractor: "native-exif".into(),
+            captured_at: Some("2025-05-01T10:00:00".into()),
+            camera_model: Some("Canon EOS R5".into()),
+            ..Default::default()
+        }),
+    };
+    let manifest2 = dir.path().join("m2.jsonl");
+    std::fs::write(&manifest2, format!("{}\n", serde_json::to_string(&rec_jpg).unwrap()))
+        .unwrap();
+    cmd_import_manifest(&cfg_path, &manifest2, Some("hot"), true, OutputFormat::Json).unwrap();
+
+    let mut db = Database::open(&db_path).unwrap();
+    let link_rep = db
+        .link_derivative_jpegs(&DerivativeLinkOptions {
+            dry_run: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(link_rep.linked_files, 1);
+    let linked = db
+        .get_file_conflict_detail("hot", &jpg_name)
+        .unwrap()
+        .unwrap();
+    assert_eq!(linked.role, "exported");
+    assert_eq!(linked.asset_id, Some(raw_asset_id));
+    drop(db);
+
+    // 1. Dry-run unlink must not mutate DB
+    cmd_derivatives_unlink(
+        &cfg_path,
+        Some("hot"),
+        Some(&jpg_name),
+        None,
+        true,
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    let db = Database::open_read_only(&db_path).unwrap();
+    let after_dry = db
+        .get_file_conflict_detail("hot", &jpg_name)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_dry.role, "exported");
+    assert_eq!(after_dry.asset_id, Some(raw_asset_id));
+    drop(db);
+
+    // 2. Apply unlink: role becomes 'original' under a new independent asset_id
+    cmd_derivatives_unlink(
+        &cfg_path,
+        Some("hot"),
+        Some(&jpg_name),
+        None,
+        false,
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    let db = Database::open_read_only(&db_path).unwrap();
+    let after_unlink = db
+        .get_file_conflict_detail("hot", &jpg_name)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_unlink.role, "original");
+    assert!(after_unlink.asset_id.is_some());
+    assert_ne!(after_unlink.asset_id, Some(raw_asset_id));
+    // Disk files untouched
+    assert!(p_raw.is_file());
+    assert!(p_jpg.is_file());
+}
+
+#[test]
+fn codex_review_regressions_prefix_limits_and_journal_isolation() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("test.db");
+    let hot_root = dir.path().join("hot");
+    std::fs::create_dir_all(hot_root.join("2017")).unwrap();
+    std::fs::create_dir_all(hot_root.join("old/2017")).unwrap();
+    std::fs::create_dir_all(hot_root.join("20170")).unwrap();
+
+    let p_in = hot_root.join("2017/a.jpg");
+    let p_nested = hot_root.join("old/2017/b.jpg");
+    let p_sibling = hot_root.join("20170/c.jpg");
+    std::fs::write(&p_in, b"file-a-2017").unwrap();
+    std::fs::write(&p_nested, b"file-b-old-2017").unwrap();
+    std::fs::write(&p_sibling, b"file-c-20170").unwrap();
+
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let toml_text = format!(
+        r#"[general]
+db_path = "{}"
+[host]
+id = "host1"
+name = "Host 1"
+[[storages]]
+id = "hot_test"
+root = "{}"
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+"#,
+        db_path.to_string_lossy().replace('\\', "/"),
+        hot_root.to_string_lossy().replace('\\', "/")
+    );
+    std::fs::write(&cfg_path, toml_text).unwrap();
+
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: None,
+            full: true,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+
+    // Regression #3: `path_prefix` ("2017/") MUST only match `2017/a.jpg`,
+    // NEVER `old/2017/b.jpg` or `20170/c.jpg`.
+    let db = Database::open_read_only(&db_path).unwrap();
+    let prefix_rows = db
+        .find(&FindFilter {
+            storage_id: Some("hot_test".into()),
+            path_prefix: Some("2017/".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(prefix_rows.len(), 1);
+    assert_eq!(prefix_rows[0].rel_path, "2017/a.jpg");
+
+    // Regression #5: `find` with `limit: Some(0)` or `None` returns ALL 3 rows (not 1),
+    // and negative `--limit -1` is rejected by clap.
+    let all_zero = db
+        .find(&FindFilter {
+            limit: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all_zero.len(), 3);
+    assert!(Cli::try_parse_from(["wingpv", "find", "--limit", "-1"]).is_err());
+    drop(db);
+
+    // Regression #4: `missing --prune --limit 1` deletes at most 1 of 3 missing records
+    std::fs::remove_file(&p_in).unwrap();
+    std::fs::remove_file(&p_nested).unwrap();
+    std::fs::remove_file(&p_sibling).unwrap();
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: None,
+            full: false,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+
+    cmd_prune_missing(
+        &cfg_path,
+        Some("hot_test".into()),
+        None,
+        None,
+        Some(1),
+        Some(1),
+        false,
+        false,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    let db = Database::open_read_only(&db_path).unwrap();
+    let remaining_missing = db
+        .find(&FindFilter {
+            presence: Some("missing".into()),
+            limit: None,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(remaining_missing.len(), 2);
+    drop(db);
+
+    // Regression #1: `journal --ack <ID>` MUST NOT reconcile unrelated `planned` entries
+    let db = Database::open(&db_path).unwrap();
+    let planned_id = db
+        .insert_journal_entry(&JournalEntryInput {
+            op_group_id: "g-planned".into(),
+            op_type: "backup".into(),
+            state: "planned".into(),
+            host_id: Some("host1".into()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("hot_test".into()),
+            src_rel_path: Some("2017/a.jpg".into()),
+            dst_storage_id: None,
+            dst_rel_path: None,
+            expected_algo: None,
+            expected_hash: None,
+            actual_hash: None,
+            byte_size: None,
+            error_message: None,
+        })
+        .unwrap();
+    let failed_id = db
+        .insert_journal_entry(&JournalEntryInput {
+            op_group_id: "g-failed".into(),
+            op_type: "backup".into(),
+            state: "failed".into(),
+            host_id: Some("host1".into()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("hot_test".into()),
+            src_rel_path: Some("2017/b.jpg".into()),
+            dst_storage_id: None,
+            dst_rel_path: None,
+            expected_algo: None,
+            expected_hash: None,
+            actual_hash: None,
+            byte_size: None,
+            error_message: Some("simulated error".into()),
+        })
+        .unwrap();
+    drop(db);
+
+    cmd_recover(
+        &cfg_path,
+        RecoverOpts {
+            reconcile_incomplete: false,
+            cleanup_tmp: false,
+            storage_filter: None,
+            min_age_mins: 30,
+            limit: None,
+            resolve_failed: false,
+            ack_ids: &[failed_id.to_string()],
+            ignore_ids: &[],
+            reason: Some("acked only failed_id"),
+            dry_run: false,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+
+    let db = Database::open_read_only(&db_path).unwrap();
+    assert_eq!(
+        db.get_journal_entry(failed_id).unwrap().unwrap().state,
+        "resolved"
+    );
+    // Unrelated `planned` entry MUST remain untouched!
+    assert_eq!(
+        db.get_journal_entry(planned_id).unwrap().unwrap().state,
+        "planned"
+    );
+}
+
+#[test]
+fn sharded_backup_domain_sealed_target_and_restore_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let hot_root = dir.path().join("hot");
+    let dst_restore_root = dir.path().join("restored");
+    let nas1_root = dir.path().join("nas1_sealed");
+    let nas2_root = dir.path().join("nas2_active");
+    std::fs::create_dir_all(hot_root.join("2024")).unwrap();
+    std::fs::create_dir_all(hot_root.join("2025/event_a")).unwrap();
+    std::fs::create_dir_all(hot_root.join("2025/event_b")).unwrap();
+    std::fs::create_dir_all(&dst_restore_root).unwrap();
+    std::fs::create_dir_all(nas1_root.join("2024")).unwrap();
+    std::fs::create_dir_all(&nas2_root).unwrap();
+
+    let p2024 = hot_root.join("2024/OLD_0001.JPG");
+    let p2025a = hot_root.join("2025/event_a/NEW_0001.JPG");
+    let p2025b = hot_root.join("2025/event_b/NEW_0002.JPG");
+    std::fs::write(&p2024, b"old-2024-photo-bytes").unwrap();
+    std::fs::write(&p2025a, b"new-2025-event-a-bytes").unwrap();
+    std::fs::write(&p2025b, b"new-2025-event-b-bytes").unwrap();
+    // Pre-existing backup on sealed nas1
+    std::fs::write(nas1_root.join("2024/OLD_0001.JPG"), b"old-2024-photo-bytes").unwrap();
+
+    let db_path = dir.path().join("shard_test.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let toml_text = format!(
+        r#"[host]
+id = "host1"
+name = "Host 1"
+
+[general]
+db_path = '{}'
+log_dir = '{}'
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+
+[[storages]]
+id = "hdd_restore"
+root = '{}'
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-hdd"
+
+[[storages]]
+id = "nas_1"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-1"
+backup_domain = "nas_main"
+sealed = true
+
+[[storages]]
+id = "nas_2"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-2"
+backup_domain = "nas_main"
+sealed = false
+"#,
+        db_path.display(),
+        dir.path().join("logs").display(),
+        hot_root.display(),
+        dst_restore_root.display(),
+        nas1_root.display(),
+        nas2_root.display(),
+    );
+    std::fs::write(&cfg_path, toml_text).unwrap();
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host("host1", "Host 1", "windows").unwrap();
+    for s in &cfg.storages {
+        db.upsert_storage(s, "host1", StorageStatus::Online).unwrap();
+    }
+    let h2024 = hash_file(&p2024, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+    let h2025a = hash_file(&p2025a, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+    let h2025b = hash_file(&p2025b, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+
+    let mk = |st: &str, rel: &str, h: &str, sz: u64, role: FileRole| UpsertFileInput {
+        storage_id: st.into(),
+        rel_path: rel.into(),
+        file_name: rel.rsplit('/').next().unwrap_or(rel).into(),
+        file_stem: "IMG".into(),
+        ext: "jpg".into(),
+        byte_size: sz,
+        mtime_ns: 100,
+        ctime_ns: None,
+        media_kind: MediaKind::Image,
+        format: "jpeg".into(),
+        role,
+        hash_algo: HashAlgorithm::Blake3,
+        hash_hex: h.into(),
+        partial_hash: None,
+        metadata: None,
+    };
+    let r1 = db.start_scan_run("ssd_hot", "full").unwrap();
+    db.upsert_scanned_batch(
+        &[
+            mk("ssd_hot", "2024/OLD_0001.JPG", &h2024, 20, FileRole::Original),
+            mk("ssd_hot", "2025/event_a/NEW_0001.JPG", &h2025a, 22, FileRole::Original),
+            mk("ssd_hot", "2025/event_b/NEW_0002.JPG", &h2025b, 22, FileRole::Original),
+        ],
+        r1,
+    )
+    .unwrap();
+    let r2 = db.start_scan_run("nas_1", "full").unwrap();
+    db.upsert_scanned_batch(
+        &[mk("nas_1", "2024/OLD_0001.JPG", &h2024, 20, FileRole::Backup)],
+        r2,
+    )
+    .unwrap();
+    let orig_asset_id = db
+        .find(&FindFilter {
+            storage_id: Some("ssd_hot".into()),
+            path_contains: Some("OLD_0001".into()),
+            ..Default::default()
+        })
+        .unwrap()[0]
+        .asset_id;
+    drop(db);
+
+    // 1. Explicit `--to nas_1` (sealed = true) MUST fail closed!
+    let sealed_args = BackupArgs {
+        target: None,
+        to: Some("nas_1".into()),
+        restore: None,
+        date: None,
+        since: None,
+        until: None,
+        skip_exported: false,
+        no_sidecars: false,
+        limit: 0,
+        cooldown_every: 0,
+        cooldown_secs: 0,
+        yes: true,
+        dry_run: false,
+    };
+    assert!(cmd_backup(&cfg_path, &sealed_args, true, OutputFormat::Json).is_err());
+
+    // 2. Folder-targeted priority backup `ssd_hot:2025/event_a` copies ONLY event_a to nas_2
+    //    and NEVER re-copies 2024/OLD_0001.JPG (already in backup_domain = "nas_main" via nas_1)!
+    let target_args = BackupArgs {
+        target: Some("ssd_hot:2025/event_a".into()),
+        to: None,
+        restore: None,
+        date: None,
+        since: None,
+        until: None,
+        skip_exported: false,
+        no_sidecars: false,
+        limit: 0,
+        cooldown_every: 0,
+        cooldown_secs: 0,
+        yes: true,
+        dry_run: false,
+    };
+    cmd_backup(&cfg_path, &target_args, true, OutputFormat::Json).unwrap();
+    assert!(nas2_root.join("2025/event_a/NEW_0001.JPG").is_file());
+    assert!(!nas2_root.join("2025/event_b/NEW_0002.JPG").exists());
+    assert!(!nas2_root.join("2024/OLD_0001.JPG").exists());
+
+    // 3. Full backup copies remaining 2025/event_b to nas_2, still skipping 2024/OLD_0001.JPG!
+    let full_args = BackupArgs {
+        target: None,
+        to: None,
+        restore: None,
+        date: None,
+        since: None,
+        until: None,
+        skip_exported: false,
+        no_sidecars: false,
+        limit: 0,
+        cooldown_every: 0,
+        cooldown_secs: 0,
+        yes: true,
+        dry_run: false,
+    };
+    cmd_backup(&cfg_path, &full_args, true, OutputFormat::Json).unwrap();
+    assert!(nas2_root.join("2025/event_b/NEW_0002.JPG").is_file());
+    assert!(!nas2_root.join("2024/OLD_0001.JPG").exists());
+
+    // 4. Stats count nas_1 + nas_2 as ONE logical backup_domain ("nas_main") covering all 3 contents!
+    let db = Database::open_read_only(&db_path).unwrap();
+    let st = db.stats().unwrap();
+    assert_eq!(st.backed_up_contents, 3);
+    assert_eq!(st.backed_up_2plus_domains, 0);
+    assert_eq!(st.by_backup_domain.len(), 1);
+    assert_eq!(st.by_backup_domain[0].label, "nas_main");
+    assert_eq!(st.by_backup_domain[0].count, 3);
+    drop(db);
+
+    // 5. `backup --restore nas_1:2024/ --to hdd_restore` restores from sealed nas_1 preserving Asset ID!
+    let restore_args = BackupArgs {
+        target: None,
+        to: Some("hdd_restore".into()),
+        restore: Some("nas_1:2024/".into()),
+        date: None,
+        since: None,
+        until: None,
+        skip_exported: false,
+        no_sidecars: false,
+        limit: 0,
+        cooldown_every: 0,
+        cooldown_secs: 0,
+        yes: true,
+        dry_run: false,
+    };
+    cmd_backup(&cfg_path, &restore_args, true, OutputFormat::Json).unwrap();
+    assert!(dst_restore_root.join("2024/OLD_0001.JPG").is_file());
+    assert!(nas1_root.join("2024/OLD_0001.JPG").is_file());
+
+    let db = Database::open_read_only(&db_path).unwrap();
+    let restored_rows = db
+        .find(&FindFilter {
+            storage_id: Some("hdd_restore".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(restored_rows.len(), 1);
+    assert_eq!(restored_rows[0].rel_path, "2024/OLD_0001.JPG");
+    assert_eq!(restored_rows[0].asset_id, orig_asset_id);
+    assert_eq!(restored_rows[0].role, "original");
+}
+
+#[test]
+fn conflict_diagnose_and_resolve_quarantine_trash_work() {
+    let dir = tempdir().unwrap();
+    let hot_root = dir.path().join("ssd_hot");
+    let nas_root = dir.path().join("nas_bak");
+    std::fs::create_dir_all(hot_root.join("2011/09")).unwrap();
+    std::fs::create_dir_all(nas_root.join("2011/09")).unwrap();
+
+    // 1) Corrupt (all-zero) CR2 on ssd_hot vs valid CR2 header on nas_bak (same byte size!)
+    let corrupt_cr2 = vec![0u8; 256];
+    let mut valid_cr2 = vec![0x42u8; 256];
+    valid_cr2[..12].copy_from_slice(b"II*\0\x10\0\0\0CR\x02\0");
+    let p_hot_cr2 = hot_root.join("2011/09/_MG_3822.CR2");
+    let p_nas_cr2 = nas_root.join("2011/09/_MG_3822.CR2");
+    std::fs::write(&p_hot_cr2, &corrupt_cr2).unwrap();
+    std::fs::write(&p_nas_cr2, &valid_cr2).unwrap();
+
+    // 2) Two valid but differing JPEGs on ssd_hot vs nas_bak
+    let mut jpg_a = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    jpg_a.extend_from_slice(&[0x11u8; 64]);
+    jpg_a.extend_from_slice(&[0xFF, 0xD9]);
+    let mut jpg_b = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    jpg_b.extend_from_slice(&[0x22u8; 64]);
+    jpg_b.extend_from_slice(&[0xFF, 0xD9]);
+    let p_hot_jpg = hot_root.join("2011/09/IMG_0001.JPG");
+    let p_nas_jpg = nas_root.join("2011/09/IMG_0001.JPG");
+    std::fs::write(&p_hot_jpg, &jpg_a).unwrap();
+    std::fs::write(&p_nas_jpg, &jpg_b).unwrap();
+
+    let db_path = dir.path().join("vault.sqlite");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let toml_text = format!(
+        r#"[host]
+id = "host1"
+name = "Host 1"
+
+[general]
+db_path = '{}'
+log_dir = '{}'
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+
+[[storages]]
+id = "nas_bak"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-1"
+"#,
+        db_path.display(),
+        dir.path().join("logs").display(),
+        hot_root.display(),
+        nas_root.display(),
+    );
+    std::fs::write(&cfg_path, toml_text).unwrap();
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host("host1", "Host 1", "windows").unwrap();
+    for s in &cfg.storages {
+        db.upsert_storage(s, "host1", StorageStatus::Online).unwrap();
+    }
+    let upsert_one = |db: &mut Database, storage_id: &str, rel_path: &str, path: &Path, ext: &str, fmt: &str| {
+        let h = hash_file(path, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+        let meta = std::fs::metadata(path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let rec = UpsertFileInput {
+            storage_id: storage_id.into(),
+            rel_path: rel_path.into(),
+            file_name: name,
+            file_stem: stem,
+            ext: ext.into(),
+            byte_size: meta.len(),
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: fmt.into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: h,
+            partial_hash: None,
+            metadata: None,
+        };
+        let run_id = db.start_scan_run(storage_id, "full").unwrap();
+        db.upsert_scanned_batch(&[rec], run_id).unwrap();
+    };
+    upsert_one(&mut db, "ssd_hot", "2011/09/_MG_3822.CR2", &p_hot_cr2, "cr2", "cr2");
+    upsert_one(&mut db, "nas_bak", "2011/09/_MG_3822.CR2", &p_nas_cr2, "cr2", "cr2");
+    upsert_one(&mut db, "ssd_hot", "2011/09/IMG_0001.JPG", &p_hot_jpg, "jpg", "jpeg");
+    upsert_one(&mut db, "nas_bak", "2011/09/IMG_0001.JPG", &p_nas_jpg, "jpg", "jpeg");
+
+    // 1. Diagnose verifies CR2 is SRC CORRUPT with first_diff_offset == Some(0),
+    //    and JPG is BOTH VALID (DIFF).
+    let pairs = db.list_same_path_conflicts("ssd_hot", "nas_bak", None).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let cr2_pair = pairs.iter().find(|(s, _)| s.rel_path.ends_with(".CR2")).unwrap();
+    let cr2_diag = diagnose_conflict_pair(&cfg, &cr2_pair.0, &cr2_pair.1);
+    assert_eq!(cr2_diag.verdict, "SRC CORRUPT");
+    assert_eq!(cr2_diag.first_diff_offset, Some(0));
+
+    let jpg_pair = pairs.iter().find(|(s, _)| s.rel_path.ends_with(".JPG")).unwrap();
+    let jpg_diag = diagnose_conflict_pair(&cfg, &jpg_pair.0, &jpg_pair.1);
+    assert_eq!(jpg_diag.verdict, "BOTH VALID (DIFF)");
+    drop(db);
+
+    // 1b. `--resolve use-backup` rejects same storage (`--backup ssd_hot`) Fail Closed,
+    //     and auto-infers unique conflicting backup (`nas_bak`) when `--backup` is omitted.
+    let same_storage_use_backup = ConflictArgs {
+        target: Some("ssd_hot:2011/09/_MG_3822.CR2".into()),
+        list: false,
+        backup: Some("ssd_hot".into()),
+        diagnose: false,
+        only_corrupt: false,
+        allow_last_copy: false,
+        resolve: Some(ResolveConflictMode::UseBackup),
+        journal_id: None,
+        quarantine_dir: None,
+        allow_larger_src: false,
+        suffix: "local".into(),
+        yes: true,
+        dry_run: true,
+        limit: 100,
+    };
+    assert!(cmd_conflict(&cfg_path, &same_storage_use_backup, true, OutputFormat::Json).is_err());
+
+    let auto_backup_dry_run = ConflictArgs {
+        backup: None,
+        ..same_storage_use_backup
+    };
+    cmd_conflict(&cfg_path, &auto_backup_dry_run, true, OutputFormat::Json).unwrap();
+
+    // 2. `--resolve trash --only-corrupt` fails closed without `--allow-last-copy`
+    let trash_no_flag = ConflictArgs {
+        target: Some("ssd_hot:2011/09".into()),
+        list: false,
+        backup: Some("nas_bak".into()),
+        diagnose: false,
+        only_corrupt: true,
+        allow_last_copy: false,
+        resolve: Some(ResolveConflictMode::Trash),
+        journal_id: None,
+        quarantine_dir: None,
+        allow_larger_src: false,
+        suffix: "local".into(),
+        yes: true,
+        dry_run: false,
+        limit: 100,
+    };
+    assert!(cmd_conflict(&cfg_path, &trash_no_flag, true, OutputFormat::Json).is_err());
+    assert!(p_hot_cr2.is_file());
+
+    // 3. With `--allow-last-copy --yes`, ONLY corrupt CR2 is moved to `.wing-photovault-trash/`!
+    let mut trash_ok = trash_no_flag;
+    trash_ok.allow_last_copy = true;
+    cmd_conflict(&cfg_path, &trash_ok, true, OutputFormat::Json).unwrap();
+    assert!(!p_hot_cr2.exists());
+    assert!(p_nas_cr2.is_file());
+    assert!(p_hot_jpg.is_file());
+    assert!(hot_root.join(TRASH_DIR_NAME).is_dir());
+
+    // 4. `--resolve quarantine --allow-last-copy --yes` moves remaining JPG to `.wing-photovault-quarantine/`
+    let quarantine_args = ConflictArgs {
+        target: Some("ssd_hot:2011/09/IMG_0001.JPG".into()),
+        list: false,
+        backup: Some("nas_bak".into()),
+        diagnose: false,
+        only_corrupt: false,
+        allow_last_copy: true,
+        resolve: Some(ResolveConflictMode::Quarantine),
+        journal_id: None,
+        quarantine_dir: None,
+        allow_larger_src: false,
+        suffix: "local".into(),
+        yes: true,
+        dry_run: false,
+        limit: 100,
+    };
+    cmd_conflict(&cfg_path, &quarantine_args, true, OutputFormat::Json).unwrap();
+    assert!(!p_hot_jpg.exists());
+    assert!(p_nas_jpg.is_file());
+    assert!(hot_root.join(QUARANTINE_DIR_NAME).is_dir());
+
+    let db = Database::open_read_only(&db_path).unwrap();
+    assert_eq!(
+        db.list_trash_records(true, false, "2026-01-01T00:00:00Z", Some(100))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(db.list_quarantine_records(true, Some(100)).unwrap().len(), 1);
+}
+
+#[test]
+fn tier_based_move_demote_promote_and_backup_restore_work() {
+    let dir = tempdir().unwrap();
+    let hot_root = dir.path().join("ssd_hot");
+    let warm_root = dir.path().join("ssd_warm");
+    let arch_root = dir.path().join("hdd_archive");
+    let nas_root = dir.path().join("nas_bak");
+    std::fs::create_dir_all(hot_root.join("2024/2024_06_15")).unwrap();
+    std::fs::create_dir_all(hot_root.join("2025/2025_03_01")).unwrap();
+    std::fs::create_dir_all(&warm_root).unwrap();
+    std::fs::create_dir_all(&arch_root).unwrap();
+    std::fs::create_dir_all(nas_root.join("2024/2024_06_15")).unwrap();
+    std::fs::create_dir_all(nas_root.join("2025/2025_03_01")).unwrap();
+
+    let p2024_hot = hot_root.join("2024/2024_06_15/IMG_2024.JPG");
+    let p2024_nas = nas_root.join("2024/2024_06_15/IMG_2024.JPG");
+    let p2025_hot = hot_root.join("2025/2025_03_01/IMG_2025.JPG");
+    let p2025_nas = nas_root.join("2025/2025_03_01/IMG_2025.JPG");
+    std::fs::write(&p2024_hot, b"photo-2024-06-15-payload").unwrap();
+    std::fs::write(&p2024_nas, b"photo-2024-06-15-payload").unwrap();
+    std::fs::write(&p2025_hot, b"photo-2025-03-01-payload").unwrap();
+    std::fs::write(&p2025_nas, b"photo-2025-03-01-payload").unwrap();
+
+    let db_path = dir.path().join("vault.sqlite");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let toml_text = format!(
+        r#"[host]
+id = "host1"
+name = "Host 1"
+
+[general]
+db_path = '{}'
+log_dir = '{}'
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 100
+
+[[storages]]
+id = "ssd_warm"
+root = '{}'
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 70
+
+[[storages]]
+id = "hdd_archive"
+root = '{}'
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-hdd"
+priority = 30
+
+[[storages]]
+id = "nas_bak"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-1"
+"#,
+        db_path.display(),
+        dir.path().join("logs").display(),
+        hot_root.display(),
+        warm_root.display(),
+        arch_root.display(),
+        nas_root.display(),
+    );
+    std::fs::write(&cfg_path, toml_text).unwrap();
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host("host1", "Host 1", "windows").unwrap();
+    for s in &cfg.storages {
+        db.upsert_storage(s, "host1", StorageStatus::Online).unwrap();
+    }
+    let add = |db: &mut Database, st: &str, rel: &str, p: &Path, cap: &str| {
+        let h = hash_file(p, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+        let meta = std::fs::metadata(p).unwrap();
+        let rec = UpsertFileInput {
+            storage_id: st.into(),
+            rel_path: rel.into(),
+            file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
+            file_stem: p.file_stem().unwrap().to_string_lossy().into_owned(),
+            ext: "jpg".into(),
+            byte_size: meta.len(),
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role: if st == "nas_bak" { FileRole::Backup } else { FileRole::Original },
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: h,
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                captured_at: Some(cap.into()),
+                ..Default::default()
+            }),
+        };
+        let r = db.start_scan_run(st, "full").unwrap();
+        db.upsert_scanned_batch(&[rec], r).unwrap();
+    };
+    add(&mut db, "ssd_hot", "2024/2024_06_15/IMG_2024.JPG", &p2024_hot, "2024-06-15T10:00:00");
+    add(&mut db, "nas_bak", "2024/2024_06_15/IMG_2024.JPG", &p2024_nas, "2024-06-15T10:00:00");
+    add(&mut db, "ssd_hot", "2025/2025_03_01/IMG_2025.JPG", &p2025_hot, "2025-03-01T12:00:00");
+    add(&mut db, "nas_bak", "2025/2025_03_01/IMG_2025.JPG", &p2025_nas, "2025-03-01T12:00:00");
+    let asset_2024 = db
+        .find(&FindFilter {
+            storage_id: Some("ssd_hot".into()),
+            path_contains: Some("IMG_2024".into()),
+            ..Default::default()
+        })
+        .unwrap()[0]
+        .asset_id;
+    drop(db);
+
+    // 1. Cross-tier list (`move -l --date 2024-06-15`) works without specifying a storage
+    let list_args = MoveArgs {
+        src_target: None,
+        dst_storage: None,
+        to: None,
+        demote: None,
+        list_folders: true,
+        year: None,
+        date: Some("2024-06-15".into()),
+        since: None,
+        until: None,
+        older_than_days: None,
+        free: None,
+        free_gb: None,
+        cascade: false,
+        evict_backed_archive: false,
+        allow_unbacked: false,
+        include_pinned: false,
+        workers: Some(1),
+        yes: true,
+        dry_run: false,
+    };
+    cmd_move_dispatch(&cfg_path, &list_args, true, OutputFormat::Json).unwrap();
+
+    // 2. Date-only tier move (`move --date 2024-06-15 --to archive`) moves IMG_2024 from ssd_hot -> hdd_archive
+    let to_archive_args = MoveArgs {
+        to: Some("archive".into()),
+        list_folders: false,
+        ..list_args
+    };
+    cmd_move_dispatch(&cfg_path, &to_archive_args, true, OutputFormat::Json).unwrap();
+    assert!(!p2024_hot.exists());
+    assert!(arch_root.join("2024/2024_06_15/IMG_2024.JPG").is_file());
+    assert!(p2025_hot.is_file());
+
+    // 3. `--demote 1` on `hot` for `--year 2025` moves IMG_2025 from ssd_hot -> ssd_warm
+    let demote_args = MoveArgs {
+        src_target: Some("hot".into()),
+        dst_storage: None,
+        to: None,
+        demote: Some(1),
+        list_folders: false,
+        year: Some("2025".into()),
+        date: None,
+        since: None,
+        until: None,
+        older_than_days: None,
+        free: None,
+        free_gb: None,
+        cascade: false,
+        evict_backed_archive: false,
+        allow_unbacked: false,
+        include_pinned: false,
+        workers: Some(1),
+        yes: true,
+        dry_run: false,
+    };
+    cmd_move_dispatch(&cfg_path, &demote_args, true, OutputFormat::Json).unwrap();
+    assert!(!p2025_hot.exists());
+    assert!(warm_root.join("2025/2025_03_01/IMG_2025.JPG").is_file());
+
+    // 4. Promote back (`move archive --date 2024-06-15 --to hot`) moves IMG_2024 -> ssd_hot preserving Asset ID!
+    let promote_args = MoveArgs {
+        src_target: Some("archive".into()),
+        dst_storage: None,
+        to: Some("hot".into()),
+        demote: None,
+        list_folders: false,
+        year: None,
+        date: Some("2024-06-15".into()),
+        since: None,
+        until: None,
+        older_than_days: None,
+        free: None,
+        free_gb: None,
+        cascade: false,
+        evict_backed_archive: false,
+        allow_unbacked: false,
+        include_pinned: false,
+        workers: Some(1),
+        yes: true,
+        dry_run: false,
+    };
+    cmd_move_dispatch(&cfg_path, &promote_args, true, OutputFormat::Json).unwrap();
+    assert!(p2024_hot.is_file());
+    assert!(!arch_root.join("2024/2024_06_15/IMG_2024.JPG").exists());
+
+    // 5. Moving from backup storage MUST fail closed!
+    let bad_backup_move = MoveArgs {
+        src_target: Some("nas_bak".into()),
+        ..promote_args
+    };
+    assert!(cmd_move_dispatch(&cfg_path, &bad_backup_move, true, OutputFormat::Json).is_err());
+
+    // 6. `backup --restore --date 2025-03-01 --to hot` auto-picks nas_bak + ssd_hot and copies non-destructively!
+    let auto_restore = BackupArgs {
+        target: None,
+        to: Some("hot".into()),
+        restore: Some("auto".into()),
+        date: Some("2025-03-01".into()),
+        since: None,
+        until: None,
+        skip_exported: false,
+        no_sidecars: false,
+        limit: 0,
+        cooldown_every: 0,
+        cooldown_secs: 0,
+        yes: true,
+        dry_run: false,
+    };
+    cmd_backup(&cfg_path, &auto_restore, true, OutputFormat::Json).unwrap();
+    assert!(p2025_hot.is_file());
+    assert!(p2025_nas.is_file());
+
+    let db = Database::open_read_only(&db_path).unwrap();
+    let rows = db
+        .find(&FindFilter {
+            storage_id: Some("ssd_hot".into()),
+            path_contains: Some("IMG_2024".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].asset_id, asset_2024);
+}
+
+#[test]
+fn cascade_move_plans_downstream_first_and_handles_archive_overflow() {
+    assert_eq!(parse_size_bytes("1TB").unwrap(), 1_000_000_000_000);
+    assert_eq!(parse_size_bytes("500GB").unwrap(), 500_000_000_000);
+    assert_eq!(parse_size_bytes("2GiB").unwrap(), 2 * 1_073_741_824);
+    assert!(parse_size_bytes("10XB").is_err());
+
+    let dir = tempdir().unwrap();
+    let hot_root = dir.path().join("ssd_hot");
+    let warm_root = dir.path().join("ssd_warm");
+    let arch_root = dir.path().join("hdd_archive");
+    let nas_root = dir.path().join("nas_bak");
+    std::fs::create_dir_all(hot_root.join("2025/2025_05_01")).unwrap();
+    std::fs::create_dir_all(warm_root.join("2024/2024_04_01")).unwrap();
+    std::fs::create_dir_all(arch_root.join("2020/2020_01_01")).unwrap();
+    std::fs::create_dir_all(arch_root.join("2021/2021_01_01")).unwrap();
+    std::fs::create_dir_all(nas_root.join("2025/2025_05_01")).unwrap();
+    std::fs::create_dir_all(nas_root.join("2024/2024_04_01")).unwrap();
+    std::fs::create_dir_all(nas_root.join("2020/2020_01_01")).unwrap();
+
+    let p_hot = hot_root.join("2025/2025_05_01/HOT.JPG");
+    let p_hot_bak = nas_root.join("2025/2025_05_01/HOT.JPG");
+    let p_warm = warm_root.join("2024/2024_04_01/WARM.JPG");
+    let p_warm_bak = nas_root.join("2024/2024_04_01/WARM.JPG");
+    let p_arch_backed = arch_root.join("2020/2020_01_01/OLD_BACKED.JPG");
+    let p_arch_backed_nas = nas_root.join("2020/2020_01_01/OLD_BACKED.JPG");
+    let p_arch_unbacked = arch_root.join("2021/2021_01_01/UNBACKED.JPG");
+
+    let payload_hot = vec![b'H'; 1000];
+    let payload_warm = vec![b'W'; 1000];
+    let payload_arch_b = vec![b'A'; 1000];
+    let payload_arch_u = vec![b'U'; 1000];
+    std::fs::write(&p_hot, &payload_hot).unwrap();
+    std::fs::write(&p_hot_bak, &payload_hot).unwrap();
+    std::fs::write(&p_warm, &payload_warm).unwrap();
+    std::fs::write(&p_warm_bak, &payload_warm).unwrap();
+    std::fs::write(&p_arch_backed, &payload_arch_b).unwrap();
+    std::fs::write(&p_arch_backed_nas, &payload_arch_b).unwrap();
+    std::fs::write(&p_arch_unbacked, &payload_arch_u).unwrap();
+
+    let db_path = dir.path().join("vault.sqlite");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let toml_text = format!(
+        r#"[host]
+id = "host1"
+name = "Host 1"
+
+[general]
+db_path = '{}'
+log_dir = '{}'
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 100
+
+[[storages]]
+id = "ssd_warm"
+root = '{}'
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 70
+
+[[storages]]
+id = "hdd_archive"
+root = '{}'
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-hdd"
+priority = 30
+
+[[storages]]
+id = "nas_bak"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-1"
+"#,
+        db_path.display(),
+        dir.path().join("logs").display(),
+        hot_root.display(),
+        warm_root.display(),
+        arch_root.display(),
+        nas_root.display(),
+    );
+    std::fs::write(&cfg_path, toml_text).unwrap();
+    let cfg = Config::load(&cfg_path).unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host("host1", "Host 1", "windows").unwrap();
+    for s in &cfg.storages {
+        db.upsert_storage(s, "host1", StorageStatus::Online).unwrap();
+    }
+    let add = |db: &mut Database, st: &str, rel: &str, p: &Path, cap: &str| {
+        let h = hash_file(p, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+        let meta = std::fs::metadata(p).unwrap();
+        let rec = UpsertFileInput {
+            storage_id: st.into(),
+            rel_path: rel.into(),
+            file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
+            file_stem: p.file_stem().unwrap().to_string_lossy().into_owned(),
+            ext: "jpg".into(),
+            byte_size: meta.len(),
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role: if st == "nas_bak" { FileRole::Backup } else { FileRole::Original },
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: h,
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                captured_at: Some(cap.into()),
+                ..Default::default()
+            }),
+        };
+        let r = db.start_scan_run(st, "full").unwrap();
+        db.upsert_scanned_batch(&[rec], r).unwrap();
+    };
+    add(&mut db, "ssd_hot", "2025/2025_05_01/HOT.JPG", &p_hot, "2025-05-01T10:00:00");
+    add(&mut db, "nas_bak", "2025/2025_05_01/HOT.JPG", &p_hot_bak, "2025-05-01T10:00:00");
+    add(&mut db, "ssd_warm", "2024/2024_04_01/WARM.JPG", &p_warm, "2024-04-01T10:00:00");
+    add(&mut db, "nas_bak", "2024/2024_04_01/WARM.JPG", &p_warm_bak, "2024-04-01T10:00:00");
+    add(&mut db, "hdd_archive", "2020/2020_01_01/OLD_BACKED.JPG", &p_arch_backed, "2020-01-01T10:00:00");
+    add(&mut db, "nas_bak", "2020/2020_01_01/OLD_BACKED.JPG", &p_arch_backed_nas, "2020-01-01T10:00:00");
+    add(&mut db, "hdd_archive", "2021/2021_01_01/UNBACKED.JPG", &p_arch_unbacked, "2021-01-01T10:00:00");
+
+    let src_hot = cfg.storages.iter().find(|s| s.id == "ssd_hot").unwrap();
+
+    // Case 1: WARM is full (0 free), ARCHIVE has room (5000 free) -> plans WARM->ARCHIVE FIRST, then HOT->WARM!
+    let mut free_map = std::collections::HashMap::new();
+    free_map.insert("ssd_hot".into(), 100);
+    free_map.insert("ssd_warm".into(), 0);
+    free_map.insert("hdd_archive".into(), 5000);
+    let plan1 = plan_cascade_move(&cfg, &db, src_hot, 1000, &free_map, false, false).unwrap();
+    assert_eq!(plan1.archive_shortfall_bytes, 0);
+    assert!(plan1.archive_evictions.is_empty());
+    assert_eq!(plan1.steps.len(), 2);
+    assert_eq!(plan1.steps[0].stage, "WARM->ARCHIVE");
+    assert_eq!(plan1.steps[1].stage, "HOT->WARM");
+
+    // Case 2: Both WARM and ARCHIVE are full (0 free) -> proposes evicting ONLY backed-up 2020/2020_01_01 (NEVER unbacked 2021)!
+    free_map.insert("hdd_archive".into(), 0);
+    let plan2 = plan_cascade_move(&cfg, &db, src_hot, 1000, &free_map, false, false).unwrap();
+    assert_eq!(plan2.archive_shortfall_bytes, 0);
+    assert_eq!(plan2.archive_evictions.len(), 1);
+    assert_eq!(plan2.archive_evictions[0].folder, "2020/2020_01_01");
+
+    // Case 3: Evict backed-up archive folder safely and verify backup remains intact,
+    //         then re-plan with full ARCHIVE -> Fail Closed shortfall (will NOT evict unbacked 2021)!
+    drop(db);
+    let arch_st = cfg.storages.iter().find(|s| s.id == "hdd_archive").unwrap();
+    let (cnt, freed) = evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").unwrap();
+    assert_eq!(cnt, 1);
+    assert_eq!(freed, 1000);
+    assert!(!p_arch_backed.exists());
+    assert!(p_arch_backed_nas.is_file());
+    assert!(p_arch_unbacked.is_file());
+
+    let db = Database::open_read_only(&db_path).unwrap();
+    let plan3 = plan_cascade_move(&cfg, &db, src_hot, 1000, &free_map, false, false).unwrap();
+    assert!(plan3.archive_evictions.is_empty());
+    assert_eq!(plan3.archive_shortfall_bytes, 1000);
+}

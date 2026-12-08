@@ -1,0 +1,472 @@
+use crate::cli::*;
+use crate::common::*;
+use std::io;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use rayon::prelude::*;
+use serde::Serialize;
+use tracing::warn;
+use wing_photovault_core::config::{Config, StorageConfig};
+use wing_photovault_core::copy::safe_join_rel_path;
+use wing_photovault_core::hashing::hash_file;
+use wing_photovault_core::model::{
+    current_host_os, Presence, StorageStatus,
+};
+use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
+use wing_photovault_db::{
+    Database, JournalEntryInput,
+};
+
+pub(crate) struct VerifyOpts<'a> {
+    pub(crate) storage_filter: Option<&'a str>,
+    pub(crate) older_than_days: Option<u64>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) cooldown_every: usize,
+    pub(crate) cooldown_secs: u64,
+    pub(crate) dry_run: bool,
+    pub(crate) quiet: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct VerifyAnomalyRow {
+    pub(crate) file_id: i64,
+    pub(crate) storage_id: String,
+    pub(crate) rel_path: String,
+    pub(crate) kind: String, // "corrupted" | "modified" | "missing" | "io_error"
+    pub(crate) expected_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) actual_hash: Option<String>,
+    pub(crate) message: String,
+    pub(crate) healthy_copies_elsewhere: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct VerifyStorageReport {
+    pub(crate) storage_id: String,
+    pub(crate) skipped_offline: bool,
+    pub(crate) dry_run: bool,
+    pub(crate) checked: u64,
+    pub(crate) ok: u64,
+    pub(crate) corrupted: u64,
+    pub(crate) modified: u64,
+    pub(crate) missing: u64,
+    pub(crate) io_errors: u64,
+    pub(crate) bytes_read: u64,
+    pub(crate) elapsed_ms: u128,
+    pub(crate) anomalies: Vec<VerifyAnomalyRow>,
+}
+
+
+pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: OutputFormat) -> Result<()> {
+    let cfg = Config::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+
+    let targets: Vec<&StorageConfig> = match opts.storage_filter {
+        Some(id) => cfg.storages.iter().filter(|s| s.id == id).collect(),
+        None => cfg.storages.iter().collect(),
+    };
+    if targets.is_empty() {
+        anyhow::bail!("no matching storages configured in {}", config_path.display());
+    }
+
+    let cutoff_iso = opts.older_than_days.map(|days| {
+        (chrono::Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339()
+    });
+    let op_group_id = format!("verify-{}", chrono::Utc::now().timestamp_millis());
+
+    let mut db = if opts.dry_run {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        let db = Database::open(&cfg.general.db_path)?;
+        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
+        db
+    };
+
+    let mut reports: Vec<VerifyStorageReport> = Vec::new();
+
+    for storage in targets {
+        let started = Instant::now();
+        // Offline != Missing invariant: never mark files missing if storage root is unreachable.
+        if !storage.root.is_dir() {
+            if !opts.dry_run {
+                db.upsert_storage(storage, &cfg.host.id, StorageStatus::Offline)?;
+            }
+            warn!(storage_id = %storage.id, root = %storage.root.display(), "storage offline; skipping verify");
+            reports.push(VerifyStorageReport {
+                storage_id: storage.id.clone(),
+                skipped_offline: true,
+                dry_run: opts.dry_run,
+                checked: 0,
+                ok: 0,
+                corrupted: 0,
+                modified: 0,
+                missing: 0,
+                io_errors: 0,
+                bytes_read: 0,
+                elapsed_ms: started.elapsed().as_millis(),
+                anomalies: Vec::new(),
+            });
+            continue;
+        }
+
+        let expected_vid = storage
+            .volume_id
+            .clone()
+            .or_else(|| db.get_storage_volume_id(&storage.id).ok().flatten());
+        match verify_volume_identity(&storage.root, expected_vid.as_deref()) {
+            VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
+            VolumeCheck::MissingMarker { expected } => {
+                if !opts.dry_run {
+                    db.upsert_storage(storage, &cfg.host.id, StorageStatus::Offline)?;
+                }
+                warn!(
+                    storage_id = %storage.id,
+                    expected_volume_id = %expected,
+                    "volume_id marker missing (Fail Closed); skipping verify"
+                );
+                reports.push(VerifyStorageReport {
+                    storage_id: storage.id.clone(),
+                    skipped_offline: true,
+                    dry_run: opts.dry_run,
+                    checked: 0,
+                    ok: 0,
+                    corrupted: 0,
+                    modified: 0,
+                    missing: 0,
+                    io_errors: 0,
+                    bytes_read: 0,
+                    elapsed_ms: started.elapsed().as_millis(),
+                    anomalies: Vec::new(),
+                });
+                continue;
+            }
+            VolumeCheck::Mismatch { expected, found } => {
+                if !opts.dry_run {
+                    db.upsert_storage(storage, &cfg.host.id, StorageStatus::Offline)?;
+                }
+                warn!(
+                    storage_id = %storage.id,
+                    expected_volume_id = %expected,
+                    found_volume_id = %found,
+                    "wrong removable volume mounted (Fail Closed); skipping verify"
+                );
+                reports.push(VerifyStorageReport {
+                    storage_id: storage.id.clone(),
+                    skipped_offline: true,
+                    dry_run: opts.dry_run,
+                    checked: 0,
+                    ok: 0,
+                    corrupted: 0,
+                    modified: 0,
+                    missing: 0,
+                    io_errors: 0,
+                    bytes_read: 0,
+                    elapsed_ms: started.elapsed().as_millis(),
+                    anomalies: Vec::new(),
+                });
+                continue;
+            }
+        }
+
+        if !opts.dry_run {
+            db.upsert_storage(storage, &cfg.host.id, StorageStatus::Online)?;
+        }
+
+        let candidates =
+            db.select_verify_candidates(&storage.id, cutoff_iso.as_deref(), opts.limit)?;
+        let total = candidates.len() as u64;
+        let workers = cfg.performance.workers_for_storage(storage).max(1);
+
+        let pb = if opts.quiet || total == 0 {
+            ProgressBar::hidden()
+        } else {
+            let p = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr());
+            p.set_style(
+                ProgressStyle::with_template(
+                    "[{elapsed_precise}] verify {prefix} {pos}/{len} ({percent}%) {msg}",
+                )
+                .unwrap_or_else(|_| ProgressStyle::default_bar()),
+            );
+            p.set_prefix(storage.id.clone());
+            p
+        };
+
+        struct CheckAnomaly {
+            cand: wing_photovault_db::VerifyCandidateRow,
+            kind: &'static str,
+            actual_hash: Option<String>,
+            message: String,
+            bytes_read: u64,
+        }
+        enum CheckResult {
+            Ok {
+                file_id: i64,
+                bytes_read: u64,
+            },
+            Anomaly(Box<CheckAnomaly>),
+        }
+
+        let check_one = |cand: wing_photovault_db::VerifyCandidateRow| -> CheckResult {
+            let abs_path = match safe_join_rel_path(&storage.root, &cand.rel_path, false) {
+                Ok(p) => p,
+                Err(err) => {
+                    return CheckResult::Anomaly(Box::new(CheckAnomaly {
+                        cand,
+                        kind: "io_error",
+                        actual_hash: None,
+                        message: format!("invalid rel_path: {err}"),
+                        bytes_read: 0,
+                    }));
+                }
+            };
+            let meta = match std::fs::metadata(&abs_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return CheckResult::Anomaly(Box::new(CheckAnomaly {
+                        cand,
+                        kind: "missing",
+                        actual_hash: None,
+                        message: "file missing on online storage".to_string(),
+                        bytes_read: 0,
+                    }));
+                }
+                Err(err) => {
+                    return CheckResult::Anomaly(Box::new(CheckAnomaly {
+                        cand,
+                        kind: "io_error",
+                        actual_hash: None,
+                        message: format!("metadata error: {err}"),
+                        bytes_read: 0,
+                    }));
+                }
+            };
+            let disk_size = meta.len();
+            let disk_mtime = meta.modified().map(system_time_to_unix_ns).unwrap_or(0);
+
+            match hash_file(&abs_path, cand.hash_algo, false) {
+                Ok(h) => {
+                    if h.hash_hex == cand.expected_hash {
+                        CheckResult::Ok {
+                            file_id: cand.file_id,
+                            bytes_read: h.bytes_read,
+                        }
+                    } else if disk_size == cand.byte_size && disk_mtime == cand.mtime_ns {
+                        CheckResult::Anomaly(Box::new(CheckAnomaly {
+                            cand,
+                            kind: "corrupted",
+                            actual_hash: Some(h.hash_hex),
+                            message: "silent bit-rot: hash mismatch with unchanged size and mtime"
+                                .to_string(),
+                            bytes_read: h.bytes_read,
+                        }))
+                    } else {
+                        let message = format!(
+                            "file modified outside WING (size {} -> {}, mtime {} -> {})",
+                            cand.byte_size, disk_size, cand.mtime_ns, disk_mtime
+                        );
+                        CheckResult::Anomaly(Box::new(CheckAnomaly {
+                            cand,
+                            kind: "modified",
+                            actual_hash: Some(h.hash_hex),
+                            message,
+                            bytes_read: h.bytes_read,
+                        }))
+                    }
+                }
+                Err(err) => CheckResult::Anomaly(Box::new(CheckAnomaly {
+                    cand,
+                    kind: "io_error",
+                    actual_hash: None,
+                    message: format!("read/hash error: {err}"),
+                    bytes_read: 0,
+                })),
+            }
+        };
+
+        let mut ok_ids: Vec<i64> = Vec::new();
+        let mut ok_count = 0u64;
+        let mut corrupted_count = 0u64;
+        let mut modified_count = 0u64;
+        let mut missing_count = 0u64;
+        let mut io_error_count = 0u64;
+        let mut bytes_read_total = 0u64;
+        let mut anomalies: Vec<VerifyAnomalyRow> = Vec::new();
+
+        let chunk_size = if opts.cooldown_every > 0 && opts.cooldown_secs > 0 {
+            opts.cooldown_every
+        } else {
+            cfg.performance.db_batch_size.max(256)
+        };
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .context("failed to build verify thread pool")?;
+
+        let mut cand_iter = candidates.into_iter();
+        loop {
+            let chunk: Vec<_> = cand_iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let results: Vec<CheckResult> =
+                pool.install(|| chunk.into_par_iter().map(check_one).collect());
+
+            for res in results {
+                pb.inc(1);
+                match res {
+                    CheckResult::Ok {
+                        file_id,
+                        bytes_read,
+                    } => {
+                        ok_count += 1;
+                        bytes_read_total += bytes_read;
+                        ok_ids.push(file_id);
+                    }
+                    CheckResult::Anomaly(anom) => {
+                        let CheckAnomaly {
+                            cand,
+                            kind,
+                            actual_hash,
+                            message,
+                            bytes_read,
+                        } = *anom;
+                        bytes_read_total += bytes_read;
+                        match kind {
+                            "corrupted" => {
+                                corrupted_count += 1;
+                                if !opts.dry_run {
+                                    db.mark_file_presence(cand.file_id, Presence::Corrupted)?;
+                                }
+                            }
+                            "missing" => {
+                                missing_count += 1;
+                                if !opts.dry_run {
+                                    db.mark_file_presence(cand.file_id, Presence::Missing)?;
+                                }
+                            }
+                            "modified" => modified_count += 1,
+                            _ => io_error_count += 1,
+                        }
+                        if !opts.dry_run {
+                            db.insert_journal_entry(&JournalEntryInput {
+                                op_group_id: op_group_id.clone(),
+                                op_type: "verify".to_string(),
+                                state: "failed".to_string(),
+                                host_id: Some(cfg.host.id.clone()),
+                                asset_id: cand.asset_id,
+                                file_id: Some(cand.file_id),
+                                src_storage_id: Some(cand.storage_id.clone()),
+                                src_rel_path: Some(cand.rel_path.clone()),
+                                dst_storage_id: None,
+                                dst_rel_path: None,
+                                expected_algo: Some(cand.hash_algo.as_str().to_string()),
+                                expected_hash: Some(cand.expected_hash.clone()),
+                                actual_hash: actual_hash.clone(),
+                                byte_size: Some(cand.byte_size as i64),
+                                error_message: Some(format!("[{kind}] {message}")),
+                            })?;
+                        }
+                        let healthy_copies =
+                            db.find_healthy_copies_elsewhere(cand.content_id, cand.file_id)?;
+                        anomalies.push(VerifyAnomalyRow {
+                            file_id: cand.file_id,
+                            storage_id: cand.storage_id,
+                            rel_path: cand.rel_path,
+                            kind: kind.to_string(),
+                            expected_hash: cand.expected_hash,
+                            actual_hash,
+                            message,
+                            healthy_copies_elsewhere: healthy_copies,
+                        });
+                    }
+                }
+            }
+
+            if !opts.dry_run && !ok_ids.is_empty() {
+                db.record_verify_ok_batch(&ok_ids)?;
+                ok_ids.clear();
+            }
+
+            let secs = started.elapsed().as_secs_f64().max(0.001);
+            let mb_s = (bytes_read_total as f64 / 1_000_000.0) / secs;
+            pb.set_message(format!("{}, {:.1} MB/s", human_bytes(bytes_read_total), mb_s));
+
+            if opts.cooldown_every > 0 && opts.cooldown_secs > 0 && cand_iter.len() > 0 {
+                pb.set_message(format!("cooling down {}s", opts.cooldown_secs));
+                thread::sleep(Duration::from_secs(opts.cooldown_secs));
+            }
+        }
+
+        pb.finish_and_clear();
+
+        reports.push(VerifyStorageReport {
+            storage_id: storage.id.clone(),
+            skipped_offline: false,
+            dry_run: opts.dry_run,
+            checked: total,
+            ok: ok_count,
+            corrupted: corrupted_count,
+            modified: modified_count,
+            missing: missing_count,
+            io_errors: io_error_count,
+            bytes_read: bytes_read_total,
+            elapsed_ms: started.elapsed().as_millis(),
+            anomalies,
+        });
+    }
+
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+        }
+        OutputFormat::Jsonl => {
+            for r in &reports {
+                println!("{}", serde_json::to_string(r)?);
+            }
+        }
+        OutputFormat::Text => {
+            for r in &reports {
+                let prefix = if r.dry_run { "[dry-run] " } else { "" };
+                if r.skipped_offline {
+                    println!("{prefix}[{}] OFFLINE (skipped; no files marked missing)", r.storage_id);
+                    continue;
+                }
+                println!(
+                    "{prefix}[{}] checked={} ok={} corrupted={} modified={} missing={} io_errors={} read={} ({:.2}s)",
+                    r.storage_id,
+                    r.checked,
+                    r.ok,
+                    r.corrupted,
+                    r.modified,
+                    r.missing,
+                    r.io_errors,
+                    human_bytes(r.bytes_read),
+                    r.elapsed_ms as f64 / 1000.0
+                );
+                for a in &r.anomalies {
+                    let backup_note = if a.healthy_copies_elsewhere.is_empty() {
+                        "NO other healthy copy in catalog!".to_string()
+                    } else {
+                        format!("healthy copy: {}", a.healthy_copies_elsewhere.join(", "))
+                    };
+                    println!(
+                        "  - [{}] {} — {} ({})",
+                        a.kind, a.rel_path, a.message, backup_note
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+
