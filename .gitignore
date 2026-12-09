@@ -13,6 +13,7 @@
 wing-photovault.toml
 test-*.toml
 /logs/
+/dist/
 client_secret.json
 gphotos_token.json
 
