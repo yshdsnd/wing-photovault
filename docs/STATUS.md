@@ -1,7 +1,7 @@
 # WING PhotoVault — 開発ステータス・引き継ぎメモ
 
 - Last Updated: 2026-12-10
-- Current Phase: **Phase 1〜4.5 完了（本番／開発分離・応答性＆キャッシュ・CLI v2・階層移動・`wingpv-agent` 増分スキャン・網羅 E2E＆実画像コーパス検証・AI ブラインドテスト完走まで完了）→ 実運用検証＆Phase 5 へ**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
+- Current Phase: **Phase 5 開始（Phase 1〜4.5 完了済み・`main` 直接 push 禁止／PR 必須運用へ移行）**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
 - Branch: `main`（ワークスペース 82 テスト＋実画像コーパス E2E 1 本＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / Schema v10 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
@@ -243,7 +243,8 @@
 
 ---
 
-## 4. 複数マシン運用時の注意
+## 4. 複数マシン運用・Git ワークフローの注意
 
-- 作業開始前に `git pull`、区切りごとに `cargo clippy --workspace --all-targets -- -D warnings`・`cargo test --workspace` を通してから `git commit && git push` する。
+- **`main` への直接 push 禁止（GitHub Ruleset 適用済み）**: 作業開始前に `git checkout main` → `git pull` で最新化し、必ずトピックブランチ（`feat/...`, `fix/...`, `docs/...`, `refactor/...`）を切って作業する。
+- 区切りごとに `cargo clippy --workspace --all-targets -- -D warnings` と `cargo test --workspace` を通したうえでトピックブランチを `git push -u origin <branch>` し、**Pull Request 経由で `main` へマージ**する。
 - ローカル専用設定（`wing-photovault.toml`, `eagle.toml`, `test-*.toml`）と DB（`*.db*`）は `.gitignore` 対象のため、各マシンで個別に配置して運用する。
