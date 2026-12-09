@@ -935,7 +935,7 @@ pub(crate) fn cmd_import(
             );
         }
     }
-    cmd_ingest(
+    let report = cmd_ingest(
         config_path,
         IngestOpts {
             source,
@@ -951,6 +951,12 @@ pub(crate) fn cmd_import(
         },
         format,
     )?;
+    if !args.dry_run && report.errors > 0 {
+        anyhow::bail!(
+            "import finished with {} error(s) (see details above or run `wingpv journal --state failed`)",
+            report.errors
+        );
+    }
     Ok(())
 }
 

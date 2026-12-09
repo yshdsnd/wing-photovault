@@ -1219,12 +1219,16 @@ pub(crate) fn cmd_backup_restore(
                     .as_deref()
                     .map(|d| format!(" — {d}"))
                     .unwrap_or_default();
+                let asset_disp = item
+                    .asset_id
+                    .map(|id| format!("#{id}"))
+                    .unwrap_or_else(|| "-".to_string());
                 println!(
-                    "  - [{:<17}] {} ({}, asset={:?}){}",
+                    "  - [{:<17}] {} ({}, asset={}){}",
                     item.status,
                     item.rel_path,
                     human_bytes(item.byte_size),
-                    item.asset_id,
+                    asset_disp,
                     detail
                 );
             }

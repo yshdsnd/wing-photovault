@@ -515,13 +515,13 @@ pub(crate) fn cmd_link_derivatives(
 
     let report = if opts.dry_run {
         let db = Database::open_read_only(&cfg.general.db_path)?;
-        let sp = start_spinner(quiet, "派生物 JPEG の一致候補を解析中...");
+        let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG）の一致候補を解析中...");
         let res = db.plan_derivative_jpegs(&opts);
         sp.finish_and_clear();
         res?
     } else {
         let mut db = Database::open(&cfg.general.db_path)?;
-        let sp = start_spinner(quiet, "派生物 JPEG の紐付けを解析・適用中...");
+        let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG）の紐付けを解析・適用中...");
         let res = db.link_derivative_jpegs(&opts);
         sp.finish_and_clear();
         let rep = res?;
@@ -558,7 +558,7 @@ pub(crate) fn cmd_link_derivatives(
                 String::new()
             };
             println!(
-                "{prefix}Derivative JPEG linking: scanned_jpeg_assets={}  {verb}={} assets ({} files){}{}  ambiguous_skipped={}",
+                "{prefix}Derivative linking (JPEG/DNG): scanned_candidates={}  {verb}={} assets ({} files){}{}  ambiguous_skipped={}",
                 report.scanned_jpeg_assets,
                 report.linked_assets,
                 report.linked_files,

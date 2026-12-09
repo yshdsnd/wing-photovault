@@ -627,8 +627,13 @@ fn cmd_trash_put(
     if args.dry_run {
         for item in &actionable {
             let sz = item.cand.byte_size.max(0) as u64;
-            report.would_apply += 1;
-            report.total_bytes += sz;
+            let blocked_last_copy = item.is_last_copy && !args.allow_last_copy;
+            if blocked_last_copy {
+                report.skipped += 1;
+            } else {
+                report.would_apply += 1;
+                report.total_bytes += sz;
+            }
             report.items.push(TrashActionItemResult {
                 trash_record_id: None,
                 quarantine_record_id: None,
@@ -638,9 +643,21 @@ fn cmd_trash_put(
                 rel_path: item.cand.rel_path.clone(),
                 byte_size: sz,
                 is_last_copy: item.is_last_copy,
-                status: "would_trash".into(),
-                detail: if item.is_last_copy {
-                    Some("LAST REMAINING COPY in catalog (requires --allow-last-copy)".into())
+                status: if blocked_last_copy {
+                    "blocked_last_copy".into()
+                } else {
+                    "would_trash".into()
+                },
+                detail: if blocked_last_copy {
+                    Some(
+                        "LAST REMAINING COPY in catalog — would be REFUSED without --allow-last-copy"
+                            .into(),
+                    )
+                } else if item.is_last_copy {
+                    Some(format!(
+                        "LAST REMAINING COPY (--allow-last-copy set) — O(1) rename -> {}/{TRASH_DIR_NAME}/...",
+                        item.storage.root.display()
+                    ))
                 } else {
                     Some(format!(
                         "O(1) rename -> {}/{TRASH_DIR_NAME}/...",
@@ -1482,8 +1499,13 @@ pub(crate) fn cmd_quarantine_to_trash(
         let algo = parse_hash_algo_str(&rec.hash_algo);
 
         if dry_run {
-            report.would_apply += 1;
-            report.total_bytes += sz;
+            let blocked_last_copy = is_last_copy && !allow_last_copy;
+            if blocked_last_copy {
+                report.skipped += 1;
+            } else {
+                report.would_apply += 1;
+                report.total_bytes += sz;
+            }
             report.items.push(TrashActionItemResult {
                 trash_record_id: None,
                 quarantine_record_id: Some(rec.id),
@@ -1493,8 +1515,19 @@ pub(crate) fn cmd_quarantine_to_trash(
                 rel_path: rec.orig_rel_path,
                 byte_size: sz,
                 is_last_copy,
-                status: "would_trash".into(),
-                detail: Some(trash_abs_str),
+                status: if blocked_last_copy {
+                    "blocked_last_copy".into()
+                } else {
+                    "would_trash".into()
+                },
+                detail: if blocked_last_copy {
+                    Some(
+                        "LAST REMAINING COPY in catalog — would be REFUSED without --allow-last-copy"
+                            .into(),
+                    )
+                } else {
+                    Some(trash_abs_str)
+                },
             });
             continue;
         }

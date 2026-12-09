@@ -287,3 +287,40 @@ fn e2e_tier_moves_backup_restore_and_read_only_guard() {
     vault.assert_all_storages_match_db();
     assert!(vault.ssd_hot.join("2026/2026_12_06/HOT_0001.CR3").exists());
 }
+
+#[test]
+fn e2e_blind_test_regressions_trash_dry_run_check_cmd_and_duplicate_keep() {
+    let vault = TestVault::new("blind_test_regressions");
+
+    // 1. Last-copy trash --put -n must report blocked_last_copy (would_apply=0, skipped=1)
+    vault.write_file("ssd_hot", "2026/2026_12_06/SOLO_0001.JPG", b"solo-unbacked-jpeg-bytes");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+
+    let dry_put = vault.run_json(&["trash", "--put", "ssd_hot:/2026/2026_12_06/SOLO_0001.JPG", "-n"]);
+    assert_eq!(dry_put["would_apply"], 0, "dry-run must not count blocked last-copy as would_apply: {dry_put}");
+    assert_eq!(dry_put["skipped"], 1, "dry-run must count blocked last-copy as skipped: {dry_put}");
+    assert_eq!(dry_put["items"][0]["status"], "blocked_last_copy");
+
+    // 2. Duplicate within same storage: earlier-registered original keeps priority over shorter later copy
+    let orig_bytes = b"original-photo-bytes-for-duplicate-keep-order";
+    vault.write_file("ssd_warm", "2025/2025_05_04/IMG_KEEP.JPG", orig_bytes);
+    vault.run_ok_text(&["scan", "ssd_warm"]);
+    vault.write_file("ssd_warm", "dup/IMG_KEEP.JPG", orig_bytes);
+    vault.run_ok_text(&["scan", "ssd_warm"]);
+
+    let dups = vault.run_json(&["duplicates", "ssd_warm"]);
+    let group_files = dups["groups"][0]["files"].as_array().unwrap();
+    assert_eq!(group_files[0]["recommendation"], "keep");
+    assert_eq!(group_files[0]["rel_path"], "2025/2025_05_04/IMG_KEEP.JPG");
+    assert_eq!(group_files[1]["recommendation"], "duplicate");
+    assert_eq!(group_files[1]["rel_path"], "dup/IMG_KEEP.JPG");
+
+    // 3. Healthy `check` recommendation must point to valid `wingpv stats storage` (not `wingpv storage`)
+    vault.run_ok_text(&["backup", "--yes"]);
+    let chk = vault.run_json(&["check"]);
+    let recs = chk["recommendations"].as_array().unwrap();
+    assert!(
+        recs.iter().any(|r| r["command"] == "wingpv stats storage"),
+        "expected healthy check recommendation `wingpv stats storage`, got: {recs:?}"
+    );
+}

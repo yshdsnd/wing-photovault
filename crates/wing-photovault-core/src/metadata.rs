@@ -567,11 +567,15 @@ pub fn infer_camera_crop_factor(camera_model: &str) -> Option<f64> {
 
 /// Fast Rust-native EXIF extraction for JPEG, CR2/TIFF, Canon CR3 (ISOBMFF CMT1/CMT2),
 /// and Canon CRW via companion `.THM` (standard JPEG EXIF sidecar).
+/// Accepts extensions with or without a leading dot and in any ASCII case (e.g. `".cr3"` or `"CR3"`).
 pub fn extract_native(path: &Path, ext: &str) -> Option<ExtractedMetadata> {
-    match ext {
-        ".cr3" => extract_cr3_native(path),
-        ".crw" => extract_crw_companion_thm(path),
-        ".jpg" | ".jpeg" | ".cr2" | ".dng" | ".nef" | ".arw" => extract_container_native(path),
+    let normalized = ext.trim_start_matches('.').to_ascii_lowercase();
+    match normalized.as_str() {
+        "cr3" => extract_cr3_native(path),
+        "crw" => extract_crw_companion_thm(path),
+        "jpg" | "jpeg" | "cr2" | "tif" | "tiff" | "dng" | "nef" | "arw" => {
+            extract_container_native(path)
+        }
         _ => None,
     }
 }

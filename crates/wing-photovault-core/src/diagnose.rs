@@ -547,5 +547,44 @@ mod tests {
         fs::write(&f2, b"hello World!").unwrap();
         assert_eq!(first_diff_offset(&f1, &f2).unwrap(), Some(6));
         assert_eq!(first_diff_offset(&f1, &f1).unwrap(), None);
+
+        // 6. Valid minimal JPEG with EXIF APP1 block: diagnose must pass dotless extension
+        //    to extract_native and report exif_ok=Some(true) and verdict=Ok.
+        let exif_jpg = dir.path().join("exif_ok.jpg");
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2A\x00"); // little-endian TIFF
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD0 entry: Model (0x0110)
+        tiff.extend_from_slice(&0x0110u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+        let model = b"Canon EOS R5m2\0";
+        tiff.extend_from_slice(&(model.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes()); // value offset = 8 + 2 + 12 + 4 = 26
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        tiff.extend_from_slice(model);
+
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        let app1_len = (app1.len() + 2) as u16;
+
+        let mut jpg = Vec::new();
+        jpg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+        jpg.extend_from_slice(&app1_len.to_be_bytes());
+        jpg.extend_from_slice(&app1);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        fs::write(&exif_jpg, &jpg).unwrap();
+
+        let h_jpg = hash_file(&exif_jpg, HashAlgorithm::Blake3, false).unwrap();
+        let rep_exif = diagnose_file_on_disk(
+            &exif_jpg,
+            Some(jpg.len() as u64),
+            Some((HashAlgorithm::Blake3, &h_jpg.hash_hex)),
+            true,
+        );
+        assert_eq!(rep_exif.verdict, FileHealthVerdict::Ok, "issues={:?}", rep_exif.issues);
+        assert_eq!(rep_exif.format_ok, Some(true));
+        assert_eq!(rep_exif.exif_ok, Some(true));
+        assert_eq!(rep_exif.hash_matches, Some(true));
     }
 }

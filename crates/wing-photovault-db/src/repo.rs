@@ -6186,13 +6186,14 @@ impl Database {
 
             // Deterministic advisory keeper selection among managed copies:
             // highest storage priority first (e.g. Hot NVMe > Warm SATA SSD > Archive HDD),
-            // then shortest rel_path, then lexicographical rel_path, then smallest file_id.
+            // then earliest cataloged file_id (preserves original over later ad-hoc copies),
+            // then shortest rel_path, then lexicographical rel_path.
             managed_rows.sort_by(|a, b| {
                 b.priority
                     .cmp(&a.priority)
+                    .then_with(|| a.file_id.cmp(&b.file_id))
                     .then_with(|| a.rel_path.len().cmp(&b.rel_path.len()))
                     .then_with(|| a.rel_path.cmp(&b.rel_path))
-                    .then_with(|| a.file_id.cmp(&b.file_id))
             });
 
             let mut files: Vec<DuplicateFileRow> = Vec::new();

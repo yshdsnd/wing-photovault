@@ -347,10 +347,10 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         // derivatives
         ("derivatives", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<フォルダ/ファイル前方一致>`、例: `hdd_archive_f:2017/`）"),
         ("derivatives", "path_contains", UiLang::Ja) => Some("相対パスの部分一致フィルタ（大文字小文字無視・ストレージ未指定でも利用可、例: `Export`）"),
-        ("derivatives", "list", UiLang::Ja) => Some("現在紐付け済みの派生 JPEG（role=exported）一覧を表示（既定の読み取り専用動作）"),
-        ("derivatives", "candidates", UiLang::Ja) => Some("未紐付けの派生 JPEG 一致候補をプレビュー（DB 非変更）"),
-        ("derivatives", "link", UiLang::Ja) => Some("派生 JPEG を元アセットへ紐付け適用（`-n/--dry-run` で事前確認可）"),
-        ("derivatives", "unlink", UiLang::Ja) => Some("紐付け済みの派生 JPEG を独立した original アセットへ戻す（DB のみ変更、`<storage>:<パス>` または `--file-id` 必須）"),
+        ("derivatives", "list", UiLang::Ja) => Some("現在紐付け済みの派生ファイル（JPEG / Enhanced DNG、role=exported）一覧を表示（既定の読み取り専用動作）"),
+        ("derivatives", "candidates", UiLang::Ja) => Some("未紐付けの派生ファイル（JPEG / Enhanced DNG）一致候補をプレビュー（DB 非変更）"),
+        ("derivatives", "link", UiLang::Ja) => Some("派生ファイル（JPEG / Enhanced DNG）を元アセットへ紐付け適用（`-n/--dry-run` で事前確認可）"),
+        ("derivatives", "unlink", UiLang::Ja) => Some("紐付け済みの派生ファイルを独立した original アセットへ戻す（DB のみ変更、`<storage>:<パス>` または `--file-id` 必須）"),
         ("derivatives", "file_id", UiLang::Ja) => Some("`--unlink` 対象のファイル ID（位置引数 `<storage>:<パス>` の代替）"),
         ("derivatives", "raw_only", UiLang::Ja) => Some("RAW を持つ元アセットへの紐付けのみ行う（JPEG 同士はスキップ）"),
         ("derivatives", "min_confidence", UiLang::Ja) => Some("紐付け対象とする最小確証度（high / medium / low）"),
@@ -562,8 +562,8 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("manifest emit", UiLang::En) => Some("Emit JSONL manifest directly from a directory without SQLite"),
         ("manifest import", UiLang::Ja) => Some("リモート NAS / wingpv-agent 由来の JSONL マニフェストを取り込む"),
         ("manifest import", UiLang::En) => Some("Import JSONL manifest from remote NAS scan or wingpv-agent"),
-        ("derivatives", UiLang::Ja) => Some("[上級] 派生 JPEG の一覧・候補確認・紐付け・紐付け解除"),
-        ("derivatives", UiLang::En) => Some("[expert] List, preview, link, or unlink exported derivative JPEGs"),
+        ("derivatives", UiLang::Ja) => Some("[上級] 派生ファイル（JPEG / Enhanced DNG）の一覧・候補確認・紐付け・紐付け解除"),
+        ("derivatives", UiLang::En) => Some("[expert] List, preview, link, or unlink exported/enhanced derivatives (JPEG / DNG)"),
         ("stats", UiLang::Ja) => Some("[上級] 全体統計およびジャンル別集計（storage / gear / photos）"),
         ("stats", UiLang::En) => Some("[expert] Overall statistics and grouped subcommands (storage / gear / photos)"),
         ("stats storage", UiLang::Ja) => Some("ストレージ・障害ドメイン・形式・網羅マトリクス・リボン図 SVG"),
@@ -1323,7 +1323,7 @@ pub fn build_check_report_with_options(
     }
     if recommendations.is_empty() {
         recommendations.push(RecommendedAction {
-            command: "wingpv storage".to_string(),
+            command: "wingpv stats storage".to_string(),
             reason: "異常なし — ストレージ横断分布の詳細を見る".to_string(),
         });
     }

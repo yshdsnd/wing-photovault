@@ -113,7 +113,7 @@ pub(crate) enum Commands {
         max_files: Option<usize>,
     },
 
-    /// Inspect, preview, link, or unlink retouched/exported derivative JPEGs against their original logical Assets
+    /// Inspect, preview, link, or unlink exported/enhanced derivatives (JPEG / Enhanced DNG) against their original logical Assets
     Derivatives(Box<DerivativesArgs>),
 
     /// Show asset, content, format, camera, lens, focal-length, and backup statistics
@@ -646,11 +646,11 @@ pub(crate) struct DerivativesArgs {
     #[arg(short = 'l', long)]
     pub(crate) list: bool,
 
-    /// Preview unlinked derivative JPEG candidates without modifying the database
+    /// Preview unlinked derivative (JPEG / Enhanced DNG) candidates without modifying the database
     #[arg(long)]
     pub(crate) candidates: bool,
 
-    /// Link candidate derivative JPEGs to their original logical Assets (use `-n/--dry-run` to preview)
+    /// Link candidate derivatives (JPEG / Enhanced DNG) to their original logical Assets (use `-n/--dry-run` to preview)
     #[arg(long)]
     pub(crate) link: bool,
 

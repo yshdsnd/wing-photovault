@@ -751,7 +751,7 @@ pub(crate) fn cmd_recover(
             }
             if opts.cleanup_tmp {
                 println!(
-                    "\nTemp file cleanup (.wingpv-copy-*.tmp): scanned {} writable storage(s), removed {} ({}), skipped recent/active {}",
+                    "\nTemp file cleanup (.wingpv-copy-<pid>-<seq>.tmp): scanned {} writable storage(s), removed {} ({}), skipped recent/active {}",
                     summary.tmp_scanned_storages,
                     summary.tmp_removed,
                     human_bytes(summary.tmp_removed_bytes),

@@ -87,13 +87,17 @@ pub(crate) fn cmd_quarantine(
                 } else {
                     println!("Active Quarantined Files ({}):", rows.len());
                     for r in &rows {
+                        let asset_disp = r
+                            .asset_id
+                            .map(|id| format!("#{id}"))
+                            .unwrap_or_else(|| "-".to_string());
                         println!(
-                            "  - #{} [{}] {} ({}, asset={:?}) -> {}",
+                            "  - #{} [{}] {} ({}, asset={}) -> {}",
                             r.id,
                             r.reason,
                             fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path),
                             human_bytes(r.byte_size.max(0) as u64),
-                            r.asset_id,
+                            asset_disp,
                             r.quarantine_path
                         );
                     }
@@ -753,12 +757,16 @@ pub(crate) fn cmd_restore(
                     .as_deref()
                     .map(|d| format!(" — {d}"))
                     .unwrap_or_default();
+                let asset_disp = item
+                    .asset_id
+                    .map(|id| format!("#{id}"))
+                    .unwrap_or_else(|| "-".to_string());
                 println!(
-                    "  - [{:<13}] q#{} -> {} (asset={:?}){}",
+                    "  - [{:<13}] q#{} -> {} (asset={}){}",
                     item.status,
                     item.quarantine_record_id,
                     fmt_vault_path(&item.orig_storage_id, &item.orig_rel_path),
-                    item.asset_id,
+                    asset_disp,
                     detail
                 );
             }
