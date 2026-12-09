@@ -53,8 +53,9 @@ Every change in Core, DB, CLI, and future UI/API must uphold these invariants:
 
 - **Undecided items stay Proposed**: Never mark unverified or undecided design choices as `Accepted` in ADRs or specs.
 - **Sync docs with code**: When changing schema, CLI contracts, or invariants, update `docs/db-schema.md`, `docs/WING-PhotoVault-spec.md`, and relevant ADRs accordingly.
-- **Before committing**:
+- **Branch & PR workflow**: Never commit or push directly to `main` (protected by GitHub Ruleset). Always work on a topic branch (`feat/...`, `fix/...`, `docs/...`, `refactor/...`) and merge via Pull Request after all checks pass.
+- **Before committing / opening a PR**:
   - Run `cargo test --workspace` and verify all tests pass (including invariant tests).
-  - Run `cargo clippy --workspace --all-targets` and resolve warnings.
+  - Run `cargo clippy --workspace --all-targets -- -D warnings` and resolve all warnings.
   - Keep `stdout` clean for structured output (`--format json|jsonl`); emit logs only to `stderr`.
 - **AI Review**: Treat AI review as an aid across security, data-loss, recovery, concurrency, performance, and ADR compliance—never as a substitute for deterministic tests.
