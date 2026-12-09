@@ -1,8 +1,8 @@
 # WING PhotoVault — 開発ステータス・引き継ぎメモ
 
-- Last Updated: 2026-12-08
-- Current Phase: **Phase 1〜4.5 完了（本番／開発分離・応答性＆キャッシュ・CLI v2・階層移動・`wingpv-agent` 増分スキャン・網羅 E2E＆実画像コーパス検証まで実装済み）→ 実運用検証＆Phase 5 へ**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
-- Branch: `main`（ワークスペース 80 テスト＋実画像コーパス E2E 1 本＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / Schema v10 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
+- Last Updated: 2026-12-10
+- Current Phase: **Phase 1〜4.5 完了（本番／開発分離・応答性＆キャッシュ・CLI v2・階層移動・`wingpv-agent` 増分スキャン・網羅 E2E＆実画像コーパス検証・AI ブラインドテスト完走まで完了）→ 実運用検証＆Phase 5 へ**（Phase 定義は [docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md) 第 15 節と同期）
+- Branch: `main`（ワークスペース 82 テスト＋実画像コーパス E2E 1 本＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / Schema v10 / `Ikaros` Windows・`eagle.local` FreeBSD 実データ検証済み）
 
 > 別マシン（メイン PC `Ikaros`、FreeBSD NAS `eagle` 等）で作業を引き継ぐ際は、`git pull` のあと [AGENTS.md](../AGENTS.md)・[GEMINI.md](../GEMINI.md) と本書を読んでから進めてください。
 > ユーザー目線の段階的導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)、AI 運用プレイブックは [docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md) を参照してください。
@@ -220,8 +220,11 @@
   - `trash` 状態遷移（`commit_quarantine_to_trash` / `commit_trash_permanent_delete` / `commit_trash_restore` / `commit_trash_record`）で `content_id`・`role` を厳格照合し、置換済み残骸の完全削除時に健全 `files` 行が巻き込まれないよう修正。
   - インクリメンタル `scan` の既登録インデックス（`load_storage_file_index`）から非 `present` / `deleted` / `trashed` / `quarantined` 行を除外し、欠落・削除扱い後に復帰した実ファイルを `--full` なしで自動再登録するよう修正。
 - [x] **網羅的 E2E テスト基盤＆実画像コーパス検証スイート整備**:
-  - 共通 5 ストレージ分離サンドボックス（`crates/wing-photovault-cli/tests/common/mod.rs`: 毎ステップのディスク↔DB 完全一致検証、`--dry-run` 純粋性検証、`<storage>:/<rel_path>` 形式検証）および通常 `cargo test` で走る 4 本の連鎖 E2E テスト（`tests/e2e_comprehensive.rs`）を追加。
-  - 実カメラ画像（CR2 / CR3 / JPG / Enhanced DNG、5 年分・4 機種・18 ファイル）を読み取り専用コピーで展開して 8 ステップの一気通貫ライフサイクルを検証する実画像コーパス E2E（`tests/e2e_real_corpus.rs`、`WINGPV_TEST_CORPUS` / 既定 `D:\wingpv-test-corpus`）を追加・完走確認済み。
+  - 共通 5 ストレージ分離サンドボックス（`crates/wing-photovault-cli/tests/common/mod.rs`: 毎ステップのディスク↔DB 完全一致検証、`--dry-run` 純粋性検証、`<storage>:/<rel_path>` 形式検証）および通常 `cargo test` で走る 5 本の連鎖 E2E テスト（`tests/e2e_comprehensive.rs`）を追加。
+  - 実カメラ画像（CR2 / CR3 / JPG / Enhanced DNG、5 年分・4 機種・18 ファイル）を読み取り専用コピーで展開して 8 ステップの一気通貫ライフサイクル（実画像 CR3/CR2/JPG の `find --diagnose` 含む）を検証する実画像コーパス E2E（`tests/e2e_real_corpus.rs`、`WINGPV_TEST_CORPUS` / 既定 `D:\wingpv-test-corpus`）を追加・完走確認済み。
+- [x] **別マシン向け AI ブラインドテスト基盤整備＆実機完走・P1/P2 全 8 件修正**:
+  - ソース非公開・期待値非開示のブラインドテスト用 ZIP キット一式（`scripts/blind-test-package.ps1` / `blind-test-init.ps1` / `blind-test-verify.ps1`、`docs/templates/BLIND_TEST_MISSION.md` / `test-env.psd1`、主催者専用 `docs/BLIND_TEST_ANSWER_KEY.md` / `docs/BLIND_TEST_GUIDE.md`）を整備し、別マシン（ローカル 3 ドライブ＋仮想マシン SMB 2 台）で M01〜M15 を全件完走（P0=0 件）。
+  - ブラインドテストで発見した P1×4・P2×4 を全件修正し回帰テストを追加：`extract_native` の拡張子ドット正規化（`find --diagnose` / `conflict --diagnose` での CR3/CR2/JPEG ネイティブ EXIF 読取修正）、`check` 推奨コマンド `wingpv stats storage` 修正、`trash --put -n` / `quarantine --trash -n` の `blocked_last_copy` 予告、`journal --cleanup-tmp` の `.wingpv-copy-<pid>-<seq>.tmp` 明記、`import` エラー時の非 0 終了、`duplicates` 同一優先度時の先登録 `file_id` 優先、`derivatives` の JPEG/Enhanced DNG 文言統一、`asset=#N` 出力整形。
 
 ### Phase 5: 常駐バックグラウンド運用・自動化（計画中 / Proposed）
 - **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・OS 通知（Phase 5-1 仕様策定済み）**:

@@ -107,6 +107,19 @@ fn e2e_real_corpus_full_lifecycle() {
     let find_recent = vault.run_json(&["find", "--added-since", "10m"]);
     assert!(find_recent.as_array().unwrap().len() >= rel_files.len());
 
+    // Verify `find --diagnose` reports OK with native EXIF on real CR3, CR2, and JPEG
+    for sample in [
+        "ssd_warm:/2025/2025_05_04/1M5A4235.CR3",
+        "ssd_warm:/2025/2025_05_04/1M5A4235.JPG",
+        "hdd_archive:/2020/2020_03_15/IMG_6938.CR2",
+    ] {
+        let diag = vault.run_ok_text(&["find", sample, "--diagnose"]);
+        assert!(
+            diag.contains("verdict=OK") && diag.contains("exif=ok") && diag.contains("hash=match"),
+            "Expected healthy diagnose (verdict=OK, exif=ok, hash=match) for {sample}, got:\n{diag}"
+        );
+    }
+
     // 2. Derivatives detection on real Enhanced DNG (`-強化-NR.dng`)
     eprintln!("[real_corpus] Step 2: Enhanced DNG derivatives detection & link/unlink");
     let deriv_cand = vault.run_ok_text(&["derivatives", "--candidates", "--path", "/2025/"]);
