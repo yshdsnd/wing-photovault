@@ -103,6 +103,17 @@ fn e2e_conflict_resolve_quarantine_trash_clean_and_incremental_scan() {
     let verify_after = vault.run_json(&["verify", "hdd_archive"]);
     assert_eq!(verify_after[0]["corrupted"], 0, "unexpected verify JSON: {verify_after}");
     assert_eq!(verify_after[0]["missing"], 0, "unexpected verify JSON: {verify_after}");
+
+    // 7. Wildcard --path and regex --path-rx / --path-regex (plus Fail-Closed on invalid regex)
+    let wc_rows = vault.run_json(&["find", "hdd_archive", "--path", "/2020/*_100?.cr2"]);
+    assert_eq!(wc_rows.as_array().unwrap().len(), 2);
+    let rx_rows = vault.run_json(&["find", "hdd_archive", "--path-rx", r"IMG_100[1]\.cr2$"]);
+    assert_eq!(rx_rows.as_array().unwrap().len(), 1);
+    let bad_rx = vault.run_err(&["find", "--path-rx", "[unclosed"]);
+    assert!(
+        bad_rx.to_ascii_lowercase().contains("invalid --path-regex"),
+        "expected invalid regex error, got:\n{bad_rx}"
+    );
 }
 
 #[test]

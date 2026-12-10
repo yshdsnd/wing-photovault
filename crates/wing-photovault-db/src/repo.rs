@@ -109,9 +109,11 @@ pub struct DerivativeLinkOptions {
     /// Optional boundary-aware relative path exact/folder-prefix filter against candidate derivative `rel_path`
     /// (e.g. `2017/` matches `2017/a.jpg` but not `old/2017/b.jpg`).
     pub path_prefix: Option<String>,
-    /// Optional case-insensitive substring filter against candidate derivative `rel_path`
+    /// Optional case-insensitive substring or glob (`*`, `?`) filter against candidate derivative `rel_path`
     /// (original RAW/JPEG targets are still searched across all paths).
     pub path_contains: Option<String>,
+    /// Optional case-insensitive regex filter against candidate derivative `rel_path`.
+    pub path_regex: Option<String>,
     /// Also link retouched/resized JPEG derivatives to original JPEG-only assets (when no RAW exists).
     pub include_jpeg_to_jpeg: bool,
     /// Minimum confidence level required to link/include a match (`Low` = all).
@@ -134,6 +136,7 @@ impl Default for DerivativeLinkOptions {
             storage_id: None,
             path_prefix: None,
             path_contains: None,
+            path_regex: None,
             include_jpeg_to_jpeg: true,
             min_confidence: DerivativeConfidence::Low,
             exact_confidence: None,
@@ -586,8 +589,10 @@ pub struct DuplicateFilter {
     pub storage_id: Option<String>,
     /// Optional boundary-aware relative path prefix filter (e.g. `2017/` matches `2017/a.jpg` but not `20170/a.jpg`).
     pub path_prefix: Option<String>,
-    /// Optional case-insensitive substring filter against relative path.
+    /// Optional case-insensitive substring or glob (`*`, `?`) filter against relative path.
     pub path_contains: Option<String>,
+    /// Optional case-insensitive regex filter against relative path.
+    pub path_regex: Option<String>,
     /// Also include within-storage duplicates found inside `read_only`/`backup`/`external` storages.
     /// Cross-tier intentional backups (e.g. 1 Hot + 1 Backup) are NEVER reported as duplicates.
     pub include_backups: bool,
@@ -599,13 +604,69 @@ pub struct DuplicateFilter {
     pub limit: Option<usize>,
 }
 
-/// Boundary-aware case-insensitive path prefix + substring matcher for relative catalog paths.
+/// Compile a user-supplied `--path-regex` pattern with case-insensitive matching by default
+/// (override with `(?-i)`) and a bounded NFA/DFA size limit to protect against hostile patterns.
+pub fn compile_path_regex(pattern: &str) -> DbResult<regex::Regex> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::InvalidInput(
+            "--path-regex pattern must not be empty".to_string(),
+        ));
+    }
+    regex::RegexBuilder::new(trimmed)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| DbError::InvalidInput(format!("invalid --path-regex '{pattern}': {e}")))
+}
+
+/// Iterative O(N*M) glob matcher supporting `*` (0+ chars) and `?` (any 1 char).
+fn glob_match_chars(pat: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star_idx = Some(p);
+            match_idx = t;
+            p += 1;
+        } else if let Some(si) = star_idx {
+            p = si + 1;
+            match_idx += 1;
+            t = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+/// Boundary-aware case-insensitive path prefix + substring/glob (`*`, `?`) matcher
+/// for relative catalog paths.
 pub fn matches_rel_path_filter(
     rel_path: &str,
     path_prefix: Option<&str>,
     path_contains: Option<&str>,
 ) -> bool {
-    let norm_path = rel_path.replace('\\', "/").to_ascii_lowercase();
+    matches_rel_path_filter_with_regex(rel_path, path_prefix, path_contains, None)
+}
+
+/// Boundary-aware case-insensitive path prefix + substring/glob (`*`, `?`) + optional regex matcher
+/// for relative catalog paths.
+pub fn matches_rel_path_filter_with_regex(
+    rel_path: &str,
+    path_prefix: Option<&str>,
+    path_contains: Option<&str>,
+    path_regex: Option<&regex::Regex>,
+) -> bool {
+    let raw_norm = rel_path.replace('\\', "/");
+    let norm_path = raw_norm.to_ascii_lowercase();
     if let Some(pfx) = path_prefix {
         let clean = pfx
             .replace('\\', "/")
@@ -623,7 +684,19 @@ pub fn matches_rel_path_filter(
         let anchored = norm_sub.starts_with('/');
         let clean = norm_sub.trim_start_matches('/');
         if !clean.is_empty() {
-            let ok = if anchored {
+            let ok = if clean.contains('*') || clean.contains('?') {
+                let mut glob = String::with_capacity(clean.len() + 2);
+                if !anchored && !clean.starts_with('*') {
+                    glob.push('*');
+                }
+                glob.push_str(clean);
+                if clean.ends_with('/') {
+                    glob.push('*');
+                }
+                let pat_chars: Vec<char> = glob.chars().collect();
+                let text_chars: Vec<char> = norm_path.chars().collect();
+                glob_match_chars(&pat_chars, &text_chars)
+            } else if anchored {
                 norm_path.starts_with(clean)
             } else {
                 norm_path.contains(clean)
@@ -631,6 +704,11 @@ pub fn matches_rel_path_filter(
             if !ok {
                 return false;
             }
+        }
+    }
+    if let Some(re) = path_regex {
+        if !re.is_match(&raw_norm) {
+            return false;
         }
     }
     true
@@ -733,6 +811,7 @@ pub struct FindFilter {
     /// Boundary-aware exact file or folder-prefix match (`2017/` matches `2017/a.jpg`, never `old/2017/b.jpg`).
     pub path_prefix: Option<String>,
     pub path_contains: Option<String>,
+    pub path_regex: Option<String>,
     pub asset_id: Option<i64>,
     pub file_id: Option<i64>,
     pub role: Option<String>,
@@ -758,6 +837,7 @@ pub struct PruneMissingFilter {
     /// Boundary-aware exact file or folder-prefix match (`2017/` matches `2017/a.jpg`, never `old/2017/b.jpg`).
     pub path_prefix: Option<String>,
     pub path_contains: Option<String>,
+    pub path_regex: Option<String>,
     /// Maximum number of missing rows to prune (`None` = unlimited).
     pub max_delete: Option<usize>,
     /// Maximum number of sample paths to include in the report (`None` = unlimited).
@@ -793,12 +873,15 @@ fn escape_like_contains(needle: &str) -> String {
     let norm = needle.trim().replace('\\', "/");
     let anchored = norm.starts_with('/');
     let trimmed = norm.trim_start_matches('/');
+    let has_wildcard = trimmed.contains('*') || trimmed.contains('?');
     let mut out = String::with_capacity(trimmed.len() + 2);
-    if !anchored {
+    if !anchored && !trimmed.starts_with('*') {
         out.push('%');
     }
     for ch in trimmed.chars() {
         match ch {
+            '*' => out.push('%'),
+            '?' => out.push('_'),
             '\\' | '%' | '_' => {
                 out.push('\\');
                 out.push(ch);
@@ -806,7 +889,9 @@ fn escape_like_contains(needle: &str) -> String {
             other => out.push(other),
         }
     }
-    out.push('%');
+    if !has_wildcard || trimmed.ends_with('/') {
+        out.push('%');
+    }
     out
 }
 
@@ -1065,6 +1150,7 @@ impl Database {
         }
         let mut conn = Connection::open(path)?;
         configure_connection(&conn)?;
+        register_regexp_function(&conn)?;
         run_migrations(&mut conn)?;
         Ok(Self { conn })
     }
@@ -1078,12 +1164,14 @@ impl Database {
             "PRAGMA query_only = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
+        register_regexp_function(&conn)?;
         Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> DbResult<Self> {
         let mut conn = Connection::open_in_memory()?;
         configure_connection(&conn)?;
+        register_regexp_function(&conn)?;
         run_migrations(&mut conn)?;
         Ok(Self { conn })
     }
@@ -2381,6 +2469,11 @@ impl Database {
                 _ => s.to_string(),
             }
         });
+        let compiled_path_regex = opts
+            .path_regex
+            .as_deref()
+            .map(compile_path_regex)
+            .transpose()?;
         let in_storage_scope = |j: &AssetBrief| -> bool {
             if let Some(ref f) = date_from {
                 if j.captured_at.as_str() < f.as_str() {
@@ -2398,10 +2491,11 @@ impl Database {
                     None => true,
                 };
                 storage_ok
-                    && matches_rel_path_filter(
+                    && matches_rel_path_filter_with_regex(
                         &f.rel_path,
                         opts.path_prefix.as_deref(),
                         opts.path_contains.as_deref(),
+                        compiled_path_regex.as_ref(),
                     )
             })
         };
@@ -6066,6 +6160,11 @@ impl Database {
     ///   when `filter.include_backups` is `true` or `filter.storage_id` explicitly targets that
     ///   storage, and their files are always marked `protected = true` with `reclaimable_bytes = 0`.
     pub fn find_duplicates(&self, filter: &DuplicateFilter) -> DbResult<DuplicateReport> {
+        let compiled_path_regex = filter
+            .path_regex
+            .as_deref()
+            .map(compile_path_regex)
+            .transpose()?;
         let mut sql = String::from(
             "SELECT f.content_id, c.hash_algo, c.hash_hex, c.format, c.byte_size,
                     f.id, f.asset_id, f.storage_id, f.rel_path,
@@ -6247,12 +6346,16 @@ impl Database {
                 }
             }
 
-            if filter.path_prefix.is_some() || filter.path_contains.is_some() {
+            if filter.path_prefix.is_some()
+                || filter.path_contains.is_some()
+                || compiled_path_regex.is_some()
+            {
                 let any_match = files.iter().any(|f| {
-                    matches_rel_path_filter(
+                    matches_rel_path_filter_with_regex(
                         &f.rel_path,
                         filter.path_prefix.as_deref(),
                         filter.path_contains.as_deref(),
+                        compiled_path_regex.as_ref(),
                     )
                 });
                 if !any_match {
@@ -6440,6 +6543,11 @@ impl Database {
         if let Some(path_sub) = &filter.path_contains {
             sql.push_str(" AND LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\'");
             bind_values.push(escape_like_contains(path_sub).into());
+        }
+        if let Some(pat) = &filter.path_regex {
+            let _ = compile_path_regex(pat)?;
+            sql.push_str(" AND f.rel_path REGEXP ?");
+            bind_values.push(pat.trim().to_string().into());
         }
         if let Some(aid) = filter.asset_id {
             sql.push_str(" AND f.asset_id = ?");
@@ -6967,6 +7075,11 @@ impl Database {
         if let Some(p) = &filter.path_contains {
             where_clause.push_str(" AND LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\'");
             bind_values.push(escape_like_contains(p).into());
+        }
+        if let Some(pat) = &filter.path_regex {
+            let _ = compile_path_regex(pat)?;
+            where_clause.push_str(" AND f.rel_path REGEXP ?");
+            bind_values.push(pat.trim().to_string().into());
         }
 
         let skipped_sql = format!(
@@ -8042,6 +8155,39 @@ fn configure_connection(conn: &Connection) -> DbResult<()> {
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
+}
+
+/// Register SQLite `REGEXP` scalar function (`expr REGEXP pattern` -> `regexp(pattern, expr)`),
+/// compiling each constant regex once per statement via SQLite auxiliary data.
+fn register_regexp_function(conn: &Connection) -> DbResult<()> {
+    use rusqlite::functions::FunctionFlags;
+
+    conn.create_scalar_function(
+        "regexp",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        move |ctx| {
+            let re = ctx.get_or_create_aux(0, |vr| -> rusqlite::Result<regex::Regex> {
+                let pat = vr.as_str()?;
+                regex::RegexBuilder::new(pat)
+                    .case_insensitive(true)
+                    .size_limit(1 << 20)
+                    .build()
+                    .map_err(|e| {
+                        rusqlite::Error::UserFunctionError(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("invalid regex '{pat}': {e}"),
+                        )))
+                    })
+            })?;
+            let is_match = match ctx.get_raw(1).as_str_or_null()? {
+                Some(text) => re.is_match(text),
+                None => false,
+            };
+            Ok(is_match)
+        },
     )?;
     Ok(())
 }
@@ -11711,5 +11857,149 @@ mod tests {
             .unwrap();
         assert_eq!(solo.len(), 1);
         assert_eq!(solo[0].role, "original");
+    }
+
+    #[test]
+    fn path_wildcards_and_regex_work_consistently_across_sql_and_rust() {
+        // 1. Rust matcher unit assertions: wildcards (*, ?), leading-slash anchor, and regex
+        assert!(matches_rel_path_filter(
+            "2025/2025_05_04/1M5A4235-強化-NR.dng",
+            None,
+            Some("/2025/*.dng")
+        ));
+        assert!(!matches_rel_path_filter(
+            "2025/2025_05_04/1M5A4235-強化-NR.dng.xmp",
+            None,
+            Some("/2025/*.dng")
+        ));
+        assert!(!matches_rel_path_filter(
+            "old/2025/1M5A4235.dng",
+            None,
+            Some("/2025/*.dng")
+        ));
+        assert!(matches_rel_path_filter(
+            "2011/2011_09_17/_MG_3822.CR2",
+            None,
+            Some("_MG_382?.cr2")
+        ));
+        assert!(matches_rel_path_filter(
+            "2025/2025_05_04/1M5A4235.CR3",
+            None,
+            Some("/2025/*/")
+        ));
+
+        let re_ci = compile_path_regex(r"^2025/.*-強化-.*\.dng$").unwrap();
+        assert!(matches_rel_path_filter_with_regex(
+            "2025/2025_05_04/1M5A4235-強化-NR.DNG",
+            None,
+            None,
+            Some(&re_ci)
+        ));
+        let re_cs = compile_path_regex(r"(?-i)\.CR3$").unwrap();
+        assert!(matches_rel_path_filter_with_regex(
+            "2025/2025_05_04/1M5A4235.CR3",
+            None,
+            None,
+            Some(&re_cs)
+        ));
+        assert!(!matches_rel_path_filter_with_regex(
+            "2025/2025_05_04/1M5A4235.cr3",
+            None,
+            None,
+            Some(&re_cs)
+        ));
+        assert!(compile_path_regex("[unclosed").is_err());
+
+        // 2. SQLite `find` with wildcard `--path` and `--path-regex` (REGEXP scalar function)
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("h1", "Host", "windows").unwrap();
+        let st = StorageConfig {
+            id: "ssd_hot".into(),
+            root: PathBuf::from("I:/Pictures"),
+            media: MediaType::Nvme,
+            tier: StorageTier::Hot,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc-1".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&st, "h1", StorageStatus::Online).unwrap();
+
+        let samples = [
+            ("2025/2025_05_04/1M5A4235.CR3", "1M5A4235", ".cr3", "cr3", "h1"),
+            ("2025/2025_05_04/1M5A4235-強化-NR.dng", "1M5A4235-強化-NR", ".dng", "dng", "h2"),
+            ("2011/2011_09_17/_MG_3822.CR2", "_MG_3822", ".cr2", "cr2", "h3"),
+            ("2011/2011_09_17/_MG_3823.cr2", "_MG_3823", ".cr2", "cr2", "h4"),
+        ];
+        let batch: Vec<UpsertFileInput> = samples
+            .into_iter()
+            .map(|(rel, stem, ext, fmt, hash)| UpsertFileInput {
+                storage_id: "ssd_hot".to_string(),
+                rel_path: rel.to_string(),
+                file_name: rel.rsplit('/').next().unwrap().to_string(),
+                file_stem: stem.to_string(),
+                ext: ext.to_string(),
+                byte_size: 1000,
+                mtime_ns: 1_700_000_000,
+                ctime_ns: None,
+                media_kind: MediaKind::Raw,
+                format: fmt.to_string(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: hash.to_string(),
+                partial_hash: None,
+                metadata: None,
+            })
+            .collect();
+        let run_id = db.start_scan_run("ssd_hot", "full").unwrap();
+        db.upsert_scanned_batch(&batch, run_id).unwrap();
+
+        let wc = db
+            .find(&FindFilter {
+                path_contains: Some("/2025/*.dng".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(wc.len(), 1);
+        assert_eq!(wc[0].rel_path, "2025/2025_05_04/1M5A4235-強化-NR.dng");
+
+        let qmark = db
+            .find(&FindFilter {
+                path_contains: Some("_MG_382?.CR2".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(qmark.len(), 2);
+
+        let rx_ci = db
+            .find(&FindFilter {
+                path_regex: Some(r"_MG_382[23]\.cr2$".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rx_ci.len(), 2);
+
+        let rx_cs = db
+            .find(&FindFilter {
+                path_regex: Some(r"(?-i)_MG_382[23]\.CR2$".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rx_cs.len(), 1);
+        assert_eq!(rx_cs[0].rel_path, "2011/2011_09_17/_MG_3822.CR2");
+
+        // Invalid regex must fail closed
+        assert!(db
+            .find(&FindFilter {
+                path_regex: Some("[invalid".into()),
+                ..Default::default()
+            })
+            .is_err());
     }
 }

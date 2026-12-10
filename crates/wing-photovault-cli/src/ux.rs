@@ -286,7 +286,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("find", "max_iso", UiLang::Ja) => Some("最大 ISO 感度"),
         ("find", "min_f", UiLang::Ja) => Some("最小絞り F 値（例: 2.8）"),
         ("find", "max_f", UiLang::Ja) => Some("最大絞り F 値（例: 5.6）"),
-        ("find", "path", UiLang::Ja) => Some("相対パスの部分一致（大文字小文字無視、例: 2024_11_03）"),
+        ("find", "path", UiLang::Ja) => Some("相対パスの部分一致・ワイルドカード（`*`/`?`、先頭 `/` でルート前方一致、大文字小文字無視）"),
+        ("find", "path_regex", UiLang::Ja) => Some("相対パスの正規表現フィルタ（既定で大文字小文字無視、`(?-i)` で区別可、別名 `--path-rx`）"),
         ("find", "asset_id", UiLang::Ja) => Some("論理 asset_id による完全一致フィルタ"),
         ("find", "file_id", UiLang::Ja) => Some("カタログ file_id（`find` 一覧の `#12345`）による完全一致フィルタ"),
         ("find", "role", UiLang::Ja) => Some("ファイル役割で絞り込み（original / backup / exported / sidecar）"),
@@ -346,7 +347,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
 
         // derivatives
         ("derivatives", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<フォルダ/ファイル前方一致>`、例: `hdd_archive_f:2017/`）"),
-        ("derivatives", "path_contains", UiLang::Ja) => Some("相対パスの部分一致フィルタ（大文字小文字無視・ストレージ未指定でも利用可、例: `Export`）"),
+        ("derivatives", "path_contains", UiLang::Ja) => Some("相対パスの部分一致・ワイルドカード（`*`/`?`、先頭 `/` でルート前方一致、大文字小文字無視）"),
+        ("derivatives", "path_regex", UiLang::Ja) => Some("相対パスの正規表現フィルタ（既定で大文字小文字無視、`(?-i)` で区別可、別名 `--path-rx`）"),
         ("derivatives", "list", UiLang::Ja) => Some("現在紐付け済みの派生ファイル（JPEG / Enhanced DNG、role=exported）一覧を表示（既定の読み取り専用動作）"),
         ("derivatives", "candidates", UiLang::Ja) => Some("未紐付けの派生ファイル（JPEG / Enhanced DNG）一致候補をプレビュー（DB 非変更）"),
         ("derivatives", "link", UiLang::Ja) => Some("派生ファイル（JPEG / Enhanced DNG）を元アセットへ紐付け適用（`-n/--dry-run` で事前確認可）"),
@@ -391,7 +393,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
 
         // duplicates
         ("duplicates", "target", UiLang::Ja) => Some("重複検索対象（`<storage>` または `<storage>:<フォルダ前方一致>`、例: `hdd_archive_f:2017/`）"),
-        ("duplicates", "path", UiLang::Ja) => Some("相対パスの部分一致フィルタ（大文字小文字無視・ストレージ未指定でも利用可、例: `2017_05`）"),
+        ("duplicates", "path", UiLang::Ja) => Some("相対パスの部分一致・ワイルドカード（`*`/`?`、先頭 `/` でルート前方一致、大文字小文字無視）"),
+        ("duplicates", "path_regex", UiLang::Ja) => Some("相対パスの正規表現フィルタ（既定で大文字小文字無視、`(?-i)` で区別可、別名 `--path-rx`）"),
         ("duplicates", "list", UiLang::Ja) => Some("重複グループ一覧を表示（既定の読み取り専用動作）"),
         ("duplicates", "quarantine", UiLang::Ja) => Some("冗長な管理対象重複コピーを安全に隔離ボックスへ移動（バックアップ・最後の 1 コピーは絶対保護）"),
         ("duplicates", "quarantine_dir", UiLang::Ja) => Some("`--quarantine` 時の隔離先ディレクトリを上書き（省略時は `tier = \"quarantine\"` または `.wing-photovault-quarantine/` を使用）"),
@@ -445,7 +448,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
 
         // missing
         ("missing", "target", UiLang::Ja) => Some("対象ターゲット（`<storage>` または `<storage>:<フォルダ/ファイル前方一致>`、例: `hdd_archive_f:2017/`）"),
-        ("missing", "path_contains", UiLang::Ja) => Some("相対パスの部分一致フィルタ（大文字小文字無視・ストレージ未指定でも利用可、例: `._`）"),
+        ("missing", "path_contains", UiLang::Ja) => Some("相対パスの部分一致・ワイルドカード（`*`/`?`、先頭 `/` でルート前方一致、大文字小文字無視）"),
+        ("missing", "path_regex", UiLang::Ja) => Some("相対パスの正規表現フィルタ（既定で大文字小文字無視、`(?-i)` で区別可、別名 `--path-rx`）"),
         ("missing", "list", UiLang::Ja) => Some("`presence = 'missing'` レコード一覧を表示（既定の読み取り専用動作）"),
         ("missing", "prune", UiLang::Ja) => Some("確認済みの不要な `missing` レコードを DB から安全削除（実ファイル非操作）"),
         ("missing", "limit", UiLang::Ja) => Some("一覧表示の最大件数（既定 50）または `--prune` 時の最大削除件数（既定無制限、`0` で無制限）"),
