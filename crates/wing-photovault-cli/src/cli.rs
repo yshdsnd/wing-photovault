@@ -125,9 +125,13 @@ pub(crate) enum Commands {
         #[arg(value_name = "TARGET")]
         target: Option<String>,
 
-        /// Case-insensitive substring filter against relative path (works across all storages, e.g. `2017_05`)
+        /// Case-insensitive substring or wildcard (`*`, `?`) filter against relative path (leading `/` anchors to root, e.g. `/2017/*.jpg`)
         #[arg(long = "path", alias = "path-contains")]
         path: Option<String>,
+
+        /// Case-insensitive regex filter against relative path (override case with `(?-i)`)
+        #[arg(long = "path-regex", alias = "path-rx")]
+        path_regex: Option<String>,
 
         /// List duplicate groups (default read-only behavior)
         #[arg(short = 'l', long)]
@@ -315,9 +319,13 @@ pub(crate) enum Commands {
         #[arg(value_name = "TARGET")]
         target: Option<String>,
 
-        /// Case-insensitive substring filter against relative path (works across all storages, e.g. `._`)
+        /// Case-insensitive substring or wildcard (`*`, `?`) filter against relative path (leading `/` anchors to root, e.g. `._*`)
         #[arg(long = "path", alias = "path-contains")]
         path_contains: Option<String>,
+
+        /// Case-insensitive regex filter against relative path (override case with `(?-i)`)
+        #[arg(long = "path-regex", alias = "path-rx")]
+        path_regex: Option<String>,
 
         /// List `presence = 'missing'` catalog rows without modifying the database (default behavior)
         #[arg(short = 'l', long)]
@@ -638,9 +646,13 @@ pub(crate) struct DerivativesArgs {
     #[arg(value_name = "TARGET")]
     pub(crate) target: Option<String>,
 
-    /// Case-insensitive substring filter against relative path (works across all storages, e.g. `Export`)
+    /// Case-insensitive substring or wildcard (`*`, `?`) filter against relative path (leading `/` anchors to root, e.g. `/2025/*.dng`)
     #[arg(long = "path", alias = "path-contains")]
     pub(crate) path_contains: Option<String>,
+
+    /// Case-insensitive regex filter against relative path (override case with `(?-i)`)
+    #[arg(long = "path-regex", alias = "path-rx")]
+    pub(crate) path_regex: Option<String>,
 
     /// List currently linked exported derivatives (default read-only behavior)
     #[arg(short = 'l', long)]
@@ -1029,9 +1041,12 @@ pub(crate) struct FindArgs {
     /// Maximum aperture F-number (e.g. 2.8)
     #[arg(long)]
     pub(crate) max_f: Option<f64>,
-    /// Case-insensitive substring match against relative path (e.g. 2024_11_03)
+    /// Case-insensitive substring or wildcard (`*`, `?`) match against relative path (leading `/` anchors to root, e.g. `/2025/*.dng`)
     #[arg(long, alias = "path-contains")]
     pub(crate) path: Option<String>,
+    /// Case-insensitive regex filter against relative path (override case with `(?-i)`)
+    #[arg(long = "path-regex", alias = "path-rx")]
+    pub(crate) path_regex: Option<String>,
     /// Exact logical asset_id filter
     #[arg(long)]
     pub(crate) asset_id: Option<i64>,

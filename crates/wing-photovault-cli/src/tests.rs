@@ -2644,6 +2644,7 @@ backup_mode = "none"
         Some("hot_test".into()),
         None,
         None,
+        None,
         Some(1),
         Some(1),
         false,

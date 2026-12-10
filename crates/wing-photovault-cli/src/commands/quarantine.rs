@@ -17,7 +17,7 @@ use wing_photovault_core::model::{
 use wing_photovault_core::platform::QUARANTINE_DIR_NAME;
 use wing_photovault_core::volume::verify_volume_identity;
 use wing_photovault_db::{
-    matches_rel_path_filter, Database,
+    compile_path_regex, matches_rel_path_filter_with_regex, Database,
     DuplicateFilter, JournalEntryInput, QuarantineRecordInput,
 };
 
@@ -28,6 +28,7 @@ pub(crate) struct QuarantineOpts<'a> {
     pub(crate) storage_id: Option<String>,
     pub(crate) path_prefix: Option<String>,
     pub(crate) path_contains: Option<String>,
+    pub(crate) path_regex: Option<String>,
     pub(crate) min_bytes: u64,
     pub(crate) limit: Option<usize>,
     pub(crate) dry_run: bool,
@@ -140,10 +141,17 @@ pub(crate) fn cmd_quarantine(
         .map(|s| (s.id.as_str(), s))
         .collect();
 
+    let compiled_path_regex = opts
+        .path_regex
+        .as_deref()
+        .map(compile_path_regex)
+        .transpose()?;
+
     let dup_report = db.find_duplicates(&DuplicateFilter {
         storage_id: opts.storage_id,
         path_prefix: opts.path_prefix.clone(),
         path_contains: opts.path_contains.clone(),
+        path_regex: opts.path_regex.clone(),
         include_backups: false,
         include_sidecars: false,
         min_bytes: opts.min_bytes,
@@ -217,10 +225,11 @@ pub(crate) fn cmd_quarantine(
         }
 
         for dup in group.files.iter().filter(|f| f.recommendation == "duplicate") {
-            if !matches_rel_path_filter(
+            if !matches_rel_path_filter_with_regex(
                 &dup.rel_path,
                 opts.path_prefix.as_deref(),
                 opts.path_contains.as_deref(),
+                compiled_path_regex.as_ref(),
             ) {
                 continue;
             }
