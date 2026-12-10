@@ -267,19 +267,20 @@ pub fn verified_copy_file(
                 };
             }
         }
-        let target_expected = match expected_hash_hex {
-            Some(h) => Ok(h.to_string()),
-            None => hash_file(src, algo, false).map(|r| r.hash_hex),
-        };
+        let src_hash = hash_file(src, algo, false);
         let dst_hash = hash_file(dst, algo, false);
-        return match (target_expected, dst_hash) {
-            (Ok(exp), Ok(actual)) if actual.hash_hex.eq_ignore_ascii_case(&exp) => {
+        return match (src_hash, dst_hash) {
+            (Ok(src_actual), Ok(dst_actual))
+                if src_actual
+                    .hash_hex
+                    .eq_ignore_ascii_case(&dst_actual.hash_hex) =>
+            {
                 VerifiedCopyResult {
                     src_path: src_str,
                     dst_path: dst_str,
                     byte_size,
                     status: CopyStatus::SkippedIdentical,
-                    hash_hex: Some(actual.hash_hex),
+                    hash_hex: Some(dst_actual.hash_hex),
                     detail: None,
                 }
             }
@@ -295,7 +296,15 @@ pub fn verified_copy_file(
                     "destination exists with different content (refusing overwrite)",
                 )),
             },
-            (Err(err), _) | (_, Err(err)) => VerifiedCopyResult {
+            (Err(err), _) => VerifiedCopyResult {
+                src_path: src_str,
+                dst_path: dst_str,
+                byte_size,
+                status: CopyStatus::Failed,
+                hash_hex: None,
+                detail: Some(format!("failed to hash source before skip check: {err}")),
+            },
+            (_, Err(err)) => VerifiedCopyResult {
                 src_path: src_str,
                 dst_path: dst_str,
                 byte_size,
@@ -690,6 +699,36 @@ mod tests {
         let r3 = verified_copy_file(&src, &dst, HashAlgorithm::Blake3, Some(&expected), false);
         assert_eq!(r3.status, CopyStatus::ConflictDifferentContent);
         assert_eq!(fs::read(&dst).unwrap(), b"different-existing-file");
+    }
+
+    #[test]
+    fn existing_destination_detects_same_size_edited_source_even_with_stale_expected_hash() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src").join("a.jpg");
+        let dst = tmp.path().join("dst").join("a.jpg");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+
+        // Both start with the same 8-byte content; catalog records its hash.
+        fs::write(&src, b"original").unwrap();
+        fs::write(&dst, b"original").unwrap();
+        let stale_catalog_hash = hash_file(&dst, HashAlgorithm::Blake3, false)
+            .unwrap()
+            .hash_hex;
+
+        // Externally edit source to a different 8-byte content without rescanning.
+        fs::write(&src, b"EDITED!!").unwrap();
+
+        let res = verified_copy_file(
+            &src,
+            &dst,
+            HashAlgorithm::Blake3,
+            Some(&stale_catalog_hash),
+            false,
+        );
+        assert_eq!(res.status, CopyStatus::ConflictDifferentContent);
+        assert_eq!(fs::read(&src).unwrap(), b"EDITED!!");
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
     }
 
     #[test]

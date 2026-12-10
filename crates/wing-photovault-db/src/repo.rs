@@ -373,6 +373,14 @@ pub struct TrashSummary {
     pub last_copy_count: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct BackupCopyLocation {
+    pub file_id: i64,
+    pub storage_id: String,
+    pub rel_path: String,
+    pub byte_size: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ScanRunSummary {
     pub scan_run_id: i64,
@@ -6940,6 +6948,38 @@ impl Database {
                 is_backed_up: r.get::<_, i64>(9)? != 0,
                 is_hot_pinned: r.get::<_, i64>(10)? != 0,
                 captured_at: r.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// List all present backup-tier file copies for a given `content_id`.
+    /// Used by Fail-Closed archive eviction to physically verify at least one live,
+    /// volume-matched, hash-identical backup copy before removing a local archive copy.
+    pub fn list_backup_copies_for_content(
+        &self,
+        content_id: i64,
+    ) -> DbResult<Vec<BackupCopyLocation>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.storage_id, f.rel_path, f.byte_size
+             FROM files f
+             JOIN storages s ON s.id = f.storage_id
+             WHERE f.content_id = ?1
+               AND f.presence = 'present'
+               AND f.role NOT IN ('quarantined', 'trashed', 'deleted')
+               AND s.tier = 'backup'
+             ORDER BY f.storage_id ASC, f.id ASC",
+        )?;
+        let rows = stmt.query_map(params![content_id], |r| {
+            Ok(BackupCopyLocation {
+                file_id: r.get(0)?,
+                storage_id: r.get(1)?,
+                rel_path: r.get(2)?,
+                byte_size: r.get(3)?,
             })
         })?;
         let mut out = Vec::new();

@@ -321,7 +321,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--date <DATE>`: 特定の撮影日で絞り込み（`YYYY`, `YYYY-MM`, `YYYY-MM-DD`）
   - `--older-than-days <N>`: 最終撮影日から指定日数以上古いフォルダのみ対象
   - `--free <SIZE>` / `--free-gb <GB>`: 指定容量（例: `1TB`, `500GB`, `200GiB`）が空くまで古いフォルダを自動選定（移動先省略時は自動カスケード順送り）
-  - `--cascade`: 下流ティア（`WARM → ARCHIVE`）を先に押し出してから上流（`HOT → WARM`）を移動する順送り計画・空き容量シミュレーションを実行
+  - `--cascade`: 下流ティア（`WARM → ARCHIVE`）を先に押し出してから上流（`HOT → WARM`）を移動する順送り計画・空き容量シミュレーションを実行（`--year` / `--date` / `--since` / `--until` / `--older-than-days` およびパス指定は上流移動元の選定に適用され、下流の押し出し・`ARCHIVE` 解放は下流内の最古の適格フォルダから順に選定される）
   - `--evict-backed-archive`: `--cascade` で `ARCHIVE` が満杯の際、バックアップ済みの古い `ARCHIVE` フォルダをローカルから解放することを許可（未バックアップは絶対解放しない・安全ガード解除・ショートなし）
   - `--allow-unbacked` / `--include-pinned` / `--workers <N>`
 - 使用例:
@@ -360,7 +360,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 ### `wingpv manifest <subcommand>`（旧 `export-manifest`, `emit-manifest`, `import-manifest` を集約）
 | サブコマンド | 共通 | 固有オプション・機能 |
 |---|---|---|
-| `manifest export <STORAGE_ID> <OUT_JSONL>` | `[G]` | 既存 DB から指定ストレージの JSONL マニフェストを書き出す |
+| `manifest export <STORAGE_ID> [OUT_JSONL]` | `[G]` | 既存 DB から指定ストレージの JSONL マニフェストを書き出す（`OUT_JSONL` 省略時は標準出力。`--storage <ID>` / `-o <FILE>` フラグ形式も互換対応） |
 | `manifest emit <SOURCE_DIR>` | `[G]` | `--storage <ID>`, `-o/--output <FILE>`, `--hash <blake3\|sha256>`, `--native-exif`, `--state-cache <FILE>`, `--changed-since <SPEC>`, `--cooldown-every <N>`, `--cooldown-secs <N>`, `--max-files <N>`, `--exclude <PATH>` |
 | `manifest import <IN_JSONL_OR_DASH>` | `[G]` | `--storage <ID>`: JSONL（または `-` 標準入力）を DB へ取り込み |
 

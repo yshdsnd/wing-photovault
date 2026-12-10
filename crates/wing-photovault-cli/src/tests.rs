@@ -3576,7 +3576,17 @@ failure_domain = "nas-1"
     free_map.insert("ssd_hot".into(), 100);
     free_map.insert("ssd_warm".into(), 0);
     free_map.insert("hdd_archive".into(), 5000);
-    let plan1 = plan_cascade_move(&cfg, &db, src_hot, 1000, &free_map, false, false).unwrap();
+    let plan1 = plan_cascade_move(
+        &cfg,
+        &db,
+        src_hot,
+        1000,
+        &free_map,
+        false,
+        false,
+        &CascadeSourceFilter::default(),
+    )
+    .unwrap();
     assert_eq!(plan1.archive_shortfall_bytes, 0);
     assert!(plan1.archive_evictions.is_empty());
     assert_eq!(plan1.steps.len(), 2);
@@ -3585,7 +3595,17 @@ failure_domain = "nas-1"
 
     // Case 2: Both WARM and ARCHIVE are full (0 free) -> proposes evicting ONLY backed-up 2020/2020_01_01 (NEVER unbacked 2021)!
     free_map.insert("hdd_archive".into(), 0);
-    let plan2 = plan_cascade_move(&cfg, &db, src_hot, 1000, &free_map, false, false).unwrap();
+    let plan2 = plan_cascade_move(
+        &cfg,
+        &db,
+        src_hot,
+        1000,
+        &free_map,
+        false,
+        false,
+        &CascadeSourceFilter::default(),
+    )
+    .unwrap();
     assert_eq!(plan2.archive_shortfall_bytes, 0);
     assert_eq!(plan2.archive_evictions.len(), 1);
     assert_eq!(plan2.archive_evictions[0].folder, "2020/2020_01_01");
@@ -3602,7 +3622,1000 @@ failure_domain = "nas-1"
     assert!(p_arch_unbacked.is_file());
 
     let db = Database::open_read_only(&db_path).unwrap();
-    let plan3 = plan_cascade_move(&cfg, &db, src_hot, 1000, &free_map, false, false).unwrap();
+    let plan3 = plan_cascade_move(
+        &cfg,
+        &db,
+        src_hot,
+        1000,
+        &free_map,
+        false,
+        false,
+        &CascadeSourceFilter::default(),
+    )
+    .unwrap();
     assert!(plan3.archive_evictions.is_empty());
     assert_eq!(plan3.archive_shortfall_bytes, 1000);
+}
+
+#[test]
+fn issue2_move_protects_externally_edited_source_with_existing_destination_and_post_copy_swap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("vault.db");
+    let cfg_path = tmp.path().join("wing-photovault.toml");
+    let hot_root = tmp.path().join("hot");
+    let warm_root = tmp.path().join("warm");
+    std::fs::create_dir_all(hot_root.join("2024")).unwrap();
+    std::fs::create_dir_all(warm_root.join("2024")).unwrap();
+
+    let p_hot_edited = hot_root.join("2024/a.jpg");
+    let p_warm_orig = warm_root.join("2024/a.jpg");
+    let p_hot_same = hot_root.join("2024/same.jpg");
+    let p_warm_same = warm_root.join("2024/same.jpg");
+
+    std::fs::write(&p_hot_edited, b"original").unwrap();
+    std::fs::write(&p_warm_orig, b"original").unwrap();
+    std::fs::write(&p_hot_same, b"identical").unwrap();
+    std::fs::write(&p_warm_same, b"identical").unwrap();
+
+    let cfg_text = format!(
+        r#"[general]
+db_path = "{}"
+
+[host]
+id = "h1"
+name = "TestHost"
+
+[[storages]]
+id = "hot_test"
+root = "{}"
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "local"
+
+[[storages]]
+id = "warm_test"
+root = "{}"
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "local"
+"#,
+        db_path.display().to_string().replace('\\', "\\\\"),
+        hot_root.display().to_string().replace('\\', "\\\\"),
+        warm_root.display().to_string().replace('\\', "\\\\"),
+    );
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+    cmd_init(&cfg_path, false, OutputFormat::Json).unwrap();
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: None,
+            full: true,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+
+    // 1. Externally edit hot_test:2024/a.jpg with the exact same byte size without rescanning
+    std::fs::write(&p_hot_edited, b"EDITED!!").unwrap();
+
+    cmd_move(
+        &cfg_path,
+        MoveOpts {
+            from_storage_id: "hot_test",
+            to_storage_id: Some("warm_test"),
+            list_folders: false,
+            path_prefix: Some("2024"),
+            year: None,
+            from_date: None,
+            to_date: None,
+            older_than_days: None,
+            free_gb: None,
+            allow_unbacked: true,
+            include_pinned: true,
+            workers_override: Some(1),
+            yes: true,
+            dry_run: false,
+            quiet: true,
+        },
+        OutputFormat::Json,
+    )
+    .unwrap();
+
+    // Edited source MUST remain intact; existing destination untouched
+    assert!(p_hot_edited.is_file(), "externally edited source must NOT be deleted");
+    assert_eq!(std::fs::read(&p_hot_edited).unwrap(), b"EDITED!!");
+    assert_eq!(std::fs::read(&p_warm_orig).unwrap(), b"original");
+
+    // Identical file MUST be moved cleanly via normal skip
+    assert!(!p_hot_same.exists(), "identical source should be removed after verification");
+    assert_eq!(std::fs::read(&p_warm_same).unwrap(), b"identical");
+
+    // Failed conflict journal entry must be recorded for a.jpg
+    let db = Database::open_read_only(&db_path).unwrap();
+    let failed = db
+        .list_journal_entries(&JournalFilter {
+            op_type: Some("move".into()),
+            state: Some("failed".into()),
+            incomplete_only: false,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].src_rel_path.as_deref(), Some("2024/a.jpg"));
+
+    // 2. Direct pre-delete re-verification check detects post-copy source swap
+    let swap_src = tmp.path().join("swap_src.jpg");
+    let swap_dst = tmp.path().join("swap_dst.jpg");
+    std::fs::write(&swap_src, b"copied-v1").unwrap();
+    std::fs::write(&swap_dst, b"copied-v1").unwrap();
+    let verified_hash = hash_file(&swap_dst, HashAlgorithm::Blake3, false)
+        .unwrap()
+        .hash_hex;
+    assert_eq!(
+        verify_source_before_delete(&swap_src, &swap_dst, HashAlgorithm::Blake3, &verified_hash),
+        SourcePreDeleteCheck::Match
+    );
+    // Simulate external replacement after copy/verification and before removal
+    std::fs::write(&swap_src, b"swapped!!").unwrap();
+    assert!(matches!(
+        verify_source_before_delete(&swap_src, &swap_dst, HashAlgorithm::Blake3, &verified_hash),
+        SourcePreDeleteCheck::Modified { .. }
+    ));
+    // Same physical file must also be refused
+    assert!(matches!(
+        verify_source_before_delete(&swap_dst, &swap_dst, HashAlgorithm::Blake3, &verified_hash),
+        SourcePreDeleteCheck::Modified { .. }
+    ));
+}
+
+#[test]
+fn issue4_archive_eviction_verifies_live_healthy_backup_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("vault.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let arch_root = dir.path().join("archive");
+    let bak_root = dir.path().join("backup");
+    std::fs::create_dir_all(arch_root.join("2020/2020_01_01")).unwrap();
+    std::fs::create_dir_all(bak_root.join("2020/2020_01_01")).unwrap();
+    // Write .wing-volume-id markers on both storages
+    std::fs::write(arch_root.join(".wing-volume-id"), "VOL_ARCH_01\n").unwrap();
+    std::fs::write(bak_root.join(".wing-volume-id"), "VOL_BAK_01\n").unwrap();
+
+    let p_arch_1 = arch_root.join("2020/2020_01_01/A.JPG");
+    let p_arch_2 = arch_root.join("2020/2020_01_01/B.JPG");
+    let p_bak_1 = bak_root.join("2020/2020_01_01/A.JPG");
+    let p_bak_2 = bak_root.join("2020/2020_01_01/B.JPG");
+    std::fs::write(&p_arch_1, b"archive-file-1-ok").unwrap();
+    std::fs::write(&p_arch_2, b"archive-file-2-ok").unwrap();
+    std::fs::write(&p_bak_1, b"archive-file-1-ok").unwrap();
+    std::fs::write(&p_bak_2, b"archive-file-2-ok").unwrap();
+
+    let cfg_text = format!(
+        r#"[general]
+db_path = '{}'
+
+[host]
+id = "host1"
+name = "Host 1"
+
+[[storages]]
+id = "hdd_archive"
+root = '{}'
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-hdd"
+volume_id = "VOL_ARCH_01"
+
+[[storages]]
+id = "nas_bak"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "read_only"
+backup_mode = "external"
+failure_domain = "nas-1"
+volume_id = "VOL_BAK_01"
+"#,
+        db_path.display(),
+        arch_root.display(),
+        bak_root.display(),
+    );
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+    cmd_init(&cfg_path, false, OutputFormat::Json).unwrap();
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: None,
+            full: true,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+    let cfg = Config::load(&cfg_path).unwrap();
+    let arch_st = cfg.storages.iter().find(|s| s.id == "hdd_archive").unwrap();
+
+    // 1. Missing backup physical file (catalog stale): refuse AND keep BOTH archive files (pre-check atomicity)
+    std::fs::remove_file(&p_bak_2).unwrap();
+    assert!(evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").is_err());
+    assert!(p_arch_1.is_file(), "A.JPG must NOT be deleted when B.JPG backup is missing");
+    assert!(p_arch_2.is_file(), "B.JPG must NOT be deleted when its backup is missing");
+
+    // 2. Same-size corrupted backup (bit rot): refuse AND keep both archive files
+    std::fs::write(&p_bak_2, b"CORRUPTED-2-XXXXX").unwrap();
+    assert_eq!(std::fs::metadata(&p_bak_2).unwrap().len(), std::fs::metadata(&p_arch_2).unwrap().len());
+    assert!(evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").is_err());
+    assert!(p_arch_1.is_file());
+    assert!(p_arch_2.is_file());
+    // Restore healthy backup B.JPG
+    std::fs::write(&p_bak_2, b"archive-file-2-ok").unwrap();
+
+    // 3. Backup volume identity mismatch: refuse AND keep both archive files
+    std::fs::write(bak_root.join(".wing-volume-id"), "WRONG_VOL_99\n").unwrap();
+    assert!(evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").is_err());
+    assert!(p_arch_1.is_file());
+    assert!(p_arch_2.is_file());
+    std::fs::write(bak_root.join(".wing-volume-id"), "VOL_BAK_01\n").unwrap();
+
+    // 4. Offline backup storage: refuse AND keep both archive files
+    let mut offline_cfg = cfg.clone();
+    offline_cfg
+        .storages
+        .iter_mut()
+        .find(|s| s.id == "nas_bak")
+        .unwrap()
+        .root = dir.path().join("nonexistent_offline_backup");
+    assert!(evict_backed_archive_folder(&offline_cfg, arch_st, "2020/2020_01_01").is_err());
+    assert!(p_arch_1.is_file());
+    assert!(p_arch_2.is_file());
+
+    // 5. Externally modified archive file (same size): refuse AND keep both archive files
+    std::fs::write(&p_arch_1, b"EDITED-ARCH-1-XXX").unwrap();
+    assert!(evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").is_err());
+    assert_eq!(std::fs::read(&p_arch_1).unwrap(), b"EDITED-ARCH-1-XXX");
+    assert!(p_arch_2.is_file());
+    // Restore original archive A.JPG
+    std::fs::write(&p_arch_1, b"archive-file-1-ok").unwrap();
+
+    // 6. Healthy live backup + matching volume_id + unmodified archive: eviction succeeds cleanly
+    let (cnt, freed) = evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").unwrap();
+    assert_eq!(cnt, 2);
+    assert_eq!(freed, 34);
+    assert!(!p_arch_1.exists());
+    assert!(!p_arch_2.exists());
+    assert!(p_bak_1.is_file());
+    assert!(p_bak_2.is_file());
+}
+
+#[test]
+fn issue3_cascade_authorization_matrix_and_e2e_fail_closed() {
+    // 1. Matrix test: output format (3) x tty (2) x yes (2) x evict_backed_archive (2) x has_evictions (2)
+    for fmt in [OutputFormat::Text, OutputFormat::Json, OutputFormat::Jsonl] {
+        for is_tty in [false, true] {
+            for yes in [false, true] {
+                for evict_flag in [false, true] {
+                    // Case A: archive evictions required
+                    let res_ev = evaluate_cascade_authorization(
+                        true,
+                        1,
+                        yes,
+                        evict_flag,
+                        is_tty,
+                        fmt,
+                    );
+                    if !evict_flag {
+                        assert!(
+                            res_ev.is_err(),
+                            "must refuse eviction without --evict-backed-archive (fmt={fmt:?}, tty={is_tty}, yes={yes})"
+                        );
+                    } else if yes {
+                        assert_eq!(res_ev.unwrap(), CascadeAuthDecision::Authorized);
+                    } else if is_tty && matches!(fmt, OutputFormat::Text) {
+                        assert_eq!(
+                            res_ev.unwrap(),
+                            CascadeAuthDecision::NeedInteractiveConfirm { has_evictions: true }
+                        );
+                    } else {
+                        assert!(
+                            res_ev.is_err(),
+                            "must refuse non-interactive/structured without --yes (fmt={fmt:?}, tty={is_tty})"
+                        );
+                    }
+
+                    // Case B: no archive evictions (cascade move only)
+                    let res_mv = evaluate_cascade_authorization(
+                        false,
+                        0,
+                        yes,
+                        evict_flag,
+                        is_tty,
+                        fmt,
+                    );
+                    if yes {
+                        assert_eq!(res_mv.unwrap(), CascadeAuthDecision::Authorized);
+                    } else if is_tty && matches!(fmt, OutputFormat::Text) {
+                        assert_eq!(
+                            res_mv.unwrap(),
+                            CascadeAuthDecision::NeedInteractiveConfirm { has_evictions: false }
+                        );
+                    } else {
+                        assert!(
+                            res_mv.is_err(),
+                            "must refuse cascade move without --yes in non-interactive/json/jsonl (fmt={fmt:?}, tty={is_tty})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. E2E test: JSON/JSONL without --yes or without --evict-backed-archive MUST leave files & DB untouched
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("vault.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let hot_root = dir.path().join("hot");
+    let arch_root = dir.path().join("archive");
+    let bak_root = dir.path().join("backup");
+    std::fs::create_dir_all(hot_root.join("2025/2025_05_01")).unwrap();
+    std::fs::create_dir_all(arch_root.join("2020/2020_01_01")).unwrap();
+    std::fs::create_dir_all(bak_root.join("2020/2020_01_01")).unwrap();
+
+    let p_hot = hot_root.join("2025/2025_05_01/NEW.JPG");
+    let p_arch = arch_root.join("2020/2020_01_01/OLD.JPG");
+    let p_bak = bak_root.join("2020/2020_01_01/OLD.JPG");
+    std::fs::write(&p_hot, b"12345678").unwrap();
+    std::fs::write(&p_arch, b"old-copy").unwrap();
+    std::fs::write(&p_bak, b"old-copy").unwrap();
+
+    // Force ARCHIVE usable free space = 0 by setting min_free_gb larger than any real drive
+    let cfg_text = format!(
+        r#"[general]
+db_path = '{}'
+
+[host]
+id = "host1"
+name = "Host 1"
+
+[[storages]]
+id = "hot_test"
+root = '{}'
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+
+[[storages]]
+id = "arch_test"
+root = '{}'
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+min_free_gb = 9999999
+
+[[storages]]
+id = "bak_test"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "read_only"
+backup_mode = "external"
+failure_domain = "nas"
+"#,
+        db_path.display(),
+        hot_root.display(),
+        arch_root.display(),
+        bak_root.display(),
+    );
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+    cmd_init(&cfg_path, false, OutputFormat::Json).unwrap();
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: None,
+            full: true,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+    let cfg = Config::load(&cfg_path).unwrap();
+
+    let base_args = |yes: bool, evict: bool| MoveArgs {
+        src_target: Some("hot_test".into()),
+        dst_storage: None,
+        to: None,
+        demote: None,
+        list_folders: false,
+        year: None,
+        date: None,
+        since: None,
+        until: None,
+        older_than_days: None,
+        free: Some("1B".into()),
+        free_gb: None,
+        cascade: false,
+        evict_backed_archive: evict,
+        allow_unbacked: true,
+        include_pinned: false,
+        workers: Some(1),
+        yes,
+        dry_run: false,
+    };
+
+    // JSON without --yes and without --evict-backed-archive -> MUST fail and keep all files
+    for fmt in [OutputFormat::Json, OutputFormat::Jsonl, OutputFormat::Text] {
+        assert!(cmd_move_cascade(&cfg_path, &cfg, &base_args(false, false), 1, true, fmt).is_err());
+        assert!(cmd_move_cascade(&cfg_path, &cfg, &base_args(true, false), 1, true, fmt).is_err());
+        assert!(cmd_move_cascade(&cfg_path, &cfg, &base_args(false, true), 1, true, fmt).is_err());
+    }
+    assert!(p_hot.is_file(), "hot file must remain untouched on refused cascade");
+    assert!(p_arch.is_file(), "archive file must remain untouched on refused cascade");
+    assert!(p_bak.is_file());
+    let db = Database::open_read_only(&db_path).unwrap();
+    assert_eq!(
+        db.list_journal_entries(&JournalFilter {
+            op_type: None,
+            state: None,
+            incomplete_only: false,
+            limit: None,
+        })
+        .unwrap()
+        .len(),
+        0,
+        "no journal mutations should be written when authorization fails"
+    );
+}
+
+#[test]
+fn issue5_demote_omitted_source_moves_each_file_exactly_once_and_matches_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("vault.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let hot1 = dir.path().join("hot1");
+    let hot2 = dir.path().join("hot2");
+    let warm1 = dir.path().join("warm1");
+    let warm2 = dir.path().join("warm2");
+    let arch1 = dir.path().join("arch1");
+    for d in [&hot1, &hot2, &warm1, &warm2, &arch1] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(hot1.join("2024/2024_01_01")).unwrap();
+    std::fs::create_dir_all(hot2.join("2024/2024_01_02")).unwrap();
+    std::fs::create_dir_all(warm1.join("2024/2024_01_03")).unwrap();
+
+    let p_hot1 = hot1.join("2024/2024_01_01/H1.JPG");
+    let p_hot2 = hot2.join("2024/2024_01_02/H2.JPG");
+    let p_warm1 = warm1.join("2024/2024_01_03/W1.JPG");
+    std::fs::write(&p_hot1, b"hot1-file").unwrap();
+    std::fs::write(&p_hot2, b"hot2-file").unwrap();
+    std::fs::write(&p_warm1, b"warm1-file").unwrap();
+
+    let cfg_text = format!(
+        r#"[general]
+db_path = '{}'
+
+[host]
+id = "host1"
+name = "Host 1"
+
+[[storages]]
+id = "hot_1"
+root = '{}'
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 100
+
+[[storages]]
+id = "hot_2"
+root = '{}'
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 90
+
+[[storages]]
+id = "warm_1"
+root = '{}'
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 80
+
+[[storages]]
+id = "warm_2"
+root = '{}'
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 70
+
+[[storages]]
+id = "arch_1"
+root = '{}'
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+priority = 30
+"#,
+        db_path.display(),
+        hot1.display(),
+        hot2.display(),
+        warm1.display(),
+        warm2.display(),
+        arch1.display(),
+    );
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+    cmd_init(&cfg_path, false, OutputFormat::Json).unwrap();
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    let add = |db: &mut Database, st: &str, rel: &str, p: &Path, cap: &str| {
+        let h = hash_file(p, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+        let meta = std::fs::metadata(p).unwrap();
+        let rec = UpsertFileInput {
+            storage_id: st.into(),
+            rel_path: rel.into(),
+            file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
+            file_stem: p.file_stem().unwrap().to_string_lossy().into_owned(),
+            ext: "jpg".into(),
+            byte_size: meta.len(),
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: h,
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                captured_at: Some(cap.into()),
+                ..Default::default()
+            }),
+        };
+        let r = db.start_scan_run(st, "full").unwrap();
+        db.upsert_scanned_batch(&[rec], r).unwrap();
+    };
+    add(&mut db, "hot_1", "2024/2024_01_01/H1.JPG", &p_hot1, "2024-01-01T12:00:00");
+    add(&mut db, "hot_2", "2024/2024_01_02/H2.JPG", &p_hot2, "2024-01-02T12:00:00");
+    add(&mut db, "warm_1", "2024/2024_01_03/W1.JPG", &p_warm1, "2024-01-03T12:00:00");
+    drop(db);
+    let _ = cfg;
+
+    let mk_args = |dry_run: bool, yes: bool| MoveArgs {
+        src_target: None,
+        dst_storage: None,
+        to: None,
+        demote: Some(1),
+        list_folders: false,
+        year: Some("2024".into()),
+        date: None,
+        since: None,
+        until: None,
+        older_than_days: None,
+        free: None,
+        free_gb: None,
+        cascade: false,
+        evict_backed_archive: false,
+        allow_unbacked: true,
+        include_pinned: false,
+        workers: Some(1),
+        yes,
+        dry_run,
+    };
+
+    // Dry-run leaves everything untouched
+    cmd_move_dispatch(&cfg_path, &mk_args(true, false), true, OutputFormat::Json).unwrap();
+    assert!(p_hot1.is_file());
+    assert!(p_hot2.is_file());
+    assert!(p_warm1.is_file());
+
+    // Actual execution: H1 & H2 MUST land in WARM (NOT Archive!), W1 MUST land in ARCHIVE
+    cmd_move_dispatch(&cfg_path, &mk_args(false, true), true, OutputFormat::Json).unwrap();
+
+    assert!(!p_hot1.exists());
+    assert!(!p_hot2.exists());
+    assert!(!p_warm1.exists());
+
+    // H1 and H2 must be on warm_1 (highest priority warm), NOT on arch_1
+    assert!(warm1.join("2024/2024_01_01/H1.JPG").is_file(), "H1 must demote 1 step to warm");
+    assert!(warm1.join("2024/2024_01_02/H2.JPG").is_file(), "H2 must demote 1 step to warm");
+    assert!(!arch1.join("2024/2024_01_01/H1.JPG").exists(), "H1 must NOT double-demote to archive");
+    assert!(!arch1.join("2024/2024_01_02/H2.JPG").exists(), "H2 must NOT double-demote to archive");
+
+    // W1 must be on arch_1
+    assert!(arch1.join("2024/2024_01_03/W1.JPG").is_file(), "W1 must demote 1 step to archive");
+
+    // Each file_id was moved exactly once (total 3 committed move journal rows)
+    let db = Database::open_read_only(&db_path).unwrap();
+    let committed = db
+        .list_journal_entries(&JournalFilter {
+            op_type: Some("move".into()),
+            state: Some("committed".into()),
+            incomplete_only: false,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(committed.len(), 3, "each of the 3 files must be moved exactly once");
+}
+
+#[test]
+fn issue6_cascade_respects_year_date_range_and_older_than_days_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("vault.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let hot_root = dir.path().join("hot");
+    let warm_root = dir.path().join("warm");
+    std::fs::create_dir_all(hot_root.join("2020/2020_01_01")).unwrap();
+    std::fs::create_dir_all(hot_root.join("2024/2024_06_15")).unwrap();
+    std::fs::create_dir_all(hot_root.join("undated")).unwrap();
+    std::fs::create_dir_all(&warm_root).unwrap();
+
+    let p_2020 = hot_root.join("2020/2020_01_01/OLD.JPG");
+    let p_2024 = hot_root.join("2024/2024_06_15/MID.JPG");
+    let p_undated = hot_root.join("undated/NO_EXIF.JPG");
+    std::fs::write(&p_2020, b"old-2020").unwrap();
+    std::fs::write(&p_2024, b"mid-2024").unwrap();
+    std::fs::write(&p_undated, b"no-exif!").unwrap();
+
+    let cfg_text = format!(
+        r#"[general]
+db_path = '{}'
+
+[host]
+id = "host1"
+name = "Host 1"
+
+[[storages]]
+id = "hot_test"
+root = '{}'
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+
+[[storages]]
+id = "warm_test"
+root = '{}'
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+"#,
+        db_path.display(),
+        hot_root.display(),
+        warm_root.display(),
+    );
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+    cmd_init(&cfg_path, false, OutputFormat::Json).unwrap();
+    let cfg = Config::load(&cfg_path).unwrap();
+
+    let mut db = Database::open(&db_path).unwrap();
+    let add = |db: &mut Database, rel: &str, p: &Path, cap: Option<&str>| {
+        let h = hash_file(p, HashAlgorithm::Blake3, false).unwrap().hash_hex;
+        let rec = UpsertFileInput {
+            storage_id: "hot_test".into(),
+            rel_path: rel.into(),
+            file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
+            file_stem: p.file_stem().unwrap().to_string_lossy().into_owned(),
+            ext: "jpg".into(),
+            byte_size: 8,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: h,
+            partial_hash: None,
+            metadata: cap.map(|ts| ExtractedMetadata {
+                captured_at: Some(ts.into()),
+                ..Default::default()
+            }),
+        };
+        let r = db.start_scan_run("hot_test", "full").unwrap();
+        db.upsert_scanned_batch(&[rec], r).unwrap();
+    };
+    add(&mut db, "2020/2020_01_01/OLD.JPG", &p_2020, Some("2020-01-01T10:00:00"));
+    add(&mut db, "2024/2024_06_15/MID.JPG", &p_2024, Some("2024-06-15T10:00:00"));
+    add(&mut db, "undated/NO_EXIF.JPG", &p_undated, None);
+
+    let src_hot = cfg.storages.iter().find(|s| s.id == "hot_test").unwrap();
+    let mut free_map = std::collections::HashMap::new();
+    free_map.insert("hot_test".into(), 100);
+    free_map.insert("warm_test".into(), 10_000);
+
+    // 1. Non-matching year (1900): must yield 0 planned bytes (undated file MUST NOT leak in)
+    let p_1900 = plan_cascade_move(
+        &cfg,
+        &db,
+        src_hot,
+        1,
+        &free_map,
+        true,
+        false,
+        &CascadeSourceFilter {
+            year: Some("1900".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(p_1900.planned_free_bytes, 0);
+    assert!(p_1900.steps.is_empty());
+
+    // 2. Date range (--since / --until) selects ONLY 2024/2024_06_15
+    let p_range = plan_cascade_move(
+        &cfg,
+        &db,
+        src_hot,
+        100,
+        &free_map,
+        true,
+        false,
+        &CascadeSourceFilter {
+            from_date: Some("2024-01-01".into()),
+            to_date: Some("2024-12-31T23:59:59".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(p_range.steps.len(), 1);
+    assert_eq!(p_range.steps[0].folder, "2024/2024_06_15");
+
+    // 3. --older-than-days 1500 excludes 2024 and undated, selects ONLY 2020
+    let p_older = plan_cascade_move(
+        &cfg,
+        &db,
+        src_hot,
+        100,
+        &free_map,
+        true,
+        false,
+        &CascadeSourceFilter {
+            older_than_days: Some(1500),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(p_older.steps.len(), 1);
+    assert_eq!(p_older.steps[0].folder, "2020/2020_01_01");
+    drop(db);
+
+    // 4. Both auto-cascade (`--free` only) and explicit `--cascade` respect `--year 1900` (no files moved)
+    for explicit_cascade in [false, true] {
+        let args = MoveArgs {
+            src_target: Some("hot_test".into()),
+            dst_storage: None,
+            to: None,
+            demote: None,
+            list_folders: false,
+            year: Some("1900".into()),
+            date: None,
+            since: None,
+            until: None,
+            older_than_days: None,
+            free: Some("1B".into()),
+            free_gb: None,
+            cascade: explicit_cascade,
+            evict_backed_archive: false,
+            allow_unbacked: true,
+            include_pinned: false,
+            workers: Some(1),
+            yes: true,
+            dry_run: false,
+        };
+        cmd_move_dispatch(&cfg_path, &args, true, OutputFormat::Json).unwrap();
+        assert!(p_2020.is_file());
+        assert!(p_2024.is_file());
+        assert!(p_undated.is_file());
+    }
+
+    // 5. Auto-cascade with `--date 2024-06-15` moves ONLY 2024/2024_06_15
+    let args_date = MoveArgs {
+        src_target: Some("hot_test".into()),
+        dst_storage: None,
+        to: None,
+        demote: None,
+        list_folders: false,
+        year: None,
+        date: Some("2024-06-15".into()),
+        since: None,
+        until: None,
+        older_than_days: None,
+        free: Some("1B".into()),
+        free_gb: None,
+        cascade: false,
+        evict_backed_archive: false,
+        allow_unbacked: true,
+        include_pinned: false,
+        workers: Some(1),
+        yes: true,
+        dry_run: false,
+    };
+    cmd_move_dispatch(&cfg_path, &args_date, true, OutputFormat::Json).unwrap();
+    assert!(p_2020.is_file(), "2020 must NOT be moved when --date 2024-06-15 is given");
+    assert!(!p_2024.exists(), "2024 should be moved by --date 2024-06-15");
+    assert!(warm_root.join("2024/2024_06_15/MID.JPG").is_file());
+    assert!(p_undated.is_file(), "undated file must NOT be moved");
+}
+
+#[test]
+fn issue7_manifest_reference_syntax_and_options_work() {
+    // 1. CLI parsing: canonical reference positional syntax `manifest export <STORAGE_ID> <OUT_JSONL>`
+    let p1 = Cli::try_parse_from(["wingpv", "manifest", "export", "nas_bak", "out.jsonl"]).unwrap();
+    match p1.command {
+        Commands::Manifest(args) => match args.subcommand {
+            ManifestSubcommand::Export {
+                storage_pos,
+                output_pos,
+                storage,
+                output,
+            } => {
+                assert_eq!(storage_pos.as_deref(), Some("nas_bak"));
+                assert_eq!(output_pos.as_deref(), Some(Path::new("out.jsonl")));
+                assert!(storage.is_none());
+                assert!(output.is_none());
+            }
+            other => panic!("expected Manifest Export, got {other:?}"),
+        },
+        other => panic!("expected Manifest, got {other:?}"),
+    }
+
+    // 2. CLI parsing: backwards-compatible flag syntax `manifest export --storage <ID> -o <FILE>`
+    let p2 = Cli::try_parse_from([
+        "wingpv", "manifest", "export", "--storage", "nas_bak", "-o", "out.jsonl",
+    ])
+    .unwrap();
+    match p2.command {
+        Commands::Manifest(args) => match args.subcommand {
+            ManifestSubcommand::Export {
+                storage_pos,
+                output_pos,
+                storage,
+                output,
+            } => {
+                assert!(storage_pos.is_none());
+                assert!(output_pos.is_none());
+                assert_eq!(storage.as_deref(), Some("nas_bak"));
+                assert_eq!(output.as_deref(), Some(Path::new("out.jsonl")));
+            }
+            other => panic!("expected Manifest Export, got {other:?}"),
+        },
+        other => panic!("expected Manifest, got {other:?}"),
+    }
+
+    // 3. Conflicting positional + flag storage must be rejected
+    assert!(Cli::try_parse_from([
+        "wingpv", "manifest", "export", "nas_bak", "--storage", "other"
+    ])
+    .is_err());
+
+    // 4. CLI parsing: canonical reference `manifest emit` with `--hash sha256` and repeatable `--exclude`
+    let p3 = Cli::try_parse_from([
+        "wingpv",
+        "manifest",
+        "emit",
+        "/photos",
+        "--storage",
+        "nas_bak",
+        "--hash",
+        "sha256",
+        "--exclude",
+        "Export",
+        "--exclude",
+        "Temp",
+        "-o",
+        "nas.jsonl",
+    ])
+    .unwrap();
+    match p3.command {
+        Commands::Manifest(args) => match args.subcommand {
+            ManifestSubcommand::Emit {
+                source,
+                storage,
+                output,
+                hash,
+                exclude,
+                ..
+            } => {
+                assert_eq!(source, PathBuf::from("/photos"));
+                assert_eq!(storage, "nas_bak");
+                assert_eq!(output.as_deref(), Some(Path::new("nas.jsonl")));
+                assert_eq!(hash.as_deref(), Some("sha256"));
+                assert_eq!(exclude, vec!["Export".to_string(), "Temp".to_string()]);
+            }
+            other => panic!("expected Manifest Emit, got {other:?}"),
+        },
+        other => panic!("expected Manifest, got {other:?}"),
+    }
+
+    // 5. E2E execution: `cmd_emit_manifest` honors `--hash sha256` and `--exclude Export`
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("wing-photovault.toml");
+    let src_dir = tmp.path().join("photos");
+    let out_jsonl = tmp.path().join("emitted.jsonl");
+    std::fs::create_dir_all(src_dir.join("2024")).unwrap();
+    std::fs::create_dir_all(src_dir.join("Export")).unwrap();
+    std::fs::write(src_dir.join("2024/keep.jpg"), b"keep-photo-bytes").unwrap();
+    std::fs::write(src_dir.join("Export/skip.jpg"), b"skip-export-bytes").unwrap();
+
+    cmd_emit_manifest(
+        &cfg_path,
+        &src_dir,
+        "nas_test",
+        Some(&out_jsonl),
+        Some("sha256"),
+        false,
+        0,
+        0,
+        None,
+        None,
+        None,
+        vec!["Export".into()],
+        OutputFormat::Json,
+    )
+    .unwrap();
+
+    let lines: Vec<String> = std::fs::read_to_string(&out_jsonl)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 1, "Export/skip.jpg must be excluded");
+    let rec: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(rec["rel_path"], "2024/keep.jpg");
+    assert_eq!(rec["hash_algo"], "sha256");
+
+    // Unsupported --hash algorithm fails closed
+    assert!(cmd_emit_manifest(
+        &cfg_path,
+        &src_dir,
+        "nas_test",
+        Some(&out_jsonl),
+        Some("md5"),
+        false,
+        0,
+        0,
+        None,
+        None,
+        None,
+        vec![],
+        OutputFormat::Json,
+    )
+    .is_err());
 }

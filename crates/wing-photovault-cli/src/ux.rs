@@ -324,19 +324,23 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("scan", "max_files", UiLang::Ja) => Some("今回の実行で処理する新規・変更ファイルの最大件数"),
 
         // manifest export
-        ("manifest export", "storage", UiLang::Ja) => Some("エクスポート対象のストレージ ID"),
+        ("manifest export", "storage_pos", UiLang::Ja) => Some("エクスポート対象のストレージ ID（位置引数）"),
+        ("manifest export", "output_pos", UiLang::Ja) => Some("出力 JSONL ファイルパス（位置引数、省略時は stdout）"),
+        ("manifest export", "storage", UiLang::Ja) => Some("エクスポート対象のストレージ ID（フラグ形式・互換用）"),
         ("manifest export", "output", UiLang::Ja) => Some("出力 JSONL ファイルパス（省略時は stdout）"),
 
         // manifest emit
         ("manifest emit", "source", UiLang::Ja) => Some("スキャン対象ディレクトリ（読み取り専用）"),
         ("manifest emit", "storage", UiLang::Ja) => Some("JSONL に書き込むストレージ ID（例: nas_backup_1）"),
         ("manifest emit", "output", UiLang::Ja) => Some("出力 JSONL ファイルパス（省略時は stdout）"),
+        ("manifest emit", "hash", UiLang::Ja) => Some("ハッシュアルゴリズム指定（`blake3` または `sha256`、省略時は設定値）"),
         ("manifest emit", "native_exif", UiLang::Ja) => Some("純 Rust ネイティブ EXIF 抽出（JPEG/CR2/CR3/CRW-THM）も行う"),
         ("manifest emit", "cooldown_every", UiLang::Ja) => Some("N 件処理ごとに `--cooldown-secs` 秒休止"),
         ("manifest emit", "cooldown_secs", UiLang::Ja) => Some("クールダウン休止の秒数"),
         ("manifest emit", "max_files", UiLang::Ja) => Some("指定件数出力したら停止"),
         ("manifest emit", "state_cache", UiLang::Ja) => Some("未変更ファイルをスキップするための軽量 TSV 状態キャッシュファイル"),
         ("manifest emit", "changed_since", UiLang::Ja) => Some("`max(ctime, mtime)` が指定時刻より古いファイルをスキップ（O(1) RAM、例: `24h` / `7d` / `2026-12-01`）"),
+        ("manifest emit", "exclude", UiLang::Ja) => Some("除外する相対パス／ディレクトリ（複数指定可、例: `--exclude Export`）"),
 
         // manifest import
         ("manifest import", "input", UiLang::Ja) => Some("取り込む JSONL マニフェストファイルのパス（`-` で標準入力）"),
@@ -608,8 +612,8 @@ pub fn confirm_yes_no(prompt: &str) -> Result<bool> {
             "非対話環境のため確認プロンプトを表示できません（確認を省略する場合は --yes を指定してください）"
         );
     }
-    print!("{prompt} [y/N]: ");
-    io::stdout().flush()?;
+    eprint!("{prompt} [y/N]: ");
+    io::stderr().flush()?;
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
     let trimmed = line.trim().to_ascii_lowercase();
