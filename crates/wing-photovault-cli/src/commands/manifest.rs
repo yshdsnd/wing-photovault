@@ -89,12 +89,14 @@ pub(crate) fn cmd_emit_manifest(
     source: &Path,
     storage_id: &str,
     output_path: Option<&Path>,
+    hash_override: Option<&str>,
     native_exif: bool,
     cooldown_every: usize,
     cooldown_secs: u64,
     max_files: Option<usize>,
     state_cache: Option<PathBuf>,
     changed_since: Option<&str>,
+    exclude_paths: Vec<String>,
     format: OutputFormat,
 ) -> Result<()> {
     validate_emit_root(source).map_err(|e| anyhow::anyhow!(e))?;
@@ -106,14 +108,34 @@ pub(crate) fn cmd_emit_manifest(
         None => None,
     };
     let cfg = load_config_or_default(config_path)?;
+    let hash_algo = match hash_override {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "blake3" => wing_photovault_core::model::HashAlgorithm::Blake3,
+            "sha256" => wing_photovault_core::model::HashAlgorithm::Sha256,
+            other => anyhow::bail!(
+                "unsupported `--hash` algorithm '{other}' (expected `blake3` or `sha256`)"
+            ),
+        },
+        None => cfg.hash.algorithm,
+    };
     let opts = EmitManifestOptions {
         storage_id: storage_id.to_string(),
         root: source.to_path_buf(),
-        hash_algo: cfg.hash.algorithm,
+        hash_algo,
         partial_hash: cfg.hash.partial_hash_enabled,
         native_exif,
         follow_symlinks: cfg.scan.follow_symlinks,
-        exclude_paths: Vec::new(),
+        exclude_paths: exclude_paths
+            .into_iter()
+            .map(|raw| {
+                let p = PathBuf::from(&raw);
+                if p.is_absolute() {
+                    p
+                } else {
+                    source.join(p)
+                }
+            })
+            .collect(),
         cooldown_every,
         cooldown_secs,
         max_files,

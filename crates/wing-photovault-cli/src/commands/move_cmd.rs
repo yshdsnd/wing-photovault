@@ -31,6 +31,8 @@ pub(crate) struct CascadeMoveStep {
     pub(crate) folder: String,
     pub(crate) files: u64,
     pub(crate) bytes: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) file_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,11 +51,38 @@ pub(crate) struct CascadeSpaceDelta {
     pub(crate) usable_free_after: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct CascadeSourceFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) path_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) year: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) from_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) to_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) older_than_days: Option<u64>,
+}
+
+impl CascadeSourceFilter {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.path_prefix.is_none()
+            && self.year.is_none()
+            && self.from_date.is_none()
+            && self.to_date.is_none()
+            && self.older_than_days.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct CascadeMovePlan {
     pub(crate) src_storage_id: String,
     pub(crate) target_free_bytes: u64,
     pub(crate) planned_free_bytes: u64,
+    pub(crate) source_filter: CascadeSourceFilter,
+    /// Policy used for downstream push-down (`WARM -> ARCHIVE`) and `ARCHIVE` eviction.
+    pub(crate) downstream_policy: String,
     pub(crate) archive_evictions: Vec<CascadeArchiveEviction>,
     /// Execution order: downstream (`WARM -> ARCHIVE`) first, then upstream (`HOT -> WARM` / `HOT -> ARCHIVE`).
     pub(crate) steps: Vec<CascadeMoveStep>,
@@ -64,6 +93,7 @@ pub(crate) struct CascadeMovePlan {
 
 /// Pure, deterministic cascade planner (`HOT -> WARM -> ARCHIVE`) with `ARCHIVE` overflow detection.
 /// Takes `usable_free_map` explicitly so unit tests can simulate tight/full drives deterministically.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_cascade_move(
     cfg: &Config,
     db: &Database,
@@ -72,6 +102,7 @@ pub(crate) fn plan_cascade_move(
     usable_free_map: &std::collections::HashMap<String, u64>,
     allow_unbacked: bool,
     include_pinned: bool,
+    source_filter: &CascadeSourceFilter,
 ) -> Result<CascadeMovePlan> {
     if !matches!(src_storage.tier, StorageTier::Hot | StorageTier::Warm) {
         anyhow::bail!(
@@ -82,9 +113,23 @@ pub(crate) fn plan_cascade_move(
     }
 
     let mut sim_free = usable_free_map.clone();
+    const DOWNSTREAM_POLICY: &str =
+        "oldest eligible folders across downstream tier (upstream date/path filters apply only to source)";
 
-    let pick_eligible_folders = |st: &StorageConfig, require_backed_up: bool| -> Result<Vec<wing_photovault_db::MoveFolderSummary>> {
-        let cands = db.select_move_candidates_range(&st.id, None, None, None, None)?;
+    let pick_eligible_folders = |st: &StorageConfig,
+                                 require_backed_up: bool,
+                                 filter: Option<&CascadeSourceFilter>|
+     -> Result<Vec<(wing_photovault_db::MoveFolderSummary, Vec<i64>)>> {
+        let cands = match filter {
+            Some(f) => db.select_move_candidates_range(
+                &st.id,
+                f.path_prefix.as_deref(),
+                f.year.as_deref(),
+                f.from_date.as_deref(),
+                f.to_date.as_deref(),
+            )?,
+            None => db.select_move_candidates_range(&st.id, None, None, None, None)?,
+        };
         let protect_pinned = st.tier == StorageTier::Hot && !include_pinned;
         let filtered: Vec<wing_photovault_db::MoveCandidateRow> = cands
             .into_iter()
@@ -98,19 +143,45 @@ pub(crate) fn plan_cascade_move(
                 true
             })
             .collect();
-        Ok(wing_photovault_db::summarize_move_folders(&filtered))
+        let mut by_folder_ids: std::collections::HashMap<String, Vec<i64>> =
+            std::collections::HashMap::new();
+        for c in &filtered {
+            by_folder_ids
+                .entry(c.folder.clone())
+                .or_default()
+                .push(c.file_id);
+        }
+        let mut summaries = wing_photovault_db::summarize_move_folders(&filtered);
+        if let Some(days) = filter.and_then(|f| f.older_than_days) {
+            let cutoff = (chrono::Utc::now() - chrono::Duration::days(days as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            summaries.retain(|f| {
+                f.newest_captured_at
+                    .as_deref()
+                    .map(|ts| &ts[..10.min(ts.len())] <= cutoff.as_str())
+                    .unwrap_or(false)
+            });
+        }
+        Ok(summaries
+            .into_iter()
+            .map(|s| {
+                let ids = by_folder_ids.remove(&s.folder).unwrap_or_default();
+                (s, ids)
+            })
+            .collect())
     };
 
-    // 1. Select oldest eligible folders on `src_storage` until `acc >= target_free_bytes`.
-    let src_folders = pick_eligible_folders(src_storage, !allow_unbacked)?;
+    // 1. Select oldest eligible folders on `src_storage` (applying `source_filter`) until `acc >= target_free_bytes`.
+    let src_folders = pick_eligible_folders(src_storage, !allow_unbacked, Some(source_filter))?;
     let mut picked_src = Vec::new();
     let mut planned_free_bytes = 0u64;
-    for f in src_folders {
+    for (f, ids) in src_folders {
         if planned_free_bytes >= target_free_bytes {
             break;
         }
         planned_free_bytes = planned_free_bytes.saturating_add(f.bytes);
-        picked_src.push(f);
+        picked_src.push((f, ids));
     }
 
     if picked_src.is_empty() {
@@ -118,6 +189,8 @@ pub(crate) fn plan_cascade_move(
             src_storage_id: src_storage.id.clone(),
             target_free_bytes,
             planned_free_bytes: 0,
+            source_filter: source_filter.clone(),
+            downstream_policy: DOWNSTREAM_POLICY.to_string(),
             archive_evictions: Vec::new(),
             steps: Vec::new(),
             archive_shortfall_bytes: 0,
@@ -172,7 +245,7 @@ pub(crate) fn plan_cascade_move(
 
     // 2. If `HOT -> WARM` overflows total `WARM` usable free space, plan `WARM -> ARCHIVE` push-down first.
     let mut need_archive_bytes = 0u64;
-    let mut warm_push_folders: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary)> =
+    let mut warm_push_folders: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary, Vec<i64>)> =
         Vec::new();
 
     if next_tier == StorageTier::Warm {
@@ -183,27 +256,27 @@ pub(crate) fn plan_cascade_move(
         if warm_avail < planned_free_bytes {
             let mut shortfall = planned_free_bytes - warm_avail;
             // Gather oldest eligible folders across all Warm storages (oldest captured_at first)
-            let mut warm_pool: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary)> =
+            let mut warm_pool: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary, Vec<i64>)> =
                 Vec::new();
             for ws in &warm_storages {
-                for f in pick_eligible_folders(ws, !allow_unbacked)? {
-                    warm_pool.push((*ws, f));
+                for (f, ids) in pick_eligible_folders(ws, !allow_unbacked, None)? {
+                    warm_pool.push((*ws, f, ids));
                 }
             }
-            warm_pool.sort_by(|(_, a), (_, b)| {
+            warm_pool.sort_by(|(_, a, _), (_, b, _)| {
                 a.oldest_captured_at
                     .as_deref()
                     .unwrap_or("9999")
                     .cmp(b.oldest_captured_at.as_deref().unwrap_or("9999"))
                     .then_with(|| a.folder.cmp(&b.folder))
             });
-            for (ws, f) in warm_pool {
+            for (ws, f, ids) in warm_pool {
                 if shortfall == 0 {
                     break;
                 }
                 need_archive_bytes = need_archive_bytes.saturating_add(f.bytes);
                 shortfall = shortfall.saturating_sub(f.bytes);
-                warm_push_folders.push((ws, f));
+                warm_push_folders.push((ws, f, ids));
             }
         }
     } else {
@@ -223,7 +296,7 @@ pub(crate) fn plan_cascade_move(
             let mut arch_pool: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary)> =
                 Vec::new();
             for a_st in &archive_storages {
-                for f in pick_eligible_folders(a_st, true)? {
+                for (f, _ids) in pick_eligible_folders(a_st, true, None)? {
                     arch_pool.push((*a_st, f));
                 }
             }
@@ -273,7 +346,7 @@ pub(crate) fn plan_cascade_move(
     };
 
     // 4. Assign downstream `WARM -> ARCHIVE` steps first (freeing space on `WARM`).
-    for (ws, f) in warm_push_folders {
+    for (ws, f, ids) in warm_push_folders {
         if let Some(dst_id) = assign_to_tier(&archive_storages, &mut sim_free, f.bytes) {
             if let Some(slot) = sim_free.get_mut(&ws.id) {
                 *slot = slot.saturating_add(f.bytes);
@@ -285,6 +358,7 @@ pub(crate) fn plan_cascade_move(
                 folder: f.folder,
                 files: f.files,
                 bytes: f.bytes,
+                file_ids: ids,
             });
         }
     }
@@ -300,7 +374,7 @@ pub(crate) fn plan_cascade_move(
         src_storage.tier.to_string().to_ascii_uppercase(),
         next_tier.to_string().to_ascii_uppercase()
     );
-    for f in picked_src {
+    for (f, ids) in picked_src {
         if let Some(dst_id) = assign_to_tier(next_targets, &mut sim_free, f.bytes) {
             if let Some(slot) = sim_free.get_mut(&src_storage.id) {
                 *slot = slot.saturating_add(f.bytes);
@@ -312,6 +386,7 @@ pub(crate) fn plan_cascade_move(
                 folder: f.folder,
                 files: f.files,
                 bytes: f.bytes,
+                file_ids: ids,
             });
         } else if archive_shortfall_bytes == 0 {
             archive_shortfall_bytes = archive_shortfall_bytes.saturating_add(f.bytes);
@@ -352,6 +427,8 @@ pub(crate) fn plan_cascade_move(
         src_storage_id: src_storage.id.clone(),
         target_free_bytes,
         planned_free_bytes,
+        source_filter: source_filter.clone(),
+        downstream_policy: DOWNSTREAM_POLICY.to_string(),
         archive_evictions,
         steps,
         archive_shortfall_bytes,
@@ -384,9 +461,30 @@ pub(crate) fn evict_backed_archive_folder(
         );
     }
     let cands = db.select_move_candidates_range(&storage.id, Some(folder), None, None, None)?;
-    let op_group_id = format!("cascade-evict-{}", chrono::Utc::now().timestamp_millis());
-    let mut removed = 0usize;
-    let mut freed_bytes = 0u64;
+    if cands.is_empty() {
+        return Ok((0, 0));
+    }
+    let arch_root_canon = std::fs::canonicalize(&storage.root).with_context(|| {
+        format!(
+            "failed to canonicalize archive storage root '{}' (Fail Closed)",
+            storage.root.display()
+        )
+    })?;
+
+    // Phase 1 (Pre-verification): verify EVERY file in the folder BEFORE deleting anything.
+    // Never rely solely on catalog `is_backed_up`; confirm live backup readability, volume identity,
+    // byte size, and full content hash match, AND confirm the archive file itself was not externally modified.
+    let mut backup_vid_cache: std::collections::HashMap<String, Result<(), String>> =
+        std::collections::HashMap::new();
+    struct VerifiedEvictTarget {
+        cand: wing_photovault_db::MoveCandidateRow,
+        abs: PathBuf,
+        algo: HashAlgorithm,
+        verified_hash: String,
+        verified_size: u64,
+    }
+    let mut verified_targets: Vec<VerifiedEvictTarget> = Vec::with_capacity(cands.len());
+
     for c in cands {
         if !c.is_backed_up {
             anyhow::bail!(
@@ -395,33 +493,265 @@ pub(crate) fn evict_backed_archive_folder(
                 c.rel_path
             );
         }
+        let Some(content_id) = c.content_id else {
+            anyhow::bail!(
+                "refusing to evict archive file '{}:{}' without content_id (Fail Closed)",
+                storage.id,
+                c.rel_path
+            );
+        };
+        let Some(expected_hash) = c.hash_hex.as_deref() else {
+            anyhow::bail!(
+                "refusing to evict archive file '{}:{}' without recorded content hash (Fail Closed)",
+                storage.id,
+                c.rel_path
+            );
+        };
+        let algo = parse_hash_algo_str(&c.hash_algo);
         let abs = safe_join_rel_path(&storage.root, &c.rel_path, false)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let arch_meta = std::fs::metadata(&abs).with_context(|| {
+            format!(
+                "refusing to evict missing/unreadable archive file '{}:{}' (Fail Closed)",
+                storage.id, c.rel_path
+            )
+        })?;
+        if !arch_meta.is_file() {
+            anyhow::bail!(
+                "refusing to evict non-regular archive path '{}:{}' (Fail Closed)",
+                storage.id,
+                c.rel_path
+            );
+        }
+        let arch_canon = std::fs::canonicalize(&abs).with_context(|| {
+            format!(
+                "failed to canonicalize archive file '{}:{}' before eviction (Fail Closed)",
+                storage.id, c.rel_path
+            )
+        })?;
+        let arch_hash = wing_photovault_core::hashing::hash_file(&abs, algo, false).with_context(
+            || {
+                format!(
+                    "failed to hash archive file '{}:{}' before eviction (Fail Closed)",
+                    storage.id, c.rel_path
+                )
+            },
+        )?;
+        if !arch_hash.hash_hex.eq_ignore_ascii_case(expected_hash) {
+            anyhow::bail!(
+                "refusing to evict archive file '{}:{}': archive file was externally modified (catalog {}, disk {}); Fail Closed",
+                storage.id,
+                c.rel_path,
+                &expected_hash[..expected_hash.len().min(12)],
+                &arch_hash.hash_hex[..arch_hash.hash_hex.len().min(12)]
+            );
+        }
+
+        let backup_copies = db.list_backup_copies_for_content(content_id)?;
+        if backup_copies.is_empty() {
+            anyhow::bail!(
+                "refusing to evict archive file '{}:{}': no present backup copies found in catalog (Fail Closed)",
+                storage.id,
+                c.rel_path
+            );
+        }
+
+        let mut verified_backup = false;
+        let mut failure_reasons: Vec<String> = Vec::new();
+        for bk in &backup_copies {
+            let Some(bk_st) = cfg
+                .storages
+                .iter()
+                .find(|s| s.id == bk.storage_id && s.tier == StorageTier::Backup)
+            else {
+                failure_reasons.push(format!("{}: not configured as backup storage", bk.storage_id));
+                continue;
+            };
+            if bk_st.id == storage.id {
+                failure_reasons.push(format!("{}: same storage as archive", bk.storage_id));
+                continue;
+            }
+            if !bk_st.root.is_dir() {
+                failure_reasons.push(format!("{}: offline / root not accessible", bk.storage_id));
+                continue;
+            }
+            match std::fs::canonicalize(&bk_st.root) {
+                Ok(bk_root_canon) if bk_root_canon == arch_root_canon => {
+                    failure_reasons.push(format!(
+                        "{}: shares physical root with archive storage '{}'",
+                        bk.storage_id, storage.id
+                    ));
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    failure_reasons.push(format!(
+                        "{}: failed to canonicalize backup root ({e})",
+                        bk.storage_id
+                    ));
+                    continue;
+                }
+            }
+            let vid_ok = backup_vid_cache
+                .entry(bk_st.id.clone())
+                .or_insert_with(|| {
+                    let expected_bk_vid = bk_st
+                        .volume_id
+                        .clone()
+                        .or_else(|| db.get_storage_volume_id(&bk_st.id).ok().flatten());
+                    match verify_volume_identity(&bk_st.root, expected_bk_vid.as_deref()) {
+                        VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => Ok(()),
+                        VolumeCheck::MissingMarker { expected } => Err(format!(
+                            "{}: missing .wing-volume-id marker (expected '{expected}')",
+                            bk_st.id
+                        )),
+                        VolumeCheck::Mismatch { expected, found } => Err(format!(
+                            "{}: wrong volume mounted (expected '{expected}', found '{found}')",
+                            bk_st.id
+                        )),
+                    }
+                });
+            if let Err(reason) = vid_ok {
+                failure_reasons.push(reason.clone());
+                continue;
+            }
+
+            let bk_abs = match safe_join_rel_path(&bk_st.root, &bk.rel_path, false) {
+                Ok(p) => p,
+                Err(e) => {
+                    failure_reasons.push(format!("{}:{}: unsafe path ({e})", bk.storage_id, bk.rel_path));
+                    continue;
+                }
+            };
+            match std::fs::canonicalize(&bk_abs) {
+                Ok(bk_canon) if bk_canon == arch_canon => {
+                    failure_reasons.push(format!(
+                        "{}:{}: resolves to the same physical file as archive source (self-copy cannot count as backup)",
+                        bk.storage_id, bk.rel_path
+                    ));
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    failure_reasons.push(format!(
+                        "{}:{}: missing or cannot canonicalize ({e})",
+                        bk.storage_id, bk.rel_path
+                    ));
+                    continue;
+                }
+            }
+            let bk_meta = match std::fs::metadata(&bk_abs) {
+                Ok(m) if m.is_file() => m,
+                Ok(_) => {
+                    failure_reasons.push(format!("{}:{}: not a regular file", bk.storage_id, bk.rel_path));
+                    continue;
+                }
+                Err(e) => {
+                    failure_reasons.push(format!("{}:{}: missing or unreadable ({e})", bk.storage_id, bk.rel_path));
+                    continue;
+                }
+            };
+            if bk_meta.len() != arch_meta.len() {
+                failure_reasons.push(format!(
+                    "{}:{}: size mismatch (archive={}, backup={})",
+                    bk.storage_id,
+                    bk.rel_path,
+                    arch_meta.len(),
+                    bk_meta.len()
+                ));
+                continue;
+            }
+            match wing_photovault_core::hashing::hash_file(&bk_abs, algo, false) {
+                Ok(bk_hash) if bk_hash.hash_hex.eq_ignore_ascii_case(&arch_hash.hash_hex) => {
+                    verified_backup = true;
+                    break;
+                }
+                Ok(bk_hash) => {
+                    failure_reasons.push(format!(
+                        "{}:{}: hash mismatch/corrupted (expected {}, got {})",
+                        bk.storage_id,
+                        bk.rel_path,
+                        &arch_hash.hash_hex[..arch_hash.hash_hex.len().min(12)],
+                        &bk_hash.hash_hex[..bk_hash.hash_hex.len().min(12)]
+                    ));
+                }
+                Err(e) => {
+                    failure_reasons.push(format!("{}:{}: hash read failed ({e})", bk.storage_id, bk.rel_path));
+                }
+            }
+        }
+
+        if !verified_backup {
+            anyhow::bail!(
+                "refusing to evict archive file '{}:{}': no live, verified backup copy available ({}); Fail Closed",
+                storage.id,
+                c.rel_path,
+                failure_reasons.join("; ")
+            );
+        }
+
+        verified_targets.push(VerifiedEvictTarget {
+            cand: c,
+            abs,
+            algo,
+            verified_hash: arch_hash.hash_hex,
+            verified_size: arch_meta.len(),
+        });
+    }
+
+    // Phase 2 (Execution): all files in the folder have verified healthy backups; proceed with journaled removal.
+    let op_group_id = format!("cascade-evict-{}", chrono::Utc::now().timestamp_millis());
+    let mut removed = 0usize;
+    let mut freed_bytes = 0u64;
+    for t in verified_targets {
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
             op_type: "archive_evict".to_string(),
             state: "planned".to_string(),
             host_id: Some(cfg.host.id.clone()),
-            asset_id: c.asset_id,
-            file_id: Some(c.file_id),
+            asset_id: t.cand.asset_id,
+            file_id: Some(t.cand.file_id),
             src_storage_id: Some(storage.id.clone()),
-            src_rel_path: Some(c.rel_path.clone()),
+            src_rel_path: Some(t.cand.rel_path.clone()),
             dst_storage_id: None,
             dst_rel_path: None,
-            expected_algo: Some(c.hash_algo.clone()),
-            expected_hash: c.hash_hex.clone(),
+            expected_algo: Some(t.cand.hash_algo.clone()),
+            expected_hash: Some(t.verified_hash.clone()),
             actual_hash: None,
-            byte_size: Some(c.byte_size),
+            byte_size: Some(t.verified_size as i64),
             error_message: None,
         })?;
-        if abs.is_file() {
-            std::fs::remove_file(&abs)
-                .with_context(|| format!("failed to remove evicted archive file {}", abs.display()))?;
-            prune_empty_parent_dirs(&abs, &storage.root);
+
+        // Re-verify archive file immediately before removal to guard against concurrent external edits
+        let recheck = wing_photovault_core::hashing::hash_file(&t.abs, t.algo, false);
+        match recheck {
+            Ok(h) if h.hash_hex.eq_ignore_ascii_case(&t.verified_hash) => {}
+            Ok(h) => {
+                let msg = format!(
+                    "archive file changed between pre-check and deletion ({} -> {}); keeping file (Fail Closed)",
+                    &t.verified_hash[..t.verified_hash.len().min(12)],
+                    &h.hash_hex[..h.hash_hex.len().min(12)]
+                );
+                let _ = db.update_journal_state(jid, "failed", Some(&h.hash_hex), Some(&msg));
+                anyhow::bail!("{msg}");
+            }
+            Err(e) => {
+                let msg = format!(
+                    "failed to re-verify archive file {} before deletion: {e}",
+                    t.abs.display()
+                );
+                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                anyhow::bail!("{msg}");
+            }
         }
-        db.commit_deleted_file(c.file_id, jid)?;
+
+        std::fs::remove_file(&t.abs)
+            .with_context(|| format!("failed to remove evicted archive file {}", t.abs.display()))?;
+        prune_empty_parent_dirs(&t.abs, &storage.root);
+        db.commit_deleted_file(t.cand.file_id, jid)?;
         removed += 1;
-        freed_bytes = freed_bytes.saturating_add(c.byte_size.max(0) as u64);
+        freed_bytes = freed_bytes.saturating_add(t.verified_size);
     }
     Ok((removed, freed_bytes))
 }
@@ -437,19 +767,44 @@ pub(crate) fn cmd_move_cascade(
     let raw_src = args.src_target.as_deref().ok_or_else(|| {
         anyhow::anyhow!("--cascade requires a source storage (e.g. `wingpv move ssd_hot_i --free 1TB -n`)")
     })?;
-    let src_storage = cfg
-        .storages
-        .iter()
-        .find(|s| s.id == raw_src)
-        .or_else(|| {
-            parse_tier_keyword(raw_src).and_then(|t| {
-                cfg.storages
-                    .iter()
-                    .filter(|s| s.tier == t && s.allows_mutation() && s.root.is_dir())
-                    .max_by_key(|s| s.effective_priority())
-            })
-        })
-        .with_context(|| format!("source storage or tier '{raw_src}' not found / offline"))?;
+    let (src_storage, src_path_prefix): (&StorageConfig, Option<String>) =
+        if let Some(st) = cfg.storages.iter().find(|s| s.id == raw_src) {
+            (st, None)
+        } else if let Some(t) = parse_tier_keyword(raw_src) {
+            let st = cfg
+                .storages
+                .iter()
+                .filter(|s| s.tier == t && s.allows_mutation() && s.root.is_dir())
+                .max_by_key(|s| s.effective_priority())
+                .with_context(|| format!("source tier '{raw_src}' has no online writable storage"))?;
+            (st, None)
+        } else {
+            let (st_id, prefix) = parse_storage_target(raw_src, &cfg.storages)?;
+            let st = cfg
+                .storages
+                .iter()
+                .find(|s| s.id == st_id && s.root.is_dir())
+                .with_context(|| format!("source storage '{st_id}' not found / offline"))?;
+            (st, prefix)
+        };
+
+    let from_date = args
+        .since
+        .as_deref()
+        .or(args.date.as_deref())
+        .map(normalize_cli_date_from);
+    let to_date = args
+        .until
+        .as_deref()
+        .or(args.date.as_deref())
+        .map(normalize_cli_date_to);
+    let source_filter = CascadeSourceFilter {
+        path_prefix: src_path_prefix,
+        year: args.year.clone(),
+        from_date: from_date.clone(),
+        to_date: to_date.clone(),
+        older_than_days: args.older_than_days,
+    };
 
     let mut usable_free_map = std::collections::HashMap::new();
     for s in &cfg.storages {
@@ -474,6 +829,7 @@ pub(crate) fn cmd_move_cascade(
             &usable_free_map,
             args.allow_unbacked,
             args.include_pinned,
+            &source_filter,
         )?
     };
 
@@ -485,6 +841,10 @@ pub(crate) fn cmd_move_cascade(
             plan.src_storage_id,
             human_bytes(plan.planned_free_bytes)
         );
+        if !plan.source_filter.is_empty() {
+            println!("  Upstream filter   : {:?}", plan.source_filter);
+            println!("  Downstream policy : {}", plan.downstream_policy);
+        }
         if plan.steps.is_empty() && plan.archive_evictions.is_empty() {
             println!("  No eligible folders found to move.");
             return Ok(());
@@ -545,36 +905,37 @@ pub(crate) fn cmd_move_cascade(
         return Ok(());
     }
 
-    // Confirm ARCHIVE eviction explicitly (NEVER silently delete local archive files).
-    if !plan.archive_evictions.is_empty() {
-        if args.yes && !args.evict_backed_archive {
-            anyhow::bail!(
-                "ARCHIVE is full and requires releasing {} backed-up archive folder(s); pass `--evict-backed-archive` to authorize local release (Fail Closed)",
-                plan.archive_evictions.len()
-            );
-        }
-        if !args.yes && matches!(format, OutputFormat::Text) {
-            let ev_bytes: u64 = plan.archive_evictions.iter().map(|e| e.bytes).sum();
+    // Confirm execution & ARCHIVE eviction consistently across ALL output formats (Fail Closed).
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    match evaluate_cascade_authorization(
+        !plan.archive_evictions.is_empty(),
+        plan.archive_evictions.len(),
+        args.yes,
+        args.evict_backed_archive,
+        is_tty,
+        format,
+    )? {
+        CascadeAuthDecision::Authorized => {}
+        CascadeAuthDecision::NeedInteractiveConfirm { has_evictions } => {
+            if has_evictions {
+                let ev_bytes: u64 = plan.archive_evictions.iter().map(|e| e.bytes).sum();
+                if !ux::confirm_yes_no(&format!(
+                    "ARCHIVE の空き容量が不足しています。バックアップ済みの古い ARCHIVE {} フォルダ（{}）をローカルから削除して空きを作りますか？（バックアップは保持されます）",
+                    plan.archive_evictions.len(),
+                    human_bytes(ev_bytes)
+                ))? {
+                    eprintln!("キャンセルしました。変更は行っていません。");
+                    return Ok(());
+                }
+            }
             if !ux::confirm_yes_no(&format!(
-                "ARCHIVE の空き容量が不足しています。バックアップ済みの古い ARCHIVE {} フォルダ（{}）をローカルから削除して空きを作りますか？（バックアップは保持されます）",
-                plan.archive_evictions.len(),
-                human_bytes(ev_bytes)
+                "上記 {} ステップのカスケード移動を実行しますか？",
+                plan.steps.len()
             ))? {
-                println!("キャンセルしました。変更は行っていません。");
+                eprintln!("キャンセルしました。変更は行っていません。");
                 return Ok(());
             }
         }
-    }
-
-    if !args.yes
-        && matches!(format, OutputFormat::Text)
-        && !ux::confirm_yes_no(&format!(
-            "上記 {} ステップのカスケード移動を実行しますか？",
-            plan.steps.len()
-        ))?
-    {
-        println!("キャンセルしました。変更は行っていません。");
-        return Ok(());
     }
 
     // Step 0: Evict approved backed-up oldest archive folders first to free space on ARCHIVE.
@@ -595,19 +956,45 @@ pub(crate) fn cmd_move_cascade(
         }
     }
 
-    // Step 1..N: Execute move steps strictly downstream -> upstream.
+    // Step 1..N: Execute move steps strictly downstream -> upstream, bound to the exact
+    // `file_ids` snapshotted during planning so single-file or deep-subfolder path filters
+    // NEVER widen to the entire event folder during execution.
     for st in &plan.steps {
-        cmd_move(
+        let is_upstream = st.from_storage_id == plan.src_storage_id;
+        let step_file_ids: std::collections::HashSet<i64> =
+            st.file_ids.iter().copied().collect();
+        let effective_prefix = if is_upstream && plan.source_filter.path_prefix.is_some() {
+            plan.source_filter.path_prefix.as_deref()
+        } else {
+            Some(st.folder.as_str())
+        };
+        let _ = execute_move_internal(
             config_path,
             MoveOpts {
                 from_storage_id: &st.from_storage_id,
                 to_storage_id: Some(&st.to_storage_id),
                 list_folders: false,
-                path_prefix: Some(&st.folder),
-                year: None,
-                from_date: None,
-                to_date: None,
-                older_than_days: None,
+                path_prefix: effective_prefix,
+                year: if is_upstream {
+                    plan.source_filter.year.as_deref()
+                } else {
+                    None
+                },
+                from_date: if is_upstream {
+                    plan.source_filter.from_date.as_deref()
+                } else {
+                    None
+                },
+                to_date: if is_upstream {
+                    plan.source_filter.to_date.as_deref()
+                } else {
+                    None
+                },
+                older_than_days: if is_upstream {
+                    plan.source_filter.older_than_days
+                } else {
+                    None
+                },
                 free_gb: None,
                 allow_unbacked: args.allow_unbacked,
                 include_pinned: args.include_pinned,
@@ -616,7 +1003,9 @@ pub(crate) fn cmd_move_cascade(
                 dry_run: false,
                 quiet,
             },
+            Some(&step_file_ids),
             format,
+            true,
         )?;
     }
 
@@ -1075,31 +1464,56 @@ pub(crate) fn cmd_move_dispatch(
         anyhow::bail!("no eligible online writable source storages matched");
     }
 
-    // 4. Execute per source storage, resolving tier destinations to highest-priority drives with free space.
-    let mut executed_any = false;
-    for (src_st, path_prefix) in source_entries {
-        let resolved_dst_tier: Option<StorageTier> = if let Some(steps) = args.demote {
-            match demote_target_tier(src_st.tier, steps) {
-                Some(t) => Some(t),
-                None => {
-                    if src_was_omitted_or_tier {
-                        continue;
-                    }
-                    anyhow::bail!(
-                        "cannot demote storage '{}' (tier={}) by {} step(s)",
-                        src_st.id,
-                        src_st.tier,
-                        steps
-                    );
-                }
-            }
-        } else {
-            dst_tier_opt
-        };
+    // 4. Snapshot-plan ALL source batches up front before mutating anything so files moved
+    //    in an earlier tier step (e.g. HOT -> WARM) are NEVER re-selected in a later step
+    //    (e.g. WARM -> ARCHIVE) during the same command, and dry-run matches execution 1:1.
+    struct PlannedMoveBatch {
+        from_storage_id: String,
+        to_storage_id: String,
+        path_prefix: Option<String>,
+        allowed_file_ids: Option<std::collections::HashSet<i64>>,
+    }
 
-        // Probe matching candidates (read-only DB dropped immediately before writable `cmd_move`).
-        let probe_bytes: Option<u64> = if src_was_omitted_or_tier || resolved_dst_tier.is_some() {
-            let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+    let mut planned_batches: Vec<PlannedMoveBatch> = Vec::new();
+    let mut seen_file_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut tier_free_sim: std::collections::HashMap<String, u64> = cfg
+        .storages
+        .iter()
+        .filter(|s| {
+            matches!(s.tier, StorageTier::Hot | StorageTier::Warm | StorageTier::Archive)
+                && s.allows_mutation()
+                && !s.sealed
+                && s.root.is_dir()
+        })
+        .map(|s| {
+            let avail = available_disk_bytes(&s.root).unwrap_or(0);
+            let reserve = s.min_free_gb.unwrap_or(0).saturating_mul(1_000_000_000);
+            (s.id.clone(), avail.saturating_sub(reserve))
+        })
+        .collect();
+
+    {
+        let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+        for (src_st, path_prefix) in source_entries {
+            let resolved_dst_tier: Option<StorageTier> = if let Some(steps) = args.demote {
+                match demote_target_tier(src_st.tier, steps) {
+                    Some(t) => Some(t),
+                    None => {
+                        if src_was_omitted_or_tier {
+                            continue;
+                        }
+                        anyhow::bail!(
+                            "cannot demote storage '{}' (tier={}) by {} step(s)",
+                            src_st.id,
+                            src_st.tier,
+                            steps
+                        );
+                    }
+                }
+            } else {
+                dst_tier_opt
+            };
+
             let probe = db_ro.select_move_candidates_range(
                 &src_st.id,
                 path_prefix.as_deref(),
@@ -1107,81 +1521,139 @@ pub(crate) fn cmd_move_dispatch(
                 from_date.as_deref(),
                 to_date.as_deref(),
             )?;
-            if src_was_omitted_or_tier && probe.is_empty() {
+            let mut batch_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            let mut needed_bytes = 0u64;
+            for c in &probe {
+                if seen_file_ids.insert(c.file_id) {
+                    batch_ids.insert(c.file_id);
+                    needed_bytes = needed_bytes.saturating_add(c.byte_size.max(0) as u64);
+                }
+            }
+            if src_was_omitted_or_tier && batch_ids.is_empty() {
                 continue;
             }
-            Some(probe.iter().map(|c| c.byte_size.max(0) as u64).sum())
-        } else {
-            None
-        };
 
-        if let Some(dst_tier) = resolved_dst_tier {
-            let dst_cands = select_writable_storages_for_tier(&cfg, dst_tier, Some(&src_st.id));
-            if dst_cands.is_empty() {
-                anyhow::bail!(
-                    "no online, unsealed, writable destination storage available in tier '{}' (Fail Closed)",
-                    dst_tier
-                );
-            }
-            let needed_bytes = probe_bytes.unwrap_or(0);
-            let chosen_dst = dst_cands
-                .iter()
-                .find(|(_, free)| *free >= needed_bytes)
-                .or_else(|| dst_cands.iter().max_by_key(|(_, free)| *free))
-                .map(|(st, _)| *st)
-                .unwrap();
+            let chosen_dst_id = if let Some(dst_tier) = resolved_dst_tier {
+                let dst_cands = select_writable_storages_for_tier(&cfg, dst_tier, Some(&src_st.id));
+                if dst_cands.is_empty() {
+                    anyhow::bail!(
+                        "no online, unsealed, writable destination storage available in tier '{}' (Fail Closed)",
+                        dst_tier
+                    );
+                }
+                let chosen = dst_cands
+                    .iter()
+                    .find(|(st, _)| tier_free_sim.get(&st.id).copied().unwrap_or(0) >= needed_bytes)
+                    .or_else(|| {
+                        dst_cands
+                            .iter()
+                            .max_by_key(|(st, _)| tier_free_sim.get(&st.id).copied().unwrap_or(0))
+                    })
+                    .map(|(st, _)| *st)
+                    .unwrap();
+                if let Some(slot) = tier_free_sim.get_mut(&chosen.id) {
+                    *slot = slot.saturating_sub(needed_bytes);
+                }
+                if let Some(slot) = tier_free_sim.get_mut(&src_st.id) {
+                    *slot = slot.saturating_add(needed_bytes);
+                }
+                chosen.id.clone()
+            } else {
+                dst_explicit_storage.unwrap().id.clone()
+            };
 
-            executed_any = true;
-            cmd_move(
-                config_path,
-                MoveOpts {
-                    from_storage_id: &src_st.id,
-                    to_storage_id: Some(&chosen_dst.id),
-                    list_folders: false,
-                    path_prefix: path_prefix.as_deref(),
-                    year: args.year.as_deref(),
-                    from_date: from_date.as_deref(),
-                    to_date: to_date.as_deref(),
-                    older_than_days: args.older_than_days,
-                    free_gb: effective_free_gb,
-                    allow_unbacked: args.allow_unbacked,
-                    include_pinned: args.include_pinned,
-                    workers_override: args.workers,
-                    yes: args.yes,
-                    dry_run: args.dry_run,
-                    quiet,
-                },
-                format,
-            )?;
-        } else {
-            let dst_st = dst_explicit_storage.unwrap();
-            executed_any = true;
-            cmd_move(
-                config_path,
-                MoveOpts {
-                    from_storage_id: &src_st.id,
-                    to_storage_id: Some(&dst_st.id),
-                    list_folders: false,
-                    path_prefix: path_prefix.as_deref(),
-                    year: args.year.as_deref(),
-                    from_date: from_date.as_deref(),
-                    to_date: to_date.as_deref(),
-                    older_than_days: args.older_than_days,
-                    free_gb: effective_free_gb,
-                    allow_unbacked: args.allow_unbacked,
-                    include_pinned: args.include_pinned,
-                    workers_override: args.workers,
-                    yes: args.yes,
-                    dry_run: args.dry_run,
-                    quiet,
-                },
-                format,
-            )?;
+            planned_batches.push(PlannedMoveBatch {
+                from_storage_id: src_st.id.clone(),
+                to_storage_id: chosen_dst_id,
+                path_prefix,
+                allowed_file_ids: Some(batch_ids),
+            });
         }
     }
 
-    if !executed_any && matches!(format, OutputFormat::Text) {
-        println!("No matching files found to move.");
+    if planned_batches.is_empty() {
+        match format {
+            OutputFormat::Json => {
+                #[derive(Serialize)]
+                struct EmptyMultiMoveReport {
+                    dry_run: bool,
+                    total_actionable_files: usize,
+                    total_moved: usize,
+                    batches: Vec<MoveReport>,
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&EmptyMultiMoveReport {
+                        dry_run: args.dry_run,
+                        total_actionable_files: 0,
+                        total_moved: 0,
+                        batches: Vec::new(),
+                    })?
+                );
+            }
+            OutputFormat::Jsonl => {}
+            OutputFormat::Text => {
+                println!("No matching files found to move.");
+            }
+        }
+        return Ok(());
+    }
+
+    let aggregate_json = matches!(format, OutputFormat::Json) && planned_batches.len() > 1;
+    let mut collected_reports: Vec<MoveReport> = Vec::with_capacity(planned_batches.len());
+
+    for batch in &planned_batches {
+        let report = execute_move_internal(
+            config_path,
+            MoveOpts {
+                from_storage_id: &batch.from_storage_id,
+                to_storage_id: Some(&batch.to_storage_id),
+                list_folders: false,
+                path_prefix: batch.path_prefix.as_deref(),
+                year: args.year.as_deref(),
+                from_date: from_date.as_deref(),
+                to_date: to_date.as_deref(),
+                older_than_days: args.older_than_days,
+                free_gb: effective_free_gb,
+                allow_unbacked: args.allow_unbacked,
+                include_pinned: args.include_pinned,
+                workers_override: args.workers,
+                yes: args.yes,
+                dry_run: args.dry_run,
+                quiet,
+            },
+            batch.allowed_file_ids.as_ref(),
+            format,
+            !aggregate_json,
+        )?;
+        if aggregate_json {
+            collected_reports.push(report);
+        }
+    }
+
+    if aggregate_json {
+        #[derive(Serialize)]
+        struct MultiMoveReport {
+            dry_run: bool,
+            total_actionable_files: usize,
+            total_actionable_bytes: u64,
+            total_moved: usize,
+            total_moved_bytes: u64,
+            total_conflicts: usize,
+            total_errors: usize,
+            batches: Vec<MoveReport>,
+        }
+        let multi = MultiMoveReport {
+            dry_run: args.dry_run,
+            total_actionable_files: collected_reports.iter().map(|r| r.actionable_files).sum(),
+            total_actionable_bytes: collected_reports.iter().map(|r| r.actionable_bytes).sum(),
+            total_moved: collected_reports.iter().map(|r| r.moved).sum(),
+            total_moved_bytes: collected_reports.iter().map(|r| r.moved_bytes).sum(),
+            total_conflicts: collected_reports.iter().map(|r| r.conflicts).sum(),
+            total_errors: collected_reports.iter().map(|r| r.errors).sum(),
+            batches: collected_reports,
+        };
+        println!("{}", serde_json::to_string_pretty(&multi)?);
     }
     Ok(())
 }
@@ -1235,6 +1707,17 @@ pub(crate) struct MoveReport {
 
 
 pub(crate) fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFormat) -> Result<()> {
+    let _ = execute_move_internal(config_path, opts, None, format, true)?;
+    Ok(())
+}
+
+pub(crate) fn execute_move_internal(
+    config_path: &Path,
+    opts: MoveOpts<'_>,
+    allowed_file_ids: Option<&std::collections::HashSet<i64>>,
+    format: OutputFormat,
+    print_report: bool,
+) -> Result<MoveReport> {
     let started = Instant::now();
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
@@ -1305,7 +1788,22 @@ pub(crate) fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFor
                 }
             }
         }
-        return Ok(());
+        return Ok(MoveReport {
+            dry_run: true,
+            from_storage_id: src_storage.id.clone(),
+            to_storage_id: String::new(),
+            selected_folders: folders,
+            actionable_files: 0,
+            actionable_bytes: 0,
+            moved: 0,
+            moved_bytes: 0,
+            skipped_unbacked: 0,
+            skipped_pinned: 0,
+            conflicts: 0,
+            errors: 0,
+            elapsed_ms: started.elapsed().as_millis(),
+            items: Vec::new(),
+        });
     }
 
     let Some(dst_id) = opts.to_storage_id else {
@@ -1400,13 +1898,16 @@ pub(crate) fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFor
         }
     }
 
-    let all_cands = db.select_move_candidates_range(
+    let mut all_cands = db.select_move_candidates_range(
         &src_storage.id,
         opts.path_prefix,
         opts.year,
         opts.from_date,
         opts.to_date,
     )?;
+    if let Some(allowed) = allowed_file_ids {
+        all_cands.retain(|c| allowed.contains(&c.file_id));
+    }
     let cutoff_date = opts.older_than_days.map(|days| {
         (chrono::Utc::now() - chrono::Duration::days(days as i64))
             .format("%Y-%m-%d")
@@ -1492,22 +1993,29 @@ pub(crate) fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFor
             });
         }
         report.elapsed_ms = started.elapsed().as_millis();
-        print_move_report(&report, format)?;
-        return Ok(());
+        if print_report {
+            print_move_report(&report, format)?;
+        }
+        return Ok(report);
     }
 
-    if !opts.yes
-        && !ux::confirm_yes_no(&format!(
+    if !opts.yes {
+        if !matches!(format, OutputFormat::Text) {
+            anyhow::bail!(
+                "structured output mode (`--format json|jsonl`) requires `--yes` to execute move without interactive prompt (Fail Closed)"
+            );
+        }
+        if !ux::confirm_yes_no(&format!(
             "[{}] -> [{}] へ {} フォルダ / {} ファイル（{}）を移動しますか？（コピー検証後に元ファイルを削除します）",
             src_storage.id,
             dst_storage.id,
             report.selected_folders.len(),
             actionable.len(),
             human_bytes(actionable_bytes)
-        ))?
-    {
-        println!("移動をキャンセルしました。");
-        return Ok(());
+        ))? {
+            eprintln!("移動をキャンセルしました。");
+            return Ok(report);
+        }
     }
 
     let default_workers = cfg
@@ -1653,11 +2161,83 @@ pub(crate) fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFor
             match copy_res.status {
                 CopyStatus::Copied | CopyStatus::SkippedIdentical => {
                     // Destination is written, flushed, and hash-verified; record 'verified' before removing source
-                    let actual_hash = copy_res
+                    let Some(verified_hash) = copy_res
                         .hash_hex
                         .as_deref()
-                        .or(job.cand.hash_hex.as_deref());
-                    db.update_journal_state(job.journal_id, "verified", actual_hash, None)?;
+                        .or(job.cand.hash_hex.as_deref())
+                    else {
+                        let msg = format!(
+                            "missing verified hash before source removal for {} (Fail Closed)",
+                            job.src_abs.display()
+                        );
+                        let _ = db.update_journal_state(
+                            job.journal_id,
+                            "failed",
+                            None,
+                            Some(&msg),
+                        );
+                        report.errors += 1;
+                        report.items.push(MoveItemResult {
+                            file_id: job.cand.file_id,
+                            asset_id: job.cand.asset_id,
+                            rel_path: job.cand.rel_path,
+                            byte_size: job.cand.byte_size.max(0) as u64,
+                            status: "error".into(),
+                            detail: Some(msg),
+                        });
+                        continue;
+                    };
+                    db.update_journal_state(job.journal_id, "verified", Some(verified_hash), None)?;
+
+                    // Spec 12.1 Step 7: re-verify source right before deleting it so external edits
+                    // or replacements during/after copy are never lost.
+                    match verify_source_before_delete(
+                        &job.src_abs,
+                        &job.dst_abs,
+                        job.algo,
+                        verified_hash,
+                    ) {
+                        SourcePreDeleteCheck::Match => {}
+                        SourcePreDeleteCheck::Modified {
+                            actual_hash: current_hash,
+                            reason,
+                        } => {
+                            let _ = db.update_journal_state(
+                                job.journal_id,
+                                "failed",
+                                Some(&current_hash),
+                                Some(&reason),
+                            );
+                            report.conflicts += 1;
+                            report.items.push(MoveItemResult {
+                                file_id: job.cand.file_id,
+                                asset_id: job.cand.asset_id,
+                                rel_path: job.cand.rel_path,
+                                byte_size: job.cand.byte_size.max(0) as u64,
+                                status: "conflict".into(),
+                                detail: Some(reason),
+                            });
+                            continue;
+                        }
+                        SourcePreDeleteCheck::Error(msg) => {
+                            let _ = db.update_journal_state(
+                                job.journal_id,
+                                "failed",
+                                Some(verified_hash),
+                                Some(&msg),
+                            );
+                            report.errors += 1;
+                            report.items.push(MoveItemResult {
+                                file_id: job.cand.file_id,
+                                asset_id: job.cand.asset_id,
+                                rel_path: job.cand.rel_path,
+                                byte_size: job.cand.byte_size.max(0) as u64,
+                                status: "error".into(),
+                                detail: Some(msg),
+                            });
+                            continue;
+                        }
+                    }
 
                     match std::fs::remove_file(&job.src_abs) {
                         Ok(()) => {
@@ -1688,7 +2268,7 @@ pub(crate) fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFor
                             let _ = db.update_journal_state(
                                 job.journal_id,
                                 "failed",
-                                actual_hash,
+                                Some(verified_hash),
                                 Some(&msg),
                             );
                             report.errors += 1;
@@ -1747,7 +2327,105 @@ pub(crate) fn cmd_move(config_path: &Path, opts: MoveOpts<'_>, format: OutputFor
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
-    print_move_report(&report, format)
+    if print_report {
+        print_move_report(&report, format)?;
+    }
+    Ok(report)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CascadeAuthDecision {
+    Authorized,
+    NeedInteractiveConfirm { has_evictions: bool },
+}
+
+pub(crate) fn evaluate_cascade_authorization(
+    has_archive_evictions: bool,
+    evict_count: usize,
+    yes: bool,
+    evict_backed_archive: bool,
+    is_interactive_tty: bool,
+    format: OutputFormat,
+) -> Result<CascadeAuthDecision> {
+    if has_archive_evictions && !evict_backed_archive {
+        anyhow::bail!(
+            "ARCHIVE is full and requires releasing {evict_count} backed-up archive folder(s); pass `--evict-backed-archive` to authorize local release (Fail Closed)"
+        );
+    }
+    if yes {
+        return Ok(CascadeAuthDecision::Authorized);
+    }
+    if !is_interactive_tty {
+        anyhow::bail!(
+            "non-interactive environment requires `--yes` to execute cascade move (Fail Closed)"
+        );
+    }
+    if !matches!(format, OutputFormat::Text) {
+        anyhow::bail!(
+            "structured output mode (`--format json|jsonl`) requires `--yes` to execute cascade move without interactive prompt (Fail Closed)"
+        );
+    }
+    Ok(CascadeAuthDecision::NeedInteractiveConfirm {
+        has_evictions: has_archive_evictions,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SourcePreDeleteCheck {
+    Match,
+    Modified { actual_hash: String, reason: String },
+    Error(String),
+}
+
+pub(crate) fn verify_source_before_delete(
+    src_abs: &Path,
+    dst_abs: &Path,
+    algo: HashAlgorithm,
+    verified_dst_hash: &str,
+) -> SourcePreDeleteCheck {
+    if let (Ok(cs), Ok(cd)) = (std::fs::canonicalize(src_abs), std::fs::canonicalize(dst_abs)) {
+        if cs == cd {
+            return SourcePreDeleteCheck::Modified {
+                actual_hash: verified_dst_hash.to_string(),
+                reason: "source and destination resolve to the same physical file (refusing source removal)".into(),
+            };
+        }
+    }
+    match std::fs::metadata(src_abs) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return SourcePreDeleteCheck::Error(format!(
+                "source path is no longer a regular file before deletion: {}",
+                src_abs.display()
+            ));
+        }
+        Err(err) => {
+            return SourcePreDeleteCheck::Error(format!(
+                "failed to stat source before deletion {}: {err}",
+                src_abs.display()
+            ));
+        }
+    }
+    let hashed = match wing_photovault_core::hashing::hash_file(src_abs, algo, false) {
+        Ok(h) => h,
+        Err(err) => {
+            return SourcePreDeleteCheck::Error(format!(
+                "failed to re-hash source before deletion {}: {err}",
+                src_abs.display()
+            ));
+        }
+    };
+    if !hashed.hash_hex.eq_ignore_ascii_case(verified_dst_hash) {
+        return SourcePreDeleteCheck::Modified {
+            actual_hash: hashed.hash_hex.clone(),
+            reason: format!(
+                "source file changed after copy/verification (verified {}, current {}); keeping source (Fail Closed)",
+                &verified_dst_hash[..verified_dst_hash.len().min(12)],
+                &hashed.hash_hex[..hashed.hash_hex.len().min(12)]
+            ),
+        };
+    }
+    SourcePreDeleteCheck::Match
 }
 
 pub(crate) fn print_move_report(report: &MoveReport, format: OutputFormat) -> Result<()> {

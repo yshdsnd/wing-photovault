@@ -572,30 +572,50 @@ fn run_main() -> Result<()> {
             }
         },
         Commands::Manifest(args) => match args.subcommand {
-            ManifestSubcommand::Export { storage, output } => {
-                cmd_export_manifest(&config_path, &storage, output.as_deref(), cli.format)
+            ManifestSubcommand::Export {
+                storage_pos,
+                output_pos,
+                storage,
+                output,
+            } => {
+                let resolved_storage = storage_pos.or(storage).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing storage ID: use `wingpv manifest export <STORAGE_ID> [OUT_JSONL]` or `--storage <ID>`"
+                    )
+                })?;
+                let resolved_output = output_pos.or(output);
+                cmd_export_manifest(
+                    &config_path,
+                    &resolved_storage,
+                    resolved_output.as_deref(),
+                    cli.format,
+                )
             }
             ManifestSubcommand::Emit {
                 source,
                 storage,
                 output,
+                hash,
                 native_exif,
                 cooldown_every,
                 cooldown_secs,
                 max_files,
                 state_cache,
                 changed_since,
+                exclude,
             } => cmd_emit_manifest(
                 &config_path,
                 &source,
                 &storage,
                 output.as_deref(),
+                hash.as_deref(),
                 native_exif,
                 cooldown_every,
                 cooldown_secs,
                 max_files,
                 state_cache,
                 changed_since.as_deref(),
+                exclude,
                 cli.format,
             ),
             ManifestSubcommand::Import { input, storage } => cmd_import_manifest(
