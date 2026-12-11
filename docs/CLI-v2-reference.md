@@ -366,7 +366,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 | サブコマンド | 共通 | 固有オプション・機能 |
 |---|---|---|
 | `manifest export <STORAGE_ID> [OUT_JSONL]` | `[G]` | 既存 DB から指定ストレージの JSONL マニフェストを書き出す（`OUT_JSONL` 省略時は標準出力。`--storage <ID>` / `-o <FILE>` フラグ形式も互換対応） |
-| `manifest emit <SOURCE_DIR>` | `[G]` | `--storage <ID>`, `-o/--output <FILE>`, `--hash <blake3\|sha256>`, `--native-exif`, `--state-cache <FILE>`, `--changed-since <SPEC>`, `--cooldown-every <N>`, `--cooldown-secs <N>`, `--max-files <N>`, `--exclude <PATH>` |
+| `manifest emit <SOURCE_DIR>` | `[G]` | SQLite DB を使わずに指定ディレクトリを直接読み取り専用走査し、ハッシュ・EXIF 付きの JSONL マニフェストを生成・出力する（`-o` 省略時は標準出力。固有オプション: `--storage <ID>`, `-o/--output <FILE>`, `--hash <blake3\|sha256>`, `--native-exif`, `--state-cache <FILE>`, `--changed-since <SPEC>`, `--cooldown-every <N>`, `--cooldown-secs <N>`, `--max-files <N>`, `--exclude <PATH>`） |
 | `manifest import <IN_JSONL_OR_DASH>` | `[G]` | `--storage <ID>`: JSONL（または `-` 標準入力）を DB へ取り込み（正常行は取り込み、壊れた行／検証不合格行は `stderr` 警告のうえスキップして `rejected > 0` ならサマリー出力後に非 0 終了） |
 
 ### `wingpv benchmark [PATH]`
