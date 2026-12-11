@@ -61,11 +61,16 @@ pub(crate) fn cmd_derivatives(
         let captured_from = args
             .since
             .clone()
-            .or_else(|| args.year.map(|y| format!("{y:04}")));
+            .or_else(|| args.year.map(|y| format!("{y:04}")))
+            .map(|s| normalize_cli_date_from(&s))
+            .transpose()?;
         let captured_to = args
             .until
             .clone()
-            .or_else(|| args.year.map(|y| format!("{y:04}")));
+            .or_else(|| args.year.map(|y| format!("{y:04}")))
+            .map(|s| normalize_cli_date_to(&s))
+            .transpose()?;
+        validate_cli_date_range(captured_from.as_deref(), captured_to.as_deref())?;
         return cmd_link_derivatives(
             config_path,
             DerivativeLinkOptions {
@@ -90,19 +95,17 @@ pub(crate) fn cmd_derivatives(
     // Default or `-l/--list`: list currently linked exported derivatives
     let from_date = args
         .since
-        .as_deref()
-        .or_else(|| args.year.map(|_| ""))
-        .and_then(|_| {
-            args.since
-                .clone()
-                .or_else(|| args.year.map(|y| format!("{y:04}")))
-                .map(|s| normalize_cli_date_from(&s))
-        });
+        .clone()
+        .or_else(|| args.year.map(|y| format!("{y:04}")))
+        .map(|s| normalize_cli_date_from(&s))
+        .transpose()?;
     let to_date = args
         .until
         .clone()
         .or_else(|| args.year.map(|y| format!("{y:04}")))
-        .map(|s| normalize_cli_date_to(&s));
+        .map(|s| normalize_cli_date_to(&s))
+        .transpose()?;
+    validate_cli_date_range(from_date.as_deref(), to_date.as_deref())?;
 
     cmd_derivatives_list(
         config_path,

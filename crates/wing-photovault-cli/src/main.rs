@@ -269,10 +269,13 @@ fn run_main() -> Result<()> {
             )?;
             let from_date = since
                 .or_else(|| year.map(|y| format!("{y:04}")))
-                .map(|s| normalize_cli_date_from(&s));
+                .map(|s| normalize_cli_date_from(&s))
+                .transpose()?;
             let to_date = until
                 .or_else(|| year.map(|y| format!("{y:04}")))
-                .map(|s| normalize_cli_date_to(&s));
+                .map(|s| normalize_cli_date_to(&s))
+                .transpose()?;
+            validate_cli_date_range(from_date.as_deref(), to_date.as_deref())?;
             let added_since_rfc = added_since
                 .as_deref()
                 .map(parse_since_rfc3339)
@@ -342,15 +345,17 @@ fn run_main() -> Result<()> {
             cooldown_secs,
             dry_run,
         } => {
-            let resolved_storage = resolve_storage_only_target(
+            let (resolved_storage, resolved_path) = resolve_storage_and_path_target(
                 &config_path,
                 target.as_deref(),
+                None,
                 None,
             )?;
             cmd_verify(
                 &config_path,
                 VerifyOpts {
                     storage_filter: resolved_storage.as_deref(),
+                    path_prefix: resolved_path.as_deref(),
                     older_than_days,
                     limit: (limit > 0).then_some(limit),
                     cooldown_every,

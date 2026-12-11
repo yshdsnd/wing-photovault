@@ -151,24 +151,108 @@ pub(crate) fn resolve_storage_and_path_target(
     Ok((final_storage, final_path))
 }
 
-pub(crate) fn normalize_cli_date_from(raw: &str) -> String {
-    let s = raw.trim();
-    match s.len() {
-        4 => format!("{s}-01-01T00:00:00"),
-        7 => format!("{s}-01T00:00:00"),
-        10 => format!("{s}T00:00:00"),
-        _ => s.to_string(),
+fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
+    if !(1..=12).contains(&month) {
+        return None;
     }
+    let (next_year, next_month) = if month == 12 {
+        (year.checked_add(1)?, 1)
+    } else {
+        (year, month + 1)
+    };
+    let first_next = chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1)?;
+    first_next
+        .pred_opt()
+        .map(|d| chrono::Datelike::day(&d))
 }
 
-pub(crate) fn normalize_cli_date_to(raw: &str) -> String {
+fn parse_cli_date_bound(raw: &str, is_upper: bool) -> Result<String> {
     let s = raw.trim();
-    match s.len() {
-        4 => format!("{s}-12-31T23:59:59"),
-        7 => format!("{s}-31T23:59:59"),
-        10 => format!("{s}T23:59:59"),
-        _ => s.to_string(),
+    if s.is_empty() {
+        anyhow::bail!("date value cannot be empty");
     }
+    if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let year: i32 = s
+            .parse()
+            .with_context(|| format!("invalid year '{raw}'"))?;
+        if chrono::NaiveDate::from_ymd_opt(year, 1, 1).is_none() {
+            anyhow::bail!("invalid year '{raw}'");
+        }
+        return Ok(if is_upper {
+            format!("{year:04}-12-31T23:59:59")
+        } else {
+            format!("{year:04}-01-01T00:00:00")
+        });
+    }
+    if s.len() == 7 && s.as_bytes()[4] == b'-' {
+        let year_s = &s[0..4];
+        let month_s = &s[5..7];
+        if year_s.bytes().all(|b| b.is_ascii_digit())
+            && month_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            let year: i32 = year_s
+                .parse()
+                .with_context(|| format!("invalid year in '{raw}'"))?;
+            let month: u32 = month_s
+                .parse()
+                .with_context(|| format!("invalid month in '{raw}'"))?;
+            let Some(last_day) = last_day_of_month(year, month) else {
+                anyhow::bail!("invalid year-month '{raw}' (month must be 01..12)");
+            };
+            return Ok(if is_upper {
+                format!("{year:04}-{month:02}-{last_day:02}T23:59:59")
+            } else {
+                format!("{year:04}-{month:02}-01T00:00:00")
+            });
+        }
+    }
+    if s.len() == 10 {
+        let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| {
+            anyhow::anyhow!(
+                "invalid calendar date '{raw}'; expected a valid YYYY-MM-DD date"
+            )
+        })?;
+        return Ok(if is_upper {
+            format!("{}T23:59:59", d.format("%Y-%m-%d"))
+        } else {
+            format!("{}T00:00:00", d.format("%Y-%m-%d"))
+        });
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+    ] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Ok(dt.format("%Y-%m-%dT%H:%M:%S").to_string());
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.format("%Y-%m-%dT%H:%M:%S").to_string());
+    }
+    anyhow::bail!(
+        "invalid date '{raw}'; expected YYYY, YYYY-MM, YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS, or RFC3339"
+    )
+}
+
+pub(crate) fn normalize_cli_date_from(raw: &str) -> Result<String> {
+    parse_cli_date_bound(raw, false)
+}
+
+pub(crate) fn normalize_cli_date_to(raw: &str) -> Result<String> {
+    parse_cli_date_bound(raw, true)
+}
+
+pub(crate) fn validate_cli_date_range(from: Option<&str>, to: Option<&str>) -> Result<()> {
+    if let (Some(f), Some(t)) = (from, to) {
+        if f > t {
+            anyhow::bail!(
+                "invalid date range: lower bound ({f}) is later than upper bound ({t})"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Parse a relative duration (`10m`, `24h`, `7d`, `60s`) or local/RFC3339 date/time
@@ -211,15 +295,16 @@ pub(crate) fn parse_since_rfc3339(raw: &str) -> Result<String> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return Ok(dt.with_timezone(&chrono::Utc).to_rfc3339());
     }
-    let norm = normalize_cli_date_from(s);
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&norm, "%Y-%m-%dT%H:%M:%S") {
-        use chrono::TimeZone;
-        let utc_dt = chrono::Local
-            .from_local_datetime(&naive)
-            .earliest()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-            .unwrap_or_else(|| chrono::Utc.from_utc_datetime(&naive));
-        return Ok(utc_dt.to_rfc3339());
+    if let Ok(norm) = normalize_cli_date_from(s) {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&norm, "%Y-%m-%dT%H:%M:%S") {
+            use chrono::TimeZone;
+            let utc_dt = chrono::Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|| chrono::Utc.from_utc_datetime(&naive));
+            return Ok(utc_dt.to_rfc3339());
+        }
     }
     anyhow::bail!(
         "invalid time/duration '{raw}'; expected e.g. `10m`, `24h`, `7d`, `2026-12-07`, or RFC3339"

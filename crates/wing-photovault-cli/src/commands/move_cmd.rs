@@ -792,12 +792,15 @@ pub(crate) fn cmd_move_cascade(
         .since
         .as_deref()
         .or(args.date.as_deref())
-        .map(normalize_cli_date_from);
+        .map(normalize_cli_date_from)
+        .transpose()?;
     let to_date = args
         .until
         .as_deref()
         .or(args.date.as_deref())
-        .map(normalize_cli_date_to);
+        .map(normalize_cli_date_to)
+        .transpose()?;
+    validate_cli_date_range(from_date.as_deref(), to_date.as_deref())?;
     let source_filter = CascadeSourceFilter {
         path_prefix: src_path_prefix,
         year: args.year.clone(),
@@ -1116,12 +1119,15 @@ pub(crate) fn cmd_move_dispatch(
         .since
         .as_deref()
         .or(args.date.as_deref())
-        .map(normalize_cli_date_from);
+        .map(normalize_cli_date_from)
+        .transpose()?;
     let to_date = args
         .until
         .as_deref()
         .or(args.date.as_deref())
-        .map(normalize_cli_date_to);
+        .map(normalize_cli_date_to)
+        .transpose()?;
+    validate_cli_date_range(from_date.as_deref(), to_date.as_deref())?;
 
     if let Some(steps) = args.demote {
         if steps != 1 && steps != 2 {
