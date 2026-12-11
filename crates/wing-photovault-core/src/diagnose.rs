@@ -463,15 +463,26 @@ fn check_format_structure(
 /// Stream two files in 64 KiB chunks and return the byte offset of the first differing byte
 /// (or `Some(min_len)` if one file is a prefix of the other, `None` if byte-for-byte identical).
 pub fn first_diff_offset(path_a: &Path, path_b: &Path) -> std::io::Result<Option<u64>> {
+    first_diff_offset_bounded(path_a, path_b, u64::MAX)
+}
+
+/// Find the first byte offset where two files differ, scanning at most `max_bytes` bytes
+/// so large media files on slow HDD/NAS links never stall diagnostics.
+pub fn first_diff_offset_bounded(
+    path_a: &Path,
+    path_b: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Option<u64>> {
     let mut fa = File::open(path_a)?;
     let mut fb = File::open(path_b)?;
     let mut buf_a = vec![0u8; 64 * 1024];
     let mut buf_b = vec![0u8; 64 * 1024];
     let mut offset: u64 = 0;
 
-    loop {
-        let na = fa.read(&mut buf_a)?;
-        let nb = fb.read(&mut buf_b)?;
+    while offset < max_bytes {
+        let cap = ((max_bytes - offset) as usize).min(buf_a.len());
+        let na = fa.read(&mut buf_a[..cap])?;
+        let nb = fb.read(&mut buf_b[..cap])?;
         let common = na.min(nb);
         for i in 0..common {
             if buf_a[i] != buf_b[i] {
@@ -486,6 +497,7 @@ pub fn first_diff_offset(path_a: &Path, path_b: &Path) -> std::io::Result<Option
         }
         offset += common as u64;
     }
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use wing_photovault_core::copy::{
     safe_join_rel_path, verified_copy_file, CopyStatus,
 };
 use wing_photovault_core::diagnose::{
-    diagnose_file_on_disk, first_diff_offset, FileDiagnosticReport, FileHealthVerdict,
+    diagnose_file_on_disk, first_diff_offset_bounded, FileDiagnosticReport, FileHealthVerdict,
 };
 use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::model::{
@@ -166,6 +166,8 @@ pub(crate) struct ConflictPairDiagnosis {
     pub(crate) recommended_action: String,
 }
 
+const CONFLICT_DIAG_DIFF_SCAN_CAP_BYTES: u64 = 4 * 1024 * 1024;
+
 pub(crate) fn diagnose_conflict_pair(
     cfg: &Config,
     src: &wing_photovault_db::ConflictFileDetail,
@@ -173,8 +175,17 @@ pub(crate) fn diagnose_conflict_pair(
 ) -> ConflictPairDiagnosis {
     let storage_map: std::collections::HashMap<&str, &StorageConfig> =
         cfg.storages.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut online_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    diagnose_conflict_pair_cached(&storage_map, &mut online_cache, src, dst)
+}
 
-    let inspect_side = |side: &wing_photovault_db::ConflictFileDetail| -> (Option<PathBuf>, FileDiagnosticReport) {
+fn diagnose_conflict_pair_cached(
+    storage_map: &std::collections::HashMap<&str, &StorageConfig>,
+    online_cache: &mut std::collections::HashMap<String, bool>,
+    src: &wing_photovault_db::ConflictFileDetail,
+    dst: &wing_photovault_db::ConflictFileDetail,
+) -> ConflictPairDiagnosis {
+    let mut inspect_side = |side: &wing_photovault_db::ConflictFileDetail| -> (Option<PathBuf>, FileDiagnosticReport) {
         let Some(&st) = storage_map.get(side.storage_id.as_str()) else {
             return (
                 None,
@@ -193,7 +204,10 @@ pub(crate) fn diagnose_conflict_pair(
                 },
             );
         };
-        if !st.root.is_dir() {
+        let is_online = *online_cache
+            .entry(st.id.clone())
+            .or_insert_with(|| st.root.is_dir());
+        if !is_online {
             return (
                 None,
                 FileDiagnosticReport {
@@ -253,7 +267,9 @@ pub(crate) fn diagnose_conflict_pair(
 
     let diff_off = match (&src_abs, &dst_abs) {
         (Some(a), Some(b)) if src_diag.exists && dst_diag.exists => {
-            first_diff_offset(a, b).ok().flatten()
+            first_diff_offset_bounded(a, b, CONFLICT_DIAG_DIFF_SCAN_CAP_BYTES)
+                .ok()
+                .flatten()
         }
         _ => None,
     };
@@ -560,14 +576,37 @@ pub(crate) fn cmd_conflict_list(
     let copy_counts = db.count_present_copies_by_content_ids(&all_cids)?;
     sp.finish_and_clear();
 
-    let diag_sp = if diagnose && !filtered.is_empty() {
-        Some(start_spinner(
-            quiet || !matches!(format, OutputFormat::Text),
-            &format!("衝突ペア {} 件の実ファイルを診断中...", filtered.len()),
-        ))
+    // In Text mode without `--only-corrupt`, only the first `limit` items are displayed in Sample Conflicts,
+    // so avoid running slow disk/NAS diagnostics on items that will never be printed (`--limit 0` diagnoses all).
+    let diag_budget: usize = if !diagnose {
+        0
+    } else if matches!(format, OutputFormat::Text) && !only_corrupt && limit > 0 {
+        limit.min(filtered.len())
     } else {
-        None
+        filtered.len()
     };
+
+    let diag_pb = if diag_budget > 0 && !quiet && matches!(format, OutputFormat::Text) {
+        let bar = ProgressBar::with_draw_target(
+            Some(diag_budget as u64),
+            ProgressDrawTarget::stderr(),
+        );
+        bar.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.cyan} {msg} [{pos}/{len}] ({elapsed_precise})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        bar.set_message("衝突ペアの実ファイルを診断中...");
+        bar.enable_steady_tick(std::time::Duration::from_millis(120));
+        bar
+    } else {
+        ProgressBar::hidden()
+    };
+
+    let storage_map: std::collections::HashMap<&str, &StorageConfig> =
+        cfg.storages.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut online_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
 
     let mut pair_map: std::collections::BTreeMap<(String, String), (usize, usize, usize)> =
         std::collections::BTreeMap::new();
@@ -577,9 +616,11 @@ pub(crate) fn cmd_conflict_list(
     let mut non_smaller_src_count = 0usize;
     let mut items = Vec::with_capacity(filtered.len());
 
-    for (s, d) in &filtered {
-        let diag = if diagnose {
-            Some(diagnose_conflict_pair(&cfg, s, d))
+    for (idx, (s, d)) in filtered.iter().enumerate() {
+        let diag = if diagnose && idx < diag_budget {
+            let res = diagnose_conflict_pair_cached(&storage_map, &mut online_cache, s, d);
+            diag_pb.inc(1);
+            Some(res)
         } else {
             None
         };
@@ -644,9 +685,7 @@ pub(crate) fn cmd_conflict_list(
             diagnosis: diag,
         });
     }
-    if let Some(sp) = diag_sp {
-        sp.finish_and_clear();
-    }
+    diag_pb.finish_and_clear();
 
     let by_pair: Vec<ConflictListPairSummary> = pair_map
         .into_iter()
