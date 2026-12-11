@@ -416,6 +416,13 @@ pub(crate) fn cmd_import_manifest(
             );
         }
     }
+    if summary.records_rejected > 0 {
+        anyhow::bail!(
+            "manifest import rejected {} invalid/malformed line(s) ({} valid record(s) imported; see stderr warnings)",
+            summary.records_rejected,
+            summary.records_read
+        );
+    }
     Ok(())
 }
 

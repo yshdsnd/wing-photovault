@@ -56,8 +56,13 @@
 | オプション | 短縮 | 説明 |
 |---|---|---|
 | `--year <YYYY>` | — | 撮影年（EXIF `captured_at`）で絞り込み（`--since YYYY --until YYYY` と同義） |
-| `--since <DATE>` | — | 撮影日時の下限（`YYYY` / `YYYY-MM` / `YYYY-MM-DD` / ISO 日時） |
-| `--until <DATE>` | — | 撮影日時の上限（`YYYY` / `YYYY-MM` / `YYYY-MM-DD` / ISO 日時） |
+| `--since <DATE>` | — | 撮影日時の下限（`YYYY` / `YYYY-MM` / `YYYY-MM-DD` / ISO 日時；実在しない暦日や `--since > --until` の逆転レンジは非 0 エラーで拒否） |
+| `--until <DATE>` | — | 撮影日時の上限（`YYYY` / `YYYY-MM` / `YYYY-MM-DD` / ISO 日時；実在しない暦日や逆転レンジは非 0 エラーで拒否） |
+
+### 終了コード規約（自動化・スクリプト向け）
+- `0`: 全件正常完了（または読み取り専用・`-n` プレビュー正常完了）
+- `1`: 実行時エラー、Fail Closed 拒否、または非 `-n` 実行における部分失敗・未解決衝突・不正行拒否が残存（`import`・`trash`・`find --copy-to`・`manifest import` は、構造化レポートを `stdout` へ出力したうえで `stderr` に要約を出して非 0 終了）
+- `2`: CLI 引数・構文エラー（`clap` によるパース拒否）
 
 ### `[P]` 表示・処理件数オプション（一覧・検索系共通）
 | オプション | 短縮 | 説明 |
@@ -362,7 +367,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 |---|---|---|
 | `manifest export <STORAGE_ID> [OUT_JSONL]` | `[G]` | 既存 DB から指定ストレージの JSONL マニフェストを書き出す（`OUT_JSONL` 省略時は標準出力。`--storage <ID>` / `-o <FILE>` フラグ形式も互換対応） |
 | `manifest emit <SOURCE_DIR>` | `[G]` | `--storage <ID>`, `-o/--output <FILE>`, `--hash <blake3\|sha256>`, `--native-exif`, `--state-cache <FILE>`, `--changed-since <SPEC>`, `--cooldown-every <N>`, `--cooldown-secs <N>`, `--max-files <N>`, `--exclude <PATH>` |
-| `manifest import <IN_JSONL_OR_DASH>` | `[G]` | `--storage <ID>`: JSONL（または `-` 標準入力）を DB へ取り込み |
+| `manifest import <IN_JSONL_OR_DASH>` | `[G]` | `--storage <ID>`: JSONL（または `-` 標準入力）を DB へ取り込み（正常行は取り込み、壊れた行／検証不合格行は `stderr` 警告のうえスキップして `rejected > 0` ならサマリー出力後に非 0 終了） |
 
 ### `wingpv benchmark [PATH]`
 ハッシュ・EXIF・大規模合成 DB クエリの性能測定を行います。

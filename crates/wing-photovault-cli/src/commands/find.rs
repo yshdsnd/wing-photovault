@@ -424,6 +424,34 @@ pub(crate) fn run_verified_copy_to(
     dry_run: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    // Preflight destination directory check (Fail Closed in both dry-run and apply):
+    // refuse if `dest_dir` or any existing ancestor is a non-directory (e.g. a regular file or symlink).
+    let mut probe = Some(dest_dir);
+    while let Some(p) = probe {
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    anyhow::bail!(
+                        "--copy-to destination '{}' is invalid: '{}' already exists as a non-directory or symlink (Fail Closed)",
+                        dest_dir.display(),
+                        p.display()
+                    );
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                probe = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+            }
+            Err(err) => {
+                anyhow::bail!(
+                    "failed to inspect --copy-to destination '{}' (at '{}'): {err}",
+                    dest_dir.display(),
+                    p.display()
+                );
+            }
+        }
+    }
+
     let resolved_prefix = if unique_names {
         match name_prefix {
             Some(raw) => wing_photovault_core::copy::sanitize_work_copy_prefix(raw)
@@ -658,6 +686,18 @@ pub(crate) fn run_verified_copy_to(
                 }
             }
         }
+    }
+
+    if !report.dry_run
+        && (report.failed > 0 || report.conflicts > 0 || report.missing_sources > 0)
+    {
+        anyhow::bail!(
+            "find --copy-to finished with unresolved issues: conflicts={}, missing={}, failed={} (copied={}; see report above)",
+            report.conflicts,
+            report.missing_sources,
+            report.failed,
+            report.copied
+        );
     }
 
     Ok(())
