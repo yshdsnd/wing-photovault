@@ -6234,10 +6234,11 @@ impl Database {
                      AND f2.content_id IS NOT NULL",
         );
 
+        // Keep the subquery strictly covered by `idx_files_presence_content_storage (presence, content_id, storage_id)`
+        // so SQLite performs a linear covering-index scan without random table lookups or a temp B-tree.
+        // Sidecar exclusion (`f.role != 'sidecar'`) is applied on the outer query and `raw_files.len() < 2`
+        // discards any group that drops below 2 files after filtering.
         let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
-        if !filter.include_sidecars {
-            sql.push_str(" AND f2.role != 'sidecar'");
-        }
         if let Some(sid) = &filter.storage_id {
             sql.push_str(" AND f2.storage_id = ?");
             bind_values.push(sid.clone().into());
@@ -12086,5 +12087,34 @@ mod tests {
                 ..Default::default()
             })
             .is_err());
+    }
+
+    #[test]
+    fn find_duplicates_subquery_uses_covering_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("dup_plan.db")).unwrap();
+
+        let sql = "EXPLAIN QUERY PLAN \
+                   SELECT f2.content_id \
+                   FROM files f2 \
+                   WHERE f2.presence = 'present' \
+                     AND f2.content_id IS NOT NULL \
+                     AND f2.storage_id = ? \
+                   GROUP BY f2.content_id HAVING COUNT(*) > 1";
+        let mut stmt = db.conn.prepare(sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(["hdd_archive_f"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("COVERING INDEX idx_files_presence_content_storage"),
+            "expected covering index scan in query plan, got: {joined}"
+        );
+        assert!(
+            !joined.contains("USE TEMP B-TREE"),
+            "expected no temp B-tree for GROUP BY content_id, got: {joined}"
+        );
     }
 }

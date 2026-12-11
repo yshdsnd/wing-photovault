@@ -2,9 +2,11 @@ use crate::cli::*;
 use crate::common::*;
 use crate::trash::*;
 use crate::ux;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::Serialize;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::{
@@ -61,9 +63,17 @@ pub(crate) struct QuarantineReport {
 }
 
 
+/// Fast on-disk preflight for `--dry-run`: checks existence, regular non-symlink file, and exact byte size
+/// without reading file contents. Non-dry-run execution always performs full cryptographic hash verification.
+fn verify_file_metadata_fast(path: &Path, expected_size: u64) -> std::io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(meta.is_file() && !meta.file_type().is_symlink() && meta.len() == expected_size)
+}
+
 pub(crate) fn cmd_quarantine(
     config_path: &Path,
     opts: QuarantineOpts<'_>,
+    quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let cfg = Config::load(config_path)
@@ -147,6 +157,7 @@ pub(crate) fn cmd_quarantine(
         .map(compile_path_regex)
         .transpose()?;
 
+    let sp = start_spinner(quiet, "重複ファイルグループを集計中...");
     let dup_report = db.find_duplicates(&DuplicateFilter {
         storage_id: opts.storage_id,
         path_prefix: opts.path_prefix.clone(),
@@ -156,7 +167,9 @@ pub(crate) fn cmd_quarantine(
         include_sidecars: false,
         min_bytes: opts.min_bytes,
         limit: opts.limit,
-    })?;
+    });
+    sp.finish_and_clear();
+    let dup_report = dup_report?;
 
     let op_group_id = format!("quarantine-{}", chrono::Utc::now().timestamp_millis());
     let mut report = QuarantineReport {
@@ -170,50 +183,107 @@ pub(crate) fn cmd_quarantine(
         items: Vec::new(),
     };
 
+    // Cache per-storage volume identity & availability checks (avoids repeated OS/DB calls per file).
+    let mut storage_volume_ok: HashMap<String, bool> = HashMap::new();
+    let mut check_storage_volume = |db: &Database, st: &StorageConfig| -> bool {
+        if let Some(&ok) = storage_volume_ok.get(&st.id) {
+            return ok;
+        }
+        let ok = if !st.root.is_dir() {
+            false
+        } else {
+            let expected_vid = st
+                .volume_id
+                .clone()
+                .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
+            verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok()
+        };
+        storage_volume_ok.insert(st.id.clone(), ok);
+        ok
+    };
+
+    let pb = if quiet || dup_report.groups.is_empty() {
+        ProgressBar::hidden()
+    } else {
+        let bar = ProgressBar::with_draw_target(
+            Some(dup_report.groups.len() as u64),
+            ProgressDrawTarget::stderr(),
+        );
+        bar.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.cyan} {msg} [{pos}/{len}] ({elapsed_precise})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        bar.set_message(if opts.dry_run {
+            "隔離対象を検証中 (dry-run)..."
+        } else {
+            "重複ファイルを検証・隔離中..."
+        });
+        bar.enable_steady_tick(std::time::Duration::from_millis(120));
+        bar
+    };
+
     for group in &dup_report.groups {
+        pb.inc(1);
         if group.actionable_copies < 2 {
             continue;
         }
-        let algo = parse_hash_algo_str(&group.hash_algo);
 
-        // Fail Closed: verify that the designated "keep" copy is physically present and matches hash!
+        // Filter target duplicates BEFORE verifying `keep_row` so groups with no matching duplicates
+        // never incur unnecessary disk/hash I/O on the keep copy.
+        let matching_dups: Vec<_> = group
+            .files
+            .iter()
+            .filter(|f| {
+                f.recommendation == "duplicate"
+                    && matches_rel_path_filter_with_regex(
+                        &f.rel_path,
+                        opts.path_prefix.as_deref(),
+                        opts.path_contains.as_deref(),
+                        compiled_path_regex.as_ref(),
+                    )
+            })
+            .collect();
+        if matching_dups.is_empty() {
+            continue;
+        }
+
+        let algo = parse_hash_algo_str(&group.hash_algo);
+        let expected_size = group.byte_size.max(0) as u64;
+
+        // Fail Closed: verify that the designated "keep" copy is physically present (and matches hash
+        // on real execution; fast metadata/size check on `--dry-run` to avoid reading GBs from HDD).
         let Some(keep_row) = group.files.iter().find(|f| f.recommendation == "keep") else {
-            report.skipped_unsafe += 1;
+            report.skipped_unsafe += matching_dups.len() as u64;
             continue;
         };
         let keep_verified = storage_map
             .get(keep_row.storage_id.as_str())
             .and_then(|st| {
-                if !st.root.is_dir() {
-                    return None;
-                }
-                let expected_vid = st
-                    .volume_id
-                    .clone()
-                    .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-                if !verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok() {
+                if !check_storage_volume(&db, st) {
                     return None;
                 }
                 let abs = safe_join_rel_path(&st.root, &keep_row.rel_path, false).ok()?;
-                let h = hash_file(&abs, algo, false).ok()?;
-                Some(h.hash_hex.eq_ignore_ascii_case(&group.hash_hex))
+                if opts.dry_run {
+                    verify_file_metadata_fast(&abs, expected_size).ok()
+                } else {
+                    let h = hash_file(&abs, algo, false).ok()?;
+                    Some(h.hash_hex.eq_ignore_ascii_case(&group.hash_hex))
+                }
             })
             .unwrap_or(false);
 
         if !keep_verified {
-            report.skipped_unsafe += group
-                .files
-                .iter()
-                .filter(|f| f.recommendation == "duplicate")
-                .count() as u64;
-            for f in group.files.iter().filter(|f| f.recommendation == "duplicate") {
+            report.skipped_unsafe += matching_dups.len() as u64;
+            for f in &matching_dups {
                 report.items.push(QuarantineItemResult {
                     file_id: f.file_id,
                     quarantine_record_id: None,
                     storage_id: f.storage_id.clone(),
                     rel_path: f.rel_path.clone(),
                     quarantine_path: String::new(),
-                    byte_size: group.byte_size.max(0) as u64,
+                    byte_size: expected_size,
                     status: "skipped_unsafe".into(),
                     detail: Some(format!(
                         "keep copy '{}:{}' could not be verified on disk (Fail Closed)",
@@ -224,29 +294,13 @@ pub(crate) fn cmd_quarantine(
             continue;
         }
 
-        for dup in group.files.iter().filter(|f| f.recommendation == "duplicate") {
-            if !matches_rel_path_filter_with_regex(
-                &dup.rel_path,
-                opts.path_prefix.as_deref(),
-                opts.path_contains.as_deref(),
-                compiled_path_regex.as_ref(),
-            ) {
-                continue;
-            }
+        for dup in matching_dups {
             let Some(st) = storage_map.get(dup.storage_id.as_str()) else {
                 report.skipped_unsafe += 1;
                 continue;
             };
             // Double-check core invariant: NEVER quarantine read_only, backup, or external storages
-            if !st.allows_duplicate_quarantine() || !st.root.is_dir() {
-                report.skipped_unsafe += 1;
-                continue;
-            }
-            let expected_vid = st
-                .volume_id
-                .clone()
-                .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-            if !verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok() {
+            if !st.allows_duplicate_quarantine() || !check_storage_volume(&db, st) {
                 report.skipped_unsafe += 1;
                 continue;
             }
@@ -261,7 +315,7 @@ pub(crate) fn cmd_quarantine(
                         storage_id: dup.storage_id.clone(),
                         rel_path: dup.rel_path.clone(),
                         quarantine_path: String::new(),
-                        byte_size: group.byte_size.max(0) as u64,
+                        byte_size: expected_size,
                         status: "error".into(),
                         detail: Some(err),
                     });
@@ -286,7 +340,7 @@ pub(crate) fn cmd_quarantine(
                         storage_id: dup.storage_id.clone(),
                         rel_path: dup.rel_path.clone(),
                         quarantine_path: String::new(),
-                        byte_size: group.byte_size.max(0) as u64,
+                        byte_size: expected_size,
                         status: "error".into(),
                         detail: Some(err),
                     });
@@ -295,36 +349,76 @@ pub(crate) fn cmd_quarantine(
             };
             let q_abs_str = q_abs.to_string_lossy().into_owned();
 
-            // TOCTOU guard: re-hash source on disk before touching anything
-            match hash_file(&src_abs, algo, false) {
-                Ok(h) if h.hash_hex.eq_ignore_ascii_case(&group.hash_hex) => {}
-                Ok(_) => {
-                    report.skipped_unsafe += 1;
-                    report.items.push(QuarantineItemResult {
-                        file_id: dup.file_id,
-                        quarantine_record_id: None,
-                        storage_id: dup.storage_id.clone(),
-                        rel_path: dup.rel_path.clone(),
-                        quarantine_path: q_abs_str,
-                        byte_size: group.byte_size.max(0) as u64,
-                        status: "skipped_unsafe".into(),
-                        detail: Some("source hash changed on disk since last scan (Fail Closed)".into()),
-                    });
-                    continue;
+            // TOCTOU guard: on real execution, re-hash source on disk before touching anything;
+            // on `--dry-run`, verify on-disk metadata/size without reading the entire file.
+            if opts.dry_run {
+                match verify_file_metadata_fast(&src_abs, expected_size) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        report.skipped_unsafe += 1;
+                        report.items.push(QuarantineItemResult {
+                            file_id: dup.file_id,
+                            quarantine_record_id: None,
+                            storage_id: dup.storage_id.clone(),
+                            rel_path: dup.rel_path.clone(),
+                            quarantine_path: q_abs_str,
+                            byte_size: expected_size,
+                            status: "skipped_unsafe".into(),
+                            detail: Some(
+                                "source metadata/size changed on disk since last scan (Fail Closed)"
+                                    .into(),
+                            ),
+                        });
+                        continue;
+                    }
+                    Err(err) => {
+                        report.errors += 1;
+                        report.items.push(QuarantineItemResult {
+                            file_id: dup.file_id,
+                            quarantine_record_id: None,
+                            storage_id: dup.storage_id.clone(),
+                            rel_path: dup.rel_path.clone(),
+                            quarantine_path: q_abs_str,
+                            byte_size: expected_size,
+                            status: "error".into(),
+                            detail: Some(err.to_string()),
+                        });
+                        continue;
+                    }
                 }
-                Err(err) => {
-                    report.errors += 1;
-                    report.items.push(QuarantineItemResult {
-                        file_id: dup.file_id,
-                        quarantine_record_id: None,
-                        storage_id: dup.storage_id.clone(),
-                        rel_path: dup.rel_path.clone(),
-                        quarantine_path: q_abs_str,
-                        byte_size: group.byte_size.max(0) as u64,
-                        status: "error".into(),
-                        detail: Some(err.to_string()),
-                    });
-                    continue;
+            } else {
+                match hash_file(&src_abs, algo, false) {
+                    Ok(h) if h.hash_hex.eq_ignore_ascii_case(&group.hash_hex) => {}
+                    Ok(_) => {
+                        report.skipped_unsafe += 1;
+                        report.items.push(QuarantineItemResult {
+                            file_id: dup.file_id,
+                            quarantine_record_id: None,
+                            storage_id: dup.storage_id.clone(),
+                            rel_path: dup.rel_path.clone(),
+                            quarantine_path: q_abs_str,
+                            byte_size: expected_size,
+                            status: "skipped_unsafe".into(),
+                            detail: Some(
+                                "source hash changed on disk since last scan (Fail Closed)".into(),
+                            ),
+                        });
+                        continue;
+                    }
+                    Err(err) => {
+                        report.errors += 1;
+                        report.items.push(QuarantineItemResult {
+                            file_id: dup.file_id,
+                            quarantine_record_id: None,
+                            storage_id: dup.storage_id.clone(),
+                            rel_path: dup.rel_path.clone(),
+                            quarantine_path: q_abs_str,
+                            byte_size: expected_size,
+                            status: "error".into(),
+                            detail: Some(err.to_string()),
+                        });
+                        continue;
+                    }
                 }
             }
 
@@ -477,6 +571,7 @@ pub(crate) fn cmd_quarantine(
             }
         }
     }
+    pb.finish_and_clear();
 
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
