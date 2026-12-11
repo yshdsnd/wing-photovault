@@ -103,7 +103,7 @@ pub(crate) fn cmd_quarantine(
                             .map(|id| format!("#{id}"))
                             .unwrap_or_else(|| "-".to_string());
                         println!(
-                            "  - #{} [{}] {} ({}, asset={}) -> {}",
+                            "  - #{} [{}] {} ({}, asset={})\n      -> {}",
                             r.id,
                             r.reason,
                             fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path),
@@ -596,19 +596,18 @@ pub(crate) fn cmd_quarantine(
                     .quarantine_record_id
                     .map(|i| format!(" (q#{i})"))
                     .unwrap_or_default();
-                let detail = item
-                    .detail
-                    .as_deref()
-                    .map(|d| format!(" — {d}"))
-                    .unwrap_or_default();
                 println!(
-                    "  - [{:<16}] {} -> {}{}{}",
+                    "  - [{:<16}] {}{}",
                     item.status,
                     fmt_vault_path(&item.storage_id, &item.rel_path),
-                    item.quarantine_path,
-                    qid,
-                    detail
+                    qid
                 );
+                if !item.quarantine_path.is_empty() {
+                    println!("      -> {}", item.quarantine_path);
+                }
+                if let Some(detail) = item.detail.as_deref() {
+                    println!("      — {detail}");
+                }
             }
         }
     }
