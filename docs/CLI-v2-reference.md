@@ -1,7 +1,7 @@
 # WING PhotoVault CLI v2 リファレンス（ユーザーマニュアル兼実装仕様）
 
-> **位置づけ**: 本ドキュメントは `wingpv` CLI v2 の全コマンド・全オプションの正準仕様書であり、そのままユーザーマニュアルとしても利用できます。
-> Phase 4.5（[docs/STATUS.md](STATUS.md)）の実装時は、**コマンド名・オプション名・ショートオプション・意味を本ドキュメントと完全一致**させてください。
+> **位置づけ**: 本ドキュメントは `wingpv` CLI の全コマンド・全オプションの正準仕様書であり、そのままユーザーマニュアルとしても利用できます。
+> コマンド名・オプション名・ショートオプション・動作規約の正準リファレンスとして維持します。
 
 ---
 
@@ -84,12 +84,12 @@
   - `--details`: 各ストレージのルートパスや未バックアップ詳細をすべて表示
   - `--no-cache`: 事前集計キャッシュを使わず DB から再計算
 
-### `wingpv import <SOURCE_DIR>`（旧 `ingest` を統合）
+### `wingpv import <SOURCE_DIR>`
 SD / CFexpress カードや任意フォルダから、ハッシュ検証付きで管理ストレージへ安全に取り込みます（重複自動スキップ・上書き拒否・ジャーナル記録）。
 - 共通グループ: `[G]` `[M]`
 - 固有オプション:
   - `--to <STORAGE_ID>`: 取り込み先の管理ストレージ ID（省略時は最優先の Hot SSD を自動選定）
-  - `--event <NAME>`: 日付フォルダ末尾へイベント名を付与（例: `2026_12_01_Tsuiki`、旧 `--subdir` もエイリアス対応）
+  - `--event <NAME>`: 日付フォルダ末尾へイベント名を付与（例: `2026_12_01_Tsuiki`）
   - `--layout <LAYOUT>`: 日付フォルダ構成（既定: `YYYY/YYYY_MM_DD`、他に `YYYY/MM/YYYY_MM_DD`, `YYYY-MM-DD`, `flat`）
   - `--no-camera-dir`: カメラ側サブフォルダ（`100EOSR5` 等）を維持せず日付フォルダ直下へ配置（既定: 維持して連番衝突を防止）
   - `--no-sidecars`: カード内の `.xmp` / `.thm` サイドカーを除外（既定: 同梱）
@@ -100,7 +100,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   wingpv import L:\DCIM --to ssd_hot_j --event Tsuiki
   ```
 
-### `wingpv backup [TARGET]`（旧 `sync-backup` を統合）
+### `wingpv backup [TARGET]`
 未バックアップのファイルを Managed Backup ストレージへハッシュ検証付きで同期します（`read_only` / `external` ストレージには絶対書き込みません）。`[TARGET]`（`<storage>:/<path>`）を指定すると特定フォルダだけ優先バックアップできます。
 - 共通グループ: `[G]` `[M]` `[P]`
 - 固有オプション:
@@ -158,7 +158,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 
 すべて **引数なし（または `-l` / `--list`）で読み取り専用の一覧表示** になり、同じコマンドのアクションオプションで解決・適用します。
 
-### `wingpv conflict [TARGET]`（旧 `resolve-conflict` を置換）
+### `wingpv conflict [TARGET]`
 ストレージ間の同パス内容衝突（例: サイレントビット腐敗、HDD 側の Picasa 縮小版 vs NAS 側の原本）を自動検出・診断し、エクスプローラー操作・再スキャン不要で 1 コマンド解決します。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
@@ -185,7 +185,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   wingpv conflict hdd_archive_f --resolve trash --only-corrupt --allow-last-copy -n
   ```
 
-### `wingpv derivatives [TARGET]`（旧 `link-derivatives` を置換＋`--unlink` 追加）
+### `wingpv derivatives [TARGET]`
 レタッチ・縮小書き出し JPEG および Lightroom Classic 由来強化 DNG（`-強化-NR` / `-Enhanced-NR` / `-Enhanced-SR` 等、ネイティブ DNG 原本は自動保護）を元の論理 Asset へ紐付け（`role = 'exported'`）・解除・確認します。
 - 共通グループ: `[G]` `[M]` `[D]` `[P]`
 - アクションオプション:
@@ -206,7 +206,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   wingpv derivatives --unlink hdd_archive_f:/Export/IMG_1234_edit.jpg -n
   ```
 
-### `wingpv quarantine`（旧 `restore` を統合）
+### `wingpv quarantine`
 隔離ボックス（`quarantine_records`）内のファイル一覧確認と、元パス・元 Asset ID への安全復元、不要確定分のゴミ箱送りを行います。重複ファイルの隔離移動自体は `wingpv duplicates --quarantine` から行います（`tier = "quarantine"` ストレージ未設定時は、各管理ストレージ直下の隠しフォルダ `.wing-photovault-quarantine/` へ同一ボリューム内 O(1) リネーム退避）。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
@@ -223,7 +223,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   wingpv quarantine --trash-all -n
   ```
 
-### `wingpv trash [TARGET]`（旧 `delete` を置換・廃止）
+### `wingpv trash [TARGET]`
 本当に不要と判断した管理対象ファイルを、同一ストレージ内の隠しフォルダ（`<storage_root>/.wing-photovault-trash/`）へ O(1) リネーム移動して安全に一時保管し、保持期限や明示操作で完全削除します（`read_only`/`external`/`backup` は絶対拒否）。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
@@ -250,7 +250,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   wingpv trash --clean
   ```
 
-### `wingpv journal [TARGET]`（旧 `recover` を統合）
+### `wingpv journal [TARGET]`
 操作ジャーナル（監査履歴・`failed` 原因診断）の確認と、未完了／失敗ジャーナルの解消・中断 `.tmp` 掃除を行います。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
@@ -267,7 +267,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--reason <TEXT>`: `--ack` / `--ignore` 時の監査理由メモ
   - `--min-age-mins <N>`: `--cleanup-tmp` で削除対象とする最小経過分（既定: `30`）
 
-### `wingpv missing [TARGET]`（旧 `prune-missing` を置換）
+### `wingpv missing [TARGET]`
 ディスクから消えた `presence = 'missing'` レコードの確認と、確認済み不要レコードの DB 掃除を行います（ディスク実体には一切触れません）。
 - 共通グループ: `[G]` `[M]` `[P]`
 - アクションオプション:
@@ -320,7 +320,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 イベント／フォルダ単位で `Hot ↔ Warm ↔ Archive` 間の階層移動（降格・昇格・容量確保カスケード順送り）を行います（Asset ID・評価・タグ・Pin 完全維持、検証コピー完了後にのみ元削除。バックアップからの呼び戻しは非破壊コピーの `wingpv backup --restore` を使用）。
 - 共通グループ: `[G]` `[M]` `[D]`
 - 固有オプション:
-  - `-l`, `--list`（旧 `--list-folders`）: 移動候補フォルダ一覧を古い順・容量・バックアップ率・Pin 数付きで表示（移動元省略時は `HOT`/`WARM`/`ARCHIVE` 全ティア横断サマリーを表示）
+  - `-l`, `--list`: 移動候補フォルダ一覧を古い順・容量・バックアップ率・Pin 数付きで表示（移動元省略時は `HOT`/`WARM`/`ARCHIVE` 全ティア横断サマリーを表示）
   - `--to <STORAGE|hot|warm|archive>`: 移動先ストレージ ID またはティア名（ティア指定時は優先度・空き容量・`!sealed`・`min_free_gb` を考慮して自動選択）
   - `--demote [1|2]`: 1〜2 段階下のティアへ自動降格（`1`: `hot→warm` / `warm→archive`、`2`: `hot→archive`）
   - `--date <DATE>`: 特定の撮影日で絞り込み（`YYYY`, `YYYY-MM`, `YYYY-MM-DD`）
@@ -353,7 +353,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 
 ## 6. D. 保守・外部連携・検証（3 コマンド）
 
-### `wingpv db <subcommand>`（旧 `init`, `status`, `db-backup`, `db-restore`, `normalize-lenses` を集約）
+### `wingpv db <subcommand>`
 | サブコマンド | 共通 | 固有オプション・機能 |
 |---|---|---|
 | `db init` | `[G]` | `--write-config`: DB 初期化とスターター設定作成 |
@@ -362,34 +362,14 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 | `db restore <SNAP_DB>` | `[G]` `[M]` | `--to <DB_PATH>`, `--config-from <TOML>`: 整合性検証付き安全復元 |
 | `db normalize-lenses` | `[G]` `[M]` | `[exif.lens_aliases]` を既存 DB へ再適用 |
 
-### `wingpv manifest <subcommand>`（旧 `export-manifest`, `emit-manifest`, `import-manifest` を集約）
+### `wingpv manifest <subcommand>`
 | サブコマンド | 共通 | 固有オプション・機能 |
 |---|---|---|
 | `manifest export <STORAGE_ID> [OUT_JSONL]` | `[G]` | 既存 DB から指定ストレージの JSONL マニフェストを書き出す（`OUT_JSONL` 省略時は標準出力。`--storage <ID>` / `-o <FILE>` フラグ形式も互換対応） |
-| `manifest emit <SOURCE_DIR>` | `[G]` | `--storage <ID>`, `-o/--output <FILE>`, `--hash <blake3\|sha256>`, `--native-exif`, `--state-cache <FILE>`, `--changed-since <SPEC>`, `--cooldown-every <N>`, `--cooldown-secs <N>`, `--max-files <N>`, `--exclude <PATH>` |
+| `manifest emit <SOURCE_DIR>` | `[G]` | SQLite DB を使わずに指定ディレクトリを直接読み取り専用走査し、ハッシュ・EXIF 付きの JSONL マニフェストを生成・出力する（`-o` 省略時は標準出力。固有オプション: `--storage <ID>`, `-o/--output <FILE>`, `--hash <blake3\|sha256>`, `--native-exif`, `--state-cache <FILE>`, `--changed-since <SPEC>`, `--cooldown-every <N>`, `--cooldown-secs <N>`, `--max-files <N>`, `--exclude <PATH>`） |
 | `manifest import <IN_JSONL_OR_DASH>` | `[G]` | `--storage <ID>`: JSONL（または `-` 標準入力）を DB へ取り込み（正常行は取り込み、壊れた行／検証不合格行は `stderr` 警告のうえスキップして `rejected > 0` ならサマリー出力後に非 0 終了） |
 
 ### `wingpv benchmark [PATH]`
 ハッシュ・EXIF・大規模合成 DB クエリの性能測定を行います。
 - 共通グループ: `[G]` `[P]`
 - 固有オプション: `--with-exiftool`, `--db-scale <N>`
-
----
-
-## 7. 旧 CLI（v1）→ 新 CLI（v2）廃止・移行対応表
-
-| 旧コマンド（廃止） | 新コマンド（v2） |
-|---|---|
-| `wingpv ingest ...` | `wingpv import ...` |
-| `wingpv sync-backup ...` | `wingpv backup ...` |
-| `wingpv resolve-conflict ...` | `wingpv conflict --resolve ...` |
-| `wingpv link-derivatives ...` | `wingpv derivatives --candidates` / `--link` / `--unlink` |
-| `wingpv restore ...` | `wingpv quarantine --restore ...` |
-| `wingpv recover ...` | `wingpv journal --recover` / `--resolve-failed` / `--ack` / `--ignore` |
-| `wingpv prune-missing ...` | `wingpv missing --prune ...` |
-| `wingpv init` / `status` / `db-backup` / `db-restore` / `normalize-lenses` | `wingpv db init` / `status` / `backup` / `restore` / `normalize-lenses` |
-| `wingpv export-manifest` / `emit-manifest` / `import-manifest` | `wingpv manifest export` / `emit` / `import` |
-| `wingpv delete ...` | `wingpv trash --put ...` / `wingpv trash --clean` / `--delete <SPEC>` |
-| `wingpv stats --by-camera --gear-history --export-timeline-svg ...` | `wingpv stats gear --history --export-svg ...` |
-| `wingpv stats --focal-dist --focal-35mm --by-year` | `wingpv stats photos --focal --35mm --by-year` |
-| `wingpv stats --coverage --export-coverage-svg ...` | `wingpv stats storage --coverage --export-svg ...` |
