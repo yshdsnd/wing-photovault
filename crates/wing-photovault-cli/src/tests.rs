@@ -3775,6 +3775,111 @@ failure_domain = "local"
         verify_source_before_delete(&swap_dst, &swap_dst, HashAlgorithm::Blake3, &verified_hash),
         SourcePreDeleteCheck::Modified { .. }
     ));
+
+    // 3. Re-review regression: backup with matching edited src+dst vs stale catalog hash MUST NOT
+    //    register dst as a healthy backup copy of the old Content.
+    let tmp_bk = tempfile::tempdir().unwrap();
+    let bk_db = tmp_bk.path().join("vault.db");
+    let bk_cfg = tmp_bk.path().join("wing-photovault.toml");
+    let bk_hot = tmp_bk.path().join("hot");
+    let bk_dst = tmp_bk.path().join("backup");
+    std::fs::create_dir_all(bk_hot.join("2024")).unwrap();
+    std::fs::create_dir_all(bk_dst.join("2024")).unwrap();
+    let p_bk_hot = bk_hot.join("2024/a.jpg");
+    let p_bk_dst = bk_dst.join("2024/a.jpg");
+    std::fs::write(&p_bk_hot, b"original").unwrap();
+
+    let bk_cfg_text = format!(
+        r#"[general]
+db_path = '{}'
+
+[host]
+id = "h1"
+name = "TestHost"
+
+[[storages]]
+id = "hot_test"
+root = '{}'
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+
+[[storages]]
+id = "backup_test"
+root = '{}'
+media = "hdd"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "bak"
+"#,
+        bk_db.display(),
+        bk_hot.display(),
+        bk_dst.display(),
+    );
+    std::fs::write(&bk_cfg, bk_cfg_text).unwrap();
+    cmd_init(&bk_cfg, false, OutputFormat::Json).unwrap();
+    cmd_scan(
+        &bk_cfg,
+        ScanOpts {
+            storage_filter: None,
+            full: true,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+
+    // Edit Hot and place the exact same edited bytes at Backup (without rescanning either)
+    std::fs::write(&p_bk_hot, b"EDITED!!").unwrap();
+    std::fs::write(&p_bk_dst, b"EDITED!!").unwrap();
+
+    cmd_sync_backup(
+        &bk_cfg,
+        SyncBackupOpts {
+            dst_storage_id: "backup_test",
+            from_storage_id: Some("hot_test"),
+            from_path_prefix: None,
+            skip_exported: false,
+            include_sidecars: true,
+            limit: None,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            dry_run: false,
+            quiet: true,
+            emit_output: true,
+        },
+        OutputFormat::Json,
+    )
+    .unwrap();
+
+    // Backup MUST NOT have been registered as a present copy of the stale Content
+    let db_bk = Database::open_read_only(&bk_db).unwrap();
+    let bk_rows = db_bk
+        .find(&FindFilter {
+            storage_id: Some("backup_test".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        bk_rows.is_empty(),
+        "stale-catalog backup skip must NOT register destination in DB"
+    );
+    let failed_bk = db_bk
+        .list_journal_entries(&JournalFilter {
+            op_type: Some("backup".into()),
+            state: Some("failed".into()),
+            incomplete_only: false,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(failed_bk.len(), 1);
 }
 
 #[test]
@@ -3900,6 +4005,89 @@ volume_id = "VOL_BAK_01"
     assert!(!p_arch_2.exists());
     assert!(p_bak_1.is_file());
     assert!(p_bak_2.is_file());
+
+    // 7. Re-review regression: different storage IDs pointing to the SAME physical root (or alias path)
+    //    MUST NOT count self-copy as a healthy backup and MUST keep the archive file.
+    let dir_same = tempfile::tempdir().unwrap();
+    let db_same = dir_same.path().join("vault.db");
+    let cfg_same = dir_same.path().join("wing-photovault.toml");
+    let shared_root = dir_same.path().join("shared");
+    std::fs::create_dir_all(shared_root.join("2024")).unwrap();
+    let p_only = shared_root.join("2024/old.jpg");
+    std::fs::write(&p_only, b"last-physical-copy").unwrap();
+
+    // Alias path to the exact same directory (`shared/../shared`)
+    let alias_root = shared_root.join("..").join("shared");
+    let cfg_same_text = format!(
+        r#"[general]
+db_path = '{}'
+
+[host]
+id = "host1"
+name = "Host 1"
+
+[[storages]]
+id = "arch_shared"
+root = '{}'
+media = "hdd"
+tier = "archive"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+
+[[storages]]
+id = "bak_same_root"
+root = '{}'
+media = "hdd"
+tier = "backup"
+access_mode = "read_only"
+backup_mode = "external"
+failure_domain = "pc"
+
+[[storages]]
+id = "bak_alias_root"
+root = '{}'
+media = "hdd"
+tier = "backup"
+access_mode = "read_only"
+backup_mode = "external"
+failure_domain = "pc"
+"#,
+        db_same.display(),
+        shared_root.display(),
+        shared_root.display(),
+        alias_root.display(),
+    );
+    std::fs::write(&cfg_same, cfg_same_text).unwrap();
+    cmd_init(&cfg_same, false, OutputFormat::Json).unwrap();
+    cmd_scan(
+        &cfg_same,
+        ScanOpts {
+            storage_filter: None,
+            full: true,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+    let loaded_same = Config::load(&cfg_same).unwrap();
+    let arch_shared_st = loaded_same
+        .storages
+        .iter()
+        .find(|s| s.id == "arch_shared")
+        .unwrap();
+    assert!(
+        evict_backed_archive_folder(&loaded_same, arch_shared_st, "2024").is_err(),
+        "self-copy via same root or alias path must NOT authorize archive eviction"
+    );
+    assert!(
+        p_only.is_file(),
+        "only physical copy must remain intact when backup points to same file"
+    );
 }
 
 #[test]
@@ -4471,6 +4659,122 @@ failure_domain = "pc"
     assert!(!p_2024.exists(), "2024 should be moved by --date 2024-06-15");
     assert!(warm_root.join("2024/2024_06_15/MID.JPG").is_file());
     assert!(p_undated.is_file(), "undated file must NOT be moved");
+
+    // 6. Re-review regression: single-file path filter & deep subfolder path filter in cascade
+    //    MUST NOT widen to sibling files in the same event folder (both auto-cascade & explicit --cascade).
+    for (idx, explicit_cascade) in [false, true].into_iter().enumerate() {
+        let sub_dir = tempfile::tempdir().unwrap();
+        let sub_db = sub_dir.path().join("vault.db");
+        let sub_cfg = sub_dir.path().join("wing-photovault.toml");
+        let sub_hot = sub_dir.path().join("hot");
+        let sub_warm = sub_dir.path().join("warm");
+        std::fs::create_dir_all(sub_hot.join("2024/2024_01_01/sub")).unwrap();
+        std::fs::create_dir_all(&sub_warm).unwrap();
+
+        let p_a = sub_hot.join("2024/2024_01_01/a.jpg");
+        let p_b = sub_hot.join("2024/2024_01_01/b.jpg");
+        let p_sub = sub_hot.join("2024/2024_01_01/sub/c.jpg");
+        std::fs::write(&p_a, format!("file-a-{idx}")).unwrap();
+        std::fs::write(&p_b, format!("file-b-{idx}")).unwrap();
+        std::fs::write(&p_sub, format!("file-c-{idx}")).unwrap();
+
+        let sub_cfg_text = format!(
+            r#"[general]
+db_path = '{}'
+
+[host]
+id = "host1"
+name = "Host 1"
+
+[[storages]]
+id = "hot_test"
+root = '{}'
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+
+[[storages]]
+id = "warm_test"
+root = '{}'
+media = "ssd"
+tier = "warm"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc"
+"#,
+            sub_db.display(),
+            sub_hot.display(),
+            sub_warm.display(),
+        );
+        std::fs::write(&sub_cfg, sub_cfg_text).unwrap();
+        cmd_init(&sub_cfg, false, OutputFormat::Json).unwrap();
+        cmd_scan(
+            &sub_cfg,
+            ScanOpts {
+                storage_filter: None,
+                full: true,
+                export_jsonl: false,
+                cooldown_every: 0,
+                cooldown_secs: 0,
+                max_files: None,
+                quiet: true,
+                format: OutputFormat::Json,
+            },
+        )
+        .unwrap();
+
+        // 6a. Single-file target: ONLY a.jpg must move; b.jpg and sub/c.jpg must stay on Hot
+        let args_single = MoveArgs {
+            src_target: Some("hot_test:/2024/2024_01_01/a.jpg".into()),
+            dst_storage: None,
+            to: None,
+            demote: None,
+            list_folders: false,
+            year: None,
+            date: None,
+            since: None,
+            until: None,
+            older_than_days: None,
+            free: Some("1B".into()),
+            free_gb: None,
+            cascade: explicit_cascade,
+            evict_backed_archive: false,
+            allow_unbacked: true,
+            include_pinned: false,
+            workers: Some(1),
+            yes: true,
+            dry_run: false,
+        };
+        cmd_move_dispatch(&sub_cfg, &args_single, true, OutputFormat::Json).unwrap();
+        assert!(!p_a.exists(), "a.jpg must be moved");
+        assert!(sub_warm.join("2024/2024_01_01/a.jpg").is_file());
+        assert!(p_b.is_file(), "sibling b.jpg must NOT be moved when targeting a.jpg");
+        assert!(p_sub.is_file(), "sub/c.jpg must NOT be moved when targeting a.jpg");
+
+        // 6b. Deep subfolder target (`2024/2024_01_01/sub`): ONLY sub/c.jpg must move; b.jpg must stay on Hot
+        let args_sub = MoveArgs {
+            src_target: Some("hot_test:/2024/2024_01_01/sub".into()),
+            ..args_single
+        };
+        cmd_move_dispatch(&sub_cfg, &args_sub, true, OutputFormat::Json).unwrap();
+        assert!(!p_sub.exists(), "sub/c.jpg must be moved");
+        assert!(sub_warm.join("2024/2024_01_01/sub/c.jpg").is_file());
+        assert!(p_b.is_file(), "b.jpg outside sub/ must NOT be moved");
+
+        // Verify committed journal has exactly 2 moved files (a.jpg + sub/c.jpg)
+        let db_check = Database::open_read_only(&sub_db).unwrap();
+        let moved_j = db_check
+            .list_journal_entries(&JournalFilter {
+                op_type: Some("move".into()),
+                state: Some("committed".into()),
+                incomplete_only: false,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(moved_j.len(), 2);
+    }
 }
 
 #[test]

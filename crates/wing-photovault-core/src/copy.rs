@@ -240,6 +240,35 @@ pub fn verified_copy_file(
     if dst.exists() {
         if let (Ok(cs), Ok(cd)) = (fs::canonicalize(src), fs::canonicalize(dst)) {
             if cs == cd {
+                if let Some(exp) = expected_hash_hex {
+                    match hash_file(src, algo, false) {
+                        Ok(actual) if actual.hash_hex.eq_ignore_ascii_case(exp) => {}
+                        Ok(actual) => {
+                            return VerifiedCopyResult {
+                                src_path: src_str,
+                                dst_path: dst_str,
+                                byte_size,
+                                status: CopyStatus::Failed,
+                                hash_hex: None,
+                                detail: Some(format!(
+                                    "source content hash mismatch vs catalog (expected {}, got {})",
+                                    &exp[..exp.len().min(12)],
+                                    &actual.hash_hex[..actual.hash_hex.len().min(12)]
+                                )),
+                            };
+                        }
+                        Err(err) => {
+                            return VerifiedCopyResult {
+                                src_path: src_str,
+                                dst_path: dst_str,
+                                byte_size,
+                                status: CopyStatus::Failed,
+                                hash_hex: None,
+                                detail: Some(format!("failed to hash source before skip check: {err}")),
+                            };
+                        }
+                    }
+                }
                 return VerifiedCopyResult {
                     src_path: src_str,
                     dst_path: dst_str,
@@ -275,6 +304,22 @@ pub fn verified_copy_file(
                     .hash_hex
                     .eq_ignore_ascii_case(&dst_actual.hash_hex) =>
             {
+                if let Some(exp) = expected_hash_hex {
+                    if !src_actual.hash_hex.eq_ignore_ascii_case(exp) {
+                        return VerifiedCopyResult {
+                            src_path: src_str,
+                            dst_path: dst_str,
+                            byte_size,
+                            status: CopyStatus::Failed,
+                            hash_hex: None,
+                            detail: Some(format!(
+                                "source and destination content hash mismatch vs catalog (expected {}, got {}); rescan required",
+                                &exp[..exp.len().min(12)],
+                                &src_actual.hash_hex[..src_actual.hash_hex.len().min(12)]
+                            )),
+                        };
+                    }
+                }
                 VerifiedCopyResult {
                     src_path: src_str,
                     dst_path: dst_str,
@@ -729,6 +774,31 @@ mod tests {
         assert_eq!(res.status, CopyStatus::ConflictDifferentContent);
         assert_eq!(fs::read(&src).unwrap(), b"EDITED!!");
         assert_eq!(fs::read(&dst).unwrap(), b"original");
+
+        // When BOTH src and dst are edited to the same new content, but expected_hash_hex is
+        // still the stale catalog hash, MUST NOT return SkippedIdentical (Fail Closed).
+        fs::write(&dst, b"EDITED!!").unwrap();
+        let res_both_stale = verified_copy_file(
+            &src,
+            &dst,
+            HashAlgorithm::Blake3,
+            Some(&stale_catalog_hash),
+            false,
+        );
+        assert_eq!(res_both_stale.status, CopyStatus::Failed);
+
+        // When src, dst, and expected_hash_hex all match, normal SkippedIdentical still works.
+        let edited_hash = hash_file(&src, HashAlgorithm::Blake3, false)
+            .unwrap()
+            .hash_hex;
+        let res_all_match = verified_copy_file(
+            &src,
+            &dst,
+            HashAlgorithm::Blake3,
+            Some(&edited_hash),
+            false,
+        );
+        assert_eq!(res_all_match.status, CopyStatus::SkippedIdentical);
     }
 
     #[test]

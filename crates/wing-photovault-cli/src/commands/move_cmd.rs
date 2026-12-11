@@ -31,6 +31,8 @@ pub(crate) struct CascadeMoveStep {
     pub(crate) folder: String,
     pub(crate) files: u64,
     pub(crate) bytes: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) file_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,7 +119,7 @@ pub(crate) fn plan_cascade_move(
     let pick_eligible_folders = |st: &StorageConfig,
                                  require_backed_up: bool,
                                  filter: Option<&CascadeSourceFilter>|
-     -> Result<Vec<wing_photovault_db::MoveFolderSummary>> {
+     -> Result<Vec<(wing_photovault_db::MoveFolderSummary, Vec<i64>)>> {
         let cands = match filter {
             Some(f) => db.select_move_candidates_range(
                 &st.id,
@@ -141,6 +143,14 @@ pub(crate) fn plan_cascade_move(
                 true
             })
             .collect();
+        let mut by_folder_ids: std::collections::HashMap<String, Vec<i64>> =
+            std::collections::HashMap::new();
+        for c in &filtered {
+            by_folder_ids
+                .entry(c.folder.clone())
+                .or_default()
+                .push(c.file_id);
+        }
         let mut summaries = wing_photovault_db::summarize_move_folders(&filtered);
         if let Some(days) = filter.and_then(|f| f.older_than_days) {
             let cutoff = (chrono::Utc::now() - chrono::Duration::days(days as i64))
@@ -153,19 +163,25 @@ pub(crate) fn plan_cascade_move(
                     .unwrap_or(false)
             });
         }
-        Ok(summaries)
+        Ok(summaries
+            .into_iter()
+            .map(|s| {
+                let ids = by_folder_ids.remove(&s.folder).unwrap_or_default();
+                (s, ids)
+            })
+            .collect())
     };
 
     // 1. Select oldest eligible folders on `src_storage` (applying `source_filter`) until `acc >= target_free_bytes`.
     let src_folders = pick_eligible_folders(src_storage, !allow_unbacked, Some(source_filter))?;
     let mut picked_src = Vec::new();
     let mut planned_free_bytes = 0u64;
-    for f in src_folders {
+    for (f, ids) in src_folders {
         if planned_free_bytes >= target_free_bytes {
             break;
         }
         planned_free_bytes = planned_free_bytes.saturating_add(f.bytes);
-        picked_src.push(f);
+        picked_src.push((f, ids));
     }
 
     if picked_src.is_empty() {
@@ -229,7 +245,7 @@ pub(crate) fn plan_cascade_move(
 
     // 2. If `HOT -> WARM` overflows total `WARM` usable free space, plan `WARM -> ARCHIVE` push-down first.
     let mut need_archive_bytes = 0u64;
-    let mut warm_push_folders: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary)> =
+    let mut warm_push_folders: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary, Vec<i64>)> =
         Vec::new();
 
     if next_tier == StorageTier::Warm {
@@ -240,27 +256,27 @@ pub(crate) fn plan_cascade_move(
         if warm_avail < planned_free_bytes {
             let mut shortfall = planned_free_bytes - warm_avail;
             // Gather oldest eligible folders across all Warm storages (oldest captured_at first)
-            let mut warm_pool: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary)> =
+            let mut warm_pool: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary, Vec<i64>)> =
                 Vec::new();
             for ws in &warm_storages {
-                for f in pick_eligible_folders(ws, !allow_unbacked, None)? {
-                    warm_pool.push((*ws, f));
+                for (f, ids) in pick_eligible_folders(ws, !allow_unbacked, None)? {
+                    warm_pool.push((*ws, f, ids));
                 }
             }
-            warm_pool.sort_by(|(_, a), (_, b)| {
+            warm_pool.sort_by(|(_, a, _), (_, b, _)| {
                 a.oldest_captured_at
                     .as_deref()
                     .unwrap_or("9999")
                     .cmp(b.oldest_captured_at.as_deref().unwrap_or("9999"))
                     .then_with(|| a.folder.cmp(&b.folder))
             });
-            for (ws, f) in warm_pool {
+            for (ws, f, ids) in warm_pool {
                 if shortfall == 0 {
                     break;
                 }
                 need_archive_bytes = need_archive_bytes.saturating_add(f.bytes);
                 shortfall = shortfall.saturating_sub(f.bytes);
-                warm_push_folders.push((ws, f));
+                warm_push_folders.push((ws, f, ids));
             }
         }
     } else {
@@ -280,7 +296,7 @@ pub(crate) fn plan_cascade_move(
             let mut arch_pool: Vec<(&StorageConfig, wing_photovault_db::MoveFolderSummary)> =
                 Vec::new();
             for a_st in &archive_storages {
-                for f in pick_eligible_folders(a_st, true, None)? {
+                for (f, _ids) in pick_eligible_folders(a_st, true, None)? {
                     arch_pool.push((*a_st, f));
                 }
             }
@@ -330,7 +346,7 @@ pub(crate) fn plan_cascade_move(
     };
 
     // 4. Assign downstream `WARM -> ARCHIVE` steps first (freeing space on `WARM`).
-    for (ws, f) in warm_push_folders {
+    for (ws, f, ids) in warm_push_folders {
         if let Some(dst_id) = assign_to_tier(&archive_storages, &mut sim_free, f.bytes) {
             if let Some(slot) = sim_free.get_mut(&ws.id) {
                 *slot = slot.saturating_add(f.bytes);
@@ -342,6 +358,7 @@ pub(crate) fn plan_cascade_move(
                 folder: f.folder,
                 files: f.files,
                 bytes: f.bytes,
+                file_ids: ids,
             });
         }
     }
@@ -357,7 +374,7 @@ pub(crate) fn plan_cascade_move(
         src_storage.tier.to_string().to_ascii_uppercase(),
         next_tier.to_string().to_ascii_uppercase()
     );
-    for f in picked_src {
+    for (f, ids) in picked_src {
         if let Some(dst_id) = assign_to_tier(next_targets, &mut sim_free, f.bytes) {
             if let Some(slot) = sim_free.get_mut(&src_storage.id) {
                 *slot = slot.saturating_add(f.bytes);
@@ -369,6 +386,7 @@ pub(crate) fn plan_cascade_move(
                 folder: f.folder,
                 files: f.files,
                 bytes: f.bytes,
+                file_ids: ids,
             });
         } else if archive_shortfall_bytes == 0 {
             archive_shortfall_bytes = archive_shortfall_bytes.saturating_add(f.bytes);
@@ -446,6 +464,12 @@ pub(crate) fn evict_backed_archive_folder(
     if cands.is_empty() {
         return Ok((0, 0));
     }
+    let arch_root_canon = std::fs::canonicalize(&storage.root).with_context(|| {
+        format!(
+            "failed to canonicalize archive storage root '{}' (Fail Closed)",
+            storage.root.display()
+        )
+    })?;
 
     // Phase 1 (Pre-verification): verify EVERY file in the folder BEFORE deleting anything.
     // Never rely solely on catalog `is_backed_up`; confirm live backup readability, volume identity,
@@ -500,6 +524,12 @@ pub(crate) fn evict_backed_archive_folder(
                 c.rel_path
             );
         }
+        let arch_canon = std::fs::canonicalize(&abs).with_context(|| {
+            format!(
+                "failed to canonicalize archive file '{}:{}' before eviction (Fail Closed)",
+                storage.id, c.rel_path
+            )
+        })?;
         let arch_hash = wing_photovault_core::hashing::hash_file(&abs, algo, false).with_context(
             || {
                 format!(
@@ -546,6 +576,23 @@ pub(crate) fn evict_backed_archive_folder(
                 failure_reasons.push(format!("{}: offline / root not accessible", bk.storage_id));
                 continue;
             }
+            match std::fs::canonicalize(&bk_st.root) {
+                Ok(bk_root_canon) if bk_root_canon == arch_root_canon => {
+                    failure_reasons.push(format!(
+                        "{}: shares physical root with archive storage '{}'",
+                        bk.storage_id, storage.id
+                    ));
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    failure_reasons.push(format!(
+                        "{}: failed to canonicalize backup root ({e})",
+                        bk.storage_id
+                    ));
+                    continue;
+                }
+            }
             let vid_ok = backup_vid_cache
                 .entry(bk_st.id.clone())
                 .or_insert_with(|| {
@@ -577,6 +624,23 @@ pub(crate) fn evict_backed_archive_folder(
                     continue;
                 }
             };
+            match std::fs::canonicalize(&bk_abs) {
+                Ok(bk_canon) if bk_canon == arch_canon => {
+                    failure_reasons.push(format!(
+                        "{}:{}: resolves to the same physical file as archive source (self-copy cannot count as backup)",
+                        bk.storage_id, bk.rel_path
+                    ));
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    failure_reasons.push(format!(
+                        "{}:{}: missing or cannot canonicalize ({e})",
+                        bk.storage_id, bk.rel_path
+                    ));
+                    continue;
+                }
+            }
             let bk_meta = match std::fs::metadata(&bk_abs) {
                 Ok(m) if m.is_file() => m,
                 Ok(_) => {
@@ -892,16 +956,25 @@ pub(crate) fn cmd_move_cascade(
         }
     }
 
-    // Step 1..N: Execute move steps strictly downstream -> upstream.
+    // Step 1..N: Execute move steps strictly downstream -> upstream, bound to the exact
+    // `file_ids` snapshotted during planning so single-file or deep-subfolder path filters
+    // NEVER widen to the entire event folder during execution.
     for st in &plan.steps {
         let is_upstream = st.from_storage_id == plan.src_storage_id;
-        cmd_move(
+        let step_file_ids: std::collections::HashSet<i64> =
+            st.file_ids.iter().copied().collect();
+        let effective_prefix = if is_upstream && plan.source_filter.path_prefix.is_some() {
+            plan.source_filter.path_prefix.as_deref()
+        } else {
+            Some(st.folder.as_str())
+        };
+        let _ = execute_move_internal(
             config_path,
             MoveOpts {
                 from_storage_id: &st.from_storage_id,
                 to_storage_id: Some(&st.to_storage_id),
                 list_folders: false,
-                path_prefix: Some(&st.folder),
+                path_prefix: effective_prefix,
                 year: if is_upstream {
                     plan.source_filter.year.as_deref()
                 } else {
@@ -930,7 +1003,9 @@ pub(crate) fn cmd_move_cascade(
                 dry_run: false,
                 quiet,
             },
+            Some(&step_file_ids),
             format,
+            true,
         )?;
     }
 
