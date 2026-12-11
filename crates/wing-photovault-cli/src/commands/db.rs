@@ -543,10 +543,18 @@ pub(crate) fn cmd_db_restore(
             );
             println!("Target DB : {}", report.target_db);
             if let Some(bak) = &report.previous_db_backup {
-                println!("Prev DB   : backed up to {bak}");
+                if report.dry_run {
+                    println!("Prev DB   : would back up to {bak}");
+                } else {
+                    println!("Prev DB   : backed up to {bak}");
+                }
             }
             if let Some(cfg_dst) = &report.config_restored_to {
-                println!("Config    : restored to {cfg_dst}");
+                if report.dry_run {
+                    println!("Config    : would restore to {cfg_dst}");
+                } else {
+                    println!("Config    : restored to {cfg_dst}");
+                }
             }
         }
     }

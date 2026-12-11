@@ -384,6 +384,8 @@ pub(crate) struct RecoverSummary {
     pub(crate) tmp_scanned_storages: usize,
     pub(crate) tmp_removed: usize,
     pub(crate) tmp_removed_bytes: u64,
+    pub(crate) tmp_would_remove: usize,
+    pub(crate) tmp_would_remove_bytes: u64,
     pub(crate) tmp_skipped_recent: usize,
     pub(crate) journal_actions: Vec<RecoverJournalAction>,
     pub(crate) tmp_actions: Vec<RecoverTmpAction>,
@@ -431,6 +433,8 @@ pub(crate) fn cmd_recover(
         tmp_scanned_storages: 0,
         tmp_removed: 0,
         tmp_removed_bytes: 0,
+        tmp_would_remove: 0,
+        tmp_would_remove_bytes: 0,
         tmp_skipped_recent: 0,
         journal_actions: Vec::new(),
         tmp_actions: Vec::new(),
@@ -690,6 +694,9 @@ pub(crate) fn cmd_recover(
                 }
 
                 let status = if opts.dry_run {
+                    summary.tmp_would_remove += 1;
+                    summary.tmp_would_remove_bytes =
+                        summary.tmp_would_remove_bytes.saturating_add(cand.byte_size);
                     "would_remove".to_string()
                 } else {
                     match std::fs::remove_file(&cand.path) {
@@ -750,13 +757,23 @@ pub(crate) fn cmd_recover(
                 );
             }
             if opts.cleanup_tmp {
-                println!(
-                    "\nTemp file cleanup (.wingpv-copy-<pid>-<seq>.tmp): scanned {} writable storage(s), removed {} ({}), skipped recent/active {}",
-                    summary.tmp_scanned_storages,
-                    summary.tmp_removed,
-                    human_bytes(summary.tmp_removed_bytes),
-                    summary.tmp_skipped_recent
-                );
+                if summary.dry_run {
+                    println!(
+                        "\nTemp file cleanup (.wingpv-copy-<pid>-<seq>.tmp): scanned {} writable storage(s), would_remove {} ({}), skipped recent/active {}",
+                        summary.tmp_scanned_storages,
+                        summary.tmp_would_remove,
+                        human_bytes(summary.tmp_would_remove_bytes),
+                        summary.tmp_skipped_recent
+                    );
+                } else {
+                    println!(
+                        "\nTemp file cleanup (.wingpv-copy-<pid>-<seq>.tmp): scanned {} writable storage(s), removed {} ({}), skipped recent/active {}",
+                        summary.tmp_scanned_storages,
+                        summary.tmp_removed,
+                        human_bytes(summary.tmp_removed_bytes),
+                        summary.tmp_skipped_recent
+                    );
+                }
                 for t in &summary.tmp_actions {
                     println!(
                         "  - [{}] {} ({}, age={}m, pid={}) {}",

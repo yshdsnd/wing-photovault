@@ -795,11 +795,25 @@ impl FindCursor {
         if captured_at.len() > 64 || captured_at.chars().any(|c| c.is_control()) {
             return Err("invalid cursor captured_at value".to_string());
         }
+        if !captured_at.is_empty() && !is_valid_cursor_timestamp(captured_at) {
+            return Err(format!(
+                "invalid cursor captured_at '{captured_at}': expected empty or ISO-8601 date/timestamp (e.g. `2026-12-06T13:53:22`)"
+            ));
+        }
         Ok(Self {
             captured_at: captured_at.to_string(),
             file_id,
         })
     }
+}
+
+fn is_valid_cursor_timestamp(s: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").is_ok()
+        || chrono::DateTime::parse_from_rfc3339(s).is_ok()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3757,6 +3771,18 @@ impl Database {
         older_than_iso: Option<&str>,
         limit: Option<usize>,
     ) -> DbResult<Vec<VerifyCandidateRow>> {
+        self.select_verify_candidates_with_path(storage_id, None, older_than_iso, limit)
+    }
+
+    /// Select present files with recorded hashes on a storage (optionally scoped to a single
+    /// file or folder prefix via boundary-aware matching) for integrity verification.
+    pub fn select_verify_candidates_with_path(
+        &self,
+        storage_id: &str,
+        path_prefix: Option<&str>,
+        older_than_iso: Option<&str>,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<VerifyCandidateRow>> {
         let mut sql = String::from(
             "SELECT f.id, f.asset_id, f.content_id, f.storage_id, f.rel_path,
                     f.byte_size, f.mtime_ns, c.hash_algo, c.hash_hex, f.last_verified_at
@@ -3767,6 +3793,18 @@ impl Database {
                AND f.content_id IS NOT NULL",
         );
         let mut binds: Vec<rusqlite::types::Value> = vec![storage_id.to_string().into()];
+        if let Some(raw_prefix) = path_prefix {
+            let norm = raw_prefix.replace('\\', "/");
+            let trimmed = norm.trim_matches('/');
+            if !trimmed.is_empty() {
+                let like_dir = escape_like_prefix_dir(trimmed);
+                sql.push_str(
+                    " AND (LOWER(f.rel_path) = LOWER(?) OR LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\')",
+                );
+                binds.push(trimmed.to_string().into());
+                binds.push(like_dir.into());
+            }
+        }
         if let Some(cutoff) = older_than_iso {
             sql.push_str(" AND (f.last_verified_at IS NULL OR f.last_verified_at < ?)");
             binds.push(cutoff.to_string().into());
@@ -5350,6 +5388,13 @@ impl Database {
             by_backup_domain,
             by_format,
         ) = if !has_filter {
+            let present_contents: i64 = self.conn.query_row(
+                "SELECT COUNT(DISTINCT f.content_id)
+                 FROM files f
+                 WHERE f.presence = 'present' AND f.content_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
             let backed_up: i64 = self.conn.query_row(
                 "SELECT COUNT(DISTINCT f.content_id)
                  FROM files f
@@ -5395,7 +5440,7 @@ impl Database {
             )?;
             (
                 st.total_assets,
-                st.total_contents,
+                present_contents,
                 st.total_present_files,
                 st.total_present_bytes,
                 backed_up,

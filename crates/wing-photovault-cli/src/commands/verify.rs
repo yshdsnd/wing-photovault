@@ -23,6 +23,7 @@ use wing_photovault_db::{
 
 pub(crate) struct VerifyOpts<'a> {
     pub(crate) storage_filter: Option<&'a str>,
+    pub(crate) path_prefix: Option<&'a str>,
     pub(crate) older_than_days: Option<u64>,
     pub(crate) limit: Option<usize>,
     pub(crate) cooldown_every: usize,
@@ -179,8 +180,12 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
             db.upsert_storage(storage, &cfg.host.id, StorageStatus::Online)?;
         }
 
-        let candidates =
-            db.select_verify_candidates(&storage.id, cutoff_iso.as_deref(), opts.limit)?;
+        let candidates = db.select_verify_candidates_with_path(
+            &storage.id,
+            opts.path_prefix,
+            cutoff_iso.as_deref(),
+            opts.limit,
+        )?;
         let total = candidates.len() as u64;
         let workers = cfg.performance.workers_for_storage(storage).max(1);
 

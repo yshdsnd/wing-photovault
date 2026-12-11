@@ -335,3 +335,99 @@ fn e2e_blind_test_regressions_trash_dry_run_check_cmd_and_duplicate_keep() {
         "expected healthy check recommendation `wingpv stats storage`, got: {recs:?}"
     );
 }
+
+#[test]
+fn e2e_adversarial_pr_a_validation_verify_target_and_stats_parity() {
+    let vault = TestVault::new("adversarial_pr_a");
+
+    vault.write_file("ssd_hot", "a.jpg", b"payload-a-0001");
+    vault.write_file("ssd_hot", "b.jpg", b"payload-b-0002");
+    vault.write_file("ssd_hot", "sub/c.jpg", b"payload-c-0003");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    vault.run_ok_text(&["backup", "--yes"]);
+
+    // T06: invalid calendar date (non-leap year Feb 29) must be rejected
+    let err_leap = vault.run_err(&["find", "--since", "2025-02-29"]);
+    assert!(
+        err_leap.to_ascii_lowercase().contains("invalid"),
+        "expected invalid calendar date error, got:\n{err_leap}"
+    );
+
+    // T07: inverted date range (since > until) must be rejected
+    let err_inv = vault.run_err(&["find", "--since", "2026", "--until", "2024"]);
+    assert!(
+        err_inv.to_ascii_lowercase().contains("invalid date range"),
+        "expected inverted date range error, got:\n{err_inv}"
+    );
+
+    // T12: malformed cursor timestamp must be rejected (never silently rewind to page 1)
+    let err_cur = vault.run_err(&["find", "ssd_hot", "--cursor", "v1:1:not-a-timestamp"]);
+    assert!(
+        err_cur.to_ascii_lowercase().contains("invalid cursor"),
+        "expected invalid cursor error, got:\n{err_cur}"
+    );
+
+    // T14: verify <storage>:<path> checks only the targeted file and detects same-length corruption
+    vault.write_file("ssd_hot", "b.jpg", b"payload-b-XXXX");
+    let v_single = vault.run_json(&["verify", "ssd_hot:/b.jpg", "-n"]);
+    assert_eq!(v_single[0]["checked"], 1, "expected exactly 1 checked file: {v_single}");
+    assert_eq!(
+        v_single[0]["corrupted"].as_u64().unwrap_or(0)
+            + v_single[0]["modified"].as_u64().unwrap_or(0),
+        1,
+        "expected 1 corrupted/modified anomaly: {v_single}"
+    );
+
+    // Restore b.jpg via full scan + conflict resolve + quarantine --trash + trash --clean
+    // and confirm M15/M16: `stats` and `check` agree on Unique Contents (no ghost unbacked count).
+    vault.run_ok_text(&["scan", "ssd_hot", "--full"]);
+    vault.run_ok_text(&[
+        "conflict",
+        "ssd_hot:/b.jpg",
+        "--resolve",
+        "use-backup",
+        "--backup",
+        "nas_backup",
+        "--allow-larger-src",
+        "--yes",
+    ]);
+    let q_json = vault.run_json(&["quarantine"]);
+    let q_id = q_json[0]["id"].as_i64().unwrap().to_string();
+    vault.run_ok_text(&["quarantine", "--trash", &q_id, "--yes"]);
+    vault.run_ok_text(&["trash", "--clean", "--yes"]);
+
+    let chk = vault.run_json(&["check"]);
+    let st = vault.run_json(&["stats"]);
+    assert_eq!(
+        st["total_contents"], chk["total_contents"],
+        "stats and check total_contents must match: stats={st} check={chk}"
+    );
+    assert_eq!(st["total_contents"], 3);
+    assert_eq!(st["backed_up_contents"], 3);
+
+    // T17: `db restore -n` must use future tense ("would back up to"), not past tense ("backed up to")
+    let snap_path = vault.root_dir.join("snap.db");
+    let snap_str = snap_path.to_string_lossy().into_owned();
+    vault.run_ok_text(&["db", "backup", &snap_str]);
+    let restore_dry = vault.run_ok_text(&["db", "restore", &snap_str, "-n"]);
+    assert!(
+        restore_dry.contains("would back up to") && !restore_dry.contains("backed up to"),
+        "expected future-tense preview wording in db restore -n, got:\n{restore_dry}"
+    );
+
+    // M14: `journal --cleanup-tmp -n` must show `would_remove 1` in summary line
+    let stale_tmp = vault.ssd_hot.join(".wingpv-copy-99999-1.tmp");
+    fs::write(&stale_tmp, b"tmp").unwrap();
+    let tmp_dry = vault.run_ok_text(&["journal", "ssd_hot", "--cleanup-tmp", "--min-age-mins", "0", "-n"]);
+    assert!(
+        tmp_dry.contains("would_remove 1"),
+        "expected would_remove 1 in cleanup-tmp -n summary, got:\n{tmp_dry}"
+    );
+    assert!(stale_tmp.exists(), "dry-run must not delete .tmp file");
+    let tmp_apply = vault.run_ok_text(&["journal", "ssd_hot", "--cleanup-tmp", "--min-age-mins", "0"]);
+    assert!(
+        tmp_apply.contains("removed 1"),
+        "expected removed 1 in cleanup-tmp apply summary, got:\n{tmp_apply}"
+    );
+    assert!(!stale_tmp.exists(), "apply must delete stale .tmp file");
+}

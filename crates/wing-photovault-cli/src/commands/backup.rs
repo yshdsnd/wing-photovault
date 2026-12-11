@@ -851,12 +851,15 @@ pub(crate) fn cmd_backup_restore(
         .since
         .as_deref()
         .or(args.date.as_deref())
-        .map(normalize_cli_date_from);
+        .map(normalize_cli_date_from)
+        .transpose()?;
     let to_date = args
         .until
         .as_deref()
         .or(args.date.as_deref())
-        .map(normalize_cli_date_to);
+        .map(normalize_cli_date_to)
+        .transpose()?;
+    validate_cli_date_range(from_date.as_deref(), to_date.as_deref())?;
 
     let dst_raw = args.to.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
