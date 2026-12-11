@@ -87,19 +87,24 @@ WING PhotoVault は写真ファイルを専用 DB や仮想 FS に閉じ込め�
 - **例外（原則直接触らない領域）**: `tier = "backup"` のバックアップ先ストレージは、冗長性・`conflict` 判定を保つため直接手動編集せず、`wingpv backup`（または External Backup の専用同期ツール）に委ねる。
 
 ## 4. 技術要件
-WING-CLI / WING-Core: Windows 11 x64（主対象）、Rust Stable、Cargo、ネイティブCLI（`wingpv`）、SQLite WAL、TOML、JSON/JSONL、構造化ログ。同期I/Oとワーカースレッドを基本とし、unsafeは原則使用しない。
 
-NAS ローカルスキャン / リモートエージェント想定環境:
-- **FreeBSD 15.x**（`eagle`: メインバックアップNAS。Rustネイティブビルドによりローカルスキャン・将来の常駐エージェントに対応）
-- **Linux（旧カーネル / `armv7l`）**（`Saturn`: ASUSTOR NAS, Linux 3.10 / armv7l。32bit環境を意識しファイルサイズ等は `u64` で扱い、`musl` 静的ビルドによるローカルスキャンまたは Windows からの SMB 経由スキャンをフォールバックとする）
+### 4.1 一般的な技術要件・想定動作環境
+- **WING-CLI / WING-Core**: Rust Stable、Cargo、ネイティブ CLI（`wingpv`）、SQLite WAL、TOML、JSON/JSONL、構造化ログ。同期 I/O とワーカースレッドを基本とし、`unsafe` は原則使用しない（`#![forbid(unsafe_code)]`）。
+- **主対象・クロスプラットフォーム対応**:
+  - **デスクトップ／ワークステーション**: Windows 11 x64 を主対象とし、macOS / Linux / FreeBSD でも動作する可搬設計（OS 依存処理は `platform` モジュールへ分離）。
+  - **NAS ローカルスキャン／軽量エージェント（`wingpv-agent`）**: FreeBSD・Linux（x86_64 / aarch64 / 32bit ARM `armv7l` を含む旧カーネル・省メモリ環境）を想定。32bit 環境を意識しファイルサイズ・オフセットはすべて `u64` で扱い、C 依存ゼロの `musl` 静的バイナリでのローカルスキャン、またはデスクトップ側からの SMB/NFS 経由スキャンに対応する。
+- **WING-UI**: Windows 11 x64 を先行対象とし、macOS 対応を視野に入れる。UI は SQLite を直接更新せず、すべて `WING-Core` / `WING-CLI` 経由で操作する（現行プロトタイプは Rust `egui`/`eframe` の単体実行バイナリ `wingpv-mini-ui`；本格ブラウザー UI のフレームワーク選定は Phase 6 で評価）。
+- **マルチホスト・カタログ共有方針**:
+  - 検索用 SQLite WAL DB とサムネイルは各ホストのローカル SSD 上に配置し、**SQLite DB を NAS 上に置いて複数ホストから直接開く方式は採用しない**。
+  - 複数ホスト間での所在把握を見据え、Host ID / Storage ID / 外部交換用の永続 ID と、ホストごとのマウントパスを分離して設計する。ホスト間・NAS 間のメタデータ交換には JSONL マニフェスト（`manifest export` / `emit` / `import`）を用いる。
+- **想定規模**: 数 TB〜数十 TB、数十万〜数百万ファイル、1 回の取り込み 1 万枚以上、複数 NVMe SSD / SATA SSD / HDD / NAS、1GbE〜10GbE、JPEG / RAW / DNG / 動画混在。
 
-WING-UI: Windows 11 x64 を先行対象とし、macOS 対応を視野に入れる。フレームワークは Qt/QML、Python 3.12+ / PySide6、Tauri、egui、Slint 等を候補とし、画像表示性能・仮想スクロール・移植性・保守性を評価して選定する（未確定）。初期連携は CLI。
-
-マルチホスト・カタログ共有方針:
-- 検索用 SQLite WAL DB とサムネイルは各ホストのローカル SSD 上に配置し、**SQLite DB を NAS 上に置いて複数ホストから直接開く方式は採用しない**。
-- 複数ホスト間での所在把握を見据え、Host ID / Storage ID / 外部交換用の永続 ID と、ホストごとのマウントパスを分離して設計する。初期連携はカタログのエクスポート / インポートを候補とする。
-
-想定規模: 数TB〜数十TB、数十万〜数百万ファイル、1回1万枚以上、複数NVMe SSD/HDD/NAS、10GbE、JPEG/RAW/動画混在。
+### 4.2 リファレンス検証環境（開発者環境例）
+上記の一般要件を満たすための実データ検証・ベンチマーク基準として、開発者は以下の実機構成をリファレンス環境として使用している（これらの構成やホスト名にハードコード依存してはならない）：
+- **メイン PC（`Ikaros`）**: Windows 11 x64、複数 NVMe SSD（`hot`）・SATA SSD（`warm`）・大容量 HDD（`archive`）、10GbE 接続
+- **メインバックアップ NAS（`eagle`）**: FreeBSD 15.x、ZFS ストレージ（Rust ネイティブビルドの `wingpv` によるローカルスキャンおよび Managed Backup 対象）
+- **外部・省リソース NAS（`Saturn`）**: ASUSTOR NAS（Linux 3.10 / `armv7l` 32bit ARM / 512 MB RAM / ExifTool なし、`musl` 静的ビルド `wingpv-agent` によるローカルスキャンおよび External Read-Only Backup 対象）
+- **検証データ規模**: 24 年分・約 9 TB・40 万ファイル超（Canon EOS 系 CR3 / CR2 / CRW / JPEG / Lightroom Enhanced DNG / 動画）
 
 ## 5. WING-Core / WING-CLI 機能仕様
 ### 5.1 スキャン
@@ -219,23 +224,23 @@ flowchart TD
 
 その他: メタデータ、サイドカー関連付け、移動履歴、連写、タグ、隔離・送信・スキャン履歴、操作ジャーナル。移動・復元後も Asset ID を維持する。詳細スキーマとインデックスは [db-schema.md](db-schema.md) に定義する。
 
-## 8. CLI（v2 統一体系 / 移行計画確定）
+## 8. CLI 仕様
 `wingpv [global-options] <command> [target] [options]`
 
-> 全コマンド・全オプションの詳細リファレンス（共通オプショングループ・ショートオプション・使用例・v1→v2 移行表）は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)** を参照してください。
+> 全コマンド・全オプションの詳細リファレンス（共通オプショングループ・ショートオプション・終了コード規約・使用例）は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)** を参照してください。
 
-### 8.1 設計 3 原則
-1. **対象の名詞を 1 コマンドに集約**: 既定（または `--list`）は読み取り専用の一覧・確認とし、実行アクションは同じコマンド配下のオプション／サブコマンドで行う。重複コマンド（`ingest`, `sync-backup`, `link-derivatives`, `resolve-conflict`, `restore`, `recover`, `prune-missing` 等）は廃止して統合する。
+### 8.1 設計原則
+1. **対象の名詞を 1 コマンドに集約**: 既定（または `--list`）は読み取り専用の一覧・確認とし、実行アクションは同じコマンド配下のオプション／サブコマンドで行う。
 2. **同じ名前のオプションは全コマンドで必ず同じ意味にする**:
    - `--since <DATE>` / `--until <DATE>` / `--year <YYYY>`: 撮影日時（`captured_at`）の範囲指定（`--from`/`--to` は日付に使わない）。
    - `--from` / `--to`: データの移動・同期の向き（元 → 先）のみ。
-   - `--limit <N>`: 表示・処理件数上限（`--show` は廃止）。
+   - `--limit <N>`: 表示・処理件数上限（`0` で無制限）。
    - `--dry-run` / `--yes`: 変更前プレビュー / 確認プロンプト省略（全変更系共通）。
-3. **`<storage>:/<path>` 記法の共通採用**: 全コマンドの表示を UNIX 風の `hdd_archive_f:/2017/2017_12_24/IMG_1044.CR2` 形式に統一し、位置引数ターゲットとしてそのままコピペ指定可能とする（入力時は先頭 `/` 省略の `hdd_archive_f:2017/` や `hdd_archive_f` 単体も許容。コロン前 1 文字の Windows ドライブレター `F:\...` とは設定ストレージ ID 照合で明確に区別）。また `--path <TEXT>` は先頭 `/` 付き（例: `/2024/`）をルート前方一致、先頭 `/` なしを部分一致として全コマンド共通で扱う。
+3. **`<storage>:/<path>` 記法の共通採用**: 全コマンドの表示を UNIX 風の `hdd_archive:/2017/2017_12_24/IMG_1044.CR2` 形式に統一し、位置引数ターゲットとしてそのままコピペ指定可能とする（入力時は先頭 `/` 省略の `hdd_archive:2017/` や `hdd_archive` 単体も許容。コロン前 1 文字の Windows ドライブレター `F:\...` とは設定ストレージ ID 照合で明確に区別）。また `--path <TEXT>` は先頭 `/` 付きをルート前方一致、先頭 `/` なしを部分一致（`*`/`?` ワイルドカード対応）、`--path-regex`/`--path-rx` は正規表現一致として全コマンド共通で扱う。
 4. **サブコマンド前方一致省略＆安全なショートオプション**:
    - `clap` の `infer_subcommands = true` をトップレベルおよびネストサブコマンド（`stats` / `db` / `manifest`）へ適用し、一意に区別できる最短接頭辞での省略入力を許可する（例: `derivatives` → `der`、`conflict` → `co`、`quarantine` → `q`、`stats gear` → `st g`。曖昧な接頭辞は Fail Closed で候補一覧エラー）。
    - 危険性の低い頻出オプションに統一ショートオプションを付与する（全コマンド共通、衝突禁止）：
-     - `-v` / `--version`（`--verbose` はロングのみに変更して衝突回避）
+     - `-v` / `--version`（`--verbose` はロングのみ）
      - `-c` / `--config`、`-q` / `--quiet`
      - `-n` / `--dry-run`（`rsync`/`git` 準拠の安全なプレビュー）
      - `-l` / `--list`（読み取り専用一覧）
@@ -246,30 +251,30 @@ flowchart TD
 ### 8.2 コマンド一覧（19 コマンド）
 
 #### 日常の基本操作（5 コマンド）
-| コマンド | 機能 | 旧コマンドからの移行 |
-|---|---|---|
-| `setup` | [基本] 対話式の設定ウィザード（新規作成・コメント保持差分編集） | — |
-| `check` | [基本] 全体の状態・バックアップ達成率・注意項目を 1 画面で確認（読み取り専用） | — |
-| `import` | [基本] カード／フォルダからの安全取り込み（おすすめ既定＋詳細レイアウト等） | `ingest` を統合・廃止 |
-| `backup` | [基本] バックアップ同期（`[storage:/path]` 優先指定、`backup_domain` 分割対応、`--restore` でティア自動選択・日付指定の非破壊コピー復元） | `sync-backup` を統合・廃止 |
-| `find` | [基本] 検索・詳細・破損診断・作業コピー（`[storage:/path]`、`--file-id`/`--on`/`--not-on`/`--added-since`/`--updated-since`/`--details`/`--diagnose`/`--full-path`/`--copy-to`） | `--from`/`--to` → `--since`/`--until` |
+| コマンド | 機能 |
+|---|---|
+| `setup` | [基本] 対話式の設定ウィザード（新規作成・コメント保持差分編集） |
+| `check` | [基本] 全体の状態・バックアップ達成率・注意項目を 1 画面で確認（読み取り専用） |
+| `import` | [基本] カード／フォルダからの安全取り込み（おすすめ既定＋詳細レイアウト等） |
+| `backup` | [基本] バックアップ同期（`[storage:/path]` 優先指定、`backup_domain` 分割対応、`--restore` でティア自動選択・日付指定の非破壊コピー復元） |
+| `find` | [基本] 検索・詳細・破損診断・作業コピー（`[storage:/path]`、`--path`/`--path-rx`/`--file-id`/`--on`/`--not-on`/`--added-since`/`--updated-since`/`--details`/`--diagnose`/`--full-path`/`--copy-to`） |
 
 #### 状態確認＋整理（名詞ベース・既定＝読み取り専用一覧：7 コマンド）
-| コマンド | 確認系（読み取り専用） | 実行系 | 旧コマンドからの移行 |
-|---|---|---|---|
-| `conflict` | `[--list]`（DB ヒント付き一覧） / `--diagnose`（実ファイル破損診断） | `--resolve use-backup\|rename\|quarantine\|trash`（`--only-corrupt` / `--allow-last-copy`） | `resolve-conflict` を置換 |
-| `derivatives` | `[--list]`（リンク済み一覧） / `--candidates`（確証度・根拠付き候補一覧、Lightroom 強化 DNG `-強化-NR`/`-Enhanced-NR` 等対応） | `--link` / `--unlink` | `link-derivatives` を置換＋`--unlink` 追加 |
-| `quarantine` | `[--list]`（隔離中一覧） | `--restore <SPEC>`・`--restore-all` / `--trash <SPEC>`・`--trash-all` | `restore` を統合・廃止 |
-| `trash` | `[--list]`（ゴミ箱一覧・期限切れ通知・`LAST COPY` 表示） | `--put` / `--restore` / `--delete <SPEC>` / `--clean [--expired]` | `delete` を置換・廃止 |
-| `journal` | `[--list]`（操作履歴・`failed` 原因診断） | `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp` | `recover` を統合・廃止 |
-| `missing` | `[--list]`（`missing` レコード一覧） | `--prune`（DB から安全削除・孤児掃除） | `prune-missing` を置換 |
-| `duplicates` | `[--list]`（完全一致ハッシュ重複の検出、`[storage:/path]`・`--path` 絞り込み対応） | `--quarantine`（冗長コピーを安全隔離） | — |
+| コマンド | 確認系（読み取り専用） | 実行系 |
+|---|---|---|
+| `conflict` | `[--list]`（DB ヒント付き一覧） / `--diagnose`（実ファイル破損診断） | `--resolve use-backup\|rename\|quarantine\|trash`（`--only-corrupt` / `--allow-last-copy`） |
+| `derivatives` | `[--list]`（リンク済み一覧） / `--candidates`（確証度・根拠付き候補一覧、JPEG / Lightroom 強化 DNG 対応） | `--link` / `--unlink` |
+| `quarantine` | `[--list]`（隔離中一覧） | `--restore <SPEC>`・`--restore-all` / `--trash <SPEC>`・`--trash-all` |
+| `trash` | `[--list]`（ゴミ箱一覧・期限切れ通知・`LAST COPY` 表示） | `--put` / `--restore` / `--delete <SPEC>` / `--clean [--expired]` |
+| `journal` | `[--list]`（操作履歴・`failed` 原因診断） | `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp` |
+| `missing` | `[--list]`（`missing` レコード一覧） | `--prune`（DB から安全削除・孤児掃除） |
+| `duplicates` | `[--list]`（完全一致ハッシュ重複の検出、`[storage:/path]`・`--path`/`--path-rx` 絞り込み対応） | `--quarantine`（冗長コピーを安全隔離） |
 
 #### ストレージ操作・統計（4 コマンド）
 | コマンド | 機能 | 主な記法 |
 |---|---|---|
 | `scan` | ストレージ非破壊スキャン・DB 更新 | `wingpv scan [storage]` |
-| `verify` | ハッシュ再計算によるビットロット・欠損検証 | `wingpv verify [storage]` |
+| `verify` | ハッシュ再計算によるビットロット・欠損検証 | `wingpv verify [storage[:path]]` |
 | `move` | Hot ↔ Warm ↔ Archive 階層移動（Asset ID 維持・ティア横断 `-l`・`--to hot\|warm\|archive`・`--demote 1\|2`・`--date`/`--since`/`--until`・`--free 1TB --cascade` 自動順送り） | `wingpv move [src\|tier] [--to dst\|tier]` |
 | `stats` | 統計・可視化（引数なし＝全体サマリー、`storage` / `gear` / `photos` サブコマンド） | `wingpv stats [storage\|gear\|photos]` |
 
@@ -278,11 +283,11 @@ flowchart TD
 - `stats photos`: `--by-year`（年別推移）・`--focal`（焦点距離分布）・`--35mm`・`--year`/`--camera`/`--lens`
 
 #### 保守・外部連携・検証（3 コマンド）
-| コマンド | サブコマンド・機能 | 旧コマンドからの移行 |
-|---|---|---|
-| `db` | `init` / `status` / `backup` / `restore` / `normalize-lenses` | `init`, `status`, `db-backup`, `db-restore`, `normalize-lenses` を集約 |
-| `manifest` | `export` / `emit` / `import`（`-` 標準入力対応） | `export-manifest`, `emit-manifest`, `import-manifest` を集約 |
-| `benchmark` | ハッシュ・EXIF・大規模 DB 性能測定 | — |
+| コマンド | サブコマンド・機能 |
+|---|---|
+| `db` | `init` / `status` / `backup` / `restore` / `normalize-lenses` |
+| `manifest` | `export` / `emit` / `import`（`-` 標準入力対応） |
+| `benchmark` | ハッシュ・EXIF・大規模 DB 性能測定 |
 
 将来拡張予定: `jobs`（Phase 5 バックグラウンド制御）、`groups`（連写）、`rate`（評価）、`upload-gphotos`（Phase 7）。
 

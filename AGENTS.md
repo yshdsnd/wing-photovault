@@ -20,14 +20,14 @@ If the user is asking you to **modify Rust source code, DB schema, CLI commands,
 Rust コード・DB スキーマ・CLI・Mini UI・設計ドキュメントの **開発・修正** を依頼された場合：
 
 - Read **[GEMINI.md](GEMINI.md)** (non-negotiable safety invariants, coding & security rules).
-- Read **[docs/STATUS.md](docs/STATUS.md)** (current implementation status and verified benchmarks).
-- Reference **[docs/WING-PhotoVault-spec.md](docs/WING-PhotoVault-spec.md)** and **[docs/db-schema.md](docs/db-schema.md)** as canonical specs.
+- Read **[docs/STATUS.md](docs/STATUS.md)** (current implementation status & benchmarks) and **[docs/ROADMAP.md](docs/ROADMAP.md)** (upcoming Phase 5–7 plans).
+- Reference **[docs/WING-PhotoVault-spec.md](docs/WING-PhotoVault-spec.md)**, **[docs/CLI-v2-reference.md](docs/CLI-v2-reference.md)**, and **[docs/db-schema.md](docs/db-schema.md)** as canonical specs.
 
 ---
 
 ## 2. Universal Non-Negotiable Safety Rules / 共通の絶対安全原則
 
 1. **Never lose originals / オリジナルを絶対に失わない**: Never run raw `rm`, `del`, or `mv` on user photo directories. Always use `wingpv` commands.
-2. **Dry-run before mutation / 変更前は必ず `--dry-run` (`-n`)**: Preview every mutating operation (`import`, `backup`, `move`, `delete`, `conflict --resolve`, `derivatives --link/--unlink`, `duplicates --quarantine`, `quarantine --restore`, `journal --recover/--resolve-failed/--cleanup-tmp`, `missing --prune`, `db backup/restore/normalize-lenses`, `find --copy-to`) with `-n` / `--dry-run` first.
+2. **Dry-run before mutation / 変更前は必ず `--dry-run` (`-n`)**: Preview every mutating operation (`import`, `backup`, `move`, `trash`, `conflict --resolve`, `derivatives --link/--unlink`, `duplicates --quarantine`, `quarantine --restore/--trash`, `journal --recover/--resolve-failed/--cleanup-tmp`, `missing --prune`, `db backup/restore/normalize-lenses`, `find --copy-to`) with `-n` / `--dry-run` first.
 3. **Never touch `read_only` or `external` backups / 読み取り専用・外部バックアップに手を触れない**: Respect Fail-Closed refusals; never try to work around them.
 4. **Never edit SQLite DB directly / SQLite DB を直接書き換えない**: All state transitions must go through `wingpv` so `operation_journal` and invariants remain intact.
