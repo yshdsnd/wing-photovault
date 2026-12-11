@@ -239,6 +239,13 @@ fn print_trash_action_report(report: &TrashActionReport, format: OutputFormat) -
             }
         }
     }
+    if !report.dry_run && report.errors > 0 {
+        anyhow::bail!(
+            "trash ({}) finished with {} error(s) (see report above)",
+            report.action,
+            report.errors
+        );
+    }
     Ok(())
 }
 

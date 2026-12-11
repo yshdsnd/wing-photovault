@@ -431,3 +431,96 @@ fn e2e_adversarial_pr_a_validation_verify_target_and_stats_parity() {
     );
     assert!(!stale_tmp.exists(), "apply must delete stale .tmp file");
 }
+
+#[test]
+fn e2e_adversarial_pr_b_nonzero_exit_on_partial_failures_and_copy_to_preflight() {
+    let vault = TestVault::new("adversarial_pr_b");
+
+    vault.write_file("ssd_hot", "a.jpg", b"payload-alpha-0001");
+    vault.write_file("ssd_hot", "left/same.jpg", b"payload-left-1111");
+    vault.write_file("ssd_hot", "right/same.jpg", b"payload-right-2222");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+
+    // T15: trash --restore-all with occupied destination must refuse overwrite AND exit non-zero
+    vault.run_ok_text(&[
+        "trash",
+        "ssd_hot:/a.jpg",
+        "--put",
+        "--allow-last-copy",
+        "--yes",
+    ]);
+    vault.write_file("ssd_hot", "a.jpg", b"occupant-different-bytes");
+    let restore_err = vault.run_err(&["trash", "--restore-all", "--yes"]);
+    assert!(
+        restore_err.contains("finished with 1 error(s)"),
+        "expected non-zero error summary on occupied trash restore, got:\n{restore_err}"
+    );
+    assert_eq!(
+        fs::read(vault.ssd_hot.join("a.jpg")).unwrap(),
+        b"occupant-different-bytes",
+        "occupant file must never be overwritten"
+    );
+
+    // T18: manifest import with mixed valid + broken JSONL must import valid line AND exit non-zero
+    let seed_jsonl = vault.root_dir.join("seed.jsonl");
+    let seed_str = seed_jsonl.to_string_lossy().into_owned();
+    vault.run_ok_text(&["manifest", "export", "ssd_hot", &seed_str]);
+    let first_line = fs::read_to_string(&seed_jsonl)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let mixed_jsonl = vault.root_dir.join("mixed.jsonl");
+    fs::write(&mixed_jsonl, format!("{first_line}\n{{\"broken\":\n")).unwrap();
+    let mixed_str = mixed_jsonl.to_string_lossy().into_owned();
+    let imp_err = vault.run_err(&["manifest", "import", &mixed_str, "--storage", "nas_ext_ro"]);
+    assert!(
+        imp_err.contains("rejected 1 invalid/malformed line(s)"),
+        "expected non-zero error when manifest import rejects malformed lines, got:\n{imp_err}"
+    );
+
+    // T19: find --copy-to --flat with colliding filenames of differing content must exit non-zero
+    let flat_dir = vault.root_dir.join("flat_out");
+    let flat_str = flat_dir.to_string_lossy().into_owned();
+    let flat_err = vault.run_err(&[
+        "find",
+        "ssd_hot",
+        "--path",
+        "same.jpg",
+        "--flat",
+        "--copy-to",
+        &flat_str,
+    ]);
+    assert!(
+        flat_err.contains("conflicts=1"),
+        "expected non-zero exit with conflicts=1 on flat name collision, got:\n{flat_err}"
+    );
+
+    // T20: find --copy-to pointing at an existing regular file must fail in BOTH -n and apply
+    let dest_file = vault.root_dir.join("dest_sentinel");
+    fs::write(&dest_file, b"sentinel").unwrap();
+    let dest_file_str = dest_file.to_string_lossy().into_owned();
+    let dry_err = vault.run_err(&[
+        "find",
+        "ssd_hot:/left/same.jpg",
+        "--copy-to",
+        &dest_file_str,
+        "-n",
+    ]);
+    assert!(
+        dry_err.contains("non-directory"),
+        "expected dry-run preflight refusal on existing non-directory destination, got:\n{dry_err}"
+    );
+    let apply_err = vault.run_err(&[
+        "find",
+        "ssd_hot:/left/same.jpg",
+        "--copy-to",
+        &dest_file_str,
+    ]);
+    assert!(
+        apply_err.contains("non-directory"),
+        "expected apply refusal on existing non-directory destination, got:\n{apply_err}"
+    );
+    assert_eq!(fs::read(&dest_file).unwrap(), b"sentinel");
+}

@@ -445,7 +445,13 @@ failure_domain = "nas-eagle"
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "import-manifest failed: {:?}", out);
+    // Valid record is imported and JSON summary is emitted to stdout, while the rejected
+    // traversal line causes a non-zero exit code so automation detects partial rejection.
+    assert!(
+        !out.status.success(),
+        "manifest import with rejected traversal line must exit non-zero: {:?}",
+        out
+    );
     let imp: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(imp["records_read"], 1);
     assert_eq!(imp["files_added"], 1);
