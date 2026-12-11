@@ -109,6 +109,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\blind-test-init.ps1
 ### Step 3: Codex 起動と障害注入（【人間介入ポイント】）
 
 1. **必ず `C:\work\wingpv-kit\codex-workspace` を作業ディレクトリにして** Codex を起動します（親フォルダの `wingpv-kit` を開かないこと）。
+   > **重要（Codex サンドボックス設定）**: Codex の既定の `workspace-write` サンドボックスは、ネットワーク（SMB 共有 `\\vm...\...`）を遮断し、`codex-workspace` 外のドライブ（`E:\WINGPV` 等）への書き込みも `os error 5` で拒否します。壊れてよい隔離テストマシンでは、**Full Access（サンドボックス解除、CLI なら `--sandbox danger-full-access`）** で起動してください。
 2. `codex-workspace\BLIND_TEST_MISSION.md` セクション 4 のプロンプトを貼って開始します。
 3. **M10（オフライン耐性）**で Codex が止まったら：
    - Windows の iSCSI イニシエーターで `hdd_archive` を切断（またはドライブオフライン化 / SMB 停止）し、「切断しました、続けてください」と返答。
