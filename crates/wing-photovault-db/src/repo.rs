@@ -4798,10 +4798,10 @@ impl Database {
     ) -> DbResult<(u64, u64)> {
         let now = Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
-        let (file_id, content_id): (Option<i64>, Option<i64>) = tx.query_row(
-            "SELECT file_id, content_id FROM trash_records WHERE id = ?1",
+        let (file_id, asset_id, content_id): (Option<i64>, Option<i64>, Option<i64>) = tx.query_row(
+            "SELECT file_id, asset_id, content_id FROM trash_records WHERE id = ?1",
             params![record_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
         tx.execute(
@@ -4811,19 +4811,22 @@ impl Database {
             params![now, record_id],
         )?;
 
+        let mut target_asset_id = asset_id;
         if let (Some(fid), Some(cid)) = (file_id, content_id) {
             // Only remove/mark the `files` row if it STILL points to this exact trashed content.
             // If `conflict --resolve use-backup` reused `files.id` for the healthy restored file,
             // its `content_id` differs (and `role != 'trashed'`), so we MUST NOT touch it!
-            let row_belongs_to_trash: bool = tx
+            let row_asset_id: Option<Option<i64>> = tx
                 .query_row(
-                    "SELECT 1 FROM files WHERE id = ?1 AND content_id = ?2 AND role = 'trashed' LIMIT 1",
+                    "SELECT asset_id FROM files WHERE id = ?1 AND content_id = ?2 AND role = 'trashed' LIMIT 1",
                     params![fid, cid],
-                    |_| Ok(()),
+                    |r| r.get(0),
                 )
-                .optional()?
-                .is_some();
-            if row_belongs_to_trash {
+                .optional()?;
+            if let Some(fid_asset_id) = row_asset_id {
+                if target_asset_id.is_none() {
+                    target_asset_id = fid_asset_id;
+                }
                 tx.execute(
                     "UPDATE operation_journal SET file_id = NULL WHERE file_id = ?1",
                     params![fid],
@@ -4850,31 +4853,57 @@ impl Database {
             }
         }
 
-        tx.execute(
-            "UPDATE operation_journal
-             SET asset_id = NULL
-             WHERE asset_id IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM files WHERE files.asset_id = operation_journal.asset_id)
-               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = operation_journal.asset_id)
-               AND NOT EXISTS (SELECT 1 FROM trash_records WHERE trash_records.status = 'trashed' AND trash_records.asset_id = operation_journal.asset_id)",
-            [],
-        )?;
+        // Targeted O(log N) orphan cleanup for ONLY the affected asset_id / content_id instead of
+        // full-table scans over `assets`, `contents`, and `operation_journal` on every deleted file.
+        let mut deleted_orphan_assets = 0u64;
+        if let Some(aid) = target_asset_id {
+            let still_referenced: bool = tx
+                .query_row(
+                    "SELECT 1 FROM files WHERE asset_id = ?1
+                     UNION ALL
+                     SELECT 1 FROM quarantine_records WHERE asset_id = ?1
+                     UNION ALL
+                     SELECT 1 FROM trash_records WHERE status = 'trashed' AND asset_id = ?1
+                     LIMIT 1",
+                    params![aid],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !still_referenced {
+                tx.execute(
+                    "UPDATE operation_journal SET asset_id = NULL WHERE asset_id = ?1",
+                    params![aid],
+                )?;
+                deleted_orphan_assets = tx.execute(
+                    "DELETE FROM assets WHERE id = ?1",
+                    params![aid],
+                )? as u64;
+            }
+        }
 
-        let deleted_orphan_assets = tx.execute(
-            "DELETE FROM assets
-             WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.asset_id = assets.id)
-               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.asset_id = assets.id)
-               AND NOT EXISTS (SELECT 1 FROM trash_records WHERE trash_records.status = 'trashed' AND trash_records.asset_id = assets.id)",
-            [],
-        )? as u64;
-
-        let deleted_orphan_contents = tx.execute(
-            "DELETE FROM contents
-             WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.content_id = contents.id)
-               AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE quarantine_records.content_id = contents.id)
-               AND NOT EXISTS (SELECT 1 FROM trash_records WHERE trash_records.status = 'trashed' AND trash_records.content_id = contents.id)",
-            [],
-        )? as u64;
+        let mut deleted_orphan_contents = 0u64;
+        if let Some(cid) = content_id {
+            let still_referenced: bool = tx
+                .query_row(
+                    "SELECT 1 FROM files WHERE content_id = ?1
+                     UNION ALL
+                     SELECT 1 FROM quarantine_records WHERE content_id = ?1
+                     UNION ALL
+                     SELECT 1 FROM trash_records WHERE status = 'trashed' AND content_id = ?1
+                     LIMIT 1",
+                    params![cid],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !still_referenced {
+                deleted_orphan_contents = tx.execute(
+                    "DELETE FROM contents WHERE id = ?1",
+                    params![cid],
+                )? as u64;
+            }
+        }
 
         if let Some(jid) = journal_id {
             tx.execute(

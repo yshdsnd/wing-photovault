@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{Duration as ChronoDuration, Utc};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::Serialize;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::{safe_join_rel_path, verified_copy_file, CopyStatus};
@@ -913,7 +914,26 @@ fn cmd_trash_restore(
         items: Vec::new(),
     };
 
+    let pb = if dry_run || quiet || targets.is_empty() {
+        ProgressBar::hidden()
+    } else {
+        let bar = ProgressBar::with_draw_target(
+            Some(targets.len() as u64),
+            ProgressDrawTarget::stderr(),
+        );
+        bar.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.cyan} {msg} [{pos}/{len}] ({elapsed_precise})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        bar.set_message("ゴミ箱から復元中...");
+        bar.enable_steady_tick(std::time::Duration::from_millis(120));
+        bar
+    };
+
     for rec in targets {
+        pb.inc(1);
         let sz = rec.byte_size.max(0) as u64;
         let Some(&st) = storage_map.get(rec.orig_storage_id.as_str()) else {
             report.errors += 1;
@@ -1098,6 +1118,7 @@ fn cmd_trash_restore(
             }
         }
     }
+    pb.finish_and_clear();
 
     if report.succeeded > 0 {
         refresh_summaries_with_spinner(&db, quiet);
@@ -1198,7 +1219,26 @@ fn cmd_trash_purge(
         items: Vec::new(),
     };
 
+    let pb = if dry_run || quiet || targets.is_empty() {
+        ProgressBar::hidden()
+    } else {
+        let bar = ProgressBar::with_draw_target(
+            Some(targets.len() as u64),
+            ProgressDrawTarget::stderr(),
+        );
+        bar.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.cyan} {msg} [{pos}/{len}] ({elapsed_precise})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        bar.set_message("ゴミ箱ファイルを完全削除中...");
+        bar.enable_steady_tick(std::time::Duration::from_millis(120));
+        bar
+    };
+
     for rec in targets {
+        pb.inc(1);
         let sz = rec.byte_size.max(0) as u64;
         if dry_run {
             report.would_apply += 1;
@@ -1305,6 +1345,7 @@ fn cmd_trash_purge(
             }
         }
     }
+    pb.finish_and_clear();
 
     if report.succeeded > 0 {
         refresh_summaries_with_spinner(&db, quiet);
