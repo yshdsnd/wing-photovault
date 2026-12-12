@@ -941,6 +941,64 @@ fn escape_like_contains(needle: &str) -> String {
     out
 }
 
+/// Convert a normalized root-anchored glob pattern (`*`, `?`) into a SQL `LIKE` pattern
+/// with `\` as the escape character.
+fn escape_like_glob_anchored(normalized_pattern: &str) -> String {
+    let mut out = String::with_capacity(normalized_pattern.len() + 2);
+    for ch in normalized_pattern.chars() {
+        match ch {
+            '*' => out.push('%'),
+            '?' => out.push('_'),
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Append SQL filters for:
+/// - `target_path`: `<storage>:<path>` target (exact file or directory prefix when no wildcards;
+///   root-anchored glob matching both file paths and directory subtrees when `*` or `?` is present).
+/// - `path_contains`: `--path` / `--path-contains` case-insensitive substring or glob (`*`, `?`).
+fn append_target_path_and_contains_sql(
+    sql: &mut String,
+    binds: &mut Vec<rusqlite::types::Value>,
+    col: &str,
+    target_path: Option<&str>,
+    path_contains: Option<&str>,
+) {
+    if let Some(pfx) = target_path {
+        let norm = pfx.replace('\\', "/").trim_matches('/').to_string();
+        if !norm.is_empty() {
+            if norm.contains('*') || norm.contains('?') {
+                let exact_glob = escape_like_glob_anchored(&norm);
+                let dir_glob = format!("{exact_glob}/%");
+                sql.push_str(&format!(
+                    " AND (LOWER({col}) LIKE LOWER(?) ESCAPE '\\' OR LOWER({col}) LIKE LOWER(?) ESCAPE '\\')"
+                ));
+                binds.push(exact_glob.into());
+                binds.push(dir_glob.into());
+            } else {
+                sql.push_str(&format!(
+                    " AND (LOWER({col}) = LOWER(?) OR LOWER({col}) LIKE LOWER(?) ESCAPE '\\')"
+                ));
+                binds.push(norm.clone().into());
+                binds.push(escape_like_prefix_dir(&norm).into());
+            }
+        }
+    }
+    if let Some(sub) = path_contains {
+        let trimmed = sub.trim();
+        if !trimmed.is_empty() {
+            sql.push_str(&format!(" AND LOWER({col}) LIKE LOWER(?) ESCAPE '\\'"));
+            binds.push(escape_like_contains(trimmed).into());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PruneMissingReport {
     pub dry_run: bool,
@@ -3485,6 +3543,33 @@ impl Database {
         skip_exported: bool,
         limit: Option<usize>,
     ) -> DbResult<Vec<SyncBackupCandidateRow>> {
+        self.select_sync_backup_candidates_filtered(
+            dst_storage_id,
+            dst_domain,
+            src_storage_filter,
+            src_path_prefix,
+            None,
+            None,
+            include_sidecars,
+            skip_exported,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_sync_backup_candidates_filtered(
+        &self,
+        dst_storage_id: &str,
+        dst_domain: &str,
+        src_storage_filter: Option<&str>,
+        src_path_prefix: Option<&str>,
+        path_contains: Option<&str>,
+        path_regex: Option<&str>,
+        include_sidecars: bool,
+        skip_exported: bool,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<SyncBackupCandidateRow>> {
+        let compiled_rx = path_regex.map(compile_path_regex).transpose()?;
         let mut sql = String::from(
             "SELECT f.id, f.asset_id, f.content_id, f.storage_id, s.tier, f.rel_path,
                     f.file_name, f.file_stem, f.ext, f.byte_size, f.mtime_ns, f.ctime_ns,
@@ -3536,16 +3621,13 @@ impl Database {
             sql.push_str(" AND f.storage_id = ?");
             binds.push(src.to_string().into());
         }
-        if let Some(pfx) = src_path_prefix {
-            let norm = pfx.replace('\\', "/").trim_matches('/').to_string();
-            if !norm.is_empty() {
-                sql.push_str(
-                    " AND (LOWER(f.rel_path) = LOWER(?) OR LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\')",
-                );
-                binds.push(norm.clone().into());
-                binds.push(escape_like_prefix_dir(&norm).into());
-            }
-        }
+        append_target_path_and_contains_sql(
+            &mut sql,
+            &mut binds,
+            "f.rel_path",
+            src_path_prefix,
+            path_contains,
+        );
         sql.push_str(
             " ORDER BY s.priority DESC,
               CASE s.tier
@@ -3597,6 +3679,12 @@ impl Database {
         let mut out = Vec::new();
         for row in rows {
             let item = row?;
+            if let Some(ref rx) = compiled_rx {
+                let norm = item.rel_path.replace('\\', "/");
+                if !rx.is_match(&norm) {
+                    continue;
+                }
+            }
             if seen_contents.insert(item.content_id) {
                 out.push(item);
                 if let Some(lim) = limit {
@@ -3630,6 +3718,7 @@ impl Database {
 
     /// Select present files on a backup storage for non-destructive restore (`backup --restore`),
     /// optionally filtered by boundary-aware `path_prefix` and capture date bounds (`from_date` / `to_date`).
+    #[allow(clippy::too_many_arguments)]
     pub fn select_backup_restore_candidates_range(
         &self,
         backup_storage_id: &str,
@@ -3639,6 +3728,31 @@ impl Database {
         include_sidecars: bool,
         limit: Option<usize>,
     ) -> DbResult<Vec<SyncBackupCandidateRow>> {
+        self.select_backup_restore_candidates_filtered(
+            backup_storage_id,
+            path_prefix,
+            None,
+            None,
+            from_date,
+            to_date,
+            include_sidecars,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_backup_restore_candidates_filtered(
+        &self,
+        backup_storage_id: &str,
+        path_prefix: Option<&str>,
+        path_contains: Option<&str>,
+        path_regex: Option<&str>,
+        from_date: Option<&str>,
+        to_date: Option<&str>,
+        include_sidecars: bool,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<SyncBackupCandidateRow>> {
+        let compiled_rx = path_regex.map(compile_path_regex).transpose()?;
         let mut sql = String::from(
             "SELECT f.id, f.asset_id, f.content_id, f.storage_id, s.tier, f.rel_path,
                     f.file_name, f.file_stem, f.ext, f.byte_size, f.mtime_ns, f.ctime_ns,
@@ -3656,16 +3770,13 @@ impl Database {
         if !include_sidecars {
             sql.push_str(" AND f.role != 'sidecar'");
         }
-        if let Some(pfx) = path_prefix {
-            let norm = pfx.replace('\\', "/").trim_matches('/').to_string();
-            if !norm.is_empty() {
-                sql.push_str(
-                    " AND (LOWER(f.rel_path) = LOWER(?) OR LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\')",
-                );
-                binds.push(norm.clone().into());
-                binds.push(escape_like_prefix_dir(&norm).into());
-            }
-        }
+        append_target_path_and_contains_sql(
+            &mut sql,
+            &mut binds,
+            "f.rel_path",
+            path_prefix,
+            path_contains,
+        );
         if let Some(from) = from_date.map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND a.captured_at >= ?");
             binds.push(from.to_string().into());
@@ -3675,10 +3786,12 @@ impl Database {
             binds.push(to.to_string().into());
         }
         sql.push_str(" ORDER BY f.rel_path ASC, f.id ASC");
-        if let Some(lim) = limit {
-            if lim > 0 {
-                sql.push_str(" LIMIT ?");
-                binds.push((lim as i64).into());
+        if compiled_rx.is_none() {
+            if let Some(lim) = limit {
+                if lim > 0 {
+                    sql.push_str(" LIMIT ?");
+                    binds.push((lim as i64).into());
+                }
             }
         }
 
@@ -3719,7 +3832,19 @@ impl Database {
         })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let item = row?;
+            if let Some(ref rx) = compiled_rx {
+                let norm = item.rel_path.replace('\\', "/");
+                if !rx.is_match(&norm) {
+                    continue;
+                }
+            }
+            out.push(item);
+            if let Some(lim) = limit {
+                if lim > 0 && out.len() >= lim {
+                    break;
+                }
+            }
         }
         Ok(out)
     }

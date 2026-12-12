@@ -2891,6 +2891,8 @@ sealed = false
     // 1. Explicit `--to nas_1` (sealed = true) MUST fail closed!
     let sealed_args = BackupArgs {
         target: None,
+        path_contains: None,
+        path_regex: None,
         to: Some("nas_1".into()),
         restore: None,
         date: None,
@@ -2910,6 +2912,8 @@ sealed = false
     //    and NEVER re-copies 2024/OLD_0001.JPG (already in backup_domain = "nas_main" via nas_1)!
     let target_args = BackupArgs {
         target: Some("ssd_hot:2025/event_a".into()),
+        path_contains: None,
+        path_regex: None,
         to: None,
         restore: None,
         date: None,
@@ -2931,6 +2935,8 @@ sealed = false
     // 3. Full backup copies remaining 2025/event_b to nas_2, still skipping 2024/OLD_0001.JPG!
     let full_args = BackupArgs {
         target: None,
+        path_contains: None,
+        path_regex: None,
         to: None,
         restore: None,
         date: None,
@@ -2961,6 +2967,8 @@ sealed = false
     // 5. `backup --restore nas_1:2024/ --to hdd_restore` restores from sealed nas_1 preserving Asset ID!
     let restore_args = BackupArgs {
         target: None,
+        path_contains: None,
+        path_regex: None,
         to: Some("hdd_restore".into()),
         restore: Some("nas_1:2024/".into()),
         date: None,
@@ -3418,6 +3426,8 @@ failure_domain = "nas-1"
     // 6. `backup --restore --date 2025-03-01 --to hot` auto-picks nas_bak + ssd_hot and copies non-destructively!
     let auto_restore = BackupArgs {
         target: None,
+        path_contains: None,
+        path_regex: None,
         to: Some("hot".into()),
         restore: Some("auto".into()),
         date: Some("2025-03-01".into()),
@@ -3862,6 +3872,8 @@ failure_domain = "bak"
             dst_storage_id: "backup_test",
             from_storage_id: Some("hot_test"),
             from_path_prefix: None,
+            path_contains: None,
+            path_regex: None,
             skip_exported: false,
             include_sidecars: true,
             limit: None,
@@ -5557,4 +5569,212 @@ backup_mode = "external"
         std::fs::read(ext_root.join("from_quarantine.jpg")).unwrap(),
         b"photo-a-bytes"
     );
+}
+
+#[test]
+fn backup_supports_wildcard_targets_path_and_path_regex() {
+    use wing_photovault_core::hashing::hash_file;
+    use wing_photovault_core::model::{HashAlgorithm, MediaKind};
+    use wing_photovault_db::UpsertFileInput;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hot_root = tmp.path().join("hot");
+    let bak_root = tmp.path().join("bak");
+    let restore_root = tmp.path().join("restore");
+    std::fs::create_dir_all(&hot_root).unwrap();
+    std::fs::create_dir_all(&bak_root).unwrap();
+    std::fs::create_dir_all(&restore_root).unwrap();
+    let db_path = tmp.path().join("catalog.db");
+    let cfg_path = tmp.path().join("wing-photovault.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[general]
+db_path = "{}"
+
+[host]
+id = "test-host"
+name = "Test Host"
+
+[[storages]]
+id = "ssd_hot"
+name = "Hot SSD"
+root = "{}"
+tier = "hot"
+media = "nvme"
+access_mode = "managed"
+backup_mode = "none"
+
+[[storages]]
+id = "nas_bak"
+name = "Managed Backup"
+root = "{}"
+tier = "backup"
+media = "nas"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas_a"
+
+[[storages]]
+id = "hdd_restore"
+name = "Restore Target"
+root = "{}"
+tier = "archive"
+media = "hdd"
+access_mode = "managed"
+backup_mode = "none"
+"#,
+            db_path.to_string_lossy().replace('\\', "\\\\"),
+            hot_root.to_string_lossy().replace('\\', "\\\\"),
+            bak_root.to_string_lossy().replace('\\', "\\\\"),
+            restore_root.to_string_lossy().replace('\\', "\\\\"),
+        ),
+    )
+    .unwrap();
+
+    let files_spec = [
+        ("2026/2026_12_01_Tsuiki/IMG_0001.CR3", b"tsuiki-raw-bytes".as_slice(), MediaKind::Raw, "cr3"),
+        ("2026/2026_11_15_Nyutabaru/IMG_0002.JPG", b"nyuta-jpg-bytes".as_slice(), MediaKind::Image, "jpeg"),
+        ("2026/2026_11_15_Nyutabaru/IMG_0003.CR3", b"nyuta-raw-bytes".as_slice(), MediaKind::Raw, "cr3"),
+        ("2026/event_z/IMG_0080.jpg", b"eventz-80-bytes".as_slice(), MediaKind::Image, "jpeg"),
+        ("2026/event_z/IMG_0010.jpg", b"eventz-10-bytes".as_slice(), MediaKind::Image, "jpeg"),
+    ];
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
+    for st in &cfg.storages {
+        db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
+    }
+    let run_id = db.start_scan_run("ssd_hot", "full").unwrap();
+    let mut batch = Vec::new();
+    for (rel, bytes, mk, fmt) in files_spec {
+        let abs = hot_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, bytes).unwrap();
+        let h = hash_file(&abs, HashAlgorithm::Blake3, false).unwrap();
+        let fname = rel.rsplit('/').next().unwrap();
+        let (stem, ext) = fname.rsplit_once('.').unwrap();
+        batch.push(UpsertFileInput {
+            storage_id: "ssd_hot".into(),
+            rel_path: rel.into(),
+            file_name: fname.into(),
+            file_stem: stem.into(),
+            ext: ext.to_ascii_lowercase(),
+            byte_size: h.bytes_read,
+            mtime_ns: 100,
+            ctime_ns: None,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: h.hash_hex,
+            partial_hash: None,
+            media_kind: mk,
+            format: fmt.into(),
+            role: FileRole::Original,
+            metadata: None,
+        });
+    }
+    db.upsert_scanned_batch(&batch, run_id).unwrap();
+    drop(db);
+
+    let mk_backup = |target: Option<&str>,
+                     path_contains: Option<&str>,
+                     path_regex: Option<&str>,
+                     restore: Option<&str>,
+                     to: Option<&str>| BackupArgs {
+        target: target.map(str::to_string),
+        path_contains: path_contains.map(str::to_string),
+        path_regex: path_regex.map(str::to_string),
+        to: to.map(str::to_string),
+        restore: restore.map(str::to_string),
+        date: None,
+        since: None,
+        until: None,
+        skip_exported: false,
+        no_sidecars: false,
+        limit: 0,
+        cooldown_every: 0,
+        cooldown_secs: 0,
+        yes: true,
+        dry_run: false,
+    };
+
+    // 1. `<storage>:<wildcard_pattern>` matches Tsuiki folder only
+    cmd_backup(
+        &cfg_path,
+        &mk_backup(Some("ssd_hot:2026/*Tsuiki*"), None, None, None, None),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(bak_root.join("2026/2026_12_01_Tsuiki/IMG_0001.CR3").is_file());
+    assert!(!bak_root.join("2026/2026_11_15_Nyutabaru/IMG_0002.JPG").exists());
+
+    // 2. `<storage>:<exact_file>` matches single file only
+    cmd_backup(
+        &cfg_path,
+        &mk_backup(
+            Some("ssd_hot:2026/2026_11_15_Nyutabaru/IMG_0002.JPG"),
+            None,
+            None,
+            None,
+            None,
+        ),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(bak_root.join("2026/2026_11_15_Nyutabaru/IMG_0002.JPG").is_file());
+    assert!(!bak_root.join("2026/2026_11_15_Nyutabaru/IMG_0003.CR3").exists());
+
+    // 3. `--path "*.CR3"` without storage target syncs remaining unbacked CR3
+    cmd_backup(
+        &cfg_path,
+        &mk_backup(None, Some("*.CR3"), None, None, None),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(bak_root.join("2026/2026_11_15_Nyutabaru/IMG_0003.CR3").is_file());
+    assert!(!bak_root.join("2026/event_z/IMG_0080.jpg").exists());
+
+    // 4. `--path-regex` syncs only IMG_0080.jpg (not IMG_0010.jpg)
+    cmd_backup(
+        &cfg_path,
+        &mk_backup(None, None, Some(r"event_z/IMG_00[89]0\.jpg"), None, None),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(bak_root.join("2026/event_z/IMG_0080.jpg").is_file());
+    assert!(!bak_root.join("2026/event_z/IMG_0010.jpg").exists());
+
+    // 5. `--restore` (auto) + `--path Tsuiki` restores Tsuiki from backup automatically
+    cmd_backup(
+        &cfg_path,
+        &mk_backup(None, Some("Tsuiki"), None, Some("auto"), Some("hdd_restore")),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(restore_root.join("2026/2026_12_01_Tsuiki/IMG_0001.CR3").is_file());
+    assert!(!restore_root.join("2026/2026_11_15_Nyutabaru/IMG_0002.JPG").exists());
+
+    // 6. `--restore nas_bak:2026/*Nyutabaru*` restores Nyutabaru via wildcard target
+    cmd_backup(
+        &cfg_path,
+        &mk_backup(
+            None,
+            None,
+            None,
+            Some("nas_bak:2026/*Nyutabaru*"),
+            Some("hdd_restore"),
+        ),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(restore_root.join("2026/2026_11_15_Nyutabaru/IMG_0002.JPG").is_file());
+    assert!(restore_root.join("2026/2026_11_15_Nyutabaru/IMG_0003.CR3").is_file());
+    assert!(!restore_root.join("2026/event_z/IMG_0080.jpg").exists());
 }
