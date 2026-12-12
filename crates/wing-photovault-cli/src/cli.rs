@@ -285,6 +285,14 @@ pub(crate) enum Commands {
         #[arg(long, conflicts_with_all = ["restore", "restore_all", "trash"])]
         trash_all: bool,
 
+        /// Restore to an alternate directory or renamed path (`storage:rel_path` inside Vault, or a local path outside Vault; use with `--restore` / `--restore-all`)
+        #[arg(long, value_name = "DEST", conflicts_with_all = ["trash", "trash_all"])]
+        to: Option<String>,
+
+        /// Automatically append `_restored` / `_restored_2` ... when a file already exists at the restore destination
+        #[arg(long, conflicts_with_all = ["trash", "trash_all"])]
+        rename_on_conflict: bool,
+
         /// Allow moving the last remaining copy of a file into trash (with warning)
         #[arg(long)]
         allow_last_copy: bool,
@@ -537,23 +545,39 @@ pub(crate) struct TrashArgs {
     pub(crate) list: bool,
 
     /// Move specified managed file(s)/asset(s) into `<storage_root>/.wing-photovault-trash/` via O(1) rename
-    #[arg(long, conflicts_with_all = ["restore", "restore_all", "delete", "clean"])]
+    #[arg(long, conflicts_with_all = ["restore", "restore_all", "quarantine", "quarantine_all", "delete", "clean"])]
     pub(crate) put: bool,
 
     /// Restore trashed record ID(s) back to their original path and Asset ID (e.g. `5`, `1-3,7`)
-    #[arg(long, value_name = "SPEC", conflicts_with_all = ["put", "restore_all", "delete", "clean"])]
+    #[arg(long, value_name = "SPEC", conflicts_with_all = ["put", "restore_all", "quarantine", "quarantine_all", "delete", "clean"])]
     pub(crate) restore: Option<String>,
 
     /// Restore all active trashed files back to their original paths
-    #[arg(long, conflicts_with_all = ["put", "restore", "delete", "clean"])]
+    #[arg(long, conflicts_with_all = ["put", "restore", "quarantine", "quarantine_all", "delete", "clean"])]
     pub(crate) restore_all: bool,
 
+    /// Move trashed record ID(s) back to quarantine (e.g. `5`, `1-3,7`)
+    #[arg(long, value_name = "SPEC", conflicts_with_all = ["put", "restore", "restore_all", "quarantine_all", "delete", "clean", "to", "rename_on_conflict"])]
+    pub(crate) quarantine: Option<String>,
+
+    /// Move all active trashed files back to quarantine
+    #[arg(long, conflicts_with_all = ["put", "restore", "restore_all", "quarantine", "delete", "clean", "to", "rename_on_conflict"])]
+    pub(crate) quarantine_all: bool,
+
+    /// Restore to an alternate directory or renamed path (`storage:rel_path` inside Vault, or a local path outside Vault; use with `--restore` / `--restore-all`)
+    #[arg(long, value_name = "DEST", conflicts_with_all = ["put", "quarantine", "quarantine_all", "delete", "clean"])]
+    pub(crate) to: Option<String>,
+
+    /// Automatically append `_restored` / `_restored_2` ... when a file already exists at the restore destination
+    #[arg(long, conflicts_with_all = ["put", "quarantine", "quarantine_all", "delete", "clean"])]
+    pub(crate) rename_on_conflict: bool,
+
     /// Permanently delete specified trashed record ID(s) from disk and DB (e.g. `1-3,7`)
-    #[arg(long, value_name = "SPEC", conflicts_with_all = ["put", "restore", "restore_all", "clean"])]
+    #[arg(long, value_name = "SPEC", conflicts_with_all = ["put", "restore", "restore_all", "quarantine", "quarantine_all", "clean"])]
     pub(crate) delete: Option<String>,
 
     /// Empty trash permanently (combine with `--expired` to delete only expired items)
-    #[arg(long, conflicts_with_all = ["put", "restore", "restore_all", "delete"])]
+    #[arg(long, conflicts_with_all = ["put", "restore", "restore_all", "quarantine", "quarantine_all", "delete"])]
     pub(crate) clean: bool,
 
     /// Restrict `--list` or `--clean` to items past `[trash].retention_days`

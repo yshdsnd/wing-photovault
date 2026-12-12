@@ -307,13 +307,43 @@ CREATE TABLE IF NOT EXISTS quarantine_records (
     hash_hex        TEXT NOT NULL,
     byte_size       INTEGER NOT NULL,
     reason          TEXT NOT NULL,
-    status          TEXT NOT NULL DEFAULT 'quarantined', -- 'quarantined' | 'restored'
+    status          TEXT NOT NULL DEFAULT 'quarantined', -- 'quarantined' | 'restored' | 'trashed'
     quarantined_at  TEXT NOT NULL,
     restored_at     TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_quarantine_status ON quarantine_records(status, quarantined_at DESC);
 CREATE INDEX IF NOT EXISTS idx_quarantine_file_id ON quarantine_records(file_id);
+```
+
+### 3.12 `trash_records` (v9)
+同一ボリューム内ゴミ箱（`<storage_root>/.wing-photovault-trash/`）へ移動したファイルの復元・隔離戻し・保持期限管理・完全削除用メタデータ。
+
+```sql
+CREATE TABLE IF NOT EXISTS trash_records (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id         INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    asset_id        INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+    content_id      INTEGER REFERENCES contents(id) ON DELETE SET NULL,
+    orig_storage_id TEXT NOT NULL REFERENCES storages(id),
+    orig_rel_path   TEXT NOT NULL,
+    orig_role       TEXT NOT NULL,
+    trash_path      TEXT NOT NULL,
+    hash_algo       TEXT NOT NULL,
+    hash_hex        TEXT NOT NULL,
+    byte_size       INTEGER NOT NULL,
+    reason          TEXT NOT NULL,
+    is_last_copy    INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'trashed', -- 'trashed' | 'restored' | 'quarantined' | 'deleted'
+    trashed_at      TEXT NOT NULL,
+    expires_at      TEXT,
+    restored_at     TEXT,
+    deleted_at      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_trash_status ON trash_records(status, trashed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trash_expires ON trash_records(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_trash_file_id ON trash_records(file_id);
 ```
 
 ## 5. 今後のフェーズで追加予定のテーブル

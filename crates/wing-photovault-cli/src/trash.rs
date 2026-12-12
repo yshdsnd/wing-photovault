@@ -8,10 +8,11 @@ use serde::Serialize;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::{safe_join_rel_path, verified_copy_file, CopyStatus};
 use wing_photovault_core::model::{current_host_os, HashAlgorithm, StorageTier};
-use wing_photovault_core::platform::TRASH_DIR_NAME;
+use wing_photovault_core::platform::{QUARANTINE_DIR_NAME, TRASH_DIR_NAME};
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
-    Database, JournalEntryInput, TrashRecordInput, TrashRecordRow, TrashSummary,
+    Database, JournalEntryInput, RestoreCommitMode, TrashRecordInput, TrashRecordRow, TrashSummary,
+    VaultRestoreDest,
 };
 
 use crate::{
@@ -132,6 +133,432 @@ pub(crate) fn move_file_to_hidden_box(
                 }
             }
         }
+    }
+}
+
+/// Parsed `--to <DEST>` target for `quarantine --restore` and `trash --restore`.
+#[derive(Debug, Clone)]
+pub(crate) enum ParsedRestoreTo {
+    /// Inside a configured Vault storage (`storage_id:rel_path`, or a local path inside a storage root).
+    Vault {
+        storage_id: String,
+        rel_path: String,
+        explicit_dir: bool,
+    },
+    /// Outside any configured Vault storage (export / rescue to an arbitrary local path).
+    External {
+        path: PathBuf,
+        explicit_dir: bool,
+    },
+}
+
+/// Resolved concrete destination for restoring a single quarantine/trash record.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedRestoreDest {
+    pub(crate) abs_path: PathBuf,
+    pub(crate) vault_target: Option<(String, String)>,
+    pub(crate) is_alternate_dest: bool,
+    pub(crate) conflict_renamed: bool,
+}
+
+impl ResolvedRestoreDest {
+    pub(crate) fn display_label(&self) -> String {
+        match &self.vault_target {
+            Some((st, rel)) => crate::fmt_vault_path(st, rel),
+            None => self.abs_path.display().to_string(),
+        }
+    }
+}
+
+/// Canonicalize the nearest existing ancestor of `path` and re-attach remaining components,
+/// so we can reliably detect whether a not-yet-created path falls inside a configured storage root.
+fn canonicalize_nearest_existing(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if cur.exists() {
+            let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+            for seg in missing_tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                missing_tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return abs,
+        }
+    }
+}
+
+/// Parse `--to <DEST>` into either a Vault-managed target or an External local path.
+/// Automatically detects when a local filesystem path falls inside any configured storage root
+/// so Fail-Closed protection and DB catalog consistency are always upheld.
+pub(crate) fn parse_restore_to_spec(raw: &str, cfg: &Config) -> Result<ParsedRestoreTo> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("`--to` destination cannot be empty");
+    }
+    let explicit_dir = trimmed.ends_with('/') || trimmed.ends_with('\\');
+
+    // Check explicit `storage_id:rel_path` syntax (excluding Windows drive letters like `C:\...` or `C:/...`).
+    if let Some((head, tail)) = trimmed.split_once(':') {
+        let is_drive_letter =
+            head.len() == 1 && head.bytes().all(|b| b.is_ascii_alphabetic());
+        if !is_drive_letter && !head.contains('/') && !head.contains('\\') {
+            if head.is_empty() {
+                anyhow::bail!("invalid `--to` destination '{trimmed}': missing storage ID before ':'");
+            }
+            if cfg.storages.iter().any(|s| s.id == head) {
+                let norm = tail
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_string();
+                return Ok(ParsedRestoreTo::Vault {
+                    storage_id: head.to_string(),
+                    rel_path: norm,
+                    explicit_dir,
+                });
+            }
+            let known: Vec<&str> = cfg.storages.iter().map(|s| s.id.as_str()).collect();
+            anyhow::bail!(
+                "unknown storage ID '{head}' in `--to {trimmed}` (configured: {})",
+                known.join(", ")
+            );
+        }
+    }
+
+    let local_path = PathBuf::from(trimmed);
+    let probe_canon = canonicalize_nearest_existing(&local_path);
+    for st in &cfg.storages {
+        if !st.root.exists() {
+            continue;
+        }
+        let root_canon = std::fs::canonicalize(&st.root).unwrap_or_else(|_| st.root.clone());
+        if let Ok(rel) = probe_canon.strip_prefix(&root_canon) {
+            let norm = rel
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_string();
+            return Ok(ParsedRestoreTo::Vault {
+                storage_id: st.id.clone(),
+                rel_path: norm,
+                explicit_dir,
+            });
+        }
+    }
+
+    Ok(ParsedRestoreTo::External {
+        path: local_path,
+        explicit_dir,
+    })
+}
+
+/// Fail-Closed preflight for an external destination directory or parent path:
+/// refuses symlinks and non-directory ancestors.
+fn preflight_external_ancestor(path: &Path, expect_dir: bool) -> Result<()> {
+    let start = if expect_dir {
+        Some(path)
+    } else {
+        // If the exact file target exists and is a symlink or directory, reject it immediately.
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to restore onto symlink '{}' (Fail Closed)",
+                    path.display()
+                );
+            }
+            if meta.is_dir() {
+                anyhow::bail!(
+                    "destination '{}' is an existing directory, not a file path",
+                    path.display()
+                );
+            }
+        }
+        path.parent().filter(|p| !p.as_os_str().is_empty())
+    };
+
+    let mut probe = start;
+    while let Some(p) = probe {
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    anyhow::bail!(
+                        "invalid `--to` destination '{}': '{}' is a symlink or non-directory (Fail Closed)",
+                        path.display(),
+                        p.display()
+                    );
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                probe = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+            }
+            Err(err) => {
+                anyhow::bail!(
+                    "failed to inspect `--to` destination '{}' (at '{}'): {err}",
+                    path.display(),
+                    p.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Generate a non-colliding sibling filename (`<stem>_restored.<ext>`, `<stem>_restored_2.<ext>`, ...)
+/// when `--rename-on-conflict` is enabled.
+fn pick_non_conflicting_path(
+    base_abs: &Path,
+    base_rel: Option<&str>,
+    reserved: &HashSet<PathBuf>,
+) -> Result<(PathBuf, Option<String>)> {
+    let parent_abs = base_abs
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("cannot rename root path '{}'", base_abs.display()))?;
+    let file_name = base_abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid UTF-8 file name in '{}'", base_abs.display()))?;
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (file_name, None),
+    };
+    let rel_parent = base_rel.and_then(|r| r.rsplit_once('/').map(|(p, _)| p));
+
+    for idx in 1..=10_000u32 {
+        let candidate_name = match (idx, ext) {
+            (1, Some(e)) => format!("{stem}_restored.{e}"),
+            (1, None) => format!("{stem}_restored"),
+            (n, Some(e)) => format!("{stem}_restored_{n}.{e}"),
+            (n, None) => format!("{stem}_restored_{n}"),
+        };
+        let cand_abs = parent_abs.join(&candidate_name);
+        if !cand_abs.exists() && !reserved.contains(&cand_abs) {
+            let cand_rel = base_rel.map(|_| match rel_parent {
+                Some(p) if !p.is_empty() => format!("{p}/{candidate_name}"),
+                _ => candidate_name.clone(),
+            });
+            return Ok((cand_abs, cand_rel));
+        }
+    }
+    anyhow::bail!(
+        "exhausted 10,000 conflict-rename attempts for '{}'",
+        base_abs.display()
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_single_restore_dest(
+    db: &Database,
+    storage_map: &HashMap<&str, &StorageConfig>,
+    orig_storage_id: &str,
+    orig_rel_path: &str,
+    to_spec: Option<&ParsedRestoreTo>,
+    multi_target: bool,
+    multi_storage: bool,
+    rename_on_conflict: bool,
+    reserved_paths: &mut HashSet<PathBuf>,
+) -> Result<ResolvedRestoreDest> {
+    let orig_basename = orig_rel_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(orig_rel_path);
+
+    let (mut abs_path, mut vault_target, mut is_alternate_dest) = match to_spec {
+        None => {
+            let Some(&st) = storage_map.get(orig_storage_id) else {
+                anyhow::bail!("original storage '{orig_storage_id}' not configured");
+            };
+            if !st.allows_mutation() || st.tier == StorageTier::Backup || !st.root.is_dir() {
+                anyhow::bail!("original storage '{orig_storage_id}' is offline, backup, or read-only (Fail Closed)");
+            }
+            let expected_vid = st
+                .volume_id
+                .clone()
+                .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
+            if !verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok() {
+                anyhow::bail!("original storage '{orig_storage_id}' volume_id check failed (Fail Closed)");
+            }
+            let dst = safe_join_rel_path(&st.root, orig_rel_path, false)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            (
+                dst,
+                Some((orig_storage_id.to_string(), orig_rel_path.to_string())),
+                false,
+            )
+        }
+        Some(ParsedRestoreTo::Vault {
+            storage_id,
+            rel_path,
+            explicit_dir,
+        }) => {
+            let Some(&st) = storage_map.get(storage_id.as_str()) else {
+                anyhow::bail!("destination storage '{storage_id}' not configured");
+            };
+            if !st.allows_mutation() || st.tier == StorageTier::Backup {
+                anyhow::bail!(
+                    "refusing to restore into protected storage '{}' (tier={}, access_mode={}, backup_mode={}; Fail Closed)",
+                    st.id,
+                    st.tier,
+                    st.access_mode,
+                    st.backup_mode
+                );
+            }
+            if !st.root.is_dir() {
+                anyhow::bail!(
+                    "destination storage '{}' is offline/inaccessible ({}; Fail Closed)",
+                    st.id,
+                    st.root.display()
+                );
+            }
+            let expected_vid = st
+                .volume_id
+                .clone()
+                .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
+            if !verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok() {
+                anyhow::bail!(
+                    "destination storage '{}' volume_id check failed (Fail Closed)",
+                    st.id
+                );
+            }
+
+            let existing_target = if rel_path.is_empty() {
+                st.root.clone()
+            } else {
+                safe_join_rel_path(&st.root, rel_path, false)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+            };
+            if multi_target && existing_target.is_file() {
+                anyhow::bail!(
+                    "multiple targets require a directory destination, but '{}' is an existing file",
+                    existing_target.display()
+                );
+            }
+            let is_dir_target =
+                *explicit_dir || rel_path.is_empty() || multi_target || existing_target.is_dir();
+
+            let target_rel = if is_dir_target {
+                let sub = if multi_target {
+                    if multi_storage {
+                        format!("{orig_storage_id}/{orig_rel_path}")
+                    } else {
+                        orig_rel_path.to_string()
+                    }
+                } else {
+                    orig_basename.to_string()
+                };
+                if rel_path.is_empty() {
+                    sub
+                } else {
+                    format!("{rel_path}/{sub}")
+                }
+            } else {
+                rel_path.clone()
+            };
+
+            let dst = safe_join_rel_path(&st.root, &target_rel, false)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let alt = !(storage_id == orig_storage_id && target_rel == orig_rel_path);
+            (dst, Some((storage_id.clone(), target_rel)), alt)
+        }
+        Some(ParsedRestoreTo::External { path, explicit_dir }) => {
+            if multi_target && path.is_file() {
+                anyhow::bail!(
+                    "multiple targets require a directory destination, but '{}' is an existing file",
+                    path.display()
+                );
+            }
+            let is_dir_target = *explicit_dir || multi_target || path.is_dir();
+            preflight_external_ancestor(path, is_dir_target)?;
+
+            let dst = if is_dir_target {
+                let sub = if multi_target {
+                    if multi_storage {
+                        format!("{orig_storage_id}/{orig_rel_path}")
+                    } else {
+                        orig_rel_path.to_string()
+                    }
+                } else {
+                    orig_basename.to_string()
+                };
+                safe_join_rel_path(path, &sub, false).map_err(|e| anyhow::anyhow!("{e}"))?
+            } else {
+                path.clone()
+            };
+            (dst, None, true)
+        }
+    };
+
+    let mut conflict_renamed = false;
+    if rename_on_conflict && (abs_path.exists() || reserved_paths.contains(&abs_path)) {
+        let base_rel = vault_target.as_ref().map(|(_, r)| r.as_str());
+        let (new_abs, new_rel) =
+            pick_non_conflicting_path(&abs_path, base_rel, reserved_paths)?;
+        abs_path = new_abs;
+        if let (Some((st_id, _)), Some(r)) = (vault_target.as_mut(), new_rel) {
+            *vault_target.as_mut().unwrap() = (st_id.clone(), r);
+        }
+        is_alternate_dest = true;
+        conflict_renamed = true;
+    }
+    reserved_paths.insert(abs_path.clone());
+
+    Ok(ResolvedRestoreDest {
+        abs_path,
+        vault_target,
+        is_alternate_dest,
+        conflict_renamed,
+    })
+}
+
+/// Build `VaultRestoreDest` metadata from a newly restored file on disk.
+pub(crate) fn build_vault_restore_dest(
+    storage_id: &str,
+    rel_path: &str,
+    abs_path: &Path,
+    fallback_byte_size: i64,
+) -> VaultRestoreDest {
+    let file_name = abs_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rel_path.rsplit('/').next().unwrap_or(rel_path).to_string());
+    let (file_stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s.to_string(), e.to_ascii_lowercase()),
+        _ => (file_name.clone(), String::new()),
+    };
+    let (byte_size, mtime_ns) = match std::fs::metadata(abs_path) {
+        Ok(meta) => {
+            let sz = meta.len() as i64;
+            let mt = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0);
+            (sz, mt)
+        }
+        Err(_) => (fallback_byte_size, 0),
+    };
+    VaultRestoreDest {
+        storage_id: storage_id.to_string(),
+        rel_path: rel_path.to_string(),
+        file_name,
+        file_stem,
+        ext,
+        byte_size,
+        mtime_ns,
     }
 }
 
@@ -272,11 +699,20 @@ pub(crate) fn cmd_trash(
     let has_mutation = args.put
         || args.restore.is_some()
         || args.restore_all
+        || args.quarantine.is_some()
+        || args.quarantine_all
         || args.delete.is_some()
         || args.clean;
     if args.list && has_mutation {
         anyhow::bail!(
-            "cannot combine `--list` with `--put`, `--restore`, `--restore-all`, `--delete`, or `--clean`"
+            "cannot combine `--list` with `--put`, `--restore`, `--restore-all`, `--quarantine`, `--quarantine-all`, `--delete`, or `--clean`"
+        );
+    }
+    if (args.to.is_some() || args.rename_on_conflict)
+        && !(args.restore.is_some() || args.restore_all)
+    {
+        anyhow::bail!(
+            "`--to` and `--rename-on-conflict` require `--restore <SPEC>` or `--restore-all`"
         );
     }
     if args.put {
@@ -287,6 +723,19 @@ pub(crate) fn cmd_trash(
             config_path,
             args.restore.as_deref(),
             args.restore_all,
+            args.to.as_deref(),
+            args.rename_on_conflict,
+            args.dry_run,
+            args.yes,
+            quiet,
+            format,
+        );
+    }
+    if args.quarantine.is_some() || args.quarantine_all {
+        return cmd_trash_to_quarantine(
+            config_path,
+            args.quarantine.as_deref(),
+            args.quarantine_all,
             args.dry_run,
             args.yes,
             quiet,
@@ -876,10 +1325,13 @@ fn cmd_trash_put(
     print_trash_action_report(&report, format)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_trash_restore(
     config_path: &Path,
     spec: Option<&str>,
     all: bool,
+    to_dest: Option<&str>,
+    rename_on_conflict: bool,
     dry_run: bool,
     yes: bool,
     quiet: bool,
@@ -890,6 +1342,10 @@ fn cmd_trash_restore(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
+
+    let parsed_to = to_dest
+        .map(|raw| parse_restore_to_spec(raw, &cfg))
+        .transpose()?;
 
     let mut db = if dry_run {
         Database::open_read_only(&cfg.general.db_path)?
@@ -917,11 +1373,19 @@ fn cmd_trash_restore(
 
     if !dry_run && !yes && !targets.is_empty() && matches!(format, OutputFormat::Text) {
         let total_bytes: u64 = targets.iter().map(|r| r.byte_size.max(0) as u64).sum();
-        if !ux::confirm_yes_no(&format!(
-            "ゴミ箱のファイル {} 件（{}）を元の場所へ復元しますか？",
-            targets.len(),
-            human_bytes(total_bytes)
-        ))? {
+        let prompt = match to_dest {
+            Some(dest) => format!(
+                "ゴミ箱のファイル {} 件（{}）を指定先 `{dest}` へ復元しますか？",
+                targets.len(),
+                human_bytes(total_bytes)
+            ),
+            None => format!(
+                "ゴミ箱のファイル {} 件（{}）を元の場所へ復元しますか？",
+                targets.len(),
+                human_bytes(total_bytes)
+            ),
+        };
+        if !ux::confirm_yes_no(&prompt)? {
             println!("復元をキャンセルしました。");
             return Ok(());
         }
@@ -929,6 +1393,14 @@ fn cmd_trash_restore(
 
     let storage_map: HashMap<&str, &StorageConfig> =
         cfg.storages.iter().map(|s| (s.id.as_str(), s)).collect();
+    let multi_target = all || targets.len() > 1;
+    let multi_storage = targets
+        .iter()
+        .map(|r| r.orig_storage_id.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+        > 1;
+    let mut reserved_paths: HashSet<PathBuf> = HashSet::new();
     let op_group_id = format!("trash-restore-{}", Utc::now().timestamp_millis());
     let mut report = TrashActionReport {
         action: "restore".into(),
@@ -966,61 +1438,18 @@ fn cmd_trash_restore(
     for rec in targets {
         pb.inc(1);
         let sz = rec.byte_size.max(0) as u64;
-        let Some(&st) = storage_map.get(rec.orig_storage_id.as_str()) else {
-            report.errors += 1;
-            report.items.push(TrashActionItemResult {
-                trash_record_id: Some(rec.id),
-                quarantine_record_id: None,
-                file_id: rec.file_id,
-                asset_id: rec.asset_id,
-                storage_id: rec.orig_storage_id,
-                rel_path: rec.orig_rel_path,
-                byte_size: sz,
-                is_last_copy: rec.is_last_copy,
-                status: "error".into(),
-                detail: Some("original storage not configured".into()),
-            });
-            continue;
-        };
-        if !st.allows_mutation() || !st.root.is_dir() {
-            report.errors += 1;
-            report.items.push(TrashActionItemResult {
-                trash_record_id: Some(rec.id),
-                quarantine_record_id: None,
-                file_id: rec.file_id,
-                asset_id: rec.asset_id,
-                storage_id: rec.orig_storage_id,
-                rel_path: rec.orig_rel_path,
-                byte_size: sz,
-                is_last_copy: rec.is_last_copy,
-                status: "error".into(),
-                detail: Some("original storage is offline or read-only (Fail Closed)".into()),
-            });
-            continue;
-        }
-        let expected_vid = st
-            .volume_id
-            .clone()
-            .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-        if !verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok() {
-            report.errors += 1;
-            report.items.push(TrashActionItemResult {
-                trash_record_id: Some(rec.id),
-                quarantine_record_id: None,
-                file_id: rec.file_id,
-                asset_id: rec.asset_id,
-                storage_id: rec.orig_storage_id,
-                rel_path: rec.orig_rel_path,
-                byte_size: sz,
-                is_last_copy: rec.is_last_copy,
-                status: "error".into(),
-                detail: Some("original storage volume_id check failed (Fail Closed)".into()),
-            });
-            continue;
-        }
-
-        let dst_abs = match safe_join_rel_path(&st.root, &rec.orig_rel_path, false) {
-            Ok(p) => p,
+        let resolved = match resolve_single_restore_dest(
+            &db,
+            &storage_map,
+            &rec.orig_storage_id,
+            &rec.orig_rel_path,
+            parsed_to.as_ref(),
+            multi_target,
+            multi_storage,
+            rename_on_conflict,
+            &mut reserved_paths,
+        ) {
+            Ok(r) => r,
             Err(err) => {
                 report.errors += 1;
                 report.items.push(TrashActionItemResult {
@@ -1033,11 +1462,12 @@ fn cmd_trash_restore(
                     byte_size: sz,
                     is_last_copy: rec.is_last_copy,
                     status: "error".into(),
-                    detail: Some(err),
+                    detail: Some(err.to_string()),
                 });
                 continue;
             }
         };
+
         let src_trash = PathBuf::from(&rec.trash_path);
         if !src_trash.is_file() {
             report.errors += 1;
@@ -1056,9 +1486,27 @@ fn cmd_trash_restore(
             continue;
         }
         let algo = parse_hash_algo_str(&rec.hash_algo);
+        let dest_detail = if resolved.is_alternate_dest {
+            let mut note = format!("-> {}", resolved.display_label());
+            if resolved.vault_target.is_none() {
+                note.push_str(" (external)");
+            }
+            if resolved.conflict_renamed {
+                note.push_str(" (renamed on conflict)");
+            }
+            Some(note)
+        } else {
+            None
+        };
 
         if dry_run {
-            match move_file_to_hidden_box(&src_trash, &dst_abs, algo, &rec.hash_hex, true) {
+            match move_file_to_hidden_box(
+                &src_trash,
+                &resolved.abs_path,
+                algo,
+                &rec.hash_hex,
+                true,
+            ) {
                 Ok(()) => {
                     report.would_apply += 1;
                     report.total_bytes += sz;
@@ -1072,7 +1520,7 @@ fn cmd_trash_restore(
                         byte_size: sz,
                         is_last_copy: rec.is_last_copy,
                         status: "would_restore".into(),
-                        detail: None,
+                        detail: dest_detail,
                     });
                 }
                 Err(err) => {
@@ -1094,6 +1542,10 @@ fn cmd_trash_restore(
             continue;
         }
 
+        let (dst_storage_id, dst_rel_path) = match &resolved.vault_target {
+            Some((st_id, rel)) => (Some(st_id.clone()), Some(rel.clone())),
+            None => (None, Some(resolved.abs_path.to_string_lossy().into_owned())),
+        };
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
             op_type: "trash_restore".to_string(),
@@ -1103,8 +1555,8 @@ fn cmd_trash_restore(
             file_id: rec.file_id,
             src_storage_id: Some(rec.orig_storage_id.clone()),
             src_rel_path: Some(rec.trash_path.clone()),
-            dst_storage_id: Some(rec.orig_storage_id.clone()),
-            dst_rel_path: Some(rec.orig_rel_path.clone()),
+            dst_storage_id,
+            dst_rel_path,
             expected_algo: Some(rec.hash_algo.clone()),
             expected_hash: (!rec.hash_hex.is_empty()).then_some(rec.hash_hex.clone()),
             actual_hash: None,
@@ -1112,22 +1564,40 @@ fn cmd_trash_restore(
             error_message: None,
         })?;
 
-        match move_file_to_hidden_box(&src_trash, &dst_abs, algo, &rec.hash_hex, false) {
+        match move_file_to_hidden_box(
+            &src_trash,
+            &resolved.abs_path,
+            algo,
+            &rec.hash_hex,
+            false,
+        ) {
             Ok(()) => {
-                db.commit_trash_restore(rec.id, Some(jid))?;
+                let commit_mode = if !resolved.is_alternate_dest {
+                    RestoreCommitMode::Original
+                } else if let Some((dst_st, dst_rel)) = &resolved.vault_target {
+                    RestoreCommitMode::VaultPath(build_vault_restore_dest(
+                        dst_st,
+                        dst_rel,
+                        &resolved.abs_path,
+                        rec.byte_size,
+                    ))
+                } else {
+                    RestoreCommitMode::External
+                };
+                let restored_fid = db.commit_trash_restore_ex(rec.id, &commit_mode, Some(jid))?;
                 report.succeeded += 1;
                 report.total_bytes += sz;
                 report.items.push(TrashActionItemResult {
                     trash_record_id: Some(rec.id),
                     quarantine_record_id: None,
-                    file_id: rec.file_id,
+                    file_id: restored_fid.or(rec.file_id),
                     asset_id: rec.asset_id,
                     storage_id: rec.orig_storage_id,
                     rel_path: rec.orig_rel_path,
                     byte_size: sz,
                     is_last_copy: rec.is_last_copy,
                     status: "restored".into(),
-                    detail: None,
+                    detail: dest_detail,
                 });
             }
             Err(err) => {
@@ -1678,6 +2148,307 @@ pub(crate) fn cmd_quarantine_to_trash(
                     rel_path: rec.orig_rel_path,
                     byte_size: sz,
                     is_last_copy,
+                    status: "error".into(),
+                    detail: Some(msg),
+                });
+            }
+        }
+    }
+
+    if report.succeeded > 0 {
+        refresh_summaries_with_spinner(&db, quiet);
+    }
+
+    print_trash_action_report(&report, format)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_trash_to_quarantine(
+    config_path: &Path,
+    spec: Option<&str>,
+    all: bool,
+    dry_run: bool,
+    yes: bool,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    if spec.is_none() && !all {
+        anyhow::bail!(
+            "specify trash record ID(s) (`--quarantine <SPEC>`, e.g. `1-5,10`) or `--quarantine-all`"
+        );
+    }
+    let cfg = Config::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+    if !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+
+    let mut db = if dry_run {
+        Database::open_read_only(&cfg.general.db_path)?
+    } else {
+        let db = Database::open(&cfg.general.db_path)?;
+        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
+        db
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let targets = if all {
+        db.list_trash_records(true, false, &now, None)?
+    } else {
+        let ids = parse_id_spec(spec.unwrap())?;
+        let mut selected = Vec::with_capacity(ids.len());
+        for tid in ids {
+            match db.get_trash_record(tid)? {
+                Some(r) if r.status == "trashed" => selected.push(r),
+                Some(r) => anyhow::bail!("trash record #{tid} is already '{}'", r.status),
+                None => anyhow::bail!("trash record #{tid} not found"),
+            }
+        }
+        selected
+    };
+
+    if !dry_run && !yes && !targets.is_empty() && matches!(format, OutputFormat::Text) {
+        let total_bytes: u64 = targets.iter().map(|r| r.byte_size.max(0) as u64).sum();
+        if !ux::confirm_yes_no(&format!(
+            "ゴミ箱のファイル {} 件（{}）を隔離（quarantine）へ戻しますか？",
+            targets.len(),
+            human_bytes(total_bytes)
+        ))? {
+            println!("隔離への移動をキャンセルしました。");
+            return Ok(());
+        }
+    }
+
+    let explicit_q_root: Option<PathBuf> = cfg
+        .storages
+        .iter()
+        .find(|s| s.tier == StorageTier::Quarantine && s.allows_mutation())
+        .map(|qs| qs.root.clone());
+    let storage_map: HashMap<&str, &StorageConfig> =
+        cfg.storages.iter().map(|s| (s.id.as_str(), s)).collect();
+    let op_stamp = Utc::now().format("%Y%m%dT%H%M%S_%3f").to_string();
+    let op_group_id = format!("trash-to-quarantine-{}", Utc::now().timestamp_millis());
+
+    let mut report = TrashActionReport {
+        action: "trash-to-quarantine".into(),
+        dry_run,
+        matched: targets.len(),
+        succeeded: 0,
+        would_apply: 0,
+        last_copy_count: targets.iter().filter(|r| r.is_last_copy).count(),
+        skipped: 0,
+        errors: 0,
+        total_bytes: 0,
+        deleted_orphan_assets: 0,
+        deleted_orphan_contents: 0,
+        items: Vec::new(),
+    };
+
+    let mut reserved_paths: HashSet<PathBuf> = HashSet::new();
+
+    for rec in targets {
+        let sz = rec.byte_size.max(0) as u64;
+        if rec.file_id.is_none() || rec.content_id.is_none() {
+            report.errors += 1;
+            report.items.push(TrashActionItemResult {
+                trash_record_id: Some(rec.id),
+                quarantine_record_id: None,
+                file_id: rec.file_id,
+                asset_id: rec.asset_id,
+                storage_id: rec.orig_storage_id,
+                rel_path: rec.orig_rel_path,
+                byte_size: sz,
+                is_last_copy: rec.is_last_copy,
+                status: "error".into(),
+                detail: Some("trash record missing file_id or content_id (Fail Closed)".into()),
+            });
+            continue;
+        }
+        let Some(&st) = storage_map.get(rec.orig_storage_id.as_str()) else {
+            report.errors += 1;
+            report.items.push(TrashActionItemResult {
+                trash_record_id: Some(rec.id),
+                quarantine_record_id: None,
+                file_id: rec.file_id,
+                asset_id: rec.asset_id,
+                storage_id: rec.orig_storage_id,
+                rel_path: rec.orig_rel_path,
+                byte_size: sz,
+                is_last_copy: rec.is_last_copy,
+                status: "error".into(),
+                detail: Some("original storage not configured".into()),
+            });
+            continue;
+        };
+        if !st.allows_mutation() || !st.root.is_dir() {
+            report.errors += 1;
+            report.items.push(TrashActionItemResult {
+                trash_record_id: Some(rec.id),
+                quarantine_record_id: None,
+                file_id: rec.file_id,
+                asset_id: rec.asset_id,
+                storage_id: rec.orig_storage_id,
+                rel_path: rec.orig_rel_path,
+                byte_size: sz,
+                is_last_copy: rec.is_last_copy,
+                status: "error".into(),
+                detail: Some("original storage is offline or read-only (Fail Closed)".into()),
+            });
+            continue;
+        }
+        let src_trash = PathBuf::from(&rec.trash_path);
+        if !src_trash.is_file() {
+            report.errors += 1;
+            report.items.push(TrashActionItemResult {
+                trash_record_id: Some(rec.id),
+                quarantine_record_id: None,
+                file_id: rec.file_id,
+                asset_id: rec.asset_id,
+                storage_id: rec.orig_storage_id,
+                rel_path: rec.orig_rel_path,
+                byte_size: sz,
+                is_last_copy: rec.is_last_copy,
+                status: "error".into(),
+                detail: Some(format!("trashed file missing on disk: {}", src_trash.display())),
+            });
+            continue;
+        }
+
+        let (q_root, base_q_rel) = match explicit_q_root.as_ref() {
+            Some(qr) => (qr.clone(), format!("{}/{}", rec.orig_storage_id, rec.orig_rel_path)),
+            None => (st.root.join(QUARANTINE_DIR_NAME), rec.orig_rel_path.clone()),
+        };
+        let mut q_abs = match safe_join_rel_path(&q_root, &base_q_rel, false) {
+            Ok(p) => p,
+            Err(err) => {
+                report.errors += 1;
+                report.items.push(TrashActionItemResult {
+                    trash_record_id: Some(rec.id),
+                    quarantine_record_id: None,
+                    file_id: rec.file_id,
+                    asset_id: rec.asset_id,
+                    storage_id: rec.orig_storage_id,
+                    rel_path: rec.orig_rel_path,
+                    byte_size: sz,
+                    is_last_copy: rec.is_last_copy,
+                    status: "error".into(),
+                    detail: Some(err),
+                });
+                continue;
+            }
+        };
+        if q_abs.exists() || reserved_paths.contains(&q_abs) {
+            let stamped_rel = format!("{op_stamp}/{base_q_rel}");
+            match safe_join_rel_path(&q_root, &stamped_rel, false) {
+                Ok(p) => q_abs = p,
+                Err(err) => {
+                    report.errors += 1;
+                    report.items.push(TrashActionItemResult {
+                        trash_record_id: Some(rec.id),
+                        quarantine_record_id: None,
+                        file_id: rec.file_id,
+                        asset_id: rec.asset_id,
+                        storage_id: rec.orig_storage_id,
+                        rel_path: rec.orig_rel_path,
+                        byte_size: sz,
+                        is_last_copy: rec.is_last_copy,
+                        status: "error".into(),
+                        detail: Some(err),
+                    });
+                    continue;
+                }
+            }
+        }
+        reserved_paths.insert(q_abs.clone());
+        let q_abs_str = q_abs.to_string_lossy().into_owned();
+        let algo = parse_hash_algo_str(&rec.hash_algo);
+
+        if dry_run {
+            match move_file_to_hidden_box(&src_trash, &q_abs, algo, &rec.hash_hex, true) {
+                Ok(()) => {
+                    report.would_apply += 1;
+                    report.total_bytes += sz;
+                    report.items.push(TrashActionItemResult {
+                        trash_record_id: Some(rec.id),
+                        quarantine_record_id: None,
+                        file_id: rec.file_id,
+                        asset_id: rec.asset_id,
+                        storage_id: rec.orig_storage_id,
+                        rel_path: rec.orig_rel_path,
+                        byte_size: sz,
+                        is_last_copy: rec.is_last_copy,
+                        status: "would_quarantine".into(),
+                        detail: Some(q_abs_str),
+                    });
+                }
+                Err(err) => {
+                    report.errors += 1;
+                    report.items.push(TrashActionItemResult {
+                        trash_record_id: Some(rec.id),
+                        quarantine_record_id: None,
+                        file_id: rec.file_id,
+                        asset_id: rec.asset_id,
+                        storage_id: rec.orig_storage_id,
+                        rel_path: rec.orig_rel_path,
+                        byte_size: sz,
+                        is_last_copy: rec.is_last_copy,
+                        status: "error".into(),
+                        detail: Some(err.to_string()),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let jid = db.insert_journal_entry(&JournalEntryInput {
+            op_group_id: op_group_id.clone(),
+            op_type: "trash_to_quarantine".to_string(),
+            state: "planned".to_string(),
+            host_id: Some(cfg.host.id.clone()),
+            asset_id: rec.asset_id,
+            file_id: rec.file_id,
+            src_storage_id: Some(rec.orig_storage_id.clone()),
+            src_rel_path: Some(rec.trash_path.clone()),
+            dst_storage_id: None,
+            dst_rel_path: Some(q_abs_str.clone()),
+            expected_algo: Some(rec.hash_algo.clone()),
+            expected_hash: (!rec.hash_hex.is_empty()).then_some(rec.hash_hex.clone()),
+            actual_hash: None,
+            byte_size: Some(rec.byte_size),
+            error_message: None,
+        })?;
+
+        match move_file_to_hidden_box(&src_trash, &q_abs, algo, &rec.hash_hex, false) {
+            Ok(()) => {
+                let qid = db.commit_trash_to_quarantine(rec.id, &q_abs_str, Some(jid))?;
+                report.succeeded += 1;
+                report.total_bytes += sz;
+                report.items.push(TrashActionItemResult {
+                    trash_record_id: Some(rec.id),
+                    quarantine_record_id: Some(qid),
+                    file_id: rec.file_id,
+                    asset_id: rec.asset_id,
+                    storage_id: rec.orig_storage_id,
+                    rel_path: rec.orig_rel_path,
+                    byte_size: sz,
+                    is_last_copy: rec.is_last_copy,
+                    status: "quarantined".into(),
+                    detail: Some(q_abs_str),
+                });
+            }
+            Err(err) => {
+                let msg = format!("{err}");
+                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                report.errors += 1;
+                report.items.push(TrashActionItemResult {
+                    trash_record_id: Some(rec.id),
+                    quarantine_record_id: None,
+                    file_id: rec.file_id,
+                    asset_id: rec.asset_id,
+                    storage_id: rec.orig_storage_id,
+                    rel_path: rec.orig_rel_path,
+                    byte_size: sz,
+                    is_last_copy: rec.is_last_copy,
                     status: "error".into(),
                     detail: Some(msg),
                 });

@@ -215,10 +215,15 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--restore-all`: 隔離中の全ファイルを復元（`-n` でプレビュー）
   - `--trash <SPEC>`: 確認済みの不要な隔離ファイルをゴミ箱（`trash`）へ移動（単一・範囲 `10-20`・カンマ可、`-n` でプレビュー）
   - `--trash-all`: 隔離中の全ファイルをまとめてゴミ箱（`trash`）へ移動（`-n` でプレビュー）
+- 復元先カスタマイズオプション（`--restore` / `--restore-all` と併用）:
+  - `--to <DEST>`: 別フォルダまたは別名パスへ復元。Vault 内（`storage_id:rel_path` または書き込み可能管理ストレージ配下）なら新パスでカタログ DB を更新（Asset ID 維持）、Vault 外のローカルパスなら管理外取り出し（DB の `files` は `present` に戻さずレコードのみ完了）
+  - `--rename-on-conflict`: 復元先に既存ファイルがある場合に上書きせず `_restored` / `_restored_2` … を自動付与して衝突回避
 - 例:
   ```powershell
   wingpv quarantine
   wingpv quarantine --restore 12 -n
+  wingpv quarantine --restore 12 --rename-on-conflict -n
+  wingpv quarantine --restore 12 --to C:\tmp\check -n
   wingpv quarantine --trash 1-5 -n
   wingpv quarantine --trash-all -n
   ```
@@ -229,11 +234,15 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
 - アクションオプション:
   - `-l`, `--list`: ゴミ箱内のファイル一覧を表示（既定・読み取り専用。保持期限超過分がある場合は件数・容量を強調通知し、`EXPIRED` / `LAST COPY` を表示）
   - `--put`: 指定ファイル／Asset をゴミ箱へ移動（確認付き、`-n` でプレビュー。`[TARGET]` / `--file-id` / `--asset-id` と併用）
-  - `--restore <SPEC>`: 指定 ID（単一・範囲 `10-20`・カンマ可）のファイルを元パス・元 Asset ID へ復元（`-n` でプレビュー）
-  - `--restore-all`: ゴミ箱内の全ファイルを復元（`-n` でプレビュー）
+  - `--restore <SPEC>`: 指定 ID（単一・範囲 `10-20`・カンマ可）のファイルを元パス・元 Asset ID へ復元（`-n` でプレビュー、`--to` / `--rename-on-conflict` で別フォルダ・別名復元可）
+  - `--restore-all`: ゴミ箱内の全ファイルを復元（`-n` でプレビュー、`--to` / `--rename-on-conflict` 併用可）
+  - `--quarantine <SPEC>`: 指定 ID（単一・範囲 `10-20`・カンマ可）のファイルを隔離ボックス（`quarantine`）へ戻す（`quarantine` 経由・`--put` 経由いずれも可、`-n` でプレビュー）
+  - `--quarantine-all`: ゴミ箱内の全ファイルを隔離ボックス（`quarantine`）へ戻す（`-n` でプレビュー）
   - `--delete <SPEC>`: 指定 ID（単一・範囲 `10-20`・カンマ可）をゴミ箱から個別に完全削除（実ファイル＋DB・孤児掃除、`-n` でプレビュー）
   - `--clean`: ゴミ箱を空にする（完全削除＋DB・孤児掃除、`-n` でプレビュー）
-- 絞り込み・安全ガードオプション:
+- 復元先カスタマイズ・絞り込み・安全ガードオプション:
+  - `--to <DEST>`: `--restore` / `--restore-all` 時の別フォルダまたは別名パス指定（Vault 内 `storage_id:rel_path` なら DB 更新、Vault 外ローカルパスなら管理外取り出し）
+  - `--rename-on-conflict`: `--restore` / `--restore-all` 時に既存ファイルと衝突した場合、`_restored` / `_restored_2` … を自動付与して回避
   - `--expired`: `--list` / `--clean` を保持期限（`[trash].retention_days`、既定 90 日）超過分のみに限定
   - `--file-id <ID>` / `--asset-id <ID>`: `--put` 対象を ID 指定（複数指定可、`--asset-id` は RAW+JPEG+サイドカー一括）
   - `--allow-last-copy`: 他ストレージにコピーがない「最後の 1 コピー」を `--put` でゴミ箱へ入れる際の安全ガード解除（警告＋確認付き・ショートなし）
@@ -245,6 +254,9 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   wingpv trash
   wingpv trash --put ssd_hot_j:2026/2026_12_01/IMG_0099.CR3 -n
   wingpv trash --restore 5 -n
+  wingpv trash --restore 5 --rename-on-conflict -n
+  wingpv trash --restore 5 --to ssd_hot_j:recovered/IMG_0099_old.CR3 -n
+  wingpv trash --quarantine 5 -n
   wingpv trash --delete 1-3,7 -n
   wingpv trash --clean --expired -n
   wingpv trash --clean
