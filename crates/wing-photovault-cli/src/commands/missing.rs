@@ -1,5 +1,6 @@
 use crate::cli::*;
 use crate::common::*;
+use crate::ui;
 use std::path::Path;
 
 use anyhow::Result;
@@ -52,24 +53,33 @@ pub(crate) fn cmd_prune_missing(
             println!("{}", serde_json::to_string(&report)?);
         }
         OutputFormat::Text => {
+            let mut pager = ui::Pager::new();
             if list_mode {
-                println!(
-                    "Missing file records: {} (skipped_quarantined={}).",
-                    report.matched_files, report.skipped_quarantined
-                );
+                pager.line(format!(
+                    "{}: {} {}",
+                    ui::header("Missing file records"),
+                    ui::accent(&report.matched_files.to_string()),
+                    ui::dim(&format!("(skipped_quarantined={})", report.skipped_quarantined))
+                ))?;
             } else if report.dry_run {
-                println!(
-                    "[dry-run] Matched {} missing file record(s) eligible to prune (skipped_quarantined={}).",
-                    report.matched_files, report.skipped_quarantined
-                );
+                pager.line(format!(
+                    "{} Matched {} missing file record(s) eligible to prune {}",
+                    ui::badge("dry-run"),
+                    ui::accent(&report.matched_files.to_string()),
+                    ui::dim(&format!("(skipped_quarantined={})", report.skipped_quarantined))
+                ))?;
             } else {
-                println!(
-                    "Pruned {} missing file record(s) (orphan assets removed={}, orphan contents removed={}, skipped_quarantined={}).",
-                    report.deleted_files,
+                pager.line(format!(
+                    "{} {} missing file record(s)",
+                    ui::ok("Pruned"),
+                    ui::accent(&report.deleted_files.to_string()),
+                ))?;
+                pager.line(ui::dim(&format!(
+                    "  orphan assets removed={}  orphan contents removed={}  skipped_quarantined={}",
                     report.deleted_orphan_assets,
                     report.deleted_orphan_contents,
                     report.skipped_quarantined
-                );
+                )))?;
             }
             if !report.sample_paths.is_empty() {
                 let heading = if list_mode || report.dry_run {
@@ -77,21 +87,25 @@ pub(crate) fn cmd_prune_missing(
                 } else {
                     "Sample pruned paths:"
                 };
-                println!("{heading}");
+                pager.line(ui::section(heading))?;
                 for p in &report.sample_paths {
-                    println!("  - {p}");
+                    if !pager.line(format!("  - {}", ui::path(p)))? {
+                        return Ok(());
+                    }
                 }
-                if (report.sample_paths.len() as u64) < report.matched_files {
-                    println!(
+                if (report.sample_paths.len() as u64) < report.matched_files
+                    && !pager.line(ui::dim(&format!(
                         "  ... and {} more",
                         report.matched_files - report.sample_paths.len() as u64
-                    );
+                    )))?
+                {
+                    return Ok(());
                 }
             }
             if list_mode && report.matched_files > 0 {
-                println!(
-                    "\nTip: Run `wingpv missing --prune -n` to preview pruning, or `wingpv missing --prune` to remove these catalog entries (never touches disk)."
-                );
+                pager.line(ui::dim(
+                    "\nTip: Run `wingpv missing --prune -n` to preview pruning, or `wingpv missing --prune` to remove these catalog entries (never touches disk).",
+                ))?;
             }
         }
     }

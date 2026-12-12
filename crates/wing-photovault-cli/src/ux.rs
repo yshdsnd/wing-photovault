@@ -204,6 +204,10 @@ fn localized_global_arg_help(arg_id: &str, lang: UiLang) -> Option<&'static str>
         ("verbose", UiLang::En) => Some("Enable verbose logging on stderr"),
         ("quiet", UiLang::Ja) => Some("進捗・情報ログを抑制"),
         ("quiet", UiLang::En) => Some("Suppress informational logs on stderr"),
+        ("no_pager", UiLang::Ja) => Some("対話ページャー表示を無効化（パイプ・JSON 出力時は自動で無効）"),
+        ("no_pager", UiLang::En) => Some("Disable interactive pager (automatically disabled for pipes/JSON)"),
+        ("no_color", UiLang::Ja) => Some("ANSI カラー表示を無効化（NO_COLOR・パイプ・JSON 出力時も自動で無効）"),
+        ("no_color", UiLang::En) => Some("Disable ANSI color output (also respects NO_COLOR and pipes/JSON)"),
         _ => None,
     }
 }

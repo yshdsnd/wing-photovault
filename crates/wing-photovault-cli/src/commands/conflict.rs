@@ -1,6 +1,7 @@
 use crate::cli::*;
 use crate::common::*;
 use crate::trash::*;
+use crate::ui;
 use crate::ux;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -729,27 +730,37 @@ pub(crate) fn cmd_conflict_list(
             }
         }
         OutputFormat::Text => {
+            let mut pager = ui::Pager::new();
             if report.total_conflicts == 0 {
-                println!("No same-path differing-content conflicts found.");
+                pager.line("No same-path differing-content conflicts found.")?;
                 return Ok(());
             }
-            println!(
-                "Same-Path Conflicts: total={}  (src < backup: {}, src >= backup: {})",
-                report.total_conflicts, report.smaller_src_count, report.non_smaller_src_count
-            );
-            println!("\nBy Storage Pair:");
+            pager.line(format!(
+                "{}: total={}  {}",
+                ui::header("Same-Path Conflicts"),
+                ui::accent(&report.total_conflicts.to_string()),
+                ui::dim(&format!(
+                    "(src < backup: {}, src >= backup: {})",
+                    report.smaller_src_count, report.non_smaller_src_count
+                ))
+            ))?;
+            pager.line(format!("\n{}", ui::section("By Storage Pair:")))?;
             for p in &report.by_pair {
-                println!(
-                    "  - {} <- {} : {} conflict(s) (src < backup: {}, src >= backup: {})",
-                    p.src_storage_id,
-                    p.dst_storage_id,
-                    p.total_conflicts,
-                    p.smaller_src_count,
-                    p.non_smaller_src_count
-                );
+                if !pager.line(format!(
+                    "  - {} <- {} : {} conflict(s) {}",
+                    ui::path(&p.src_storage_id),
+                    ui::path(&p.dst_storage_id),
+                    ui::accent(&p.total_conflicts.to_string()),
+                    ui::dim(&format!(
+                        "(src < backup: {}, src >= backup: {})",
+                        p.smaller_src_count, p.non_smaller_src_count
+                    ))
+                ))? {
+                    return Ok(());
+                }
             }
             if !report.by_folder.is_empty() {
-                println!("\nBy Folder (top 15):");
+                pager.line(format!("\n{}", ui::section("By Folder (top 15):")))?;
                 let mut sorted_folders: Vec<&ConflictListFolderSummary> =
                     report.by_folder.iter().collect();
                 sorted_folders.sort_by(|a, b| {
@@ -758,17 +769,27 @@ pub(crate) fn cmd_conflict_list(
                         .then_with(|| a.folder.cmp(&b.folder))
                 });
                 for f in sorted_folders.iter().take(15) {
-                    println!(
-                        "  - {:>5}  {}  (backup: {}, src<bak={}, src>=bak={})",
-                        f.total_conflicts,
-                        fmt_vault_path(&f.src_storage_id, &f.folder),
-                        f.dst_storage_id,
-                        f.smaller_src_count,
-                        f.non_smaller_src_count
-                    );
+                    if !pager.line(format!(
+                        "  - {:>5}  {}",
+                        ui::accent(&f.total_conflicts.to_string()),
+                        ui::path(&fmt_vault_path(&f.src_storage_id, &f.folder)),
+                    ))? {
+                        return Ok(());
+                    }
+                    if !pager.line(ui::dim(&format!(
+                        "           backup: {}  (src<bak={}, src>=bak={})",
+                        f.dst_storage_id, f.smaller_src_count, f.non_smaller_src_count
+                    )))? {
+                        return Ok(());
+                    }
                 }
-                if sorted_folders.len() > 15 {
-                    println!("  ... and {} more folder(s)", sorted_folders.len() - 15);
+                if sorted_folders.len() > 15
+                    && !pager.line(ui::dim(&format!(
+                        "  ... and {} more folder(s)",
+                        sorted_folders.len() - 15
+                    )))?
+                {
+                    return Ok(());
                 }
             }
             let show_n = if limit == 0 {
@@ -777,7 +798,10 @@ pub(crate) fn cmd_conflict_list(
                 limit.min(report.items.len())
             };
             if show_n > 0 {
-                println!("\nSample Conflicts ({show_n} of {}):", report.items.len());
+                pager.line(format!(
+                    "\n{}",
+                    ui::section(&format!("Sample Conflicts ({show_n} of {}):", report.items.len()))
+                ))?;
                 for item in report.items.iter().take(show_n) {
                     let s_res = item.src_resolution.as_deref().unwrap_or("-");
                     let d_res = item.dst_resolution.as_deref().unwrap_or("-");
@@ -792,19 +816,25 @@ pub(crate) fn cmd_conflict_list(
                     let delta_note = if delta == 0 {
                         "same-bytes".to_string()
                     } else if delta > 0 {
-                        format!("+{}B", delta)
+                        format!("+{}", human_bytes(delta as u64))
                     } else {
-                        format!("-{}B", delta.unsigned_abs())
+                        format!("-{}", human_bytes(delta.unsigned_abs()))
                     };
                     let exif_tag = if item.src_missing_exif {
-                        " [src:EXIF欠損]"
+                        format!(" {}", ui::badge("src:EXIF欠損"))
                     } else {
-                        ""
+                        String::new()
                     };
-                    println!(
-                        "  - [{}] {}  src={} ({})  vs  {}={} ({})  [{} | copies={}v{}]{}",
-                        marker,
-                        fmt_vault_path(&item.src_storage_id, &item.rel_path),
+                    if !pager.line(format!(
+                        "  - {} {}{}",
+                        ui::badge(marker),
+                        ui::path(&fmt_vault_path(&item.src_storage_id, &item.rel_path)),
+                        exif_tag
+                    ))? {
+                        return Ok(());
+                    }
+                    if !pager.line(ui::dim(&format!(
+                        "      src {} ({})  vs  {} {} ({})  [{} | copies {}v{}]",
                         human_bytes(item.src_byte_size.max(0) as u64),
                         s_res,
                         item.dst_storage_id,
@@ -813,49 +843,60 @@ pub(crate) fn cmd_conflict_list(
                         delta_note,
                         item.src_copies,
                         item.dst_copies,
-                        exif_tag
-                    );
+                    )))? {
+                        return Ok(());
+                    }
                     if let Some(diag) = &item.diagnosis {
                         let diff_s = diag
                             .first_diff_offset
                             .map(|o| format!("0x{o:X} ({o} B)"))
                             .unwrap_or_else(|| "-".to_string());
-                        println!(
-                            "      diagnose: src={}  bak={}  first_diff={}  -> {}",
-                            diag.src_verdict.as_badge(),
-                            diag.dst_verdict.as_badge(),
+                        if !pager.line(format!(
+                            "      diagnose: src={}  bak={}  first_diff={}",
+                            ui::badge(diag.src_verdict.as_badge()),
+                            ui::badge(diag.dst_verdict.as_badge()),
                             diff_s,
-                            diag.recommended_action
-                        );
+                        ))? {
+                            return Ok(());
+                        }
+                        if !pager.line(ui::dim(&format!("      -> {}", diag.recommended_action)))? {
+                            return Ok(());
+                        }
                         for iss in &diag.src_issues {
-                            println!("        src! {iss}");
+                            if !pager.line(ui::err(&format!("        src! {iss}")))? {
+                                return Ok(());
+                            }
                         }
                         for iss in &diag.dst_issues {
-                            println!("        bak! {iss}");
+                            if !pager.line(ui::err(&format!("        bak! {iss}")))? {
+                                return Ok(());
+                            }
                         }
                     }
                 }
-                if report.items.len() > show_n {
-                    println!(
+                if report.items.len() > show_n
+                    && !pager.line(ui::dim(&format!(
                         "  ... and {} more (use `--limit 0` to show all)",
                         report.items.len() - show_n
-                    );
+                    )))?
+                {
+                    return Ok(());
                 }
             }
             if let Some(first_pair) = report.by_pair.first() {
-                println!("\nNext steps (preview with `-n`):");
-                println!(
+                pager.line(format!("\n{}", ui::section("Next steps (preview with `-n`):")))?;
+                pager.line(ui::dim(&format!(
                     "  wingpv conflict {} --backup {} --diagnose",
                     first_pair.src_storage_id, first_pair.dst_storage_id
-                );
-                println!(
+                )))?;
+                pager.line(ui::dim(&format!(
                     "  wingpv conflict {} --backup {} --resolve use-backup -n",
                     first_pair.src_storage_id, first_pair.dst_storage_id
-                );
-                println!(
+                )))?;
+                pager.line(ui::dim(&format!(
                     "  wingpv conflict {} --backup {} --resolve trash --only-corrupt --allow-last-copy -n",
                     first_pair.src_storage_id, first_pair.dst_storage_id
-                );
+                )))?;
             }
         }
     }

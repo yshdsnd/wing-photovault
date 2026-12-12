@@ -1,5 +1,6 @@
 use crate::cli::*;
 use crate::common::*;
+use crate::ui;
 use std::path::Path;
 
 use anyhow::Result;
@@ -34,47 +35,65 @@ pub(crate) fn cmd_duplicates(
             }
         }
         OutputFormat::Text => {
-            println!("Duplicate Groups     : {} (showing {})", report.total_groups, report.returned_groups);
-            println!(
-                "  - Actionable       : {} groups ({} redundant files, {} reclaimable)",
+            let mut pager = ui::Pager::new();
+            pager.line(format!(
+                "{} : {} (showing {})",
+                ui::header("Duplicate Groups"),
+                report.total_groups,
+                report.returned_groups
+            ))?;
+            pager.line(format!(
+                "  - {} : {} groups ({} redundant files, {} reclaimable)",
+                ui::warn("Actionable"),
                 report.actionable_groups,
                 report.actionable_redundant_files,
-                human_bytes(report.reclaimable_bytes.max(0) as u64)
-            );
-            println!(
-                "  - Protected only   : {} groups ({} total redundant files, {} total redundant)",
+                ui::accent(&human_bytes(report.reclaimable_bytes.max(0) as u64))
+            ))?;
+            pager.line(ui::dim(&format!(
+                "  - Protected only : {} groups ({} total redundant files, {} total redundant)",
                 report.protected_only_groups,
                 report.total_redundant_files,
                 human_bytes(report.total_redundant_bytes.max(0) as u64)
-            );
+            )))?;
             if report.groups.is_empty() {
                 if !filter.include_backups && filter.storage_id.is_none() {
-                    println!("\nNo actionable managed duplicates found. (Use --include-backups to also inspect within-storage duplicates on read-only/backup storages.)");
+                    pager.line("\nNo actionable managed duplicates found. (Use --include-backups to also inspect within-storage duplicates on read-only/backup storages.)")?;
                 } else {
-                    println!("\nNo duplicate files found.");
+                    pager.line("\nNo duplicate files found.")?;
                 }
             } else {
                 for (idx, g) in report.groups.iter().enumerate() {
                     let short_hash = &g.hash_hex[..g.hash_hex.len().min(12)];
-                    println!(
-                        "\n[{}] {} {} x{} ({}:{})  reclaimable={}  redundant={}",
-                        idx + 1,
-                        g.format,
+                    if !pager.blank()? {
+                        break;
+                    }
+                    if !pager.line(format!(
+                        "{} {} {} x{}  reclaimable={}",
+                        ui::accent(&format!("[{}]", idx + 1)),
+                        ui::section(&g.format),
                         human_bytes(g.byte_size.max(0) as u64),
                         g.total_copies,
+                        ui::accent(&human_bytes(g.reclaimable_bytes.max(0) as u64)),
+                    ))? {
+                        break;
+                    }
+                    if !pager.line(ui::dim(&format!(
+                        "    hash={}:{}  redundant={}",
                         g.hash_algo,
                         short_hash,
-                        human_bytes(g.reclaimable_bytes.max(0) as u64),
                         human_bytes(g.redundant_bytes.max(0) as u64),
-                    );
+                    )))? {
+                        break;
+                    }
                     for f in &g.files {
-                        println!(
-                            "  - [{:<9}] ({}/{}) {}",
-                            f.recommendation,
-                            f.tier,
-                            f.access_mode,
-                            fmt_vault_path(&f.storage_id, &f.rel_path)
-                        );
+                        if !pager.line(format!(
+                            "  - {} {} {}",
+                            ui::badge_padded(&f.recommendation, 9),
+                            ui::path(&fmt_vault_path(&f.storage_id, &f.rel_path)),
+                            ui::dim(&format!("({}/{})", f.tier, f.access_mode))
+                        ))? {
+                            return Ok(());
+                        }
                     }
                 }
             }

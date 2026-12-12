@@ -43,6 +43,14 @@ pub(crate) struct Cli {
     #[arg(short = 'q', long, global = true)]
     pub(crate) quiet: bool,
 
+    /// Disable interactive pager for long text output (automatically disabled for pipes/JSON)
+    #[arg(long = "no-pager", global = true)]
+    pub(crate) no_pager: bool,
+
+    /// Disable ANSI color output (also respects NO_COLOR env var and disables automatically for pipes/JSON)
+    #[arg(long = "no-color", global = true)]
+    pub(crate) no_color: bool,
+
     #[command(subcommand)]
     pub(crate) command: Commands,
 }

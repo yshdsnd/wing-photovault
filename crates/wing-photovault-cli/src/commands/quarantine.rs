@@ -1,6 +1,7 @@
 use crate::cli::*;
 use crate::common::*;
 use crate::trash::*;
+use crate::ui;
 use crate::ux;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -93,24 +94,40 @@ pub(crate) fn cmd_quarantine(
                 }
             }
             OutputFormat::Text => {
+                let mut pager = ui::Pager::new();
                 if rows.is_empty() {
-                    println!("No active quarantined files.");
+                    pager.line("No active quarantined files.")?;
                 } else {
-                    println!("Active Quarantined Files ({}):", rows.len());
+                    pager.line(ui::header(&format!(
+                        "Active Quarantined Files ({}):",
+                        rows.len()
+                    )))?;
                     for r in &rows {
                         let asset_disp = r
                             .asset_id
                             .map(|id| format!("#{id}"))
                             .unwrap_or_else(|| "-".to_string());
-                        println!(
-                            "  - #{} [{}] {} ({}, asset={})\n      -> {}",
-                            r.id,
-                            r.reason,
-                            fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path),
-                            human_bytes(r.byte_size.max(0) as u64),
-                            asset_disp,
-                            r.quarantine_path
-                        );
+                        if !pager.line(format!(
+                            "  - {} {}",
+                            ui::accent(&format!("#{}", r.id)),
+                            ui::badge(&r.reason),
+                        ))? {
+                            break;
+                        }
+                        if !pager.line(format!(
+                            "      {} {}",
+                            ui::path(&fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path)),
+                            ui::dim(&format!(
+                                "({}, asset={})",
+                                human_bytes(r.byte_size.max(0) as u64),
+                                asset_disp
+                            ))
+                        ))? {
+                            break;
+                        }
+                        if !pager.line(ui::dim(&format!("      -> {}", r.quarantine_path)))? {
+                            break;
+                        }
                     }
                 }
             }
@@ -581,32 +598,50 @@ pub(crate) fn cmd_quarantine(
             }
         }
         OutputFormat::Text => {
-            let prefix = if report.dry_run { "[dry-run] " } else { "" };
-            println!(
-                "{prefix}Quarantine -> {}: quarantined={} would_quarantine={} skipped_unsafe={} errors={} reclaimable={}",
-                report.quarantine_root,
+            let mut pager = ui::Pager::new();
+            let prefix = if report.dry_run {
+                format!("{} ", ui::badge("dry-run"))
+            } else {
+                String::new()
+            };
+            pager.line(format!(
+                "{prefix}{}  (reclaimable: {})",
+                ui::header("Quarantine"),
+                ui::accent(&human_bytes(report.bytes_reclaimed))
+            ))?;
+            pager.line(ui::dim(&format!(
+                "  root: {}",
+                report.quarantine_root
+            )))?;
+            pager.line(ui::dim(&format!(
+                "  quarantined={}  would_quarantine={}  skipped_unsafe={}  errors={}",
                 report.quarantined,
                 report.would_quarantine,
                 report.skipped_unsafe,
                 report.errors,
-                human_bytes(report.bytes_reclaimed)
-            );
+            )))?;
             for item in &report.items {
                 let qid = item
                     .quarantine_record_id
-                    .map(|i| format!(" (q#{i})"))
+                    .map(|i| format!(" {}", ui::accent(&format!("(q#{i})"))))
                     .unwrap_or_default();
-                println!(
-                    "  - [{:<16}] {}{}",
-                    item.status,
-                    fmt_vault_path(&item.storage_id, &item.rel_path),
+                if !pager.line(format!(
+                    "  - {} {}{}",
+                    ui::badge_padded(&item.status, 16),
+                    ui::path(&fmt_vault_path(&item.storage_id, &item.rel_path)),
                     qid
-                );
-                if !item.quarantine_path.is_empty() {
-                    println!("      -> {}", item.quarantine_path);
+                ))? {
+                    break;
+                }
+                if !item.quarantine_path.is_empty()
+                    && !pager.line(ui::dim(&format!("      -> {}", item.quarantine_path)))?
+                {
+                    break;
                 }
                 if let Some(detail) = item.detail.as_deref() {
-                    println!("      — {detail}");
+                    if !pager.line(ui::dim(&format!("      — {detail}")))? {
+                        break;
+                    }
                 }
             }
         }
@@ -849,29 +884,38 @@ pub(crate) fn cmd_restore(
             }
         }
         OutputFormat::Text => {
-            let prefix = if report.dry_run { "[dry-run] " } else { "" };
-            println!(
-                "{prefix}Restore: restored={} would_restore={} errors={}",
-                report.restored, report.would_restore, report.errors
-            );
+            let mut pager = ui::Pager::new();
+            let prefix = if report.dry_run {
+                format!("{} ", ui::badge("dry-run"))
+            } else {
+                String::new()
+            };
+            pager.line(format!(
+                "{prefix}{}: restored={}  would_restore={}  errors={}",
+                ui::header("Restore"),
+                report.restored,
+                report.would_restore,
+                report.errors
+            ))?;
             for item in &report.items {
-                let detail = item
-                    .detail
-                    .as_deref()
-                    .map(|d| format!(" — {d}"))
-                    .unwrap_or_default();
                 let asset_disp = item
                     .asset_id
                     .map(|id| format!("#{id}"))
                     .unwrap_or_else(|| "-".to_string());
-                println!(
-                    "  - [{:<13}] q#{} -> {} (asset={}){}",
-                    item.status,
-                    item.quarantine_record_id,
-                    fmt_vault_path(&item.orig_storage_id, &item.orig_rel_path),
-                    asset_disp,
-                    detail
-                );
+                if !pager.line(format!(
+                    "  - {} {} -> {} {}",
+                    ui::badge_padded(&item.status, 13),
+                    ui::accent(&format!("q#{}", item.quarantine_record_id)),
+                    ui::path(&fmt_vault_path(&item.orig_storage_id, &item.orig_rel_path)),
+                    ui::dim(&format!("(asset={asset_disp})"))
+                ))? {
+                    break;
+                }
+                if let Some(detail) = item.detail.as_deref() {
+                    if !pager.line(ui::dim(&format!("      — {detail}")))? {
+                        break;
+                    }
+                }
             }
         }
     }
