@@ -799,9 +799,17 @@ pub(crate) struct ImportArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct BackupArgs {
-    /// 優先バックアップ対象（`<storage>` または `<storage>:<相対フォルダ>`、例: `ssd_hot_j:2026/2026_12_01_Tsuiki`）
+    /// 優先バックアップ対象（`<storage>` または `<storage>:<パス/パターン>`、ワイルドカード `*`/`?` 可。例: `ssd_hot_j:2026/*Tsuiki*`）
     #[arg(value_name = "TARGET")]
     pub(crate) target: Option<String>,
+
+    /// 相対パスに対する部分一致またはワイルドカード（`*`, `?`）絞り込み（先頭 `/` でルート固定、例: `Tsuiki`, `/2026/*.CR3`）
+    #[arg(long = "path", alias = "path-contains", value_name = "PATTERN")]
+    pub(crate) path_contains: Option<String>,
+
+    /// 相対パスに対する正規表現絞り込み（大文字小文字無視、`(?-i)` で区別）
+    #[arg(long = "path-regex", alias = "path-rx", value_name = "REGEX")]
+    pub(crate) path_regex: Option<String>,
 
     /// 同期先 Managed Backup（または `--restore` 時の復元先管理ストレージ／ティア `hot`/`warm`/`archive`）を指定
     #[arg(long)]

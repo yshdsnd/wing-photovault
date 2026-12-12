@@ -101,11 +101,13 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   ```
 
 ### `wingpv backup [TARGET]`
-未バックアップのファイルを Managed Backup ストレージへハッシュ検証付きで同期します（`read_only` / `external` ストレージには絶対書き込みません）。`[TARGET]`（`<storage>:/<path>`）を指定すると特定フォルダだけ優先バックアップできます。
+未バックアップのファイルを Managed Backup ストレージへハッシュ検証付きで同期します（`read_only` / `external` ストレージには絶対書き込みません）。`[TARGET]`（`<storage>:<パス/パターン>`、ワイルドカード `*`/`?` 可）や `--path` / `--path-regex` で特定のファイルやフォルダだけ優先バックアップできます。
 - 共通グループ: `[G]` `[M]` `[P]`
 - 固有オプション:
+  - `--path <PATTERN>`（エイリアス `--path-contains`）: 相対パスに対する部分一致またはワイルドカード（`*`, `?`）絞り込み（先頭 `/` でルート固定、ストレージ横断可、`--restore` 時にも有効）
+  - `--path-regex <REGEX>`（エイリアス `--path-rx`）: 相対パスに対する正規表現絞り込み（大文字小文字無視、`(?-i)` で区別可、`--restore` 時にも有効）
   - `--to <STORAGE_ID|hot|warm|archive>`: バックアップ先 Managed Backup（または `--restore` 時の復元先管理ストレージ／ティア自動選択）を指定（省略時は各 `backup_domain` のオンライン書込可能 Managed Backup）
-  - `--restore [BACKUP_STORAGE[:path]]`: 媒体故障・誤削除・作業用呼び戻し時に、バックアップストレージから `--to <DST|hot|warm|archive>` へ元パス構造・Asset ID を維持したまま非破壊コピー復元＆DB 登録を実行（日付指定時はターゲット省略でオンラインバックアップを自動選択、`-n` でプレビュー）
+  - `--restore [BACKUP_STORAGE[:path]]`: 媒体故障・誤削除・作業用呼び戻し時に、バックアップストレージから `--to <DST|hot|warm|archive>` へ元パス構造・Asset ID を維持したまま非破壊コピー復元＆DB 登録を実行（日付または `--path` / `--path-regex` 指定時はターゲット省略でオンラインバックアップを自動選択、`<BACKUP>:<パターン>` のワイルドカードも可、`-n` でプレビュー）
   - `--date <DATE>` / `--since <DATE>` / `--until <DATE>`: `--restore` 時の撮影日絞り込み（`YYYY`, `YYYY-MM`, `YYYY-MM-DD`）
   - `--skip-exported`: 親 Asset の原本が宛先障害ドメインにバックアップ済みの場合のみ、`role = 'exported'` 派生ファイルを安全スキップ
   - `--no-sidecars`: `.xmp` / `.thm` サイドカーを除外（既定: 同梱）
@@ -118,9 +120,11 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   ```powershell
   wingpv backup -n
   wingpv backup --to nas_backup_eagle --skip-exported
-  wingpv backup ssd_hot_j:/2026/2026_12_01_Tsuiki -n
-  wingpv backup --restore nas_backup_eagle:/2024/ --to hdd_archive_f -n
+  wingpv backup ssd_hot_j:2026/*Tsuiki* -n
+  wingpv backup --path "2026/*.CR3" -n
+  wingpv backup --restore nas_backup_eagle:2024/*Tsuiki* --to hdd_archive_f -n
   wingpv backup --restore --date 2024-11-03 --to hot -n
+  wingpv backup --restore --path "Tsuiki" --to hot -n
   ```
 
 ### `wingpv find [TARGET]`

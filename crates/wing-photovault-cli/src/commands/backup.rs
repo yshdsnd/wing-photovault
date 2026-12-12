@@ -29,6 +29,8 @@ pub(crate) struct SyncBackupOpts<'a> {
     pub(crate) dst_storage_id: &'a str,
     pub(crate) from_storage_id: Option<&'a str>,
     pub(crate) from_path_prefix: Option<&'a str>,
+    pub(crate) path_contains: Option<&'a str>,
+    pub(crate) path_regex: Option<&'a str>,
     pub(crate) include_sidecars: bool,
     pub(crate) skip_exported: bool,
     pub(crate) limit: Option<usize>,
@@ -143,11 +145,13 @@ pub(crate) fn cmd_sync_backup(
 
     let dst_domain = dst_storage.effective_backup_domain().to_string();
 
-    let candidates = db.select_sync_backup_candidates(
+    let candidates = db.select_sync_backup_candidates_filtered(
         &dst_storage.id,
         &dst_domain,
         opts.from_storage_id,
         opts.from_path_prefix,
+        opts.path_contains,
+        opts.path_regex,
         opts.include_sidecars,
         opts.skip_exported,
         opts.limit,
@@ -796,6 +800,8 @@ pub(crate) fn cmd_backup(
                     dst_storage_id: &st.id,
                     from_storage_id: from_filter,
                     from_path_prefix,
+                    path_contains: args.path_contains.as_deref(),
+                    path_regex: args.path_regex.as_deref(),
                     include_sidecars,
                     skip_exported: args.skip_exported,
                     limit,
@@ -909,9 +915,13 @@ pub(crate) fn cmd_backup_restore(
 
     // Resolve backup source: explicit `<BACKUP[:path]>` or `"auto"` (selects highest-priority online backup with matches).
     let (backup_st, path_prefix, candidates) = if restore_spec.eq_ignore_ascii_case("auto") {
-        if from_date.is_none() && to_date.is_none() {
+        if from_date.is_none()
+            && to_date.is_none()
+            && args.path_contains.is_none()
+            && args.path_regex.is_none()
+        {
             anyhow::bail!(
-                "`--restore` without `<BACKUP[:path]>` requires `--date`, `--since`, or `--until` (Fail Closed)"
+                "`--restore` without `<BACKUP[:path]>` requires `--date`, `--since`, `--until`, `--path`, or `--path-regex` (Fail Closed)"
             );
         }
         let mut online_backups: Vec<&StorageConfig> = cfg
@@ -937,9 +947,11 @@ pub(crate) fn cmd_backup_restore(
         let mut found: Option<(&StorageConfig, Vec<wing_photovault_db::SyncBackupCandidateRow>)> =
             None;
         for b in online_backups {
-            let cands = db_ro.select_backup_restore_candidates_range(
+            let cands = db_ro.select_backup_restore_candidates_filtered(
                 &b.id,
                 None,
+                args.path_contains.as_deref(),
+                args.path_regex.as_deref(),
                 from_date.as_deref(),
                 to_date.as_deref(),
                 !args.no_sidecars,
@@ -951,7 +963,7 @@ pub(crate) fn cmd_backup_restore(
             }
         }
         let Some((b, cands)) = found else {
-            anyhow::bail!("no matching files found on any online backup storage for the given date filter");
+            anyhow::bail!("no matching files found on any online backup storage for the given filter");
         };
         (b, None, cands)
     } else {
@@ -975,9 +987,11 @@ pub(crate) fn cmd_backup_restore(
             );
         }
         let db_ro = Database::open_read_only(&cfg.general.db_path)?;
-        let cands = db_ro.select_backup_restore_candidates_range(
+        let cands = db_ro.select_backup_restore_candidates_filtered(
             &backup_st.id,
             path_prefix.as_deref(),
+            args.path_contains.as_deref(),
+            args.path_regex.as_deref(),
             from_date.as_deref(),
             to_date.as_deref(),
             !args.no_sidecars,
