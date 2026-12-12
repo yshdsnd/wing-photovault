@@ -1,14 +1,28 @@
 # WING PhotoVault — 現在の開発ステータス (`STATUS.md`)
 
-- Last Updated: 2026-12-11
-- Current Phase: **Phase 5 開始（Phase 1〜4.5 完了済み・`main` 直接 push 禁止／PR 必須運用）**
-- Branch: `main`（ワークスペース **92 テスト**＋実画像コーパス E2E 1 本＋UI 7 テスト全合格 / `cargo clippy --workspace --all-targets -- -D warnings` ＆ UI clippy 警告 0 / Schema v10）
+- Last Updated: 2026-12-12
+- **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
+- ワークスペース103件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
 
-> - これからの予定（Phase 5〜7）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
+> - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
 > - **UX・応答性の基本姿勢**: **「遅い」「待たされる」「今何をしているか分からない」「どこまで進んだか分からない」を徹底的に排除する。**
 
 ---
+
+## Phase 5 の進捗
+
+| 処理 | 改善前 | 改善後 |
+|---|---:|---:|
+| find 先頭100件 | 2.47秒 | 1.41秒 |
+| find 次の100件 | 2.49秒 | 1.43秒 |
+| カメラ＋レンズ検索 | 1.89秒 | 1.44秒 |
+| 標準キャッシュ再生成 | 7.77秒 | 6.06秒 |
+
+実DBコピー（219,628 Asset、428,540 Content、1,211,727 files）を使ったrelease版DB APIの計測。検索は5周中2〜5周目の中央値、再生成は各1回の参考値。OSキャッシュは消去していない。[検索の計測条件と詳細](benchmarks/find-2026-12-12.md)
+
+- 件数制限付き検索は対象IDを先に選び、詳細取得をページ内に限定した。一時ソートは残っている。
+- 標準集計はstatusの計算結果をstatsでも再利用する。世代が変わった結果は保存せず、3種類のキャッシュを同一トランザクションで更新する。命中時は繰り返し計測で各1ms未満。失効条件の見直しは今後の作業。
 
 ## 1. 完了済み機能サマリー（Phase 1〜4.5）
 
@@ -34,7 +48,7 @@
 - 標準設定探索順（`--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ OS 標準データ領域）、インストーラー（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）
 
 ### テスト・品質保証基盤
-- **自動テスト**: ワークスペース 92 テスト（`e2e_comprehensive.rs` 7 本の連鎖 E2E・`cli_e2e.rs` 3 本・CLI 23 本・Core 35 本・DB 24 本）＋実画像コーパス E2E 1 本（`e2e_real_corpus.rs`、CR2/CR3/JPG/Enhanced DNG 18 ファイル）＋UI 7 テスト
+- **自動テスト** ワークスペース103件（CLI 31、CLI E2E 3、包括E2E 8、Core 35、DB 26）。別途、実画像コーパスE2E 1件とMini UI 7件。
 - **ブラインドテスト基盤**: ソース非公開・期待値非開示の ZIP キット一式（`scripts/blind-test-package.ps1` / `blind-test-init.ps1` / `blind-test-verify.ps1`、`docs/templates/BLIND_TEST_MISSION.md` / `test-env.psd1`、`docs/BLIND_TEST_ANSWER_KEY.md`）。別マシン実機（5 ストレージ＋SMB 2 台）で通常 M01〜M16 ＆敵対的 T01〜T20 を完走し、P0=0・発見した 19 件すべてを修正＆回帰テスト化済み（PR #8〜#12）。
 
 ---
