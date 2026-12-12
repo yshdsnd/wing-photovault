@@ -16,7 +16,7 @@ use wing_photovault_db::{
 
 use crate::{
     human_bytes, parse_hash_algo_str, refresh_summaries_with_spinner,
-    resolve_storage_and_path_target, ux, OutputFormat, TrashArgs,
+    resolve_storage_and_path_target, ui, ux, OutputFormat, TrashArgs,
 };
 
 const MAX_SPEC_IDS: usize = 100_000;
@@ -194,49 +194,62 @@ fn print_trash_action_report(report: &TrashActionReport, format: OutputFormat) -
             }
         }
         OutputFormat::Text => {
-            let prefix = if report.dry_run { "[dry-run] " } else { "" };
-            println!(
-                "{prefix}Trash ({}): matched={} succeeded={} would_apply={} bytes={} last_copy={} skipped={} errors={}",
-                report.action,
+            let mut pager = ui::Pager::new();
+            let prefix = if report.dry_run {
+                format!("{} ", ui::badge("dry-run"))
+            } else {
+                String::new()
+            };
+            pager.line(format!(
+                "{prefix}{}  ({})",
+                ui::header(&format!("Trash ({})", report.action)),
+                ui::accent(&human_bytes(report.total_bytes))
+            ))?;
+            pager.line(ui::dim(&format!(
+                "  matched={}  succeeded={}  would_apply={}  last_copy={}  skipped={}  errors={}",
                 report.matched,
                 report.succeeded,
                 report.would_apply,
-                human_bytes(report.total_bytes),
                 report.last_copy_count,
                 report.skipped,
                 report.errors
-            );
+            )))?;
             if report.deleted_orphan_assets > 0 || report.deleted_orphan_contents > 0 {
-                println!(
-                    "  orphan cleanup: assets={} contents={}",
+                pager.line(ui::dim(&format!(
+                    "  orphan cleanup: assets={}  contents={}",
                     report.deleted_orphan_assets, report.deleted_orphan_contents
-                );
+                )))?;
             }
             for item in &report.items {
                 let tid = item
                     .trash_record_id
-                    .map(|id| format!(" t#{id}"))
+                    .map(|id| format!(" {}", ui::accent(&format!("t#{id}"))))
                     .unwrap_or_default();
                 let qid = item
                     .quarantine_record_id
-                    .map(|id| format!(" q#{id}"))
+                    .map(|id| format!(" {}", ui::accent(&format!("q#{id}"))))
                     .unwrap_or_default();
-                let warn = if item.is_last_copy { " [LAST COPY!]" } else { "" };
-                let detail = item
-                    .detail
-                    .as_deref()
-                    .map(|d| format!(" — {d}"))
-                    .unwrap_or_default();
-                println!(
-                    "  - [{:<17}]{}{} {} ({}){}{}",
-                    item.status,
+                let warn_tag = if item.is_last_copy {
+                    format!(" {}", ui::badge("LAST-COPY"))
+                } else {
+                    String::new()
+                };
+                if !pager.line(format!(
+                    "  - {}{}{} {} {}{}",
+                    ui::badge_padded(&item.status, 17),
                     tid,
                     qid,
-                    crate::fmt_vault_path(&item.storage_id, &item.rel_path),
-                    human_bytes(item.byte_size),
-                    warn,
-                    detail
-                );
+                    ui::path(&crate::fmt_vault_path(&item.storage_id, &item.rel_path)),
+                    ui::dim(&format!("({})", human_bytes(item.byte_size))),
+                    warn_tag,
+                ))? {
+                    break;
+                }
+                if let Some(detail) = item.detail.as_deref() {
+                    if !pager.line(ui::dim(&format!("      -> {detail}")))? {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -339,22 +352,28 @@ fn cmd_trash_list(
                 }
                 return Ok(());
             }
-            println!(
-                "Trash: {} file(s) ({}), expired={} ({}), last_copy={}, retention={}d (auto_clean={})",
-                report.summary.trashed_count,
-                human_bytes(report.summary.trashed_bytes),
+            let mut pager = ui::Pager::new();
+            pager.line(format!(
+                "{}: {} file(s) ({})",
+                ui::header("Trash"),
+                ui::accent(&report.summary.trashed_count.to_string()),
+                ui::accent(&human_bytes(report.summary.trashed_bytes)),
+            ))?;
+            pager.line(ui::dim(&format!(
+                "  expired={} ({})  last_copy={}  retention={}d  auto_clean={}",
                 report.summary.expired_count,
                 human_bytes(report.summary.expired_bytes),
                 report.summary.last_copy_count,
                 report.retention_days,
                 report.auto_clean
-            );
+            )))?;
             if report.summary.expired_count > 0 {
-                println!(
-                    "  [!] 保持期限超過のファイルが {} 件（{}）あります → `wingpv trash --clean --expired -n` で確認できます",
+                pager.line(format!(
+                    "  {} 保持期限超過のファイルが {} 件（{}）あります → `wingpv trash --clean --expired -n` で確認できます",
+                    ui::badge("!"),
                     report.summary.expired_count,
                     human_bytes(report.summary.expired_bytes)
-                );
+                ))?;
             }
             for r in &report.items {
                 let is_exp = r
@@ -364,31 +383,38 @@ fn cmd_trash_list(
                     .unwrap_or(false);
                 let mut tags = Vec::new();
                 if is_exp {
-                    tags.push("EXPIRED");
+                    tags.push(ui::badge("EXPIRED"));
                 }
                 if r.is_last_copy {
-                    tags.push("LAST COPY");
+                    tags.push(ui::badge("LAST-COPY"));
                 }
                 let tag_str = if tags.is_empty() {
                     String::new()
                 } else {
-                    format!(" [{}]", tags.join(", "))
+                    format!(" {}", tags.join(" "))
                 };
                 let exp_str = r
                     .expires_at
                     .as_deref()
                     .map(|e| e.get(..10).unwrap_or(e))
                     .unwrap_or("none");
-                println!(
-                    "  - #{} [{}] {} ({}, expires={}){} -> {}",
-                    r.id,
-                    r.reason,
-                    crate::fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path),
-                    human_bytes(r.byte_size.max(0) as u64),
-                    exp_str,
-                    tag_str,
-                    r.trash_path
-                );
+                if !pager.line(format!(
+                    "  - {} {} {} {}{}",
+                    ui::accent(&format!("#{}", r.id)),
+                    ui::badge(&r.reason),
+                    ui::path(&crate::fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path)),
+                    ui::dim(&format!(
+                        "({}, expires={})",
+                        human_bytes(r.byte_size.max(0) as u64),
+                        exp_str
+                    )),
+                    tag_str
+                ))? {
+                    break;
+                }
+                if !pager.line(ui::dim(&format!("      -> {}", r.trash_path)))? {
+                    break;
+                }
             }
         }
     }

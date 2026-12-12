@@ -4,6 +4,7 @@ mod cli;
 mod commands;
 mod common;
 mod trash;
+mod ui;
 mod ux;
 
 #[cfg(test)]
@@ -45,6 +46,7 @@ fn run_main() -> Result<()> {
     }
     let matches = cmd.get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
+    ui::init(cli.format, cli.no_color, cli.no_pager);
     init_logging(cli.verbose, cli.quiet);
     let config_path = resolve_default_config_path(cli.config.as_deref());
 

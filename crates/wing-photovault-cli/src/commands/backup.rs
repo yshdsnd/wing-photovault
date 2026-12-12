@@ -1,6 +1,7 @@
 use crate::cli::*;
 use crate::common::*;
 use crate::{parse_tier_keyword, select_writable_storages_for_tier};
+use crate::ui;
 use crate::ux;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
@@ -565,15 +566,28 @@ pub(crate) fn cmd_sync_backup(
                 }
             }
             OutputFormat::Text => {
-                let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                let mut pager = ui::Pager::new();
+                let prefix = if report.dry_run {
+                    format!("{} ", ui::badge("dry-run"))
+                } else {
+                    String::new()
+                };
                 let secs = (report.elapsed_ms as f64 / 1000.0).max(0.001);
                 let avg_mbps = (report.bytes_copied as f64 / (1024.0 * 1024.0)) / secs;
-                println!(
-                    "{prefix}Backup -> [{}] (domain={}, {:.2}s, {:.1} MB/s): candidates={} copied={} would_copy={} skipped_identical={} src_offline={} conflicts={} errors={} bytes={}",
-                    report.dst_storage_id,
-                    report.dst_failure_domain,
-                    report.elapsed_ms as f64 / 1000.0,
-                    avg_mbps,
+                pager.line(format!(
+                    "{prefix}{} -> [{}] {}",
+                    ui::header("Backup"),
+                    ui::path(&report.dst_storage_id),
+                    ui::dim(&format!(
+                        "(domain={}, {:.2}s, {:.1} MB/s, {})",
+                        report.dst_failure_domain,
+                        report.elapsed_ms as f64 / 1000.0,
+                        avg_mbps,
+                        human_bytes(report.bytes_copied)
+                    ))
+                ))?;
+                pager.line(ui::dim(&format!(
+                    "  candidates={}  copied={}  would_copy={}  skipped={}  offline={}  conflicts={}  errors={}",
                     report.candidates,
                     report.copied,
                     report.would_copy,
@@ -581,33 +595,48 @@ pub(crate) fn cmd_sync_backup(
                     report.skipped_source_offline,
                     report.conflicts,
                     report.errors,
-                    human_bytes(report.bytes_copied)
-                );
+                )))?;
                 let issues: Vec<&SyncBackupItemResult> = report
                     .items
                     .iter()
                     .filter(|i| i.status == "conflict" || i.status == "error")
                     .collect();
                 if !issues.is_empty() {
-                    println!("Conflicts / Errors ({}):", issues.len());
+                    pager.line(ui::err(&format!("Conflicts / Errors ({}):", issues.len())))?;
                     for item in &issues {
-                        println!(
-                            "  - [{}] {} -> {}",
-                            item.status,
-                            fmt_vault_path(&item.src_storage_id, &item.rel_path),
-                            report.dst_storage_id
-                        );
+                        if !pager.line(format!(
+                            "  - {} {}",
+                            ui::badge(&item.status),
+                            ui::path(&fmt_vault_path(&item.src_storage_id, &item.rel_path)),
+                        ))? {
+                            break;
+                        }
+                        if !pager.line(ui::dim(&format!("      -> {}", report.dst_storage_id)))? {
+                            break;
+                        }
                         if let Some(d) = item.detail.as_deref() {
                             if let Some((reason, diff)) = d.split_once(" | ") {
-                                println!("      reason: {reason}");
-                                if let Some((src_info, dst_info)) = diff.split_once(" vs ") {
-                                    println!("      src   : {}", src_info.trim_start_matches("src="));
-                                    println!("      dst   : {}", dst_info.trim_start_matches("dst="));
-                                } else {
-                                    println!("      detail: {diff}");
+                                if !pager.line(ui::err(&format!("      reason: {reason}")))? {
+                                    break;
                                 }
-                            } else {
-                                println!("      detail: {d}");
+                                if let Some((src_info, dst_info)) = diff.split_once(" vs ") {
+                                    if !pager.line(ui::dim(&format!(
+                                        "      src   : {}",
+                                        src_info.trim_start_matches("src=")
+                                    )))? {
+                                        break;
+                                    }
+                                    if !pager.line(ui::dim(&format!(
+                                        "      dst   : {}",
+                                        dst_info.trim_start_matches("dst=")
+                                    )))? {
+                                        break;
+                                    }
+                                } else if !pager.line(ui::dim(&format!("      detail: {diff}")))? {
+                                    break;
+                                }
+                            } else if !pager.line(ui::dim(&format!("      detail: {d}")))? {
+                                break;
                             }
                         }
                     }
@@ -618,21 +647,30 @@ pub(crate) fn cmd_sync_backup(
                     .filter(|i| i.status != "conflict" && i.status != "error")
                     .collect();
                 for item in others.iter().take(30) {
+                    if !pager.line(format!(
+                        "  - {} {}",
+                        ui::badge_padded(&item.status, 17),
+                        ui::path(&fmt_vault_path(&item.src_storage_id, &item.rel_path)),
+                    ))? {
+                        break;
+                    }
                     let detail = item
                         .detail
                         .as_deref()
                         .map(|d| format!(" ({d})"))
                         .unwrap_or_default();
-                    println!(
-                        "  - [{:<17}] {} -> {}{}",
-                        item.status,
-                        fmt_vault_path(&item.src_storage_id, &item.rel_path),
-                        report.dst_storage_id,
-                        detail
-                    );
+                    if !pager.line(ui::dim(&format!(
+                        "      -> {}{}",
+                        report.dst_storage_id, detail
+                    )))? {
+                        break;
+                    }
                 }
                 if others.len() > 30 {
-                    println!("  ... and {} more item(s)", others.len() - 30);
+                    pager.line(ui::dim(&format!(
+                        "  ... and {} more item(s)",
+                        others.len() - 30
+                    )))?;
                 }
             }
         }

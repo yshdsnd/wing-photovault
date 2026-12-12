@@ -1284,6 +1284,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "console",
  "indicatif",
  "rayon",
  "serde",

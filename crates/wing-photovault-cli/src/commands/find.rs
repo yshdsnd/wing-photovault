@@ -1,6 +1,7 @@
 use crate::cli::*;
 use crate::common::*;
 use crate::format_resolution;
+use crate::ui;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -16,7 +17,7 @@ use wing_photovault_core::diagnose::{
 use wing_photovault_core::metadata::resolve_focal_length_35mm;
 use wing_photovault_core::model::HashAlgorithm;
 use wing_photovault_db::{
-    Database, FindFilter,
+    Database, FindCursor, FindFilter,
 };
 
 pub(crate) struct FindExecOpts {
@@ -64,31 +65,37 @@ pub(crate) fn cmd_find(
         );
     }
     let db = Database::open_read_only(&cfg.general.db_path)?;
-    let mut page = db.find_page(&filter)?;
     let storage_roots: std::collections::HashMap<&str, &Path> = cfg
         .storages
         .iter()
         .map(|s| (s.id.as_str(), s.root.as_path()))
         .collect();
-    for row in &mut page.items {
-        if let Some(root) = storage_roots.get(row.storage_id.as_str()) {
-            let mut full = root.to_path_buf();
-            for seg in row.rel_path.split('/').filter(|s| !s.is_empty()) {
-                full.push(seg);
+
+    let enrich_rows = |items: &mut [wing_photovault_db::FindRow]| {
+        for row in items {
+            if let Some(root) = storage_roots.get(row.storage_id.as_str()) {
+                let mut full = root.to_path_buf();
+                for seg in row.rel_path.split('/').filter(|s| !s.is_empty()) {
+                    full.push(seg);
+                }
+                row.full_path = Some(full.to_string_lossy().into_owned());
             }
-            row.full_path = Some(full.to_string_lossy().into_owned());
-        }
-        if let Some(fl) = row.focal_length_mm {
-            if let Some(res) = resolve_focal_length_35mm(
-                fl,
-                row.focal_length_35mm,
-                row.camera_model.as_deref(),
-                &cfg.stats.camera_crop_factors,
-            ) {
-                row.focal_length_35mm = Some((res.focal_35mm * 10.0).round() / 10.0);
+            if let Some(fl) = row.focal_length_mm {
+                if let Some(res) = resolve_focal_length_35mm(
+                    fl,
+                    row.focal_length_35mm,
+                    row.camera_model.as_deref(),
+                    &cfg.stats.camera_crop_factors,
+                ) {
+                    row.focal_length_35mm = Some((res.focal_35mm * 10.0).round() / 10.0);
+                }
             }
         }
-    }
+    };
+
+    let mut filter = filter;
+    let mut page = db.find_page(&filter)?;
+    enrich_rows(&mut page.items);
 
     if let Some(dest_dir) = exec_opts.copy_to.as_deref() {
         return run_verified_copy_to(
@@ -105,74 +112,30 @@ pub(crate) fn cmd_find(
         );
     }
 
-    if exec_opts.details || exec_opts.diagnose {
-        let file_ids: Vec<i64> = page.items.iter().map(|r| r.file_id).collect();
-        let detail_map = db.get_file_details_batch(&file_ids)?;
-        let sp = if exec_opts.diagnose {
-            Some(start_spinner(
-                exec_opts.quiet || !matches!(format, OutputFormat::Text),
-                &format!("ヒットした {} 件の実ファイルを診断中...", page.items.len()),
-            ))
-        } else {
-            None
-        };
+    let mut pager = ui::Pager::new();
+    let mut shown_total = 0usize;
 
-        let mut detailed_items: Vec<FindDetailItem> = Vec::with_capacity(page.items.len());
-        for row in page.items {
-            let detail = detail_map.get(&row.file_id).cloned();
-            let diagnosis = if exec_opts.diagnose {
-                let st_root = storage_roots.get(row.storage_id.as_str()).copied();
-                match st_root {
-                    None => Some(FileDiagnosticReport {
-                        verdict: FileHealthVerdict::Offline,
-                        exists: false,
-                        disk_bytes: None,
-                        size_matches: None,
-                        hash_matches: None,
-                        actual_hash: None,
-                        format_ok: None,
-                        exif_ok: None,
-                        zero_filled_head: false,
-                        zero_filled_tail: false,
-                        issues: vec![format!("storage '{}' is not configured", row.storage_id)],
-                    }),
-                    Some(root) if !root.is_dir() => Some(FileDiagnosticReport {
-                        verdict: FileHealthVerdict::Offline,
-                        exists: false,
-                        disk_bytes: None,
-                        size_matches: None,
-                        hash_matches: None,
-                        actual_hash: None,
-                        format_ok: None,
-                        exif_ok: None,
-                        zero_filled_head: false,
-                        zero_filled_tail: false,
-                        issues: vec![format!(
-                            "storage '{}' is offline/inaccessible ({})",
-                            row.storage_id,
-                            root.display()
-                        )],
-                    }),
-                    Some(root) => match safe_join_rel_path(root, &row.rel_path, false) {
-                        Ok(abs) => {
-                            let exp_hash = detail.as_ref().and_then(|d| {
-                                let hex = d.hash_hex.as_deref()?;
-                                let algo = d
-                                    .hash_algo
-                                    .as_deref()
-                                    .map(parse_hash_algo_str)
-                                    .unwrap_or(HashAlgorithm::Blake3);
-                                Some((algo, hex))
-                            });
-                            Some(diagnose_file_on_disk(
-                                &abs,
-                                Some(row.byte_size.max(0) as u64),
-                                exp_hash,
-                                true,
-                            ))
-                        }
-                        Err(err) => Some(FileDiagnosticReport {
-                            verdict: FileHealthVerdict::Unreadable,
+    loop {
+        if exec_opts.details || exec_opts.diagnose {
+            let file_ids: Vec<i64> = page.items.iter().map(|r| r.file_id).collect();
+            let detail_map = db.get_file_details_batch(&file_ids)?;
+            let sp = if exec_opts.diagnose {
+                Some(start_spinner(
+                    exec_opts.quiet || !matches!(format, OutputFormat::Text),
+                    &format!("ヒットした {} 件の実ファイルを診断中...", page.items.len()),
+                ))
+            } else {
+                None
+            };
+
+            let mut detailed_items: Vec<FindDetailItem> = Vec::with_capacity(page.items.len());
+            for row in page.items {
+                let detail = detail_map.get(&row.file_id).cloned();
+                let diagnosis = if exec_opts.diagnose {
+                    let st_root = storage_roots.get(row.storage_id.as_str()).copied();
+                    match st_root {
+                        None => Some(FileDiagnosticReport {
+                            verdict: FileHealthVerdict::Offline,
                             exists: false,
                             disk_bytes: None,
                             size_matches: None,
@@ -182,232 +145,345 @@ pub(crate) fn cmd_find(
                             exif_ok: None,
                             zero_filled_head: false,
                             zero_filled_tail: false,
-                            issues: vec![err],
+                            issues: vec![format!("storage '{}' is not configured", row.storage_id)],
                         }),
-                    },
+                        Some(root) if !root.is_dir() => Some(FileDiagnosticReport {
+                            verdict: FileHealthVerdict::Offline,
+                            exists: false,
+                            disk_bytes: None,
+                            size_matches: None,
+                            hash_matches: None,
+                            actual_hash: None,
+                            format_ok: None,
+                            exif_ok: None,
+                            zero_filled_head: false,
+                            zero_filled_tail: false,
+                            issues: vec![format!(
+                                "storage '{}' is offline/inaccessible ({})",
+                                row.storage_id,
+                                root.display()
+                            )],
+                        }),
+                        Some(root) => match safe_join_rel_path(root, &row.rel_path, false) {
+                            Ok(abs) => {
+                                let exp_hash = detail.as_ref().and_then(|d| {
+                                    let hex = d.hash_hex.as_deref()?;
+                                    let algo = d
+                                        .hash_algo
+                                        .as_deref()
+                                        .map(parse_hash_algo_str)
+                                        .unwrap_or(HashAlgorithm::Blake3);
+                                    Some((algo, hex))
+                                });
+                                Some(diagnose_file_on_disk(
+                                    &abs,
+                                    Some(row.byte_size.max(0) as u64),
+                                    exp_hash,
+                                    true,
+                                ))
+                            }
+                            Err(err) => Some(FileDiagnosticReport {
+                                verdict: FileHealthVerdict::Unreadable,
+                                exists: false,
+                                disk_bytes: None,
+                                size_matches: None,
+                                hash_matches: None,
+                                actual_hash: None,
+                                format_ok: None,
+                                exif_ok: None,
+                                zero_filled_head: false,
+                                zero_filled_tail: false,
+                                issues: vec![err],
+                            }),
+                        },
+                    }
+                } else {
+                    None
+                };
+                detailed_items.push(FindDetailItem {
+                    file: row,
+                    detail,
+                    diagnosis,
+                });
+            }
+            if let Some(s) = sp {
+                s.finish_and_clear();
+            }
+
+            match format {
+                OutputFormat::Json => {
+                    if exec_opts.page_info {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "items": detailed_items,
+                                "has_more": page.has_more,
+                                "next_cursor": page.next_cursor,
+                            }))?
+                        );
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&detailed_items)?);
+                    }
+                    return Ok(());
                 }
-            } else {
-                None
-            };
-            detailed_items.push(FindDetailItem {
-                file: row,
-                detail,
-                diagnosis,
-            });
-        }
-        if let Some(s) = sp {
-            s.finish_and_clear();
+                OutputFormat::Jsonl => {
+                    for item in &detailed_items {
+                        println!("{}", serde_json::to_string(item)?);
+                    }
+                    if let Some(next) = &page.next_cursor {
+                        eprintln!("next_cursor={next}");
+                    }
+                    return Ok(());
+                }
+                OutputFormat::Text => {
+                    if detailed_items.is_empty() && shown_total == 0 {
+                        pager.line("No matching files.")?;
+                    }
+                    for item in &detailed_items {
+                        let r = &item.file;
+                        let vault_path = fmt_vault_path(&r.storage_id, &r.rel_path);
+                        let health_badge = item
+                            .diagnosis
+                            .as_ref()
+                            .map(|d| format!("{} ", ui::badge(d.verdict.as_badge())))
+                            .unwrap_or_default();
+                        let asset_str = r
+                            .asset_id
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        if !pager.line(format!(
+                            "{health_badge}{}",
+                            ui::path(&vault_path)
+                        ))? {
+                            return Ok(());
+                        }
+                        if !pager.line(ui::dim(&format!(
+                            "  id       : file_id={}  asset_id={}  role={}  presence={}",
+                            r.file_id, asset_str, r.role, r.presence
+                        )))? {
+                            return Ok(());
+                        }
+                        if let Some(ref fp) = r.full_path {
+                            if !pager.line(ui::dim(&format!("  disk     : {fp}")))? {
+                                return Ok(());
+                            }
+                        }
+                        let res_str = item
+                            .detail
+                            .as_ref()
+                            .and_then(|d| format_resolution(d.width, d.height))
+                            .unwrap_or_else(|| "-".to_string());
+                        if !pager.line(format!(
+                            "  size     : {} ({} bytes)  format={}  res={}",
+                            human_bytes(r.byte_size.max(0) as u64),
+                            r.byte_size,
+                            r.format,
+                            res_str
+                        ))? {
+                            return Ok(());
+                        }
+                        if !pager.line(format!(
+                            "  capture  : {}  {}  {}",
+                            r.captured_at.as_deref().unwrap_or("-"),
+                            r.camera_model.as_deref().unwrap_or("-"),
+                            r.lens_model.as_deref().unwrap_or("-"),
+                        ))? {
+                            return Ok(());
+                        }
+                        if !pager.line(ui::dim(&format!(
+                            "  exposure : focal={}  f={}  ss={}  iso={}",
+                            r.focal_length_mm
+                                .map(|f| format!("{f:.0}mm"))
+                                .unwrap_or_else(|| "-".to_string()),
+                            r.f_number
+                                .map(|f| format!("f/{f:.1}"))
+                                .unwrap_or_else(|| "-".to_string()),
+                            r.shutter_speed_str.as_deref().unwrap_or("-"),
+                            r.iso
+                                .map(|i| i.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                        )))? {
+                            return Ok(());
+                        }
+                        if let Some(d) = &item.detail {
+                            let hash_str = match (&d.hash_algo, &d.hash_hex) {
+                                (Some(a), Some(h)) => format!("{a}:{h}"),
+                                _ => "-".to_string(),
+                            };
+                            if !pager.line(ui::dim(&format!(
+                                "  hash     : {}  verified={}",
+                                hash_str,
+                                d.last_verified_at.as_deref().unwrap_or("never")
+                            )))? {
+                                return Ok(());
+                            }
+                            if !d.copies.is_empty() {
+                                if !pager.line(format!("  copies({}):", d.copies.len()))? {
+                                    return Ok(());
+                                }
+                                for c in &d.copies {
+                                    if !pager.line(ui::dim(&format!(
+                                        "    - {} ({})",
+                                        fmt_vault_path(&c.storage_id, &c.rel_path),
+                                        c.role
+                                    )))? {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(diag) = &item.diagnosis {
+                            let fmt_s = diag
+                                .format_ok
+                                .map(|b| if b { "ok" } else { "NG" })
+                                .unwrap_or("-");
+                            let exif_s = diag
+                                .exif_ok
+                                .map(|b| if b { "ok" } else { "NG" })
+                                .unwrap_or("-");
+                            let hash_s = diag
+                                .hash_matches
+                                .map(|b| if b { "match" } else { "MISMATCH" })
+                                .unwrap_or("-");
+                            if !pager.line(format!(
+                                "  diagnose : verdict={}  format={}  exif={}  hash={}  zero_head={}  zero_tail={}",
+                                diag.verdict.as_badge(),
+                                fmt_s,
+                                exif_s,
+                                hash_s,
+                                diag.zero_filled_head,
+                                diag.zero_filled_tail
+                            ))? {
+                                return Ok(());
+                            }
+                            for issue in &diag.issues {
+                                if !pager.line(ui::err(&format!("    ! {issue}")))? {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        shown_total += 1;
+                    }
+                    if page.has_more {
+                        if let Some(next) = &page.next_cursor {
+                            if pager.is_enabled() {
+                                if pager.prompt_next_cursor_page(shown_total)? {
+                                    if let Ok(decoded) = FindCursor::decode(next) {
+                                        filter.cursor = Some(decoded);
+                                        page = db.find_page(&filter)?;
+                                        enrich_rows(&mut page.items);
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                pager.line(ui::dim(&format!(
+                                    "... more results available; pass `--cursor {next}`"
+                                )))?;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
         }
 
         match format {
             OutputFormat::Json => {
                 if exec_opts.page_info {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "items": detailed_items,
-                            "has_more": page.has_more,
-                            "next_cursor": page.next_cursor,
-                        }))?
-                    );
+                    println!("{}", serde_json::to_string_pretty(&page)?);
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&detailed_items)?);
+                    println!("{}", serde_json::to_string_pretty(&page.items)?);
                 }
+                return Ok(());
             }
             OutputFormat::Jsonl => {
-                for item in &detailed_items {
-                    println!("{}", serde_json::to_string(item)?);
+                for r in &page.items {
+                    println!("{}", serde_json::to_string(r)?);
                 }
                 if let Some(next) = &page.next_cursor {
                     eprintln!("next_cursor={next}");
                 }
+                return Ok(());
             }
             OutputFormat::Text => {
-                if detailed_items.is_empty() {
-                    println!("No matching files.");
-                }
-                for item in &detailed_items {
-                    let r = &item.file;
-                    let vault_path = fmt_vault_path(&r.storage_id, &r.rel_path);
-                    let health_badge = item
-                        .diagnosis
-                        .as_ref()
-                        .map(|d| format!("[{}] ", d.verdict.as_badge()))
-                        .unwrap_or_default();
-                    let asset_str = r
-                        .asset_id
-                        .map(|a| a.to_string())
-                        .unwrap_or_else(|| "-".to_string());
-                    println!(
-                        "{health_badge}{vault_path}  (file_id={}, asset_id={}, role={}, presence={})",
-                        r.file_id, asset_str, r.role, r.presence
+                for r in &page.items {
+                    let is_video = matches!(
+                        r.format.to_ascii_lowercase().as_str(),
+                        "mp4" | "mov" | "m4v" | "avi" | "mts" | "m2ts" | "mkv" | "wmv" | "3gp"
                     );
-                    if let Some(ref fp) = r.full_path {
-                        println!("  disk     : {fp}");
-                    }
-                    let res_str = item
-                        .detail
-                        .as_ref()
-                        .and_then(|d| format_resolution(d.width, d.height))
-                        .unwrap_or_else(|| "-".to_string());
-                    println!(
-                        "  size     : {} ({} bytes)  format={}  res={}",
-                        human_bytes(r.byte_size.max(0) as u64),
-                        r.byte_size,
-                        r.format,
-                        res_str
-                    );
-                    println!(
-                        "  capture  : {}  camera={}  lens={}  focal={}  f={}  ss={}  iso={}",
-                        r.captured_at.as_deref().unwrap_or("-"),
-                        r.camera_model.as_deref().unwrap_or("-"),
-                        r.lens_model.as_deref().unwrap_or("-"),
-                        r.focal_length_mm
-                            .map(|f| format!("{f:.0}mm"))
-                            .unwrap_or_else(|| "-".to_string()),
-                        r.f_number
-                            .map(|f| format!("f/{f:.1}"))
-                            .unwrap_or_else(|| "-".to_string()),
-                        r.shutter_speed_str.as_deref().unwrap_or("-"),
-                        r.iso
-                            .map(|i| i.to_string())
-                            .unwrap_or_else(|| "-".to_string()),
-                    );
-                    if let Some(d) = &item.detail {
-                        let hash_str = match (&d.hash_algo, &d.hash_hex) {
-                            (Some(a), Some(h)) => format!("{a}:{h}"),
-                            _ => "-".to_string(),
-                        };
-                        println!(
-                            "  hash     : {}  verified={}",
-                            hash_str,
-                            d.last_verified_at.as_deref().unwrap_or("never")
-                        );
-                        if !d.copies.is_empty() {
-                            let locs: Vec<String> = d
-                                .copies
-                                .iter()
-                                .map(|c| {
-                                    format!(
-                                        "{} ({})",
-                                        fmt_vault_path(&c.storage_id, &c.rel_path),
-                                        c.role
-                                    )
-                                })
-                                .collect();
-                            println!("  copies({}): {}", d.copies.len(), locs.join(" | "));
+                    let metric = if is_video {
+                        if let Some(ms) = r.duration_ms {
+                            format!("{:.1}s", ms as f64 / 1000.0)
+                        } else {
+                            "-".to_string()
                         }
-                    }
-                    if let Some(diag) = &item.diagnosis {
-                        let fmt_s = diag
-                            .format_ok
-                            .map(|b| if b { "ok" } else { "NG" })
-                            .unwrap_or("-");
-                        let exif_s = diag
-                            .exif_ok
-                            .map(|b| if b { "ok" } else { "NG" })
-                            .unwrap_or("-");
-                        let hash_s = diag
-                            .hash_matches
-                            .map(|b| if b { "match" } else { "MISMATCH" })
-                            .unwrap_or("-");
-                        println!(
-                            "  diagnose : verdict={}  format={}  exif={}  hash={}  zero_head={}  zero_tail={}",
-                            diag.verdict.as_badge(),
-                            fmt_s,
-                            exif_s,
-                            hash_s,
-                            diag.zero_filled_head,
-                            diag.zero_filled_tail
-                        );
-                        for issue in &diag.issues {
-                            println!("    ! {issue}");
-                        }
-                    }
-                }
-                if page.has_more {
-                    if let Some(next) = &page.next_cursor {
-                        println!("... more results available; pass `--cursor {next}`");
-                    }
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    match format {
-        OutputFormat::Json => {
-            if exec_opts.page_info {
-                println!("{}", serde_json::to_string_pretty(&page)?);
-            } else {
-                println!("{}", serde_json::to_string_pretty(&page.items)?);
-            }
-        }
-        OutputFormat::Jsonl => {
-            for r in &page.items {
-                println!("{}", serde_json::to_string(r)?);
-            }
-            if let Some(next) = &page.next_cursor {
-                eprintln!("next_cursor={next}");
-            }
-        }
-        OutputFormat::Text => {
-            for r in &page.items {
-                let is_video = matches!(
-                    r.format.to_ascii_lowercase().as_str(),
-                    "mp4" | "mov" | "m4v" | "avi" | "mts" | "m2ts" | "mkv" | "wmv" | "3gp"
-                );
-                let metric = if is_video {
-                    if let Some(ms) = r.duration_ms {
+                    } else if let Some(iso) = r.iso {
+                        format!("ISO{iso}")
+                    } else if let Some(ms) = r.duration_ms {
                         format!("{:.1}s", ms as f64 / 1000.0)
                     } else {
                         "-".to_string()
+                    };
+                    let role_tag = match r.role.as_str() {
+                        "exported" => format!(" {}", ui::badge("exported")),
+                        "sidecar" => format!(" {}", ui::badge("sidecar")),
+                        _ => String::new(),
+                    };
+                    let presence_tag = match r.presence.as_str() {
+                        "present" => String::new(),
+                        "missing" => format!(" {}", ui::badge("missing")),
+                        "corrupted" => format!(" {}", ui::badge("corrupted")),
+                        _ => String::new(),
+                    };
+                    let display_path = if exec_opts.full_path {
+                        r.full_path
+                            .clone()
+                            .unwrap_or_else(|| fmt_vault_path(&r.storage_id, &r.rel_path))
+                    } else {
+                        fmt_vault_path(&r.storage_id, &r.rel_path)
+                    };
+                    let id_col = ui::accent(&format!("#{:<7}", r.file_id));
+                    if !pager.line(format!(
+                        "{id_col} {}{}{}",
+                        ui::path(&display_path),
+                        role_tag,
+                        presence_tag
+                    ))? {
+                        return Ok(());
                     }
-                } else if let Some(iso) = r.iso {
-                    format!("ISO{iso}")
-                } else if let Some(ms) = r.duration_ms {
-                    format!("{:.1}s", ms as f64 / 1000.0)
+                    let meta_line = format!(
+                        "         {}  {:<4}  {:>8}  {:<7}  {}",
+                        r.captured_at.as_deref().unwrap_or("-"),
+                        r.format,
+                        human_bytes(r.byte_size.max(0) as u64),
+                        metric,
+                        r.camera_model.as_deref().unwrap_or("-"),
+                    );
+                    if !pager.line(ui::dim(&meta_line))? {
+                        return Ok(());
+                    }
+                    shown_total += 1;
+                }
+                if let Some(next) = &page.next_cursor {
+                    if pager.is_enabled() {
+                        if pager.prompt_next_cursor_page(shown_total)? {
+                            if let Ok(decoded) = FindCursor::decode(next) {
+                                filter.cursor = Some(decoded);
+                                page = db.find_page(&filter)?;
+                                enrich_rows(&mut page.items);
+                                continue;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    eprintln!("Found {} file(s). Next page: --cursor {next}", page.items.len());
                 } else {
-                    "-".to_string()
-                };
-                let role_tag = match r.role.as_str() {
-                    "exported" => " [exported]",
-                    "sidecar" => " [sidecar]",
-                    _ => "",
-                };
-                let presence_tag = match r.presence.as_str() {
-                    "present" => "",
-                    "missing" => " [missing]",
-                    "corrupted" => " [corrupted]",
-                    _ => "",
-                };
-                let display_path = if exec_opts.full_path {
-                    r.full_path
-                        .clone()
-                        .unwrap_or_else(|| fmt_vault_path(&r.storage_id, &r.rel_path))
-                } else {
-                    fmt_vault_path(&r.storage_id, &r.rel_path)
-                };
-                println!(
-                    "#{:<7} | {:<5} | {:<6} | {:<19} | {:<18} | {}{}{}",
-                    r.file_id,
-                    r.format,
-                    metric,
-                    r.captured_at.as_deref().unwrap_or("-"),
-                    r.camera_model.as_deref().unwrap_or("-"),
-                    display_path,
-                    role_tag,
-                    presence_tag
-                );
-            }
-            if let Some(next) = &page.next_cursor {
-                eprintln!("Found {} file(s). Next page: --cursor {next}", page.items.len());
-            } else {
-                eprintln!("Found {} file(s).", page.items.len());
+                    eprintln!("Found {} file(s).", shown_total);
+                }
+                return Ok(());
             }
         }
     }
-    Ok(())
 }
 
 
@@ -654,10 +730,19 @@ pub(crate) fn run_verified_copy_to(
             }
         }
         OutputFormat::Text => {
-            let prefix = if report.dry_run { "[dry-run] " } else { "" };
-            println!(
-                "{prefix}Copy-to {}: planned={} copied={} would_copy={} skipped_identical={} conflicts={} missing={} failed={} ({})",
-                report.dest_dir,
+            let mut pager = ui::Pager::new();
+            let prefix = if report.dry_run {
+                format!("{} ", ui::badge("dry-run"))
+            } else {
+                String::new()
+            };
+            pager.line(format!(
+                "{prefix}{}  ({})",
+                ui::header(&format!("Copy-to {}", report.dest_dir)),
+                human_bytes(report.bytes_copied_or_planned)
+            ))?;
+            pager.line(ui::dim(&format!(
+                "  planned={}  copied={}  would_copy={}  skipped={}  conflicts={}  missing={}  failed={}",
                 report.planned_files,
                 report.copied,
                 report.would_copy,
@@ -665,8 +750,7 @@ pub(crate) fn run_verified_copy_to(
                 report.conflicts,
                 report.missing_sources,
                 report.failed,
-                human_bytes(report.bytes_copied_or_planned),
-            );
+            )))?;
             for item in &report.items {
                 let tag = match item.status {
                     CopyStatus::WouldCopy => "would-copy",
@@ -676,13 +760,20 @@ pub(crate) fn run_verified_copy_to(
                     CopyStatus::MissingSource => "MISSING",
                     CopyStatus::Failed => "FAILED",
                 };
+                if !pager.line(format!(
+                    "  - {} {}",
+                    ui::badge_padded(tag, 10),
+                    ui::path(&item.src_path)
+                ))? {
+                    break;
+                }
+                if !pager.line(ui::dim(&format!("      -> {}", item.dst_path)))? {
+                    break;
+                }
                 if let Some(detail) = &item.detail {
-                    println!(
-                        "  - [{:<10}] {} -> {} ({})",
-                        tag, item.src_path, item.dst_path, detail
-                    );
-                } else {
-                    println!("  - [{:<10}] {} -> {}", tag, item.src_path, item.dst_path);
+                    if !pager.line(ui::dim(&format!("      — {detail}")))? {
+                        break;
+                    }
                 }
             }
         }

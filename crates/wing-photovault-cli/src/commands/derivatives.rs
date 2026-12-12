@@ -1,5 +1,6 @@
 use crate::cli::*;
 use crate::common::*;
+use crate::ui;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -312,23 +313,37 @@ pub(crate) fn cmd_derivatives_list(
             }
         }
         OutputFormat::Text => {
+            let mut pager = ui::Pager::new();
             if report.groups.is_empty() {
-                println!("No linked derivative files (`role = exported`) found.");
-                println!("Tip: Run `wingpv derivatives --candidates` to preview linkable JPEG derivatives.");
+                pager.line("No linked derivative files (`role = exported`) found.")?;
+                pager.line(ui::dim("Tip: Run `wingpv derivatives --candidates` to preview linkable JPEG derivatives."))?;
             } else {
-                println!(
-                    "Linked Derivatives: {} assets (showing {})",
-                    report.total_assets, report.returned_assets
-                );
+                pager.line(format!(
+                    "{}: {} assets (showing {})",
+                    ui::header("Linked Derivatives"),
+                    ui::accent(&report.total_assets.to_string()),
+                    report.returned_assets
+                ))?;
                 for (idx, g) in report.groups.iter().enumerate() {
-                    println!(
-                        "\n[{}] asset #{} ({})",
-                        idx + 1,
-                        g.asset_id,
-                        g.captured_at.as_deref().unwrap_or("-")
-                    );
+                    if !pager.blank()? {
+                        return Ok(());
+                    }
+                    if !pager.line(format!(
+                        "{} asset {} {}",
+                        ui::accent(&format!("[{}]", idx + 1)),
+                        ui::accent(&format!("#{}", g.asset_id)),
+                        ui::dim(&format!("({})", g.captured_at.as_deref().unwrap_or("-")))
+                    ))? {
+                        return Ok(());
+                    }
                     if g.originals.is_empty() {
-                        println!("  - [original] (no present original file found)");
+                        if !pager.line(format!(
+                            "  - {} {}",
+                            ui::badge("original"),
+                            ui::dim("(no present original file found)")
+                        ))? {
+                            return Ok(());
+                        }
                     } else {
                         for o in &g.originals {
                             let copies = if o.extra_copies > 0 {
@@ -336,12 +351,18 @@ pub(crate) fn cmd_derivatives_list(
                             } else {
                                 String::new()
                             };
-                            println!(
-                                "  - [original] {} ({}){}",
-                                fmt_vault_path(&o.storage_id, &o.rel_path),
-                                human_bytes(o.byte_size.max(0) as u64),
-                                copies
-                            );
+                            if !pager.line(format!(
+                                "  - {} {} {}",
+                                ui::badge("original"),
+                                ui::path(&fmt_vault_path(&o.storage_id, &o.rel_path)),
+                                ui::dim(&format!(
+                                    "({}){}",
+                                    human_bytes(o.byte_size.max(0) as u64),
+                                    copies
+                                ))
+                            ))? {
+                                return Ok(());
+                            }
                         }
                     }
                     for d in &g.derivatives {
@@ -350,18 +371,24 @@ pub(crate) fn cmd_derivatives_list(
                         } else {
                             String::new()
                         };
-                        println!(
-                            "  - [exported] {} ({}, file #{}){}",
-                            fmt_vault_path(&d.storage_id, &d.rel_path),
-                            human_bytes(d.byte_size.max(0) as u64),
-                            d.file_id,
-                            copies
-                        );
+                        if !pager.line(format!(
+                            "  - {} {} {}",
+                            ui::badge("exported"),
+                            ui::path(&fmt_vault_path(&d.storage_id, &d.rel_path)),
+                            ui::dim(&format!(
+                                "({}, file #{}){}",
+                                human_bytes(d.byte_size.max(0) as u64),
+                                d.file_id,
+                                copies
+                            ))
+                        ))? {
+                            return Ok(());
+                        }
                     }
                 }
-                println!(
-                    "\nTip: Use `wingpv derivatives <storage>:/<rel_path> --unlink -n` (or `--file-id <ID>`) to unlink a mis-linked derivative."
-                );
+                pager.line(ui::dim(
+                    "\nTip: Use `wingpv derivatives <storage>:/<rel_path> --unlink -n` (or `--file-id <ID>`) to unlink a mis-linked derivative.",
+                ))?;
             }
         }
     }

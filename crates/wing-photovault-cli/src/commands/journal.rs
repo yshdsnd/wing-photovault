@@ -1,5 +1,6 @@
 use crate::cli::*;
 use crate::common::*;
+use crate::ui;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -190,33 +191,52 @@ pub(crate) fn cmd_journal(config_path: &Path, filter: JournalFilter, format: Out
             }
         }
         OutputFormat::Text => {
+            let mut pager = ui::Pager::new();
             if rows.is_empty() {
-                println!("No operation journal entries found.");
+                pager.line("No operation journal entries found.")?;
             } else {
-                println!("Operation Journal ({} entries):", rows.len());
+                pager.line(ui::header(&format!(
+                    "Operation Journal ({} entries):",
+                    rows.len()
+                )))?;
                 let mut auto_resolvable_count = 0usize;
                 let mut failed_groups: std::collections::BTreeMap<String, (usize, i64, i64)> =
                     std::collections::BTreeMap::new();
                 for r in &rows {
                     let src = match (&r.src_storage_id, &r.src_rel_path) {
-                        (Some(s), Some(p)) => fmt_vault_path(s, p),
-                        (None, Some(p)) => p.clone(),
-                        _ => "-".to_string(),
+                        (Some(s), Some(p)) => Some(fmt_vault_path(s, p)),
+                        (None, Some(p)) => Some(p.clone()),
+                        _ => None,
                     };
                     let dst = match (&r.dst_storage_id, &r.dst_rel_path) {
-                        (Some(s), Some(p)) => format!(" -> {}", fmt_vault_path(s, p)),
-                        (None, Some(p)) => format!(" -> {p}"),
-                        _ => String::new(),
+                        (Some(s), Some(p)) => Some(fmt_vault_path(s, p)),
+                        (None, Some(p)) => Some(p.clone()),
+                        _ => None,
                     };
-                    let err = r
-                        .error_message
-                        .as_deref()
-                        .map(|e| format!("  err={e}"))
-                        .unwrap_or_default();
-                    println!(
-                        "  - #{} [{} | {:<10}] {}  group={}  {}{}{}",
-                        r.id, r.op_type, r.state, r.updated_at, r.op_group_id, src, dst, err
-                    );
+                    if !pager.line(format!(
+                        "  - {} {} {}  {}",
+                        ui::accent(&format!("#{}", r.id)),
+                        ui::badge_padded(&r.state, 10),
+                        ui::section(&r.op_type),
+                        ui::dim(&format!("{}  (group={})", r.updated_at, r.op_group_id))
+                    ))? {
+                        return Ok(());
+                    }
+                    if let Some(s) = &src {
+                        if !pager.line(format!("      {}", ui::path(s)))? {
+                            return Ok(());
+                        }
+                    }
+                    if let Some(d) = &dst {
+                        if !pager.line(ui::dim(&format!("      -> {d}")))? {
+                            return Ok(());
+                        }
+                    }
+                    if let Some(err) = r.error_message.as_deref() {
+                        if !pager.line(ui::err(&format!("      err: {err}")))? {
+                            return Ok(());
+                        }
+                    }
                     if r.state.eq_ignore_ascii_case("failed") {
                         let entry = failed_groups
                             .entry(r.op_group_id.clone())
@@ -228,7 +248,9 @@ pub(crate) fn cmd_journal(config_path: &Path, filter: JournalFilter, format: Out
                             if diag.auto_resolvable {
                                 auto_resolvable_count += 1;
                             }
-                            println!("      -> {}", diag.hint);
+                            if !pager.line(ui::dim(&format!("      hint: {}", diag.hint)))? {
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -237,19 +259,29 @@ pub(crate) fn cmd_journal(config_path: &Path, filter: JournalFilter, format: Out
                     .filter(|(_, (cnt, _, _))| *cnt >= 2)
                     .collect();
                 if !multi_groups.is_empty() {
-                    println!("\nFailed entries grouped by operation:");
+                    pager.line(format!("\n{}", ui::section("Failed entries grouped by operation:")))?;
                     for (gid, (cnt, min_id, max_id)) in multi_groups {
-                        println!(
-                            "  - group={} ({} failed, #{}..#{}) -> `wingpv journal --ack group:{} -n` or `--ignore group:{} -n`",
-                            gid, cnt, min_id, max_id, gid, gid
-                        );
+                        if !pager.line(format!(
+                            "  - group={} ({} failed, #{}..#{})",
+                            ui::accent(&gid),
+                            cnt,
+                            min_id,
+                            max_id
+                        ))? {
+                            return Ok(());
+                        }
+                        if !pager.line(ui::dim(&format!(
+                            "      -> `wingpv journal --ack group:{gid} -n` or `--ignore group:{gid} -n`"
+                        )))? {
+                            return Ok(());
+                        }
                     }
                 }
                 if auto_resolvable_count > 0 {
-                    println!(
+                    pager.line(ui::dim(&format!(
                         "\nHint: {} failed entry/entries are already resolved in catalog -> run `wingpv journal --resolve-failed -n`",
                         auto_resolvable_count
-                    );
+                    )))?;
                 }
             }
         }

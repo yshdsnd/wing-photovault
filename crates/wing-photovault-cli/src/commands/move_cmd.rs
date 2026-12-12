@@ -1,5 +1,6 @@
 use crate::cli::*;
 use crate::common::*;
+use crate::ui;
 use crate::ux;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2443,41 +2444,54 @@ pub(crate) fn print_move_report(report: &MoveReport, format: OutputFormat) -> Re
             }
         }
         OutputFormat::Text => {
-            let prefix = if report.dry_run { "[dry-run] " } else { "" };
-            println!(
-                "{prefix}Move [{}] -> [{}] ({:.2}s): folders={} actionable={} ({}) moved={} ({}) skipped_unbacked={} skipped_pinned={} conflicts={} errors={}",
-                report.from_storage_id,
-                report.to_storage_id,
-                report.elapsed_ms as f64 / 1000.0,
+            let mut pager = ui::Pager::new();
+            let prefix = if report.dry_run {
+                format!("{} ", ui::badge("dry-run"))
+            } else {
+                String::new()
+            };
+            pager.line(format!(
+                "{prefix}{} [{}] -> [{}] {}",
+                ui::header("Move"),
+                ui::path(&report.from_storage_id),
+                ui::path(&report.to_storage_id),
+                ui::dim(&format!("({:.2}s)", report.elapsed_ms as f64 / 1000.0))
+            ))?;
+            pager.line(ui::dim(&format!(
+                "  folders={}  actionable={} ({})  moved={} ({})",
                 report.selected_folders.len(),
                 report.actionable_files,
                 human_bytes(report.actionable_bytes),
                 report.moved,
                 human_bytes(report.moved_bytes),
+            )))?;
+            pager.line(ui::dim(&format!(
+                "  skipped_unbacked={}  skipped_pinned={}  conflicts={}  errors={}",
                 report.skipped_unbacked,
                 report.skipped_pinned,
                 report.conflicts,
                 report.errors
-            );
+            )))?;
             for f in &report.selected_folders {
-                println!(
-                    "  * folder {:<28} {:>6} files {:>10}",
-                    f.folder,
-                    f.files,
-                    human_bytes(f.bytes)
-                );
+                if !pager.line(format!(
+                    "  * {}  {}",
+                    ui::path(&format!("{:<28}", f.folder)),
+                    ui::dim(&format!("{:>6} files  {:>10}", f.files, human_bytes(f.bytes)))
+                ))? {
+                    return Ok(());
+                }
             }
             if report.skipped_unbacked > 0 {
-                println!(
+                pager.line(ui::warn(&format!(
                     "  (note: {} unbacked file(s) protected; run `wingpv backup` first or pass `--allow-unbacked`)",
                     report.skipped_unbacked
-                );
+                )))?;
             }
             if report.skipped_pinned > 0 {
-                println!(
+                pager.line(ui::dim(&format!(
                     "  (note: {} hot-pinned file(s) protected; pass `--include-pinned` to override)",
                     report.skipped_pinned
-                );
+                )))?;
             }
         }
     }
