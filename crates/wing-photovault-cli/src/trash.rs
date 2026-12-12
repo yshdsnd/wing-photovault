@@ -200,6 +200,80 @@ fn canonicalize_nearest_existing(path: &Path) -> PathBuf {
     }
 }
 
+/// Check whether two paths refer to the exact same file on disk (handling Windows case-insensitivity,
+/// relative paths, `\\?\` prefixes, and symlink/junction aliases).
+pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    canonicalize_nearest_existing(a) == canonicalize_nearest_existing(b)
+}
+
+/// Fail-Closed guard: ensure `abs_path` does not fall inside ANY configured protected storage
+/// (`read_only`, `external`, or `tier = "backup"`), regardless of storage declaration order
+/// or nested/overlapping roots.
+pub(crate) fn assert_not_inside_protected_storage(
+    abs_path: &Path,
+    storages: &[StorageConfig],
+) -> Result<()> {
+    let probe_canon = canonicalize_nearest_existing(abs_path);
+    for st in storages {
+        if st.allows_mutation() && st.tier != StorageTier::Backup {
+            continue;
+        }
+        let root_canon = canonicalize_nearest_existing(&st.root);
+        if probe_canon.strip_prefix(&root_canon).is_ok() {
+            anyhow::bail!(
+                "refusing to restore into protected storage '{}' (tier={}, access_mode={}, backup_mode={}; Fail Closed)",
+                st.id,
+                st.tier,
+                st.access_mode,
+                st.backup_mode
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verify that a storage is writable, online, and passes `.wing-volume-id` identity checks.
+fn verify_storage_writable_and_identity(
+    db: &Database,
+    st: &StorageConfig,
+    role_label: &str,
+) -> Result<()> {
+    if !st.allows_mutation() {
+        anyhow::bail!(
+            "{role_label} storage '{}' is read-only or external (Fail Closed)",
+            st.id
+        );
+    }
+    if !st.root.is_dir() {
+        anyhow::bail!(
+            "{role_label} storage '{}' is offline/inaccessible ({}; Fail Closed)",
+            st.id,
+            st.root.display()
+        );
+    }
+    let expected_vid = st
+        .volume_id
+        .clone()
+        .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
+    match verify_volume_identity(&st.root, expected_vid.as_deref()) {
+        VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => Ok(()),
+        VolumeCheck::MissingMarker { expected } => anyhow::bail!(
+            "{role_label} storage '{}' is missing .wing-volume-id marker (expected '{}'; Fail Closed)",
+            st.id,
+            expected
+        ),
+        VolumeCheck::Mismatch { expected, found } => anyhow::bail!(
+            "{role_label} storage '{}' volume_id mismatch (expected '{}', found '{}'; Fail Closed)",
+            st.id,
+            expected,
+            found
+        ),
+    }
+}
+
 /// Parse `--to <DEST>` into either a Vault-managed target or an External local path.
 /// Automatically detects when a local filesystem path falls inside any configured storage root
 /// so Fail-Closed protection and DB catalog consistency are always upheld.
@@ -239,23 +313,45 @@ pub(crate) fn parse_restore_to_spec(raw: &str, cfg: &Config) -> Result<ParsedRes
 
     let local_path = PathBuf::from(trimmed);
     let probe_canon = canonicalize_nearest_existing(&local_path);
+    // Evaluate ALL matching storages (never first-match):
+    // 1. If ANY matching storage is protected (`read_only`, `external`, `backup`), select it so it is refused Fail Closed.
+    // 2. Otherwise pick the most-specific (deepest) writable storage root.
+    let mut best_protected: Option<(&StorageConfig, usize, String)> = None;
+    let mut best_writable: Option<(&StorageConfig, usize, String)> = None;
     for st in &cfg.storages {
-        if !st.root.exists() {
-            continue;
-        }
-        let root_canon = std::fs::canonicalize(&st.root).unwrap_or_else(|_| st.root.clone());
+        let root_canon = canonicalize_nearest_existing(&st.root);
         if let Ok(rel) = probe_canon.strip_prefix(&root_canon) {
+            let depth = root_canon.as_os_str().len();
             let norm = rel
                 .to_string_lossy()
                 .replace('\\', "/")
                 .trim_matches('/')
                 .to_string();
-            return Ok(ParsedRestoreTo::Vault {
-                storage_id: st.id.clone(),
-                rel_path: norm,
-                explicit_dir,
-            });
+            let is_protected = !st.allows_mutation() || st.tier == StorageTier::Backup;
+            if is_protected {
+                if best_protected
+                    .as_ref()
+                    .map(|(_, d, _)| depth > *d)
+                    .unwrap_or(true)
+                {
+                    best_protected = Some((st, depth, norm));
+                }
+            } else if st.root.exists()
+                && best_writable
+                    .as_ref()
+                    .map(|(_, d, _)| depth > *d)
+                    .unwrap_or(true)
+            {
+                best_writable = Some((st, depth, norm));
+            }
         }
+    }
+    if let Some((st, _, norm)) = best_protected.or(best_writable) {
+        return Ok(ParsedRestoreTo::Vault {
+            storage_id: st.id.clone(),
+            rel_path: norm,
+            explicit_dir,
+        });
     }
 
     Ok(ParsedRestoreTo::External {
@@ -513,6 +609,11 @@ pub(crate) fn resolve_single_restore_dest(
         is_alternate_dest = true;
         conflict_renamed = true;
     }
+
+    // Final physical-path defense against nested/overlapping protected roots (e.g. `hot_test:protected-backup/...`).
+    let all_storages: Vec<StorageConfig> = storage_map.values().map(|s| (*s).clone()).collect();
+    assert_not_inside_protected_storage(&abs_path, &all_storages)?;
+
     reserved_paths.insert(abs_path.clone());
 
     Ok(ResolvedRestoreDest {
@@ -1990,7 +2091,7 @@ pub(crate) fn cmd_quarantine_to_trash(
             });
             continue;
         };
-        if !st.allows_mutation() || !st.root.is_dir() {
+        if let Err(err) = verify_storage_writable_and_identity(&db, st, "original") {
             report.errors += 1;
             report.items.push(TrashActionItemResult {
                 trash_record_id: None,
@@ -2002,7 +2103,7 @@ pub(crate) fn cmd_quarantine_to_trash(
                 byte_size: sz,
                 is_last_copy,
                 status: "error".into(),
-                detail: Some("original storage is offline or read-only (Fail Closed)".into()),
+                detail: Some(err.to_string()),
             });
             continue;
         }
@@ -2219,11 +2320,10 @@ fn cmd_trash_to_quarantine(
         }
     }
 
-    let explicit_q_root: Option<PathBuf> = cfg
+    let explicit_q_storage: Option<&StorageConfig> = cfg
         .storages
         .iter()
-        .find(|s| s.tier == StorageTier::Quarantine && s.allows_mutation())
-        .map(|qs| qs.root.clone());
+        .find(|s| s.tier == StorageTier::Quarantine && s.allows_mutation());
     let storage_map: HashMap<&str, &StorageConfig> =
         cfg.storages.iter().map(|s| (s.id.as_str(), s)).collect();
     let op_stamp = Utc::now().format("%Y%m%dT%H%M%S_%3f").to_string();
@@ -2243,6 +2343,11 @@ fn cmd_trash_to_quarantine(
         deleted_orphan_contents: 0,
         items: Vec::new(),
     };
+
+    let explicit_q_check: Option<std::result::Result<(), String>> = explicit_q_storage.map(|q_st| {
+        verify_storage_writable_and_identity(&db, q_st, "quarantine destination")
+            .map_err(|e| e.to_string())
+    });
 
     let mut reserved_paths: HashSet<PathBuf> = HashSet::new();
 
@@ -2280,7 +2385,7 @@ fn cmd_trash_to_quarantine(
             });
             continue;
         };
-        if !st.allows_mutation() || !st.root.is_dir() {
+        if let Err(err) = verify_storage_writable_and_identity(&db, st, "original") {
             report.errors += 1;
             report.items.push(TrashActionItemResult {
                 trash_record_id: Some(rec.id),
@@ -2292,7 +2397,23 @@ fn cmd_trash_to_quarantine(
                 byte_size: sz,
                 is_last_copy: rec.is_last_copy,
                 status: "error".into(),
-                detail: Some("original storage is offline or read-only (Fail Closed)".into()),
+                detail: Some(err.to_string()),
+            });
+            continue;
+        }
+        if let Some(Err(q_err)) = explicit_q_check.as_ref() {
+            report.errors += 1;
+            report.items.push(TrashActionItemResult {
+                trash_record_id: Some(rec.id),
+                quarantine_record_id: None,
+                file_id: rec.file_id,
+                asset_id: rec.asset_id,
+                storage_id: rec.orig_storage_id,
+                rel_path: rec.orig_rel_path,
+                byte_size: sz,
+                is_last_copy: rec.is_last_copy,
+                status: "error".into(),
+                detail: Some(q_err.clone()),
             });
             continue;
         }
@@ -2314,8 +2435,8 @@ fn cmd_trash_to_quarantine(
             continue;
         }
 
-        let (q_root, base_q_rel) = match explicit_q_root.as_ref() {
-            Some(qr) => (qr.clone(), format!("{}/{}", rec.orig_storage_id, rec.orig_rel_path)),
+        let (q_root, base_q_rel) = match explicit_q_storage {
+            Some(q_st) => (q_st.root.clone(), format!("{}/{}", rec.orig_storage_id, rec.orig_rel_path)),
             None => (st.root.join(QUARANTINE_DIR_NAME), rec.orig_rel_path.clone()),
         };
         let mut q_abs = match safe_join_rel_path(&q_root, &base_q_rel, false) {

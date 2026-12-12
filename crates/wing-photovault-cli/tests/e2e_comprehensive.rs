@@ -524,3 +524,75 @@ fn e2e_adversarial_pr_b_nonzero_exit_on_partial_failures_and_copy_to_preflight()
     );
     assert_eq!(fs::read(&dest_file).unwrap(), b"sentinel");
 }
+
+#[test]
+fn e2e_issue21_quarantine_restore_exit_codes_across_formats() {
+    let vault = TestVault::new("issue21_quarantine_restore_exit_codes");
+    vault.write_file("ssd_hot", "2026/a.jpg", b"photo-a-bytes");
+    vault.write_file("ssd_hot", "2026/b.jpg", b"photo-b-bytes");
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    // Put both files into trash then move both into quarantine (q#1 = a.jpg, q#2 = b.jpg)
+    vault.run_ok(&["trash", "--put", "ssd_hot:2026/a.jpg", "--allow-last-copy", "--yes"]);
+    vault.run_ok(&["trash", "--put", "ssd_hot:2026/b.jpg", "--allow-last-copy", "--yes"]);
+    vault.run_ok(&["trash", "--quarantine-all", "--yes"]);
+
+    // 1. Dry-run to protected backup returns exit 0 (preview) with errors=1 in JSON
+    let dry_json = vault.run_json(&[
+        "quarantine",
+        "--restore",
+        "1",
+        "--to",
+        "nas_ext_ro:2026/a.jpg",
+        "-n",
+    ]);
+    assert_eq!(dry_json["errors"], 1);
+    assert_eq!(dry_json["would_restore"], 0);
+
+    // 2. Apply all-failing restore to protected backup MUST exit non-zero in text, json, and jsonl
+    for fmt in ["text", "json", "jsonl"] {
+        let out = vault.run(&[
+            "--format",
+            fmt,
+            "quarantine",
+            "--restore",
+            "1",
+            "--to",
+            "nas_ext_ro:2026/a.jpg",
+            "--yes",
+        ]);
+        assert!(
+            !out.status.success(),
+            "format={fmt}: expected non-zero exit code on all-failing quarantine --restore, got 0"
+        );
+        if fmt == "json" {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("valid JSON stdout on error");
+            assert_eq!(v["restored"], 0);
+            assert_eq!(v["errors"], 1);
+        }
+    }
+
+    // 3. Partial failure: place conflicting file at 2026/b.jpg, then `--restore-all`
+    //    -> q#1 restores cleanly, q#2 fails conflict -> exit code MUST be non-zero
+    vault.write_file("ssd_hot", "2026/b.jpg", b"conflicting-other-bytes");
+    let partial = vault.run(&["--format", "json", "quarantine", "--restore-all", "--yes"]);
+    assert!(
+        !partial.status.success(),
+        "expected non-zero exit code on partial failure in quarantine --restore-all"
+    );
+    let pv: serde_json::Value =
+        serde_json::from_slice(&partial.stdout).expect("valid JSON on partial failure");
+    assert_eq!(pv["restored"], 1);
+    assert_eq!(pv["errors"], 1);
+
+    // 4. Normal success with `--rename-on-conflict` for remaining quarantined item -> exit code 0
+    let ok_json = vault.run_json(&[
+        "quarantine",
+        "--restore-all",
+        "--rename-on-conflict",
+        "--yes",
+    ]);
+    assert_eq!(ok_json["restored"], 1);
+    assert_eq!(ok_json["errors"], 0);
+}

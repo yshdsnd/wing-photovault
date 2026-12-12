@@ -790,6 +790,22 @@ pub(crate) fn cmd_restore(
         };
 
         let q_path = PathBuf::from(&rec.quarantine_path);
+        if paths_refer_to_same_file(&q_path, &resolved.abs_path) {
+            report.errors += 1;
+            report.items.push(RestoreItemResult {
+                quarantine_record_id: rec.id,
+                file_id: rec.file_id,
+                asset_id: rec.asset_id,
+                orig_storage_id: rec.orig_storage_id,
+                orig_rel_path: rec.orig_rel_path,
+                status: "error".into(),
+                detail: Some(format!(
+                    "refusing to restore quarantined file onto itself ({}; Fail Closed)",
+                    resolved.abs_path.display()
+                )),
+            });
+            continue;
+        }
         let algo = parse_hash_algo_str(&rec.hash_algo);
         let dest_detail = if resolved.is_alternate_dest {
             let mut note = format!("-> {}", resolved.display_label());
@@ -804,48 +820,88 @@ pub(crate) fn cmd_restore(
             None
         };
 
-        let journal_id = if !dry_run {
-            let (dst_storage_id, dst_rel_path) = match &resolved.vault_target {
-                Some((st_id, rel)) => (Some(st_id.clone()), Some(rel.clone())),
-                None => (None, Some(resolved.abs_path.to_string_lossy().into_owned())),
-            };
-            Some(db.insert_journal_entry(&JournalEntryInput {
-                op_group_id: op_group_id.clone(),
-                op_type: "restore".to_string(),
-                state: "planned".to_string(),
-                host_id: Some(cfg.host.id.clone()),
-                asset_id: rec.asset_id,
-                file_id: Some(rec.file_id),
-                src_storage_id: None,
-                src_rel_path: Some(rec.quarantine_path.clone()),
-                dst_storage_id,
-                dst_rel_path,
-                expected_algo: Some(rec.hash_algo.clone()),
-                expected_hash: Some(rec.hash_hex.clone()),
-                actual_hash: None,
-                byte_size: Some(rec.byte_size),
-                error_message: None,
-            })?)
-        } else {
-            None
+        if dry_run {
+            let copy_res =
+                verified_copy_file(&q_path, &resolved.abs_path, algo, Some(&rec.hash_hex), true);
+            match copy_res.status {
+                CopyStatus::WouldCopy | CopyStatus::SkippedIdentical => {
+                    report.would_restore += 1;
+                    report.items.push(RestoreItemResult {
+                        quarantine_record_id: rec.id,
+                        file_id: rec.file_id,
+                        asset_id: rec.asset_id,
+                        orig_storage_id: rec.orig_storage_id,
+                        orig_rel_path: rec.orig_rel_path,
+                        status: "would_restore".into(),
+                        detail: dest_detail,
+                    });
+                }
+                CopyStatus::ConflictDifferentContent
+                | CopyStatus::MissingSource
+                | CopyStatus::Failed
+                | CopyStatus::Copied => {
+                    report.errors += 1;
+                    report.items.push(RestoreItemResult {
+                        quarantine_record_id: rec.id,
+                        file_id: rec.file_id,
+                        asset_id: rec.asset_id,
+                        orig_storage_id: rec.orig_storage_id,
+                        orig_rel_path: rec.orig_rel_path,
+                        status: "error".into(),
+                        detail: copy_res.detail,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let (dst_storage_id, dst_rel_path) = match &resolved.vault_target {
+            Some((st_id, rel)) => (Some(st_id.clone()), Some(rel.clone())),
+            None => (None, Some(resolved.abs_path.to_string_lossy().into_owned())),
         };
+        let journal_id = Some(db.insert_journal_entry(&JournalEntryInput {
+            op_group_id: op_group_id.clone(),
+            op_type: "restore".to_string(),
+            state: "planned".to_string(),
+            host_id: Some(cfg.host.id.clone()),
+            asset_id: rec.asset_id,
+            file_id: Some(rec.file_id),
+            src_storage_id: None,
+            src_rel_path: Some(rec.quarantine_path.clone()),
+            dst_storage_id,
+            dst_rel_path,
+            expected_algo: Some(rec.hash_algo.clone()),
+            expected_hash: Some(rec.hash_hex.clone()),
+            actual_hash: None,
+            byte_size: Some(rec.byte_size),
+            error_message: None,
+        })?);
 
         let copy_res =
-            verified_copy_file(&q_path, &resolved.abs_path, algo, Some(&rec.hash_hex), dry_run);
+            verified_copy_file(&q_path, &resolved.abs_path, algo, Some(&rec.hash_hex), false);
         match copy_res.status {
-            CopyStatus::WouldCopy => {
-                report.would_restore += 1;
-                report.items.push(RestoreItemResult {
-                    quarantine_record_id: rec.id,
-                    file_id: rec.file_id,
-                    asset_id: rec.asset_id,
-                    orig_storage_id: rec.orig_storage_id,
-                    orig_rel_path: rec.orig_rel_path,
-                    status: "would_restore".into(),
-                    detail: dest_detail,
-                });
-            }
             CopyStatus::Copied | CopyStatus::SkippedIdentical => {
+                // Double-check safety invariant before removing quarantined source:
+                // destination MUST be a distinct existing file on disk.
+                if paths_refer_to_same_file(&q_path, &resolved.abs_path)
+                    || !resolved.abs_path.is_file()
+                {
+                    let msg = "refusing to remove quarantined source: destination is not a distinct verified file (Fail Closed)".to_string();
+                    if let Some(jid) = journal_id {
+                        db.update_journal_state(jid, "failed", None, Some(&msg))?;
+                    }
+                    report.errors += 1;
+                    report.items.push(RestoreItemResult {
+                        quarantine_record_id: rec.id,
+                        file_id: rec.file_id,
+                        asset_id: rec.asset_id,
+                        orig_storage_id: rec.orig_storage_id,
+                        orig_rel_path: rec.orig_rel_path,
+                        status: "error".into(),
+                        detail: Some(msg),
+                    });
+                    continue;
+                }
                 if let Some(jid) = journal_id {
                     db.update_journal_state(jid, "verified", Some(&rec.hash_hex), None)?;
                 }
@@ -875,7 +931,10 @@ pub(crate) fn cmd_restore(
                     detail: dest_detail,
                 });
             }
-            CopyStatus::ConflictDifferentContent | CopyStatus::MissingSource | CopyStatus::Failed => {
+            CopyStatus::ConflictDifferentContent
+            | CopyStatus::MissingSource
+            | CopyStatus::Failed
+            | CopyStatus::WouldCopy => {
                 if let Some(jid) = journal_id {
                     db.update_journal_state(jid, "failed", None, copy_res.detail.as_deref())?;
                 }
@@ -935,6 +994,13 @@ pub(crate) fn cmd_restore(
                 }
             }
         }
+    }
+
+    if !report.dry_run && report.errors > 0 {
+        anyhow::bail!(
+            "quarantine restore finished with {} error(s) (see report above)",
+            report.errors
+        );
     }
 
     Ok(())
