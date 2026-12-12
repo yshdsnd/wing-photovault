@@ -840,7 +840,7 @@ fn is_valid_cursor_timestamp(s: &str) -> bool {
         || chrono::DateTime::parse_from_rfc3339(s).is_ok()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FindFilter {
     pub storage_id: Option<String>,
     pub format: Option<String>,
@@ -6887,8 +6887,33 @@ impl Database {
     /// `COALESCE(a.captured_at, '') DESC, f.id ASC`.
     /// Defaults to `f.presence = 'present'` unless `filter.presence` specifies
     /// `missing`, `corrupted`, or `all`.
-    /// Uses `LIMIT + 1` probing to determine `has_more` and `next_cursor` without `OFFSET`.
+    /// Uses a keyset cursor and one lookahead row. The fixed index probe
+    /// below is independent of the page number.
     pub fn find_page(&self, filter: &FindFilter) -> DbResult<FindPage> {
+        // Only trust a dated prefix if it includes the lookahead row. Otherwise
+        // the full LEFT JOIN must also consider undated and unlinked files.
+        if filter.limit.is_some_and(|n| (1..=1000).contains(&n)) {
+            let browse = FindFilter {
+                limit: filter.limit,
+                cursor: filter.cursor.clone(),
+                storage_id: filter.storage_id.clone(),
+                presence: filter.presence.clone(),
+                ..Default::default()
+            };
+            if filter == &browse
+                && filter.presence.as_deref().is_none_or(|p| p.eq_ignore_ascii_case("present"))
+                && filter.cursor.as_ref().is_none_or(|c| !c.captured_at.is_empty())
+            {
+                let page = self.query_find_page(filter, true)?;
+                if page.has_more {
+                    return Ok(page);
+                }
+            }
+        }
+        self.query_find_page(filter, false)
+    }
+
+    fn query_find_page(&self, filter: &FindFilter, dated_probe: bool) -> DbResult<FindPage> {
         let projection = "f.id, f.asset_id, a.public_id, f.storage_id, f.rel_path, f.role,
                     COALESCE(c.format, f.ext), f.byte_size,
                     a.captured_at, a.camera_model, a.lens_model,
@@ -6897,14 +6922,35 @@ impl Database {
         let effective_limit = filter.limit.filter(|&l| l > 0);
         // Sort only IDs for a bounded page. Loading full rows (and their Content metadata)
         // before LIMIT causes random reads and wide temporary sort records for the entire catalog.
-        let mut sql = format!(
-            "SELECT {} FROM files f
-             LEFT JOIN contents c ON c.id = f.content_id
-             LEFT JOIN assets a ON a.id = f.asset_id
-             WHERE 1 = 1",
-            if effective_limit.is_some() { "f.id" } else { projection },
-        );
         let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+        let mut sql = if dated_probe {
+            // Drive the join from the date index. Bound work for sparse storages
+            // by date, not asset ID, so ties at the cutoff are always complete.
+            // Without INDEXED BY, SQLite can scan a storage for every asset.
+            let upper = if let Some(cursor) = &filter.cursor {
+                bind_values.push(cursor.captured_at.clone().into());
+                "AND captured_at <= ?1"
+            } else {
+                ""
+            };
+            format!(
+                "SELECT f.id FROM assets a
+                 CROSS JOIN files f INDEXED BY idx_files_asset_id ON f.asset_id = a.id
+                 WHERE a.captured_at > '' {upper}
+                   AND a.captured_at >= COALESCE((
+                       SELECT captured_at FROM assets WHERE captured_at > '' {upper}
+                       ORDER BY captured_at DESC LIMIT 1 OFFSET 2047
+                   ), '')"
+            )
+        } else {
+            format!(
+                "SELECT {} FROM files f
+                 LEFT JOIN contents c ON c.id = f.content_id
+                 LEFT JOIN assets a ON a.id = f.asset_id
+                 WHERE 1 = 1",
+                if effective_limit.is_some() { "f.id" } else { projection },
+            )
+        };
 
         match filter.presence.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
             None | Some("present") => {
@@ -7069,7 +7115,11 @@ impl Database {
         } else {
             " ORDER BY COALESCE(a.captured_at, '') DESC, f.id ASC"
         };
-        sql.push_str(order_by);
+        if dated_probe {
+            sql.push_str(" ORDER BY a.captured_at DESC, f.id ASC");
+        } else {
+            sql.push_str(order_by);
+        }
 
         if let Some(limit) = effective_limit {
             sql.push_str(" LIMIT ?");
@@ -11577,6 +11627,40 @@ mod tests {
         // Unbacked segment is placed last (rightmost)
         assert!(!cov.segments.last().unwrap().has_backup);
         assert_eq!(cov.segments.last().unwrap().storage_ids, vec!["ssd_hot_g"]);
+    }
+
+    #[test]
+    fn find_probe_handles_cutoff_ties_and_sparse_matches() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(120).unwrap();
+        db.conn.execute_batch(
+            "UPDATE assets SET captured_at = '2025-01-01';
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2100)
+             INSERT INTO assets(public_id, captured_at, created_at, updated_at)
+             SELECT 'unused-' || i, '2025-01-01', '2025-01-01', '2025-01-01' FROM n;"
+        ).unwrap();
+        for date in ["2025-01-01", "2026-01-01"] {
+            db.conn.execute(
+                "UPDATE assets SET captured_at=? WHERE public_id LIKE 'unused-%'", [date],
+            ).unwrap();
+            let filter = FindFilter {
+                storage_id: Some("ssd_hot_bench".into()),
+                presence: Some("PRESENT".into()),
+                ..Default::default()
+            };
+            let expected = db.find(&filter).unwrap();
+            assert!(expected.len() > 10);
+            let mut paged = FindFilter { limit: Some(5), ..filter };
+            for chunk in expected.chunks(5) {
+                let page = db.find_page(&paged).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&page.items).unwrap(),
+                    serde_json::to_value(chunk).unwrap()
+                );
+                paged.cursor = page.next_cursor.as_deref().map(|s| FindCursor::decode(s).unwrap());
+            }
+            assert!(paged.cursor.is_none());
+        }
     }
 
     #[test]
