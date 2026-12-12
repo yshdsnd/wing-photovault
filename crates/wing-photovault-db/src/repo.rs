@@ -1433,13 +1433,25 @@ impl Database {
         expected_generation: i64,
         value: &T,
     ) {
-        if let Ok(rw_db) = Database::open(db_path) {
-            if let Ok(cur_gen) = rw_db.catalog_generation() {
-                if cur_gen > 0 && (expected_generation == 0 || cur_gen == expected_generation) {
-                    let _ = rw_db.write_summary_cache(cache_key, value);
-                }
-            }
+        if expected_generation <= 0 {
+            return;
         }
+        if let Ok(rw_db) = Database::open(db_path) {
+            let _ = rw_db.publish_if_current(expected_generation, || {
+                rw_db.write_summary_cache(cache_key, value)
+            });
+        }
+    }
+
+    // Keep expensive reads outside the transaction. A concurrent writer after the
+    // generation check makes the snapshot unwritable instead of publishing stale data.
+    fn publish_if_current(&self, expected: i64, publish: impl FnOnce() -> DbResult<()>) -> DbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if self.catalog_generation()? == expected {
+            publish()?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Pre-compute and cache standard summaries (`status`, `coverage`, `stats:default`) right after
@@ -1451,16 +1463,18 @@ impl Database {
         }
         let status = self.status_uncached()?;
         let coverage = self.storage_coverage_matrix_uncached()?;
-        let default_stats = self.stats_filtered_uncached(&StatsFilter::default())?;
+        let default_stats = self.stats_with_status(&StatsFilter::default(), status.clone())?;
 
-        self.write_summary_cache("status", &status)?;
-        self.write_summary_cache("coverage", &coverage)?;
-        self.write_summary_cache("stats:default", &default_stats)?;
-        let _ = self.conn.execute(
-            "DELETE FROM summary_cache WHERE generation < ?1",
-            params![gen],
-        );
-        Ok(())
+        self.publish_if_current(gen, || {
+            self.write_summary_cache("status", &status)?;
+            self.write_summary_cache("coverage", &coverage)?;
+            self.write_summary_cache("stats:default", &default_stats)?;
+            self.conn.execute(
+                "DELETE FROM summary_cache WHERE generation < ?1",
+                params![gen],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn upsert_host(&self, host_id: &str, name: &str, os: &str) -> DbResult<()> {
@@ -5697,7 +5711,10 @@ impl Database {
     }
 
     pub fn stats_filtered_uncached(&self, filter: &StatsFilter) -> DbResult<StatsReport> {
-        let st = self.status_uncached()?;
+        self.stats_with_status(filter, self.status_uncached()?)
+    }
+
+    fn stats_with_status(&self, filter: &StatsFilter, st: StatusReport) -> DbResult<StatsReport> {
         let has_filter = filter.has_asset_filter();
 
         let (
@@ -11628,6 +11645,16 @@ mod tests {
         // Pre-aggregate standard summaries -> cache must hit for status, coverage, stats:default
         db.refresh_standard_summaries().unwrap();
         let cached_status = db.read_summary_cache::<StatusReport>("status").unwrap().unwrap();
+        let cached_stats = db.read_summary_cache::<StatsReport>("stats:default").unwrap().unwrap();
+        assert_eq!(serde_json::to_value(cached_stats).unwrap(),
+            serde_json::to_value(db.stats_filtered_uncached(&StatsFilter::default()).unwrap()).unwrap());
+        db.publish_if_current(gen1 - 1, || panic!("stale results must be discarded")).unwrap();
+        let failed = db.publish_if_current(gen1, || {
+            db.write_summary_cache("partial", &123)?;
+            Err(DbError::InvalidInput("simulate interrupted refresh".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(db.read_summary_cache::<i64>("partial").unwrap(), None);
         assert_eq!(cached_status.total_present_files, 1);
         assert!(db
             .read_summary_cache::<StorageCoverageReport>("coverage")
