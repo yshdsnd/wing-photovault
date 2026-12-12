@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-12-12
 - **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
-- ワークスペース103件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
+- ワークスペース104件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
 
 > - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
@@ -22,7 +22,8 @@
 実DBコピー（219,628 Asset、428,540 Content、1,211,727 files）を使ったrelease版DB APIの計測。検索は5周中2〜5周目の中央値、再生成は各1回の参考値。OSキャッシュは消去していない。[検索の計測条件と詳細](benchmarks/find-2026-12-12.md)
 
 - 件数制限付き検索は対象IDを先に選び、詳細取得をページ内に限定した。一時ソートは残っている。
-- 標準集計はstatusの計算結果をstatsでも再利用する。世代が変わった結果は保存せず、3種類のキャッシュを同一トランザクションで更新する。命中時は繰り返し計測で各1ms未満。失効条件の見直しは今後の作業。
+- 標準集計はstatusの計算結果をstatsでも再利用する。世代が変わった結果は保存せず、3種類のキャッシュを同一トランザクションで更新する。
+- A1でストレージの確認日時だけが変わった場合の再集計を削減。statusとstatsはキャッシュ取得時に最新の確認日時を反映する。実DBコピーでの命中時の中央値（2〜5周目）はstatus 0.27ms、stats 0.08ms、coverage 0.02ms。差分なしのスキャン自体の所要時間は未計測。
 
 ## 1. 完了済み機能サマリー（Phase 1〜4.5）
 
@@ -48,7 +49,7 @@
 - 標準設定探索順（`--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ OS 標準データ領域）、インストーラー（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）
 
 ### テスト・品質保証基盤
-- **自動テスト** ワークスペース103件（CLI 31、CLI E2E 3、包括E2E 8、Core 35、DB 26）。別途、実画像コーパスE2E 1件とMini UI 7件。
+- **自動テスト** ワークスペース104件（CLI 31、CLI E2E 3、包括E2E 8、Core 35、DB 27）。別途、実画像コーパスE2E 1件とMini UI 7件。
 - **ブラインドテスト基盤**: ソース非公開・期待値非開示の ZIP キット一式（`scripts/blind-test-package.ps1` / `blind-test-init.ps1` / `blind-test-verify.ps1`、`docs/templates/BLIND_TEST_MISSION.md` / `test-env.psd1`、`docs/BLIND_TEST_ANSWER_KEY.md`）。別マシン実機（5 ストレージ＋SMB 2 台）で通常 M01〜M16 ＆敵対的 T01〜T20 を完走し、P0=0・発見した 19 件すべてを修正＆回帰テスト化済み（PR #8〜#12）。
 
 ---
