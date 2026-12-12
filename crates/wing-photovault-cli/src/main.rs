@@ -437,6 +437,8 @@ fn run_main() -> Result<()> {
             restore_all,
             trash,
             trash_all,
+            to,
+            rename_on_conflict,
             allow_last_copy,
             yes,
             limit,
@@ -449,11 +451,18 @@ fn run_main() -> Result<()> {
                     "cannot combine `--list` with `--restore`, `--restore-all`, `--trash`, or `--trash-all`"
                 );
             }
+            if (to.is_some() || rename_on_conflict) && !(restore.is_some() || restore_all) {
+                anyhow::bail!(
+                    "`--to` and `--rename-on-conflict` require `--restore <SPEC>` or `--restore-all`"
+                );
+            }
             if restore.is_some() || restore_all {
                 cmd_restore(
                     &config_path,
                     restore.as_deref(),
                     restore_all,
+                    to.as_deref(),
+                    rename_on_conflict,
                     dry_run,
                     yes,
                     cli.format,

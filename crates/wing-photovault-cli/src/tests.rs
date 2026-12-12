@@ -1166,6 +1166,10 @@ backup_mode = "managed"
         put: true,
         restore: None,
         restore_all: false,
+        quarantine: None,
+        quarantine_all: false,
+        to: None,
+        rename_on_conflict: false,
         delete: None,
         clean: false,
         expired: false,
@@ -1222,6 +1226,10 @@ backup_mode = "managed"
         put: false,
         restore: Some("1".into()),
         restore_all: false,
+        quarantine: None,
+        quarantine_all: false,
+        to: None,
+        rename_on_conflict: false,
         delete: None,
         clean: false,
         expired: false,
@@ -1262,6 +1270,10 @@ backup_mode = "managed"
         put: false,
         restore: None,
         restore_all: false,
+        quarantine: None,
+        quarantine_all: false,
+        to: None,
+        rename_on_conflict: false,
         delete: None,
         clean: true,
         expired: false,
@@ -1844,6 +1856,10 @@ failure_domain = "local"
             put: false,
             restore: None,
             restore_all: false,
+            quarantine: None,
+            quarantine_all: false,
+            to: None,
+            rename_on_conflict: false,
             delete: None,
             clean: true,
             expired: false,
@@ -5057,4 +5073,488 @@ priority = 50
         let db = Database::open_read_only(&db_path).unwrap();
         assert_eq!(db.list_quarantine_records(true, None).unwrap().len(), 1);
     }
+}
+
+#[test]
+fn trash_to_quarantine_roundtrip_works_for_direct_and_quarantine_origin() {
+    use wing_photovault_core::hashing::hash_file;
+    use wing_photovault_core::model::{HashAlgorithm, MediaKind};
+    use wing_photovault_db::UpsertFileInput;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hot_root = tmp.path().join("hot");
+    std::fs::create_dir_all(&hot_root).unwrap();
+    let db_path = tmp.path().join("catalog.db");
+    let cfg_path = tmp.path().join("wing-photovault.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[general]
+db_path = "{}"
+
+[host]
+id = "test-host"
+name = "Test Host"
+
+[[storages]]
+id = "ssd_hot"
+name = "Hot SSD"
+root = "{}"
+tier = "hot"
+media = "nvme"
+access_mode = "managed"
+backup_mode = "none"
+"#,
+            db_path.to_string_lossy().replace('\\', "\\\\"),
+            hot_root.to_string_lossy().replace('\\', "\\\\"),
+        ),
+    )
+    .unwrap();
+
+    let p_direct = hot_root.join("direct.jpg");
+    let p_keep = hot_root.join("keep.jpg");
+    let p_dup = hot_root.join("dup.jpg");
+    std::fs::write(&p_direct, b"direct-trash-bytes").unwrap();
+    std::fs::write(&p_keep, b"shared-dup-bytes").unwrap();
+    std::fs::write(&p_dup, b"shared-dup-bytes").unwrap();
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
+    for st in &cfg.storages {
+        db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
+    }
+    let run_id = db.start_scan_run("ssd_hot", "full").unwrap();
+    let h_direct = hash_file(&p_direct, HashAlgorithm::Blake3, false).unwrap();
+    let h_dup = hash_file(&p_keep, HashAlgorithm::Blake3, false).unwrap();
+    db.upsert_scanned_batch(
+        &[
+            UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "direct.jpg".into(),
+                file_name: "direct.jpg".into(),
+                file_stem: "direct".into(),
+                ext: "jpg".into(),
+                byte_size: h_direct.bytes_read,
+                mtime_ns: 100,
+                ctime_ns: None,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h_direct.hash_hex,
+                partial_hash: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                metadata: None,
+            },
+            UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "keep.jpg".into(),
+                file_name: "keep.jpg".into(),
+                file_stem: "keep".into(),
+                ext: "jpg".into(),
+                byte_size: h_dup.bytes_read,
+                mtime_ns: 100,
+                ctime_ns: None,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h_dup.hash_hex.clone(),
+                partial_hash: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                metadata: None,
+            },
+            UpsertFileInput {
+                storage_id: "ssd_hot".into(),
+                rel_path: "dup.jpg".into(),
+                file_name: "dup.jpg".into(),
+                file_stem: "dup".into(),
+                ext: "jpg".into(),
+                byte_size: h_dup.bytes_read,
+                mtime_ns: 100,
+                ctime_ns: None,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: h_dup.hash_hex,
+                partial_hash: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                metadata: None,
+            },
+        ],
+        run_id,
+    )
+    .unwrap();
+    drop(db);
+
+    // 1. Direct trash --put on direct.jpg
+    let mk_trash = |put: bool,
+                    target: Option<&str>,
+                    quarantine: Option<&str>,
+                    quarantine_all: bool,
+                    dry_run: bool| TrashArgs {
+        target: target.map(str::to_string),
+        list: false,
+        put,
+        restore: None,
+        restore_all: false,
+        quarantine: quarantine.map(str::to_string),
+        quarantine_all,
+        to: None,
+        rename_on_conflict: false,
+        delete: None,
+        clean: false,
+        expired: false,
+        file_ids: vec![],
+        asset_ids: vec![],
+        allow_last_copy: true,
+        limit: 50,
+        yes: true,
+        dry_run,
+    };
+    cmd_trash(
+        &cfg_path,
+        &mk_trash(true, Some("ssd_hot:direct.jpg"), None, false, false),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+
+    // 2. Quarantine duplicate -> move to trash
+    cmd_quarantine(
+        &cfg_path,
+        QuarantineOpts {
+            list_only: false,
+            duplicates: true,
+            to_dir: None,
+            storage_id: None,
+            path_prefix: None,
+            path_contains: None,
+            path_regex: None,
+            min_bytes: 0,
+            limit: None,
+            dry_run: false,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    cmd_quarantine_to_trash(&cfg_path, None, true, false, false, true, true, OutputFormat::Json)
+        .unwrap();
+
+    // 3. Dry-run trash --quarantine-all must not mutate DB or files
+    cmd_trash(
+        &cfg_path,
+        &mk_trash(false, None, None, true, true),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    {
+        let db = Database::open_read_only(&db_path).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        assert_eq!(db.list_trash_records(true, false, &now, None).unwrap().len(), 2);
+        assert_eq!(db.list_quarantine_records(true, None).unwrap().len(), 0);
+    }
+
+    // 4. Execute trash --quarantine-all
+    cmd_trash(
+        &cfg_path,
+        &mk_trash(false, None, None, true, false),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+
+    let db = Database::open_read_only(&db_path).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    assert_eq!(db.list_trash_records(true, false, &now, None).unwrap().len(), 0);
+    let q_rows = db.list_quarantine_records(true, None).unwrap();
+    assert_eq!(q_rows.len(), 2);
+    // Quarantine-origin reason is unwrapped back to "duplicate"; direct-put becomes "trash:user_put"
+    let reasons: Vec<&str> = q_rows.iter().map(|r| r.reason.as_str()).collect();
+    assert!(reasons.contains(&"duplicate"), "got reasons: {reasons:?}");
+    assert!(reasons.contains(&"trash:user_put"), "got reasons: {reasons:?}");
+    for r in &q_rows {
+        assert!(std::path::Path::new(&r.quarantine_path).is_file());
+    }
+    let j_entries = db
+        .list_journal_entries(&JournalFilter {
+            op_type: Some("trash_to_quarantine".into()),
+            state: Some("committed".into()),
+            incomplete_only: false,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(j_entries.len(), 2);
+}
+
+#[test]
+fn restore_supports_vault_to_external_to_and_rename_on_conflict() {
+    use wing_photovault_core::hashing::hash_file;
+    use wing_photovault_core::model::{HashAlgorithm, MediaKind};
+    use wing_photovault_db::UpsertFileInput;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hot_root = tmp.path().join("hot");
+    let bak_root = tmp.path().join("bak");
+    let ext_root = tmp.path().join("external_rescue");
+    std::fs::create_dir_all(&hot_root).unwrap();
+    std::fs::create_dir_all(&bak_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+    let db_path = tmp.path().join("catalog.db");
+    let cfg_path = tmp.path().join("wing-photovault.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[general]
+db_path = "{}"
+
+[host]
+id = "test-host"
+name = "Test Host"
+
+[[storages]]
+id = "ssd_hot"
+name = "Hot SSD"
+root = "{}"
+tier = "hot"
+media = "nvme"
+access_mode = "managed"
+backup_mode = "none"
+
+[[storages]]
+id = "nas_bak"
+name = "NAS Backup"
+root = "{}"
+tier = "backup"
+media = "nas"
+access_mode = "read_only"
+backup_mode = "external"
+"#,
+            db_path.to_string_lossy().replace('\\', "\\\\"),
+            hot_root.to_string_lossy().replace('\\', "\\\\"),
+            bak_root.to_string_lossy().replace('\\', "\\\\"),
+        ),
+    )
+    .unwrap();
+
+    let p_a = hot_root.join("2026").join("IMG_A.jpg");
+    let p_b = hot_root.join("2026").join("IMG_B.jpg");
+    let p_c = hot_root.join("2026").join("IMG_C.jpg");
+    std::fs::create_dir_all(p_a.parent().unwrap()).unwrap();
+    std::fs::write(&p_a, b"photo-a-bytes").unwrap();
+    std::fs::write(&p_b, b"photo-b-bytes").unwrap();
+    std::fs::write(&p_c, b"photo-c-bytes").unwrap();
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
+    for st in &cfg.storages {
+        db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
+    }
+    let run_id = db.start_scan_run("ssd_hot", "full").unwrap();
+    let mut batch = Vec::new();
+    for (name, p) in [("IMG_A.jpg", &p_a), ("IMG_B.jpg", &p_b), ("IMG_C.jpg", &p_c)] {
+        let h = hash_file(p, HashAlgorithm::Blake3, false).unwrap();
+        batch.push(UpsertFileInput {
+            storage_id: "ssd_hot".into(),
+            rel_path: format!("2026/{name}"),
+            file_name: name.into(),
+            file_stem: name.trim_end_matches(".jpg").into(),
+            ext: "jpg".into(),
+            byte_size: h.bytes_read,
+            mtime_ns: 100,
+            ctime_ns: None,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: h.hash_hex,
+            partial_hash: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role: FileRole::Original,
+            metadata: None,
+        });
+    }
+    db.upsert_scanned_batch(&batch, run_id).unwrap();
+    let orig_a_asset_id = db
+        .get_file_conflict_detail("ssd_hot", "2026/IMG_A.jpg")
+        .unwrap()
+        .unwrap()
+        .asset_id;
+    drop(db);
+
+    let mk_args = |put: bool,
+                   target: Option<&str>,
+                   restore: Option<&str>,
+                   to: Option<&str>,
+                   rename_on_conflict: bool| TrashArgs {
+        target: target.map(str::to_string),
+        list: false,
+        put,
+        restore: restore.map(str::to_string),
+        restore_all: false,
+        quarantine: None,
+        quarantine_all: false,
+        to: to.map(str::to_string),
+        rename_on_conflict,
+        delete: None,
+        clean: false,
+        expired: false,
+        file_ids: vec![],
+        asset_ids: vec![],
+        allow_last_copy: true,
+        limit: 50,
+        yes: true,
+        dry_run: false,
+    };
+
+    // Put all 3 into trash (ids 1, 2, 3)
+    cmd_trash(&cfg_path, &mk_args(true, Some("ssd_hot:2026/IMG_A.jpg"), None, None, false), true, OutputFormat::Json).unwrap();
+    cmd_trash(&cfg_path, &mk_args(true, Some("ssd_hot:2026/IMG_B.jpg"), None, None, false), true, OutputFormat::Json).unwrap();
+    cmd_trash(&cfg_path, &mk_args(true, Some("ssd_hot:2026/IMG_C.jpg"), None, None, false), true, OutputFormat::Json).unwrap();
+
+    // 1. Refuse restoring into protected backup storage (both `storage:path` and raw local path)
+    assert!(cmd_trash(
+        &cfg_path,
+        &mk_args(false, None, Some("1"), Some("nas_bak:recovered/IMG_A.jpg"), false),
+        true,
+        OutputFormat::Json,
+    )
+    .is_err());
+    let bak_raw = bak_root.join("IMG_A.jpg").to_string_lossy().into_owned();
+    assert!(cmd_trash(
+        &cfg_path,
+        &mk_args(false, None, Some("1"), Some(&bak_raw), false),
+        true,
+        OutputFormat::Json,
+    )
+    .is_err());
+
+    // 2. Restore #1 to Vault alternate path & filename -> updates DB and preserves Asset ID
+    cmd_trash(
+        &cfg_path,
+        &mk_args(false, None, Some("1"), Some("ssd_hot:recovered/renamed_A.jpg"), false),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(hot_root.join("recovered").join("renamed_A.jpg").is_file());
+    {
+        let db = Database::open_read_only(&db_path).unwrap();
+        let detail = db
+            .get_file_conflict_detail("ssd_hot", "recovered/renamed_A.jpg")
+            .unwrap()
+            .expect("renamed Vault restore must be present in DB");
+        assert_eq!(detail.presence, "present");
+        assert_eq!(detail.asset_id, orig_a_asset_id);
+    }
+
+    // 3. Restore #2 to External directory -> file exported, DB `files` stays non-present
+    let ext_str = ext_root.to_string_lossy().into_owned();
+    cmd_trash(
+        &cfg_path,
+        &mk_args(false, None, Some("2"), Some(&ext_str), false),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(ext_root.join("IMG_B.jpg").is_file());
+    assert_eq!(std::fs::read(ext_root.join("IMG_B.jpg")).unwrap(), b"photo-b-bytes");
+    {
+        let db = Database::open_read_only(&db_path).unwrap();
+        let rec = db.get_trash_record(2).unwrap().unwrap();
+        assert_eq!(rec.status, "restored");
+        let detail = db
+            .get_file_conflict_detail("ssd_hot", "2026/IMG_B.jpg")
+            .unwrap()
+            .unwrap();
+        assert_ne!(detail.presence, "present");
+    }
+
+    // 4. Put a conflicting file at IMG_C's original path:
+    //    - without --rename-on-conflict => Fail Closed error
+    //    - with --rename-on-conflict => restores as IMG_C_restored.jpg without touching original
+    std::fs::write(&p_c, b"newer-replacement-bytes").unwrap();
+    assert!(cmd_trash(
+        &cfg_path,
+        &mk_args(false, None, Some("3"), None, false),
+        true,
+        OutputFormat::Json,
+    )
+    .is_err());
+    assert_eq!(std::fs::read(&p_c).unwrap(), b"newer-replacement-bytes");
+
+    cmd_trash(
+        &cfg_path,
+        &mk_args(false, None, Some("3"), None, true),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    let p_c_restored = hot_root.join("2026").join("IMG_C_restored.jpg");
+    assert!(p_c_restored.is_file());
+    assert_eq!(std::fs::read(&p_c_restored).unwrap(), b"photo-c-bytes");
+    assert_eq!(std::fs::read(&p_c).unwrap(), b"newer-replacement-bytes");
+    {
+        let db = Database::open_read_only(&db_path).unwrap();
+        let detail = db
+            .get_file_conflict_detail("ssd_hot", "2026/IMG_C_restored.jpg")
+            .unwrap()
+            .expect("conflict-renamed restore must be registered in DB");
+        assert_eq!(detail.presence, "present");
+    }
+
+    // 5. Also verify quarantine --restore with --rename-on-conflict and --to external
+    cmd_trash(
+        &cfg_path,
+        &mk_args(true, Some("ssd_hot:recovered/renamed_A.jpg"), None, None, false),
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    // Move trash #4 -> quarantine #1
+    cmd_trash(
+        &cfg_path,
+        &TrashArgs {
+            target: None,
+            list: false,
+            put: false,
+            restore: None,
+            restore_all: false,
+            quarantine: Some("4".into()),
+            quarantine_all: false,
+            to: None,
+            rename_on_conflict: false,
+            delete: None,
+            clean: false,
+            expired: false,
+            file_ids: vec![],
+            asset_ids: vec![],
+            allow_last_copy: false,
+            limit: 50,
+            yes: true,
+            dry_run: false,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    let ext_q_file = ext_root.join("from_quarantine.jpg").to_string_lossy().into_owned();
+    cmd_restore(
+        &cfg_path,
+        Some("1"),
+        false,
+        Some(&ext_q_file),
+        false,
+        false,
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(ext_root.join("from_quarantine.jpg").is_file());
+    assert_eq!(
+        std::fs::read(ext_root.join("from_quarantine.jpg")).unwrap(),
+        b"photo-a-bytes"
+    );
 }

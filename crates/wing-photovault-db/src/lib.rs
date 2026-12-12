@@ -19,9 +19,9 @@ pub use repo::{
     GearHistoryReport, GearTimelineRow, JournalEntryInput, JournalFilter, JournalRow,
     LensAliasChange, MoveCandidateRow, MoveFolderSummary, NormalizeLensesReport, PairReport,
     PruneMissingFilter, PruneMissingReport,
-    QuarantineRecordInput, QuarantineRecordRow,
+    QuarantineRecordInput, QuarantineRecordRow, RestoreCommitMode,
     ScanRunSummary, SeedBenchmarkReport, SidecarLinkReport, StatsFilter, StatsReport, StatusReport,
     StorageCoverageReport, StorageCoverageSegment, StorageCoverageStorage, StorageStatsRow,
     SyncBackupCandidateRow, TrashRecordInput, TrashRecordRow, TrashSummary, UpsertFileInput,
-    VerifyCandidateRow, YearStatsRow,
+    VaultRestoreDest, VerifyCandidateRow, YearStatsRow,
 };

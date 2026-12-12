@@ -2,7 +2,7 @@ use crate::cli::*;
 use crate::common::*;
 use crate::trash::*;
 use crate::ux;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -20,7 +20,7 @@ use wing_photovault_core::platform::QUARANTINE_DIR_NAME;
 use wing_photovault_core::volume::verify_volume_identity;
 use wing_photovault_db::{
     compile_path_regex, matches_rel_path_filter_with_regex, Database,
-    DuplicateFilter, JournalEntryInput, QuarantineRecordInput,
+    DuplicateFilter, JournalEntryInput, QuarantineRecordInput, RestoreCommitMode,
 };
 
 pub(crate) struct QuarantineOpts<'a> {
@@ -637,10 +637,13 @@ pub(crate) struct RestoreReport {
     pub(crate) items: Vec<RestoreItemResult>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_restore(
     config_path: &Path,
     spec: Option<&str>,
     all: bool,
+    to_dest: Option<&str>,
+    rename_on_conflict: bool,
     dry_run: bool,
     yes: bool,
     format: OutputFormat,
@@ -653,6 +656,10 @@ pub(crate) fn cmd_restore(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
+
+    let parsed_to = to_dest
+        .map(|raw| parse_restore_to_spec(raw, &cfg))
+        .transpose()?;
 
     let mut db = if dry_run {
         Database::open_read_only(&cfg.general.db_path)?
@@ -679,11 +686,19 @@ pub(crate) fn cmd_restore(
 
     if !dry_run && !yes && !targets.is_empty() && matches!(format, OutputFormat::Text) {
         let total_bytes: u64 = targets.iter().map(|r| r.byte_size.max(0) as u64).sum();
-        if !ux::confirm_yes_no(&format!(
-            "隔離中のファイル {} 件（{}）を元の場所へ復元しますか？",
-            targets.len(),
-            human_bytes(total_bytes)
-        ))? {
+        let prompt = match to_dest {
+            Some(dest) => format!(
+                "隔離中のファイル {} 件（{}）を指定先 `{dest}` へ復元しますか？",
+                targets.len(),
+                human_bytes(total_bytes)
+            ),
+            None => format!(
+                "隔離中のファイル {} 件（{}）を元の場所へ復元しますか？",
+                targets.len(),
+                human_bytes(total_bytes)
+            ),
+        };
+        if !ux::confirm_yes_no(&prompt)? {
             println!("復元をキャンセルしました。");
             return Ok(());
         }
@@ -694,6 +709,14 @@ pub(crate) fn cmd_restore(
         .iter()
         .map(|s| (s.id.as_str(), s))
         .collect();
+    let multi_target = all || targets.len() > 1;
+    let multi_storage = targets
+        .iter()
+        .map(|r| r.orig_storage_id.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+        > 1;
+    let mut reserved_paths: HashSet<PathBuf> = HashSet::new();
     let op_group_id = format!("restore-{}", chrono::Utc::now().timestamp_millis());
     let mut report = RestoreReport {
         dry_run,
@@ -704,52 +727,18 @@ pub(crate) fn cmd_restore(
     };
 
     for rec in targets {
-        let Some(st) = storage_map.get(rec.orig_storage_id.as_str()) else {
-            report.errors += 1;
-            report.items.push(RestoreItemResult {
-                quarantine_record_id: rec.id,
-                file_id: rec.file_id,
-                asset_id: rec.asset_id,
-                orig_storage_id: rec.orig_storage_id,
-                orig_rel_path: rec.orig_rel_path,
-                status: "error".into(),
-                detail: Some("original storage not configured".into()),
-            });
-            continue;
-        };
-        if !st.allows_mutation() || !st.root.is_dir() {
-            report.errors += 1;
-            report.items.push(RestoreItemResult {
-                quarantine_record_id: rec.id,
-                file_id: rec.file_id,
-                asset_id: rec.asset_id,
-                orig_storage_id: rec.orig_storage_id,
-                orig_rel_path: rec.orig_rel_path,
-                status: "error".into(),
-                detail: Some("original storage is offline or read-only (Fail Closed)".into()),
-            });
-            continue;
-        }
-        let expected_vid = st
-            .volume_id
-            .clone()
-            .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-        if !verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok() {
-            report.errors += 1;
-            report.items.push(RestoreItemResult {
-                quarantine_record_id: rec.id,
-                file_id: rec.file_id,
-                asset_id: rec.asset_id,
-                orig_storage_id: rec.orig_storage_id,
-                orig_rel_path: rec.orig_rel_path,
-                status: "error".into(),
-                detail: Some("original storage volume_id check failed (Fail Closed)".into()),
-            });
-            continue;
-        }
-
-        let dst_abs = match safe_join_rel_path(&st.root, &rec.orig_rel_path, false) {
-            Ok(p) => p,
+        let resolved = match resolve_single_restore_dest(
+            &db,
+            &storage_map,
+            &rec.orig_storage_id,
+            &rec.orig_rel_path,
+            parsed_to.as_ref(),
+            multi_target,
+            multi_storage,
+            rename_on_conflict,
+            &mut reserved_paths,
+        ) {
+            Ok(r) => r,
             Err(err) => {
                 report.errors += 1;
                 report.items.push(RestoreItemResult {
@@ -759,15 +748,32 @@ pub(crate) fn cmd_restore(
                     orig_storage_id: rec.orig_storage_id,
                     orig_rel_path: rec.orig_rel_path,
                     status: "error".into(),
-                    detail: Some(err),
+                    detail: Some(err.to_string()),
                 });
                 continue;
             }
         };
+
         let q_path = PathBuf::from(&rec.quarantine_path);
         let algo = parse_hash_algo_str(&rec.hash_algo);
+        let dest_detail = if resolved.is_alternate_dest {
+            let mut note = format!("-> {}", resolved.display_label());
+            if resolved.vault_target.is_none() {
+                note.push_str(" (external)");
+            }
+            if resolved.conflict_renamed {
+                note.push_str(" (renamed on conflict)");
+            }
+            Some(note)
+        } else {
+            None
+        };
 
         let journal_id = if !dry_run {
+            let (dst_storage_id, dst_rel_path) = match &resolved.vault_target {
+                Some((st_id, rel)) => (Some(st_id.clone()), Some(rel.clone())),
+                None => (None, Some(resolved.abs_path.to_string_lossy().into_owned())),
+            };
             Some(db.insert_journal_entry(&JournalEntryInput {
                 op_group_id: op_group_id.clone(),
                 op_type: "restore".to_string(),
@@ -777,8 +783,8 @@ pub(crate) fn cmd_restore(
                 file_id: Some(rec.file_id),
                 src_storage_id: None,
                 src_rel_path: Some(rec.quarantine_path.clone()),
-                dst_storage_id: Some(rec.orig_storage_id.clone()),
-                dst_rel_path: Some(rec.orig_rel_path.clone()),
+                dst_storage_id,
+                dst_rel_path,
                 expected_algo: Some(rec.hash_algo.clone()),
                 expected_hash: Some(rec.hash_hex.clone()),
                 actual_hash: None,
@@ -789,7 +795,8 @@ pub(crate) fn cmd_restore(
             None
         };
 
-        let copy_res = verified_copy_file(&q_path, &dst_abs, algo, Some(&rec.hash_hex), dry_run);
+        let copy_res =
+            verified_copy_file(&q_path, &resolved.abs_path, algo, Some(&rec.hash_hex), dry_run);
         match copy_res.status {
             CopyStatus::WouldCopy => {
                 report.would_restore += 1;
@@ -800,27 +807,37 @@ pub(crate) fn cmd_restore(
                     orig_storage_id: rec.orig_storage_id,
                     orig_rel_path: rec.orig_rel_path,
                     status: "would_restore".into(),
-                    detail: None,
+                    detail: dest_detail,
                 });
             }
             CopyStatus::Copied | CopyStatus::SkippedIdentical => {
                 if let Some(jid) = journal_id {
                     db.update_journal_state(jid, "verified", Some(&rec.hash_hex), None)?;
                 }
-                db.commit_quarantine_restore(rec.id)?;
+                let commit_mode = if !resolved.is_alternate_dest {
+                    RestoreCommitMode::Original
+                } else if let Some((dst_st, dst_rel)) = &resolved.vault_target {
+                    RestoreCommitMode::VaultPath(build_vault_restore_dest(
+                        dst_st,
+                        dst_rel,
+                        &resolved.abs_path,
+                        rec.byte_size,
+                    ))
+                } else {
+                    RestoreCommitMode::External
+                };
+                let restored_fid =
+                    db.commit_quarantine_restore_ex(rec.id, &commit_mode, journal_id)?;
                 let _ = std::fs::remove_file(&q_path);
-                if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "committed", Some(&rec.hash_hex), None)?;
-                }
                 report.restored += 1;
                 report.items.push(RestoreItemResult {
                     quarantine_record_id: rec.id,
-                    file_id: rec.file_id,
+                    file_id: restored_fid.unwrap_or(rec.file_id),
                     asset_id: rec.asset_id,
                     orig_storage_id: rec.orig_storage_id,
                     orig_rel_path: rec.orig_rel_path,
                     status: "restored".into(),
-                    detail: None,
+                    detail: dest_detail,
                 });
             }
             CopyStatus::ConflictDifferentContent | CopyStatus::MissingSource | CopyStatus::Failed => {

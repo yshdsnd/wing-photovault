@@ -336,6 +336,30 @@ pub struct TrashRecordInput {
     pub expires_at: Option<String>,
 }
 
+/// Metadata for restoring a quarantined/trashed file to a different path or filename
+/// inside a managed Vault storage.
+#[derive(Debug, Clone)]
+pub struct VaultRestoreDest {
+    pub storage_id: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub file_stem: String,
+    pub ext: String,
+    pub byte_size: i64,
+    pub mtime_ns: i64,
+}
+
+/// How a quarantine/trash restore should update the catalog `files` table.
+#[derive(Debug, Clone)]
+pub enum RestoreCommitMode {
+    /// Restored back to the original `(orig_storage_id, orig_rel_path)`.
+    Original,
+    /// Restored to a different path/filename inside a managed Vault storage.
+    VaultPath(VaultRestoreDest),
+    /// Exported/restored outside any managed Vault storage (do not mark `files` present).
+    External,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TrashRecordRow {
     pub id: i64,
@@ -4393,18 +4417,36 @@ impl Database {
     /// Mark a quarantine record as restored and restore the original `files` row (`presence = 'present'`,
     /// `role = orig_role`, preserving `file_id` and `asset_id`).
     pub fn commit_quarantine_restore(&mut self, record_id: i64) -> DbResult<()> {
+        self.commit_quarantine_restore_ex(record_id, &RestoreCommitMode::Original, None)?;
+        Ok(())
+    }
+
+    /// Restore a quarantined file with full support for original path, Vault alternate path/rename,
+    /// or external (non-Vault) export, updating `operation_journal` atomically when `journal_id` is given.
+    /// Returns the active `files.id` if restored into Vault, or `None` for external export.
+    pub fn commit_quarantine_restore_ex(
+        &mut self,
+        record_id: i64,
+        mode: &RestoreCommitMode,
+        journal_id: Option<i64>,
+    ) -> DbResult<Option<i64>> {
         let now = Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
-        let (file_id, orig_role): (i64, String) = tx.query_row(
-            "SELECT file_id, orig_role FROM quarantine_records WHERE id = ?1",
-            params![record_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        tx.execute(
-            "UPDATE files
-             SET role = ?1, presence = 'present', last_seen_at = ?2, last_verified_at = ?2, updated_at = ?2
-             WHERE id = ?3",
-            params![orig_role, now, file_id],
+        let (file_id, asset_id, content_id, orig_role): (i64, Option<i64>, i64, String) =
+            tx.query_row(
+                "SELECT file_id, asset_id, content_id, orig_role FROM quarantine_records WHERE id = ?1",
+                params![record_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let active_file_id = apply_restore_files_update(
+            &tx,
+            Some(file_id),
+            asset_id,
+            Some(content_id),
+            &orig_role,
+            "quarantined",
+            mode,
+            &now,
         )?;
         tx.execute(
             "UPDATE quarantine_records
@@ -4412,9 +4454,15 @@ impl Database {
              WHERE id = ?2",
             params![now, record_id],
         )?;
+        if let Some(jid) = journal_id {
+            tx.execute(
+                "UPDATE operation_journal SET state = 'committed', updated_at = ?1 WHERE id = ?2",
+                params![now, jid],
+            )?;
+        }
         bump_catalog_generation_conn(&tx)?;
         tx.commit()?;
-        Ok(())
+        Ok(active_file_id)
     }
 
     pub fn get_quarantine_record(&self, record_id: i64) -> DbResult<Option<QuarantineRecordRow>> {
@@ -4756,21 +4804,41 @@ impl Database {
         record_id: i64,
         journal_id: Option<i64>,
     ) -> DbResult<()> {
+        self.commit_trash_restore_ex(record_id, &RestoreCommitMode::Original, journal_id)?;
+        Ok(())
+    }
+
+    /// Restore a trashed file with full support for original path, Vault alternate path/rename,
+    /// or external (non-Vault) export, updating `operation_journal` atomically when `journal_id` is given.
+    /// Returns the active `files.id` if restored into Vault, or `None` for external export.
+    pub fn commit_trash_restore_ex(
+        &mut self,
+        record_id: i64,
+        mode: &RestoreCommitMode,
+        journal_id: Option<i64>,
+    ) -> DbResult<Option<i64>> {
         let now = Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
-        let (file_id, content_id, orig_role): (Option<i64>, Option<i64>, String) = tx.query_row(
-            "SELECT file_id, content_id, orig_role FROM trash_records WHERE id = ?1",
+        let (file_id, asset_id, content_id, orig_role): (
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            String,
+        ) = tx.query_row(
+            "SELECT file_id, asset_id, content_id, orig_role FROM trash_records WHERE id = ?1",
             params![record_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        if let (Some(fid), Some(cid)) = (file_id, content_id) {
-            tx.execute(
-                "UPDATE files
-                 SET role = ?1, presence = 'present', last_seen_at = ?2, last_verified_at = ?2, updated_at = ?2
-                 WHERE id = ?3 AND content_id = ?4 AND role = 'trashed'",
-                params![orig_role, now, fid, cid],
-            )?;
-        }
+        let active_file_id = apply_restore_files_update(
+            &tx,
+            file_id,
+            asset_id,
+            content_id,
+            &orig_role,
+            "trashed",
+            mode,
+            &now,
+        )?;
         tx.execute(
             "UPDATE trash_records
              SET status = 'restored', restored_at = ?1
@@ -4785,7 +4853,107 @@ impl Database {
         }
         bump_catalog_generation_conn(&tx)?;
         tx.commit()?;
-        Ok(())
+        Ok(active_file_id)
+    }
+
+    /// Atomically transition a trashed file back into `quarantine_records` (`trash_records.status = 'quarantined'`).
+    /// Works for both records originally moved from quarantine and records put directly via `trash --put`.
+    pub fn commit_trash_to_quarantine(
+        &mut self,
+        trash_id: i64,
+        quarantine_path: &str,
+        journal_id: Option<i64>,
+    ) -> DbResult<i64> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        struct TrashToQuarantineSrc {
+            file_id: Option<i64>,
+            asset_id: Option<i64>,
+            content_id: Option<i64>,
+            orig_storage_id: String,
+            orig_rel_path: String,
+            orig_role: String,
+            hash_algo: String,
+            hash_hex: String,
+            byte_size: i64,
+            reason: String,
+        }
+        let src = tx.query_row(
+            "SELECT file_id, asset_id, content_id, orig_storage_id, orig_rel_path, orig_role,
+                    hash_algo, hash_hex, byte_size, reason
+             FROM trash_records
+             WHERE id = ?1",
+            params![trash_id],
+            |r| {
+                Ok(TrashToQuarantineSrc {
+                    file_id: r.get(0)?,
+                    asset_id: r.get(1)?,
+                    content_id: r.get(2)?,
+                    orig_storage_id: r.get(3)?,
+                    orig_rel_path: r.get(4)?,
+                    orig_role: r.get(5)?,
+                    hash_algo: r.get(6)?,
+                    hash_hex: r.get(7)?,
+                    byte_size: r.get(8)?,
+                    reason: r.get(9)?,
+                })
+            },
+        )?;
+
+        let (Some(fid), Some(cid)) = (src.file_id, src.content_id) else {
+            return Err(DbError::InvalidInput(format!(
+                "trash record #{trash_id} is missing file_id or content_id (cannot transition to quarantine)"
+            )));
+        };
+
+        let q_reason = src
+            .reason
+            .strip_prefix("quarantine:")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("trash:{}", src.reason));
+
+        tx.execute(
+            "UPDATE trash_records
+             SET status = 'quarantined', restored_at = ?1
+             WHERE id = ?2",
+            params![now, trash_id],
+        )?;
+        tx.execute(
+            "INSERT INTO quarantine_records (
+                file_id, asset_id, content_id, orig_storage_id, orig_rel_path, orig_role,
+                quarantine_path, hash_algo, hash_hex, byte_size, reason, status, quarantined_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'quarantined', ?12)",
+            params![
+                fid,
+                src.asset_id,
+                cid,
+                src.orig_storage_id,
+                src.orig_rel_path,
+                src.orig_role,
+                quarantine_path,
+                src.hash_algo,
+                src.hash_hex,
+                src.byte_size,
+                q_reason,
+                now,
+            ],
+        )?;
+        let qrec_id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE files
+             SET role = 'quarantined', presence = 'missing', updated_at = ?1
+             WHERE id = ?2 AND content_id = ?3 AND role = 'trashed'",
+            params![now, fid, cid],
+        )?;
+        if let Some(jid) = journal_id {
+            tx.execute(
+                "UPDATE operation_journal SET state = 'committed', updated_at = ?1 WHERE id = ?2",
+                params![now, jid],
+            )?;
+        }
+        bump_catalog_generation_conn(&tx)?;
+        tx.commit()?;
+        Ok(qrec_id)
     }
 
     /// Atomically mark a trashed file as permanently deleted, remove its `files` row (unless
@@ -8234,6 +8402,117 @@ fn is_derivative_like_path(rel_path: &str) -> bool {
         "/resize",
     ];
     KEYWORDS.iter().any(|k| lower.contains(k))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_restore_files_update(
+    tx: &rusqlite::Transaction<'_>,
+    file_id: Option<i64>,
+    asset_id: Option<i64>,
+    content_id: Option<i64>,
+    orig_role: &str,
+    expected_hidden_role: &str,
+    mode: &RestoreCommitMode,
+    now: &str,
+) -> DbResult<Option<i64>> {
+    match mode {
+        RestoreCommitMode::External => Ok(None),
+        RestoreCommitMode::Original => {
+            if let (Some(fid), Some(cid)) = (file_id, content_id) {
+                let updated = tx.execute(
+                    "UPDATE files
+                     SET role = ?1, presence = 'present', last_seen_at = ?2, last_verified_at = ?2, updated_at = ?2
+                     WHERE id = ?3 AND content_id = ?4 AND role = ?5",
+                    params![orig_role, now, fid, cid, expected_hidden_role],
+                )?;
+                if updated > 0 {
+                    return Ok(Some(fid));
+                }
+            }
+            Ok(file_id)
+        }
+        RestoreCommitMode::VaultPath(dest) => {
+            let existing_at_dest: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM files WHERE storage_id = ?1 AND rel_path = ?2",
+                    params![dest.storage_id, dest.rel_path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            if let Some(dest_fid) = existing_at_dest {
+                tx.execute(
+                    "UPDATE files
+                     SET file_name = ?1, file_stem = ?2, ext = ?3, byte_size = ?4, mtime_ns = ?5,
+                         content_id = ?6, asset_id = ?7, role = ?8, presence = 'present',
+                         last_seen_at = ?9, last_verified_at = ?9, updated_at = ?9
+                     WHERE id = ?10",
+                    params![
+                        dest.file_name,
+                        dest.file_stem,
+                        dest.ext,
+                        dest.byte_size,
+                        dest.mtime_ns,
+                        content_id,
+                        asset_id,
+                        orig_role,
+                        now,
+                        dest_fid,
+                    ],
+                )?;
+                return Ok(Some(dest_fid));
+            }
+
+            if let (Some(fid), Some(cid)) = (file_id, content_id) {
+                let updated = tx.execute(
+                    "UPDATE files
+                     SET storage_id = ?1, rel_path = ?2, file_name = ?3, file_stem = ?4, ext = ?5,
+                         byte_size = ?6, mtime_ns = ?7, role = ?8, presence = 'present',
+                         last_seen_at = ?9, last_verified_at = ?9, updated_at = ?9
+                     WHERE id = ?10 AND content_id = ?11 AND role = ?12",
+                    params![
+                        dest.storage_id,
+                        dest.rel_path,
+                        dest.file_name,
+                        dest.file_stem,
+                        dest.ext,
+                        dest.byte_size,
+                        dest.mtime_ns,
+                        orig_role,
+                        now,
+                        fid,
+                        cid,
+                        expected_hidden_role,
+                    ],
+                )?;
+                if updated > 0 {
+                    return Ok(Some(fid));
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO files (
+                    storage_id, rel_path, file_name, file_stem, ext,
+                    byte_size, mtime_ns, ctime_ns, content_id, asset_id,
+                    role, presence, last_seen_at, last_verified_at, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, 'present', ?11, ?11, ?11, ?11)",
+                params![
+                    dest.storage_id,
+                    dest.rel_path,
+                    dest.file_name,
+                    dest.file_stem,
+                    dest.ext,
+                    dest.byte_size,
+                    dest.mtime_ns,
+                    content_id,
+                    asset_id,
+                    orig_role,
+                    now,
+                ],
+            )?;
+            Ok(Some(tx.last_insert_rowid()))
+        }
+    }
 }
 
 fn bump_catalog_generation_conn(conn: &Connection) -> DbResult<i64> {
