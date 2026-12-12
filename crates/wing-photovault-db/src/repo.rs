@@ -1433,13 +1433,25 @@ impl Database {
         expected_generation: i64,
         value: &T,
     ) {
-        if let Ok(rw_db) = Database::open(db_path) {
-            if let Ok(cur_gen) = rw_db.catalog_generation() {
-                if cur_gen > 0 && (expected_generation == 0 || cur_gen == expected_generation) {
-                    let _ = rw_db.write_summary_cache(cache_key, value);
-                }
-            }
+        if expected_generation <= 0 {
+            return;
         }
+        if let Ok(rw_db) = Database::open(db_path) {
+            let _ = rw_db.publish_if_current(expected_generation, || {
+                rw_db.write_summary_cache(cache_key, value)
+            });
+        }
+    }
+
+    // Keep expensive reads outside the transaction. A concurrent writer after the
+    // generation check makes the snapshot unwritable instead of publishing stale data.
+    fn publish_if_current(&self, expected: i64, publish: impl FnOnce() -> DbResult<()>) -> DbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if self.catalog_generation()? == expected {
+            publish()?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Pre-compute and cache standard summaries (`status`, `coverage`, `stats:default`) right after
@@ -1451,16 +1463,18 @@ impl Database {
         }
         let status = self.status_uncached()?;
         let coverage = self.storage_coverage_matrix_uncached()?;
-        let default_stats = self.stats_filtered_uncached(&StatsFilter::default())?;
+        let default_stats = self.stats_with_status(&StatsFilter::default(), status.clone())?;
 
-        self.write_summary_cache("status", &status)?;
-        self.write_summary_cache("coverage", &coverage)?;
-        self.write_summary_cache("stats:default", &default_stats)?;
-        let _ = self.conn.execute(
-            "DELETE FROM summary_cache WHERE generation < ?1",
-            params![gen],
-        );
-        Ok(())
+        self.publish_if_current(gen, || {
+            self.write_summary_cache("status", &status)?;
+            self.write_summary_cache("coverage", &coverage)?;
+            self.write_summary_cache("stats:default", &default_stats)?;
+            self.conn.execute(
+                "DELETE FROM summary_cache WHERE generation < ?1",
+                params![gen],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn upsert_host(&self, host_id: &str, name: &str, os: &str) -> DbResult<()> {
@@ -5697,7 +5711,10 @@ impl Database {
     }
 
     pub fn stats_filtered_uncached(&self, filter: &StatsFilter) -> DbResult<StatsReport> {
-        let st = self.status_uncached()?;
+        self.stats_with_status(filter, self.status_uncached()?)
+    }
+
+    fn stats_with_status(&self, filter: &StatsFilter, st: StatusReport) -> DbResult<StatsReport> {
         let has_filter = filter.has_asset_filter();
 
         let (
@@ -6827,16 +6844,20 @@ impl Database {
     /// `missing`, `corrupted`, or `all`.
     /// Uses `LIMIT + 1` probing to determine `has_more` and `next_cursor` without `OFFSET`.
     pub fn find_page(&self, filter: &FindFilter) -> DbResult<FindPage> {
-        let mut sql = String::from(
-            "SELECT f.id, f.asset_id, a.public_id, f.storage_id, f.rel_path, f.role,
+        let projection = "f.id, f.asset_id, a.public_id, f.storage_id, f.rel_path, f.role,
                     COALESCE(c.format, f.ext), f.byte_size,
                     a.captured_at, a.camera_model, a.lens_model,
                     a.focal_length_mm, a.focal_length_35mm, a.f_number, a.shutter_speed_str, a.iso,
-                    a.duration_ms, a.fps, f.presence
-             FROM files f
+                    a.duration_ms, a.fps, f.presence";
+        let effective_limit = filter.limit.filter(|&l| l > 0);
+        // Sort only IDs for a bounded page. Loading full rows (and their Content metadata)
+        // before LIMIT causes random reads and wide temporary sort records for the entire catalog.
+        let mut sql = format!(
+            "SELECT {} FROM files f
              LEFT JOIN contents c ON c.id = f.content_id
              LEFT JOIN assets a ON a.id = f.asset_id
              WHERE 1 = 1",
+            if effective_limit.is_some() { "f.id" } else { projection },
         );
         let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -6996,18 +7017,26 @@ impl Database {
             bind_values.push(cursor.file_id.into());
         }
 
-        if filter.cursor.is_none() && filter.added_since.is_some() {
-            sql.push_str(" ORDER BY f.created_at DESC, f.id DESC");
+        let order_by = if filter.cursor.is_none() && filter.added_since.is_some() {
+            " ORDER BY f.created_at DESC, f.id DESC"
         } else if filter.cursor.is_none() && filter.updated_since.is_some() {
-            sql.push_str(" ORDER BY f.updated_at DESC, f.id DESC");
+            " ORDER BY f.updated_at DESC, f.id DESC"
         } else {
-            sql.push_str(" ORDER BY COALESCE(a.captured_at, '') DESC, f.id ASC");
-        }
+            " ORDER BY COALESCE(a.captured_at, '') DESC, f.id ASC"
+        };
+        sql.push_str(order_by);
 
-        let effective_limit = filter.limit.filter(|&l| l > 0);
         if let Some(limit) = effective_limit {
             sql.push_str(" LIMIT ?");
             bind_values.push(limit.saturating_add(1).into());
+            // The outer ORDER BY is necessary: a materialized CTE does not guarantee output order.
+            sql = format!(
+                "WITH selected AS MATERIALIZED ({sql})
+                 SELECT {projection} FROM selected
+                 JOIN files f ON f.id = selected.id
+                 LEFT JOIN contents c ON c.id = f.content_id
+                 LEFT JOIN assets a ON a.id = f.asset_id{order_by}"
+            );
         }
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -11506,6 +11535,64 @@ mod tests {
     }
 
     #[test]
+    fn bounded_find_matches_unbounded_results_across_filters_and_sort_modes() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(120).unwrap();
+        // Exercise ties, NULL/empty dates, missing rows and files without Asset/Content joins.
+        db.conn.execute_batch(
+            "UPDATE assets SET captured_at = CASE id % 4
+                WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN '2025-01-01T12:00:00'
+                ELSE '2024-01-01T12:00:00' END;
+             UPDATE files SET presence = 'missing' WHERE id % 7 = 0;
+             UPDATE files SET asset_id = NULL, content_id = NULL WHERE id % 13 = 0;",
+        ).unwrap();
+        let filters = vec![
+            FindFilter::default(),
+            FindFilter { presence: Some("all".into()), ..Default::default() },
+            FindFilter { presence: Some("missing".into()), ..Default::default() },
+            FindFilter { presence: Some("corrupted".into()), ..Default::default() },
+            FindFilter { storage_id: Some("ssd_hot_bench".into()), ..Default::default() },
+            FindFilter { camera: Some("Canon".into()), lens: Some("100".into()), ..Default::default() },
+            FindFilter { format: Some("jpeg".into()), ..Default::default() },
+            FindFilter { from_date: Some("2025-01-01".into()), ..Default::default() },
+            FindFilter { to_date: Some("2024-12-31".into()), ..Default::default() },
+            FindFilter { path_prefix: Some("no_match".into()), ..Default::default() },
+            FindFilter { path_contains: Some("IMG".into()), path_regex: Some("(?i)img".into()), ..Default::default() },
+            FindFilter { asset_id: Some(1), ..Default::default() },
+            FindFilter { file_id: Some(13), ..Default::default() },
+            FindFilter { role: Some("original".into()), ..Default::default() },
+            FindFilter { unbacked_only: true, ..Default::default() },
+            FindFilter { on_storages: vec!["nas_backup_bench".into()], ..Default::default() },
+            FindFilter { not_on_storages: vec!["nas_backup_bench".into()], ..Default::default() },
+            FindFilter { added_since: Some("2000-01-01".into()), ..Default::default() },
+            FindFilter { updated_since: Some("2000-01-01".into()), ..Default::default() },
+        ];
+        for filter in filters {
+            // Unlimited queries retain the original full-row query path as the reference.
+            let expected = db.find_page(&filter).unwrap().items;
+            for limit in [1, 3, 100] {
+                let page = db.find_page(&FindFilter { limit: Some(limit), ..filter.clone() }).unwrap();
+                let n = expected.len().min(limit as usize);
+                assert_eq!(serde_json::to_value(&page.items).unwrap(),
+                    serde_json::to_value(&expected[..n]).unwrap(), "filter={filter:?}");
+                assert_eq!(page.has_more, expected.len() > n);
+                assert_eq!(page.next_cursor.is_some(), page.has_more);
+            }
+            if filter.added_since.is_some() || filter.updated_since.is_some() { continue; }
+            let mut all = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = db.find_page(&FindFilter { limit: Some(3), cursor, ..filter.clone() }).unwrap();
+                all.extend(page.items);
+                if !page.has_more { break; }
+                cursor = Some(FindCursor::decode(page.next_cursor.as_deref().unwrap()).unwrap());
+            }
+            assert_eq!(serde_json::to_value(all).unwrap(), serde_json::to_value(expected).unwrap(),
+                "paged filter={filter:?}");
+        }
+    }
+
+    #[test]
     fn summary_cache_hits_and_invalidates_on_catalog_mutation() {
         use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier};
 
@@ -11558,6 +11645,16 @@ mod tests {
         // Pre-aggregate standard summaries -> cache must hit for status, coverage, stats:default
         db.refresh_standard_summaries().unwrap();
         let cached_status = db.read_summary_cache::<StatusReport>("status").unwrap().unwrap();
+        let cached_stats = db.read_summary_cache::<StatsReport>("stats:default").unwrap().unwrap();
+        assert_eq!(serde_json::to_value(cached_stats).unwrap(),
+            serde_json::to_value(db.stats_filtered_uncached(&StatsFilter::default()).unwrap()).unwrap());
+        db.publish_if_current(gen1 - 1, || panic!("stale results must be discarded")).unwrap();
+        let failed = db.publish_if_current(gen1, || {
+            db.write_summary_cache("partial", &123)?;
+            Err(DbError::InvalidInput("simulate interrupted refresh".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(db.read_summary_cache::<i64>("partial").unwrap(), None);
         assert_eq!(cached_status.total_present_files, 1);
         assert!(db
             .read_summary_cache::<StorageCoverageReport>("coverage")

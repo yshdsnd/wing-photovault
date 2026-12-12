@@ -1,40 +1,106 @@
 # WING PhotoVault — 開発ロードマップ・これからの予定 (`ROADMAP.md`)
 
-> 本ファイルは、**これから設計・実装する予定（Phase 5〜7）**を管理します。
+> 本ファイルは、**進行中の作業と今後の計画（Phase 5〜8）**を管理します。
 > 現在の実装済み機能・テスト状況・実データベンチマーク・Git 運用ルールは **[docs/STATUS.md](STATUS.md)** を参照してください。
 > 全体の正準仕様は **[docs/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md)** にあります。
 
 ---
 
-## Phase 5: 常駐バックグラウンド運用・自動化（仕様検討中 / Proposed）
+## Phase 5: 大規模性能改善・リファクタリング（進行中）
+
+約121万ファイルの実DBコピーで検索・集計を計測した。件数制限付き検索の詳細取得を後回しにし、標準キャッシュ再生成時の重複集計を削減した。[STATUS.md](STATUS.md) に実測値と検証条件を記載する。
+
+### 5-1. 現行スキーマでの改善
+
+当面は **A1 → A3 → A4 → A5 → B3** の順で比較する。検索結果・並び順・集計の鮮度を維持し、読取時間と合わせて更新時間、DB・索引・WALの容量、最大メモリを測る。
+
+| ID | 優先度 | 作業 |
+|---|---|---|
+| A1 | 最優先 | 差分なしのscanで世代が進む条件を調査し、最終確認日時の鮮度を保ちながら不要な失効を減らす |
+| A2 | 高 | 配置・撮影情報・ストレージ設定ごとの集計依存を整理し、世代の分割と再生成のタイミングを検証する |
+| A3 | 高 | ANALYZE・PRAGMA optimizeの有無で実行計画と所要時間を比較する |
+| A4 | 高 | 重複候補・低利用の索引を棚卸しし、削減時の検索・更新コストを比較する |
+| A5 | 最優先 | findの一時ソート削減とJOIN順を検証する。同日時・日時不明を含めてページ間の欠落と重複を確認する |
+| A6 | 高 | scan・importのSQLを再利用し、同値更新を減らす |
+| A7 | 中 | RAW+JPEGのペアリング対象を変更の影響範囲に絞り、全件処理と結果を比較する |
+| A8 | 中 | 大量データ処理のピークメモリを測り、全件保持を減らす |
+
+**性能目標案**（同じ実DBコピー・releaseビルドのDB APIで評価）
+
+| 操作 | 目標 |
+|---|---:|
+| 通常検索の先頭・次ページ（各100件） | 各100ms以下 |
+| カメラ＋レンズ検索（100件上限） | 300ms以下 |
+| 標準集計キャッシュ再生成 | 2秒以下 |
+| キャッシュ命中時の集計取得 | 繰り返し時1ms未満を維持 |
+
+### 5-2. DBの再設計候補と移行
+
+同一入力で現行版と比較し、結果の整合性、性能、容量、更新負荷を確認して採否を決める。スキーマの版番号は採用内容に応じて決める。
+
+| ID | 検討内容 |
+|---|---|
+| B1 | AssetとContentの所属を物理コピーから独立して管理する関連表 |
+| B2 | Contentごとの抽出EXIFとAssetの代表値の分離・選択規則 |
+| B3 | 撮影日時とファイルID順でページを取得できる検索専用テーブルと再構築手順 |
+| B4 | ハッシュのTEXTからBLOBへの変更。外部の16進表記は維持 |
+| B5 | 公開ストレージ名を維持した内部IDの整数化 |
+| B6 | 日時の保存形式、サブ秒、タイムゾーン不明値の扱い |
+| B7 | ゴミ箱・隔離中の実体、元パス、存在状態、履歴の分離 |
+| B8 | ストレージ設定・ホスト別マウント・観測状態の整理 |
+| B9 | 操作履歴と未完了ジャーナルの参照・回復手順の整理 |
+| B10 | 旧DBから新DBへの変換ツールと移行検証 |
+
+**互換性を失う場合は切替前にB10を完成させる。** 旧DBを保存し、整合したスナップショットから別ファイルへ変換する。ID・評価・所属・退避先・操作履歴を照合し、未完了操作や移行不能データが残る場合は切替を止める。事前確認、中断後の再実行、旧DBへ戻す手順をテストする。
+
+### 5-3. 既存Issueのリファクタリング
+
+構造変更と挙動変更を別PRに分ける。特にDBのファイル分割とスキーマ移行は独立させる。
+
+- [#23](https://github.com/yshdsnd/wing-photovault/issues/23) ストレージ安全確認の共通化
+- [#24](https://github.com/yshdsnd/wing-photovault/issues/24) conflictの単体・一括処理の共通化
+- [#25](https://github.com/yshdsnd/wing-photovault/issues/25) trash.rsの責務別分割
+- [#26](https://github.com/yshdsnd/wing-photovault/issues/26) 箱間移動・復元と元削除条件の整理
+- [#27](https://github.com/yshdsnd/wing-photovault/issues/27) Mini UIの統計選択の修正
+- [#28](https://github.com/yshdsnd/wing-photovault/issues/28) Mini UIの旧名称と引数生成の整理
+- [#29](https://github.com/yshdsnd/wing-photovault/issues/29) statsのカテゴリ別要求型
+- [#30](https://github.com/yshdsnd/wing-photovault/issues/30) moveの計画・実行・表示の分離
+- [#31](https://github.com/yshdsnd/wing-photovault/issues/31) DBのrepo.rsの機能別分割
+- [#32](https://github.com/yshdsnd/wing-photovault/issues/32) statsのキャッシュ読取・計算・保存の共通化
+- [#33](https://github.com/yshdsnd/wing-photovault/issues/33) CLIのモジュール依存の明示
+- [#34](https://github.com/yshdsnd/wing-photovault/issues/34) journalの操作・状態の型整理
+
+---
+
+## Phase 6: 常駐バックグラウンド運用・自動化（仕様検討中 / Proposed）
 
 > **基本設計メモ（2026-12 議論反映）**:
 > - CLI のみで裏ジョブを走らせると存在を忘れやすいため、**ジョブ台帳（`background_jobs`）→ GUI ジョブモニター＆タスクトレイ常駐 → バックグラウンド起動（`-b` / 設定オプトイン）**の順に整備する。
 > - 既定は全コマンドフォアグラウンド（最小驚き原則）とし、`-b` / `--background` または `[jobs].default_background` でオプトイン切替可能にする（`-n`・`--format json|jsonl`・非 TTY 時は設定を無視して常に FG）。
 
-### 5-0. `scan` 時の外部リネーム・フォルダ移動の自動追従（独立枠）
+### 6-0. `scan` 時の外部リネーム・フォルダ移動の自動追従（独立枠）
 - エクスプローラー等での外部リネーム／同ストレージ内フォルダ移動に対し、`scan` 完了時に同一ストレージ内で「消えた旧パス（`missing`）」と「増えた新パス（`present`）」の `content_id` 一致を検知して Asset ID 維持のまま自動統合（不要な `missing` 残存を解消）。
 
-### 5-1. ジョブ台帳＆可視化コア（CLI + DB Schema v11）
+### 6-1. ジョブ台帳＆可視化コア（CLI + DBスキーマ拡張）
 - `background_jobs` テーブルと `wingpv jobs`（一覧・進捗・速度・ETA・`--format json`・`--follow`・安全な `pause`/`resume`/`cancel`）を実装。
 - フォアグラウンド実行中でも進捗・対象ストレージ・PID を `background_jobs` へ記録し、別ターミナルや GUI から監視可能にしつつ同一ストレージの重複書き込み競合を自動キューイング／ガード（`[performance].max_queued_jobs` 上限）。
 
-### 5-2. タスクトレイ常駐の監視・運用コンソール UI（`wingpv-mini-ui` 拡張）
+### 6-2. タスクトレイ常駐の監視・運用コンソール UI（`wingpv-mini-ui` 拡張）
 - UI/Core 分離原則を維持（`wingpv jobs --format json` のみ参照、SQLite 非直接アクセス）。
 - 実行中／待機中／完了ジョブのプログレスバー・転送速度・ETA・一時停止／キャンセル操作、タスクトレイ常駐バッジ、完了・失敗時の OS 標準トースト通知（Windows / macOS / Linux、ヘッドレス自動スキップ）。
 
-### 5-3. バックグラウンド起動・再起動自動再開・割り込み・時間バジェット
+### 6-3. バックグラウンド起動・再起動自動再開・割り込み・時間バジェット
 - `-b` / `--background`、`-f` / `--foreground`、`[jobs].default_background`、起動時のカード抜去注意メッセージ。
 - OS ログオン時スタートアップ連携 `wingpv jobs --resume-interrupted`（PID 不在ジョブの `operation_journal` 回復＋オンライン確認後の冪等自動再開；カード取り込み系は `manual`、オフラインは保留の Fail Closed）。
 - 長時間 `verify` / `scan` 実行中への `import` / `backup` 協調的割り込み一時停止＆自動再開。
 - 時間バジェット（`--max-duration` で日次 `verify` を少しずつ消化）・電源連動（`--ac-power-only`）・スリープ復帰後の自動レジューム。
 
-### 5-4. Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター
+### 6-4. Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター
 - SMB ボトルネックを避け、SSH 経由で NAS ローカル `wingpv` / `wingpv-agent`（~90 MB/s）を起動〜自動 `manifest import`（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）。
 
 ---
 
-## Phase 6: 写真ブラウザー・ビジュアル選別 UI・配布整備（将来検討 / Proposed）
+## Phase 7: 写真ブラウザー・ビジュアル選別 UI・配布整備（将来検討 / Proposed）
 
 - サムネイル生成＆仮想スクロール対応の高速写真ブラウザー UI
 - `derivatives` のビジュアル比較プレビュー（RAW 埋め込みプレビュー vs 候補）・確信度フィルタ・別物除外マーク＆`derivatives --unlink` UI 連携
@@ -43,7 +109,7 @@
 
 ---
 
-## Phase 7: 外部サービス連携・AI 発展機能（将来検討 / Proposed）
+## Phase 8: 外部サービス連携・AI 発展機能（将来検討 / Proposed）
 
 - Google フォト縮小 JPEG 連携（`upload-gphotos`）
 - 外部現像／AI ツール連携（Photoshop ACR / Canon DPP / NNIP・Upscaling Tool 等、実機確認のうえ検討）
