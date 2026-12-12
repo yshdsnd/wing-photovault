@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-12-12
 - **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
-- ワークスペース103件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
+- ワークスペース105件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
 
 > - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
@@ -11,6 +11,20 @@
 ---
 
 ## Phase 5 の進捗
+
+### A1・A3・A4・A5 の実装と検証
+
+通常検索の先頭・次ページは各100 ms以下の目標を達成した。B3の検索専用テーブルは採否未定。追加フィルターや深いページの測定結果と更新負荷を基に判断する。
+
+A1でストレージの確認日時だけが変わった場合の再集計を削減。statusとstatsはキャッシュ取得時に最新の確認日時を反映する。実DBコピーでの命中時の中央値（2〜5周目）はstatus 0.27ms、stats 0.08ms、coverage 0.02ms。差分なしのスキャン自体の所要時間は未計測。
+
+[A5の比較](benchmarks/a5-find.md)では、通常の先頭100件取得が1,417 msから0.54 msに短縮した（DB API、ウォーム時の中央値）。件数が不足する場合は従来の検索に戻る。DB変換は不要。
+
+[A4の比較](benchmarks/a4-index-review.md)では、索引3本の削減で使用ページが47.8 MiB減ったが、ストレージ別件数取得が遅くなり、マニフェスト出力の実行計画に一時ソートが加わった。スキーマはv10のまま維持する。
+
+[A3の比較](benchmarks/a3-sqlite-stats.md)では、PRAGMA optimize適用後にキャッシュを使わないstatusが平均2.34秒から1.56秒に短縮した（2・3周目）。通常検索の一時ソートは残り、統計作成の自動実行は保留した。
+
+### PR #35 時点の比較（A5 適用前）
 
 | 処理 | 改善前 | 改善後 |
 |---|---:|---:|
@@ -22,7 +36,7 @@
 実DBコピー（219,628 Asset、428,540 Content、1,211,727 files）を使ったrelease版DB APIの計測。検索は5周中2〜5周目の中央値、再生成は各1回の参考値。OSキャッシュは消去していない。[検索の計測条件と詳細](benchmarks/find-2026-12-12.md)
 
 - 件数制限付き検索は対象IDを先に選び、詳細取得をページ内に限定した。一時ソートは残っている。
-- 標準集計はstatusの計算結果をstatsでも再利用する。世代が変わった結果は保存せず、3種類のキャッシュを同一トランザクションで更新する。命中時は繰り返し計測で各1ms未満。失効条件の見直しは今後の作業。
+- 標準集計はstatusの計算結果をstatsでも再利用する。世代が変わった結果は保存せず、3種類のキャッシュを同一トランザクションで更新する。
 
 ## 1. 完了済み機能サマリー（Phase 1〜4.5）
 
@@ -48,7 +62,7 @@
 - 標準設定探索順（`--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ OS 標準データ領域）、インストーラー（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）
 
 ### テスト・品質保証基盤
-- **自動テスト** ワークスペース103件（CLI 31、CLI E2E 3、包括E2E 8、Core 35、DB 26）。別途、実画像コーパスE2E 1件とMini UI 7件。
+- **自動テスト** ワークスペース104件（CLI 31、CLI E2E 3、包括E2E 8、Core 35、DB 27）。別途、実画像コーパスE2E 1件とMini UI 7件。
 - **ブラインドテスト基盤**: ソース非公開・期待値非開示の ZIP キット一式（`scripts/blind-test-package.ps1` / `blind-test-init.ps1` / `blind-test-verify.ps1`、`docs/templates/BLIND_TEST_MISSION.md` / `test-env.psd1`、`docs/BLIND_TEST_ANSWER_KEY.md`）。別マシン実機（5 ストレージ＋SMB 2 台）で通常 M01〜M16 ＆敵対的 T01〜T20 を完走し、P0=0・発見した 19 件すべてを修正＆回帰テスト化済み（PR #8〜#12）。
 
 ---

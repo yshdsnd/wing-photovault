@@ -840,7 +840,7 @@ fn is_valid_cursor_timestamp(s: &str) -> bool {
         || chrono::DateTime::parse_from_rfc3339(s).is_ok()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FindFilter {
     pub storage_id: Option<String>,
     pub format: Option<String>,
@@ -1383,16 +1383,41 @@ impl Database {
     /// Read a cached summary JSON payload for `cache_key` if it matches the current `catalog_generation`.
     /// Works on read-only connections and gracefully returns `Ok(None)` on pre-v7 DBs or schema drift.
     pub fn read_summary_cache<T: DeserializeOwned>(&self, cache_key: &str) -> DbResult<Option<T>> {
-        let gen = self.catalog_generation()?;
-        if gen <= 0 {
-            return Ok(None);
-        }
+        let has_storage_rows = cache_key == "status" || cache_key.starts_with("stats:");
+        // Read timestamps and the cached generation from the same SQLite snapshot.
+        let _snapshot = (has_storage_rows && self.conn.is_autocommit())
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         let res = self.conn.query_row(
-            "SELECT payload_json FROM summary_cache WHERE cache_key = ?1 AND generation = ?2",
-            params![cache_key, gen],
+            "SELECT payload_json FROM summary_cache
+             WHERE cache_key = ?1 AND generation > 0 AND generation = (
+                 SELECT CAST(value AS INTEGER) FROM catalog_meta WHERE key = 'catalog_generation'
+             )",
+            params![cache_key],
             |r| r.get::<_, String>(0),
         );
         match res {
+            Ok(json) if has_storage_rows => {
+                // Heartbeats do not invalidate aggregates. Overlay the small storage
+                // table at read time, including for filtered stats and late cache writes.
+                let Ok(mut report) = serde_json::from_str::<serde_json::Value>(&json) else {
+                    return Ok(None);
+                };
+                let field = if cache_key == "status" { "storages" } else { "by_storage" };
+                if let Some(rows) = report.get_mut(field).and_then(|v| v.as_array_mut()) {
+                    let mut stmt = self.conn.prepare("SELECT id, last_seen_at FROM storages")?;
+                    let seen = stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+                        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+                    for row in rows {
+                        let Some(ts) = row["storage_id"].as_str().and_then(|id| seen.get(id)) else {
+                            return Ok(None);
+                        };
+                        row["last_seen_at"] = serde_json::Value::from(ts.clone());
+                    }
+                }
+                Ok(serde_json::from_value(report).ok())
+            }
             Ok(json) => Ok(serde_json::from_str::<T>(&json).ok()),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
@@ -1505,7 +1530,8 @@ impl Database {
         };
         let root_str = storage.root.to_string_lossy();
         let priority = storage.effective_priority();
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
             "INSERT INTO storages (
                 id, root_path, media_type, tier, priority, volume_id, access_mode, backup_mode,
                 status, failure_domain, backup_domain, last_seen_at, created_at, updated_at
@@ -1523,7 +1549,17 @@ impl Database {
                failure_domain = COALESCE(excluded.failure_domain, storages.failure_domain),
                backup_domain = excluded.backup_domain,
                last_seen_at = COALESCE(excluded.last_seen_at, storages.last_seen_at),
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at
+             WHERE storages.root_path IS NOT excluded.root_path
+                OR storages.media_type IS NOT excluded.media_type
+                OR storages.tier IS NOT excluded.tier
+                OR storages.priority IS NOT excluded.priority
+                OR storages.volume_id IS NOT COALESCE(excluded.volume_id, storages.volume_id)
+                OR storages.access_mode IS NOT excluded.access_mode
+                OR storages.backup_mode IS NOT excluded.backup_mode
+                OR storages.status IS NOT excluded.status
+                OR storages.failure_domain IS NOT COALESCE(excluded.failure_domain, storages.failure_domain)
+                OR storages.backup_domain IS NOT excluded.backup_domain",
             params![
                 storage.id,
                 root_str,
@@ -1541,7 +1577,16 @@ impl Database {
             ],
         )?;
 
-        self.conn.execute(
+        if changed == 0 {
+            tx.execute(
+                "UPDATE storages SET last_seen_at = COALESCE(?1, last_seen_at), updated_at = ?2
+                 WHERE id = ?3",
+                params![last_seen, now, storage.id],
+            )?;
+        } else {
+            bump_catalog_generation_conn(&tx)?;
+        }
+        tx.execute(
             "INSERT INTO storage_mounts (storage_id, host_id, root_path, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(storage_id, host_id) DO UPDATE SET
@@ -1549,7 +1594,7 @@ impl Database {
                updated_at = excluded.updated_at",
             params![storage.id, host_id, root_str, now],
         )?;
-        bump_catalog_generation_conn(&self.conn)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -6842,8 +6887,33 @@ impl Database {
     /// `COALESCE(a.captured_at, '') DESC, f.id ASC`.
     /// Defaults to `f.presence = 'present'` unless `filter.presence` specifies
     /// `missing`, `corrupted`, or `all`.
-    /// Uses `LIMIT + 1` probing to determine `has_more` and `next_cursor` without `OFFSET`.
+    /// Uses a keyset cursor and one lookahead row. The fixed index probe
+    /// below is independent of the page number.
     pub fn find_page(&self, filter: &FindFilter) -> DbResult<FindPage> {
+        // Only trust a dated prefix if it includes the lookahead row. Otherwise
+        // the full LEFT JOIN must also consider undated and unlinked files.
+        if filter.limit.is_some_and(|n| (1..=1000).contains(&n)) {
+            let browse = FindFilter {
+                limit: filter.limit,
+                cursor: filter.cursor.clone(),
+                storage_id: filter.storage_id.clone(),
+                presence: filter.presence.clone(),
+                ..Default::default()
+            };
+            if filter == &browse
+                && filter.presence.as_deref().is_none_or(|p| p.eq_ignore_ascii_case("present"))
+                && filter.cursor.as_ref().is_none_or(|c| !c.captured_at.is_empty())
+            {
+                let page = self.query_find_page(filter, true)?;
+                if page.has_more {
+                    return Ok(page);
+                }
+            }
+        }
+        self.query_find_page(filter, false)
+    }
+
+    fn query_find_page(&self, filter: &FindFilter, dated_probe: bool) -> DbResult<FindPage> {
         let projection = "f.id, f.asset_id, a.public_id, f.storage_id, f.rel_path, f.role,
                     COALESCE(c.format, f.ext), f.byte_size,
                     a.captured_at, a.camera_model, a.lens_model,
@@ -6852,14 +6922,35 @@ impl Database {
         let effective_limit = filter.limit.filter(|&l| l > 0);
         // Sort only IDs for a bounded page. Loading full rows (and their Content metadata)
         // before LIMIT causes random reads and wide temporary sort records for the entire catalog.
-        let mut sql = format!(
-            "SELECT {} FROM files f
-             LEFT JOIN contents c ON c.id = f.content_id
-             LEFT JOIN assets a ON a.id = f.asset_id
-             WHERE 1 = 1",
-            if effective_limit.is_some() { "f.id" } else { projection },
-        );
         let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+        let mut sql = if dated_probe {
+            // Drive the join from the date index. Bound work for sparse storages
+            // by date, not asset ID, so ties at the cutoff are always complete.
+            // Without INDEXED BY, SQLite can scan a storage for every asset.
+            let upper = if let Some(cursor) = &filter.cursor {
+                bind_values.push(cursor.captured_at.clone().into());
+                "AND captured_at <= ?1"
+            } else {
+                ""
+            };
+            format!(
+                "SELECT f.id FROM assets a
+                 CROSS JOIN files f INDEXED BY idx_files_asset_id ON f.asset_id = a.id
+                 WHERE a.captured_at > '' {upper}
+                   AND a.captured_at >= COALESCE((
+                       SELECT captured_at FROM assets WHERE captured_at > '' {upper}
+                       ORDER BY captured_at DESC LIMIT 1 OFFSET 2047
+                   ), '')"
+            )
+        } else {
+            format!(
+                "SELECT {} FROM files f
+                 LEFT JOIN contents c ON c.id = f.content_id
+                 LEFT JOIN assets a ON a.id = f.asset_id
+                 WHERE 1 = 1",
+                if effective_limit.is_some() { "f.id" } else { projection },
+            )
+        };
 
         match filter.presence.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
             None | Some("present") => {
@@ -7024,7 +7115,11 @@ impl Database {
         } else {
             " ORDER BY COALESCE(a.captured_at, '') DESC, f.id ASC"
         };
-        sql.push_str(order_by);
+        if dated_probe {
+            sql.push_str(" ORDER BY a.captured_at DESC, f.id ASC");
+        } else {
+            sql.push_str(order_by);
+        }
 
         if let Some(limit) = effective_limit {
             sql.push_str(" LIMIT ?");
@@ -11535,6 +11630,40 @@ mod tests {
     }
 
     #[test]
+    fn find_probe_handles_cutoff_ties_and_sparse_matches() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(120).unwrap();
+        db.conn.execute_batch(
+            "UPDATE assets SET captured_at = '2025-01-01';
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2100)
+             INSERT INTO assets(public_id, captured_at, created_at, updated_at)
+             SELECT 'unused-' || i, '2025-01-01', '2025-01-01', '2025-01-01' FROM n;"
+        ).unwrap();
+        for date in ["2025-01-01", "2026-01-01"] {
+            db.conn.execute(
+                "UPDATE assets SET captured_at=? WHERE public_id LIKE 'unused-%'", [date],
+            ).unwrap();
+            let filter = FindFilter {
+                storage_id: Some("ssd_hot_bench".into()),
+                presence: Some("PRESENT".into()),
+                ..Default::default()
+            };
+            let expected = db.find(&filter).unwrap();
+            assert!(expected.len() > 10);
+            let mut paged = FindFilter { limit: Some(5), ..filter };
+            for chunk in expected.chunks(5) {
+                let page = db.find_page(&paged).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&page.items).unwrap(),
+                    serde_json::to_value(chunk).unwrap()
+                );
+                paged.cursor = page.next_cursor.as_deref().map(|s| FindCursor::decode(s).unwrap());
+            }
+            assert!(paged.cursor.is_none());
+        }
+    }
+
+    #[test]
     fn bounded_find_matches_unbounded_results_across_filters_and_sort_modes() {
         let mut db = Database::open_in_memory().unwrap();
         db.seed_synthetic_benchmark(120).unwrap();
@@ -11590,6 +11719,42 @@ mod tests {
             assert_eq!(serde_json::to_value(all).unwrap(), serde_json::to_value(expected).unwrap(),
                 "paged filter={filter:?}");
         }
+    }
+
+    #[test]
+    fn storage_heartbeat_preserves_summaries_and_reports_current_observation() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "test", "windows").unwrap();
+        let mut st = StorageConfig {
+            id: "hot".into(), root: "/hot".into(),
+            media: wing_photovault_core::model::MediaType::Nvme,
+            tier: wing_photovault_core::model::StorageTier::Hot,
+            access_mode: wing_photovault_core::model::AccessMode::Managed,
+            backup_mode: wing_photovault_core::model::BackupMode::None,
+            volume_id: Some("known".into()), failure_domain: None, backup_domain: None,
+            priority: None, io_workers: None, sealed: false, min_free_gb: None, exclude_paths: vec![],
+        };
+        db.upsert_storage(&st, "pc", StorageStatus::Online).unwrap();
+        db.conn.execute("UPDATE storages SET last_seen_at = 'old'", []).unwrap();
+        db.refresh_standard_summaries().unwrap();
+        let gen = db.catalog_generation().unwrap();
+        st.volume_id = None;
+        db.upsert_storage(&st, "pc", StorageStatus::Online).unwrap();
+        assert_eq!(db.catalog_generation().unwrap(), gen);
+        let seen = db.status_uncached().unwrap().storages.remove(0).last_seen_at;
+        assert_ne!(seen.as_deref(), Some("old"));
+        assert_eq!(db.status().unwrap().storages[0].last_seen_at, seen);
+        assert_eq!(db.stats().unwrap().by_storage[0].last_seen_at, seen);
+        assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_some());
+        db.upsert_storage(&st, "pc", StorageStatus::Offline).unwrap();
+        assert_eq!(db.catalog_generation().unwrap(), gen + 1);
+        assert_eq!(db.status().unwrap().storages[0].last_seen_at, seen);
+        assert_eq!(db.status().unwrap().storages[0].status, "offline");
+        db.upsert_storage(&st, "pc", StorageStatus::Offline).unwrap();
+        assert_eq!(db.catalog_generation().unwrap(), gen + 1);
+        st.backup_domain = Some("new".into());
+        db.upsert_storage(&st, "pc", StorageStatus::Offline).unwrap();
+        assert_eq!(db.catalog_generation().unwrap(), gen + 2);
     }
 
     #[test]

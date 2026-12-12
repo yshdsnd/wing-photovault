@@ -1,11 +1,11 @@
-# WING PhotoVault DB スキーマ仕様（Phase 1）
+# WING PhotoVault DB スキーマ仕様（Schema v10・Phase 5）
 
 - Version: 0.2.0-draft
 - Engine: SQLite 3（WAL モード、`rusqlite` bundled、**各ホストのローカル SSD 上に配置**）
 - Migration: `schema_migrations` テーブルによる前方マイグレーション
 - 禁止事項: SQLite WAL DB を NAS 上に置き複数ホストから直接開く運用は採用しない
 
-## 1. 接続時 PRAGMA 方針
+## 1. 書き込み可能な接続の PRAGMA 方針
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -19,17 +19,17 @@ PRAGMA temp_store = MEMORY;
 - `journal_mode = WAL` により読み取り（検索・統計・将来の WING-UI）と書き込み（スキャン）の競合を抑える。
 - 耐障害性を損なう `synchronous = OFF` は採用しない。
 
-## 2. ER 概要（Phase 1 / Migration v2 目標構造）
+## 2. 主要テーブルの関係（Schema v10 抜粋）
 
 ```mermaid
 erDiagram
     HOSTS ||--o{ STORAGE_MOUNTS : "mounts"
     STORAGES ||--o{ STORAGE_MOUNTS : "mounted_as"
     STORAGES ||--o{ FILES : "contains"
-    CONTENTS ||--o{ FILES : "stored_as"
-    ASSETS ||--o{ FILES : "grouped_in"
+    CONTENTS |o--o{ FILES : "stored_as"
+    ASSETS |o--o{ FILES : "grouped_in"
     CONTENTS ||--o| CONTENT_METADATA : "extracted"
-    SCAN_RUNS ||--o{ FILES : "last_seen_in"
+    SCAN_RUNS |o--o{ FILES : "last_seen_in"
 ```
 
 ## 3. テーブル定義
@@ -41,7 +41,7 @@ erDiagram
 > - **Migration v6**（実装済み）: `storages.priority`（複数 NVMe / SATA SSD `warm` / HDD `archive` 間の優先度スコア）を追加。
 > - **Migration v7**（実装済み）: `catalog_meta`（`catalog_generation` 世代カウンタ）、`summary_cache`（書き込み時事前集計スナップショット＆オンデマンド集計キャッシュ）、および `idx_files_presence_content_storage(presence, content_id, storage_id)` カバリングインデックスを追加。
 > - **Migration v8**（実装済み）: 同パス内容衝突検出（`wingpv conflict`）高速化用のカバリングインデックス `idx_files_presence_rel_path_storage_content(presence, rel_path, storage_id, content_id)` を追加。
-> - **Migration v9**（実装済み）: 可逆な同一ボリュームゴミ箱管理用の `trash_records` テーブル（`expires_at` / `is_last_copy` / `status` インデックス付き）を追加。
+> - **Migration v9**（実装済み）: 可逆な同一ボリュームゴミ箱管理用の `trash_records` テーブル（`status + trashed_at` / `status + expires_at` / `file_id` インデックス付き）を追加。
 > - **Migration v10**（実装済み）: 複数 NAS 容量分割バックアップ用の `storages.backup_domain` カラム（`failure_domain` と独立・省略時は `failure_domain` へフォールバック）を追加。
 
 ### 3.1 `schema_migrations`
@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS storages (
     backup_mode     TEXT NOT NULL DEFAULT 'none',      -- (v2) 'none' | 'managed' | 'external'
     status          TEXT NOT NULL DEFAULT 'online',    -- (v2) 'online' | 'offline' | 'failed' | 'retired'
     failure_domain  TEXT,               -- (v2) 同一物理ディスク/同一筐体の識別子 (例: 'pc-disk-g', 'nas-eagle')
+    backup_domain   TEXT,               -- (v10) 未指定時は failure_domain を使用
     volume_id       TEXT,               -- OSボリュームシリアル / 共有識別子
     last_seen_at    TEXT,
     created_at      TEXT NOT NULL,
@@ -109,7 +110,7 @@ CREATE TABLE IF NOT EXISTS storage_mounts (
 ```sql
 CREATE TABLE IF NOT EXISTS assets (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    public_id           TEXT UNIQUE,    -- (v2) 外部交換用永続ID (UUID 等)
+    public_id           TEXT       ,    -- (v2) 外部交換用永続ID (UUID 等)
     captured_at         TEXT,           -- ISO-8601 (例: '2026-11-24T10:15:30')
     captured_subsec     TEXT,           -- サブ秒文字列 (例: '42')
     camera_make         TEXT,
@@ -241,25 +242,6 @@ CREATE TABLE IF NOT EXISTS files (
 );
 ```
 
-## 4. インデックス定義
-
-```sql
-CREATE INDEX IF NOT EXISTS idx_files_storage_presence ON files(storage_id, presence);
-CREATE INDEX IF NOT EXISTS idx_files_content_id ON files(content_id);
-CREATE INDEX IF NOT EXISTS idx_files_asset_id ON files(asset_id);
-CREATE INDEX IF NOT EXISTS idx_files_stem_ext ON files(file_stem, ext);
-CREATE INDEX IF NOT EXISTS idx_contents_size ON contents(byte_size);
-CREATE INDEX IF NOT EXISTS idx_contents_format ON contents(format);
-CREATE INDEX IF NOT EXISTS idx_assets_captured_at ON assets(captured_at);
-CREATE INDEX IF NOT EXISTS idx_assets_camera_lens ON assets(camera_model, lens_model);
-CREATE INDEX IF NOT EXISTS idx_assets_rating_pick ON assets(rating, pick_status);
--- (v2) キーセットページング・検証タスク用
-CREATE INDEX IF NOT EXISTS idx_assets_captured_id ON assets(captured_at DESC, id ASC);
-CREATE INDEX IF NOT EXISTS idx_files_last_verified ON files(storage_id, last_verified_at);
--- (v3) サイドカー親検索・RAW+JPEG 統合用複合インデックス
-CREATE INDEX IF NOT EXISTS idx_files_storage_presence_stem ON files(storage_id, presence, file_stem);
-```
-
 ### 3.10 `operation_journal` (v4 / Phase 2)
 コピー・取り込み・移動・隔離・復元・整合性検証の監査ログ兼クラッシュリカバリ用状態遷移テーブル。
 
@@ -346,10 +328,63 @@ CREATE INDEX IF NOT EXISTS idx_trash_expires ON trash_records(status, expires_at
 CREATE INDEX IF NOT EXISTS idx_trash_file_id ON trash_records(file_id);
 ```
 
-## 5. 今後のフェーズで追加予定のテーブル
-- `background_jobs`（Proposed / Phase 5 / Schema v8: 非同期バックグラウンド実行・同一ストレージ直列キューイング・キュー上限制御・`pause`/`resume`/`cancel`・OS 再起動時自動再開用のジョブ管理テーブル。主なカラム: `id`, `host_id`, `pid`, `op_type`, `args_json`, `target_storages_json`, `state` (`queued`/`running`/`paused`/`completed`/`failed`/`cancelled`/`interrupted`), `requested_state` (`pause`/`cancel`), `resume_policy` (`auto`/`manual`), `progress_done`, `progress_total`, `bytes_done`, `speed_mbps`, `log_path`, `error_message`, `created_at`, `started_at`, `updated_at`, `finished_at`）
-- `file_move_history`（Phase 2/5: 物理パス移動履歴 — Lightroom 等の外部アプリ参照復旧支援）
-- `folder_pins`（Phase 4/5: フォルダ単位の自動移動除外 Pin）
-- `thumbnails`（Phase 6: ローカル SSD 上の永続縮小サムネイル管理）
-- `burst_groups` / `tags` / `asset_tags`（Phase 6: 連写グループ・タグ管理）
-- `gphotos_uploads`（Phase 7: Google フォト送信履歴）
+### 3.13 `catalog_meta` と `summary_cache` (v7)
+
+`catalog_generation` と同じ世代の集計を再利用する。Phase 5 の A1 ではストレージの確認日時だけが変わっても世代を進めず、status と stats の読み出し時に最新の確認日時を反映する。
+
+```sql
+CREATE TABLE IF NOT EXISTS catalog_meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO catalog_meta (key, value, updated_at)
+VALUES ('catalog_generation', '1', datetime('now'));
+
+CREATE TABLE IF NOT EXISTS summary_cache (
+    cache_key    TEXT PRIMARY KEY,
+    generation   INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    computed_at  TEXT NOT NULL
+);
+```
+
+## 4. 検索・集計用インデックス
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_files_storage_presence ON files(storage_id, presence);
+CREATE INDEX IF NOT EXISTS idx_files_content_id ON files(content_id);
+CREATE INDEX IF NOT EXISTS idx_files_asset_id ON files(asset_id);
+CREATE INDEX IF NOT EXISTS idx_files_stem_ext ON files(file_stem, ext);
+CREATE INDEX IF NOT EXISTS idx_contents_size ON contents(byte_size);
+CREATE INDEX IF NOT EXISTS idx_contents_format ON contents(format);
+CREATE INDEX IF NOT EXISTS idx_assets_captured_at ON assets(captured_at);
+CREATE INDEX IF NOT EXISTS idx_assets_camera_lens ON assets(camera_model, lens_model);
+CREATE INDEX IF NOT EXISTS idx_assets_rating_pick ON assets(rating, pick_status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_public_id ON assets(public_id);
+-- (v2) キーセットページング・検証タスク用
+CREATE INDEX IF NOT EXISTS idx_assets_captured_id ON assets(captured_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_files_last_verified ON files(storage_id, last_verified_at);
+-- (v3) サイドカー親検索・RAW+JPEG 統合用複合インデックス
+CREATE INDEX IF NOT EXISTS idx_files_storage_presence_stem ON files(storage_id, presence, file_stem);
+```
+
+```sql
+-- v7 / v8
+CREATE INDEX IF NOT EXISTS idx_files_presence_content_storage ON files(presence, content_id, storage_id);
+CREATE INDEX IF NOT EXISTS idx_files_presence_rel_path_storage_content ON files(presence, rel_path, storage_id, content_id);
+```
+
+[A4](benchmarks/a4-index-review.md)で比較した索引はすべて維持した。[A5](benchmarks/a5-find.md)の日時順検索は撮影日時の索引を利用し、ファイルの結合に `idx_files_asset_id` を明示する。A1・A5 に伴うマイグレーションはない。
+
+## 5. 将来のテーブル候補（未実装）
+
+[ロードマップ](ROADMAP.md)に沿った候補。Phase 5 の検索専用テーブル（B3）は採否未定。採用時の版番号は別途決める。
+
+- `background_jobs`（Proposed / Phase 6 / 版番号未定: 非同期バックグラウンド実行・同一ストレージ直列キューイング・キュー上限制御・`pause`/`resume`/`cancel`・OS 再起動時自動再開用のジョブ管理テーブル。主なカラム: `id`, `host_id`, `pid`, `op_type`, `args_json`, `target_storages_json`, `state` (`queued`/`running`/`paused`/`completed`/`failed`/`cancelled`/`interrupted`), `requested_state` (`pause`/`cancel`), `resume_policy` (`auto`/`manual`), `progress_done`, `progress_total`, `bytes_done`, `speed_mbps`, `log_path`, `error_message`, `created_at`, `started_at`, `updated_at`, `finished_at`）
+- `file_move_history`（時期未定: 物理パス移動履歴 — Lightroom 等の外部アプリ参照復旧支援）
+- `folder_pins`（時期未定: フォルダ単位の自動移動除外 Pin）
+- `thumbnails`（Phase 7: ローカル SSD 上の永続縮小サムネイル管理）
+- `burst_groups` / `tags` / `asset_tags`（Phase 7: 連写グループ・タグ管理）
+- `gphotos_uploads`（Phase 8: Google フォト送信履歴）

@@ -30,4 +30,4 @@ WING PhotoVault は Lightroom Classic・Photoshop・OS 標準エクスプロー�
 
 ## 影響
 - 導入ガイド（[../ARCHITECTURE_AND_GUIDE.md](../ARCHITECTURE_AND_GUIDE.md)）の冒頭に、ADR-0010（共通相対パス空間）と本 ADR（Filesystem-first 原則）を利用者向けの基本前提として明記する。
-- Phase 5 以降の自動バックグラウンド `scan` および同一ストレージ内リネーム自動追従により、外部操作時のタイムラグや `missing` 掃除の手間をさらに縮小する。
+- Phase 6 以降の自動バックグラウンド `scan` および同一ストレージ内リネーム自動追従により、外部操作時のタイムラグや `missing` 掃除の手間をさらに縮小する。
