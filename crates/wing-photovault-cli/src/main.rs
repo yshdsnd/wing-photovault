@@ -202,6 +202,7 @@ fn run_main() -> Result<()> {
                         limit: (limit > 0).then_some(limit),
                         dry_run,
                     },
+                    cli.quiet,
                     cli.format,
                 )
             } else {
@@ -483,6 +484,7 @@ fn run_main() -> Result<()> {
                         limit: (limit > 0).then_some(limit),
                         dry_run: false,
                     },
+                    cli.quiet,
                     cli.format,
                 )
             }

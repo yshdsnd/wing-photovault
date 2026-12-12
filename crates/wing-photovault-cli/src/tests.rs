@@ -4923,3 +4923,138 @@ fn issue7_manifest_reference_syntax_and_options_work() {
     )
     .is_err());
 }
+
+#[test]
+fn quarantine_dry_run_skips_full_hash_but_real_run_enforces_hash_fail_closed() {
+    let dir = tempdir().unwrap();
+    let arch_root = dir.path().join("hdd_archive");
+    std::fs::create_dir_all(arch_root.join("2024")).unwrap();
+    std::fs::create_dir_all(arch_root.join("misc")).unwrap();
+
+    let payload = b"0123456789abcdef-duplicate-photo-bytes";
+    let keep_path = arch_root.join("2024/IMG_0001.JPG");
+    let dup_path = arch_root.join("misc/IMG_0001_copy.JPG");
+    std::fs::write(&keep_path, payload).unwrap();
+    std::fs::write(&dup_path, payload).unwrap();
+
+    let db_path = dir.path().join("vault.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let cfg_toml = format!(
+        r#"
+[general]
+db_path = "{}"
+
+[host]
+id = "test-host"
+name = "Test Host"
+
+[[storages]]
+id = "hdd_archive"
+label = "Archive HDD"
+root = "{}"
+tier = "archive"
+media = "hdd"
+access_mode = "managed"
+priority = 50
+"#,
+        db_path.to_string_lossy().replace('\\', "\\\\"),
+        arch_root.to_string_lossy().replace('\\', "\\\\"),
+    );
+    std::fs::write(&cfg_path, cfg_toml).unwrap();
+
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: None,
+            full: true,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+
+    // 1. Dry-run with normal files succeeds without mutating disk or DB
+    cmd_quarantine(
+        &cfg_path,
+        QuarantineOpts {
+            list_only: false,
+            duplicates: true,
+            to_dir: None,
+            storage_id: Some("hdd_archive".into()),
+            path_prefix: Some("misc".into()),
+            path_contains: None,
+            path_regex: None,
+            min_bytes: 0,
+            limit: Some(50),
+            dry_run: true,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(dup_path.is_file());
+    assert!(keep_path.is_file());
+
+    // 2. Tamper dup with same byte size but different bytes:
+    //    real run MUST still detect hash mismatch via full hash_file (Fail Closed) and refuse quarantine!
+    let tampered_same_len = b"XXXXXXXXXXXXXXXX-tampered--photo-bytes";
+    assert_eq!(tampered_same_len.len(), payload.len());
+    std::fs::write(&dup_path, tampered_same_len).unwrap();
+
+    cmd_quarantine(
+        &cfg_path,
+        QuarantineOpts {
+            list_only: false,
+            duplicates: true,
+            to_dir: None,
+            storage_id: Some("hdd_archive".into()),
+            path_prefix: Some("misc".into()),
+            path_contains: None,
+            path_regex: None,
+            min_bytes: 0,
+            limit: Some(50),
+            dry_run: false,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    // Tampered file must NOT be moved or recorded in quarantine_records
+    assert!(dup_path.is_file());
+    assert_eq!(std::fs::read(&dup_path).unwrap(), tampered_same_len);
+    {
+        let db = Database::open_read_only(&db_path).unwrap();
+        assert!(db.list_quarantine_records(true, None).unwrap().is_empty());
+    }
+
+    // 3. Restore original bytes and run real quarantine -> should move dup to hidden quarantine dir
+    std::fs::write(&dup_path, payload).unwrap();
+    cmd_quarantine(
+        &cfg_path,
+        QuarantineOpts {
+            list_only: false,
+            duplicates: true,
+            to_dir: None,
+            storage_id: Some("hdd_archive".into()),
+            path_prefix: Some("misc".into()),
+            path_contains: None,
+            path_regex: None,
+            min_bytes: 0,
+            limit: Some(50),
+            dry_run: false,
+        },
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(!dup_path.exists());
+    assert!(keep_path.is_file());
+    {
+        let db = Database::open_read_only(&db_path).unwrap();
+        assert_eq!(db.list_quarantine_records(true, None).unwrap().len(), 1);
+    }
+}
