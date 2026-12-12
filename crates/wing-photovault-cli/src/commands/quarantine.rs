@@ -108,9 +108,14 @@ pub(crate) fn cmd_quarantine(
                             .map(|id| format!("#{id}"))
                             .unwrap_or_else(|| "-".to_string());
                         if !pager.line(format!(
-                            "  - {} {} {} {}",
+                            "  - {} {}",
                             ui::accent(&format!("#{}", r.id)),
                             ui::badge(&r.reason),
+                        ))? {
+                            break;
+                        }
+                        if !pager.line(format!(
+                            "      {} {}",
                             ui::path(&fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path)),
                             ui::dim(&format!(
                                 "({}, asset={})",

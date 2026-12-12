@@ -399,16 +399,21 @@ fn cmd_trash_list(
                     .map(|e| e.get(..10).unwrap_or(e))
                     .unwrap_or("none");
                 if !pager.line(format!(
-                    "  - {} {} {} {}{}",
+                    "  - {} {}{}",
                     ui::accent(&format!("#{}", r.id)),
                     ui::badge(&r.reason),
+                    tag_str
+                ))? {
+                    break;
+                }
+                if !pager.line(format!(
+                    "      {} {}",
                     ui::path(&crate::fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path)),
                     ui::dim(&format!(
                         "({}, expires={})",
                         human_bytes(r.byte_size.max(0) as u64),
                         exp_str
                     )),
-                    tag_str
                 ))? {
                     break;
                 }
