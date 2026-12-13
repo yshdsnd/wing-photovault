@@ -105,6 +105,9 @@ CREATE TABLE IF NOT EXISTS storage_mounts (
 ```
 
 ### 3.5 `assets`
+
+Phase 5 のA6以降、scan・importで既存アセットに撮影情報を反映するときは、保存値が変わった場合に限り `assets.updated_at` を更新する。入力のNULLは既存値を保持する。ファイルの確認・検証日時は `files` に記録する。
+
 人間にとっての「1枚の写真（論理資産）」。ローカル内部主キー `id` と、マルチホスト交換・復元用の永続識別子 `public_id`（UUIDv7 等）を分離する。
 
 ```sql
