@@ -114,14 +114,6 @@ pub(crate) fn build_renamed_rel_path(rel_path: &str, suffix: &str) -> Result<(St
     Ok((new_rel_path, new_file_name, new_stem))
 }
 
-pub(crate) fn format_resolution(w: Option<i64>, h: Option<i64>) -> Option<String> {
-    match (w, h) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{w}x{h}")),
-        _ => None,
-    }
-}
-
-
 #[derive(Debug, Serialize)]
 pub(crate) struct ConflictListPairSummary {
     pub(crate) src_storage_id: String,

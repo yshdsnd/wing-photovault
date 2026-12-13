@@ -17,7 +17,8 @@ use wing_photovault_core::platform::{
 };
 use wing_photovault_db::{Database, JournalFilter};
 
-use crate::{human_bytes, load_config_or_default, OutputFormat};
+use crate::cli::OutputFormat;
+use crate::common::{human_bytes, load_config_or_default, start_spinner};
 
 // ============================================================================
 // Localized CLI help & --help-expert support
@@ -1139,7 +1140,7 @@ pub fn build_check_report_with_options(
     quiet: bool,
     lang: UiLang,
 ) -> Result<CheckReport> {
-    let sp = crate::start_spinner(
+    let sp = start_spinner(
         quiet,
         if lang == UiLang::Ja {
             "カタログ状態を確認中..."

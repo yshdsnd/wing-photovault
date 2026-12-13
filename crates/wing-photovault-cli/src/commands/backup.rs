@@ -1,6 +1,6 @@
 use crate::cli::*;
 use crate::common::*;
-use crate::{parse_tier_keyword, select_writable_storages_for_tier};
+use crate::commands::move_cmd::{parse_tier_keyword, select_writable_storages_for_tier};
 use crate::ui;
 use crate::ux;
 use std::path::{Path, PathBuf};

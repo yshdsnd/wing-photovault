@@ -2,7 +2,9 @@ use anyhow::Result;
 use serde::Serialize;
 use wing_photovault_db::{TrashRecordRow, TrashSummary};
 
-use crate::{human_bytes, ui, OutputFormat};
+use crate::cli::OutputFormat;
+use crate::common::{fmt_vault_path, human_bytes};
+use crate::ui;
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct TrashListReport {
@@ -108,7 +110,7 @@ pub(super) fn print_trash_action_report(report: &TrashActionReport, format: Outp
                     ui::badge_padded(&item.status, 17),
                     tid,
                     qid,
-                    ui::path(&crate::fmt_vault_path(&item.storage_id, &item.rel_path)),
+                    ui::path(&fmt_vault_path(&item.storage_id, &item.rel_path)),
                     ui::dim(&format!("({})", human_bytes(item.byte_size))),
                     warn_tag,
                 ))? {

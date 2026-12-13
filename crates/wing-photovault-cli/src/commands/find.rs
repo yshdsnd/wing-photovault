@@ -1,6 +1,5 @@
 use crate::cli::*;
 use crate::common::*;
-use crate::format_resolution;
 use crate::ui;
 use std::path::{Path, PathBuf};
 

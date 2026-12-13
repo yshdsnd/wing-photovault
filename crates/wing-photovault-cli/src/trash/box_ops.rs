@@ -1,4 +1,23 @@
-use super::*;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use wing_photovault_core::config::{Config, StorageConfig};
+use wing_photovault_core::copy::safe_join_rel_path;
+use wing_photovault_core::model::{current_host_os, StorageTier};
+use wing_photovault_core::platform::{QUARANTINE_DIR_NAME, TRASH_DIR_NAME};
+use wing_photovault_db::{
+    Database, JournalEntryInput, JournalOpType, JournalState, TrashRecordInput,
+};
+
+use super::box_transfer::move_file_to_hidden_box;
+use super::record_selector::{compute_trash_expires_at, parse_id_spec};
+use super::report::{print_trash_action_report, TrashActionItemResult, TrashActionReport};
+use crate::cli::OutputFormat;
+use crate::common::{human_bytes, parse_hash_algo_str, refresh_summaries_with_spinner};
+use crate::storage_guard::{guard_storage, StoragePolicy};
+use crate::ux;
 
 /// Verify that a storage is writable, online, and passes `.wing-volume-id` identity checks.
 fn verify_storage_writable_and_identity(

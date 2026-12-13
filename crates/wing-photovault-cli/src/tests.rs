@@ -1,7 +1,35 @@
 use std::path::{Path, PathBuf};
 
+use crate::cli::*;
+use crate::commands::{
+    backup::{cmd_backup, cmd_sync_backup, SyncBackupOpts},
+    conflict::{cmd_conflict, cmd_resolve_conflict, diagnose_conflict_pair},
+    db::{cmd_db_backup, cmd_db_restore, cmd_normalize_lenses, DbBackupOpts, DbRestoreOpts},
+    derivatives::cmd_derivatives_unlink,
+    init::cmd_init,
+    journal::{cmd_recover, parse_journal_target_specs, RecoverOpts},
+    manifest::{cmd_emit_manifest, cmd_import_manifest},
+    missing::cmd_prune_missing,
+    move_cmd::{
+        cmd_move, cmd_move_cascade, cmd_move_dispatch,
+        execute::{evict_backed_archive_folder, verify_source_before_delete, SourcePreDeleteCheck},
+        plan::{
+            evaluate_cascade_authorization, plan_cascade_move, CascadeAuthDecision,
+            CascadeSourceFilter,
+        },
+        MoveOpts,
+    },
+    quarantine::{cmd_quarantine, cmd_restore, QuarantineOpts},
+    scan::{cmd_scan, ScanOpts},
+    stats::{
+        calc_backup_percent, format_stats_text, GearStatsRequest, PhotosStatsRequest,
+        StatsCategory, StatsCommonOpts, StatsRequest, StorageStatsRequest,
+    },
+};
+use crate::common::*;
 use crate::trash::record_selector::parse_id_spec;
-use crate::*;
+use crate::trash::{cmd_quarantine_to_trash, cmd_trash};
+use crate::ux;
 use clap::{CommandFactory, Parser};
 use wing_photovault_core::config::{Config, StatsConfig, StorageConfig};
 use wing_photovault_core::hashing::hash_file;
