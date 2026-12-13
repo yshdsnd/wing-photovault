@@ -18,18 +18,22 @@
 |---|---|---|
 | A 現行DB性能改善 | 完了 | Schema v10で標準3集計を初回0.75秒に短縮 |
 | B DB再設計・移行試作 | B10-5まで検証済み | 出力829.01 MiB（元DB比28.52%減）。製品CLIはv10のまま。検証形式1003への自動移行は行わない |
-| C 既存コードの整理 | 進行中（C1〜C4完了） | C1（#31）・C2（#23）・C3（#34）・C4（#32）を完了。次はC5–C6（#25 ゴミ箱、#26 箱間移動・復元）へ進む |
+| C 既存コードの整理 | 完了（C1〜C8） | C1〜C8を完了。次はD工程（次期スキーマの製品実装）または独立Issue（#27〜#29, #33）へ進む |
 | D 次期スキーマの製品実装 | 未着手 | 版番号・仕様を確定し、全読み書き経路と変換ツールを製品化する |
 | E 統合試験・正式移行 | 未着手 | 実画像、実機、製品CLIの切替と復帰を確認して移行を判断する |
 
 作業順と完了条件は[ROADMAPのPhase 5](ROADMAP.md)に記載した。B系統の専用テストは21件成功（B10の9件を含む）。実DB比較は通常のテストから除外し、releaseで別途実行した。書き込み再開後の差分移行とMini UIは未検証。
 
-### C1〜C4 既存コードの整理（Schema v10 維持）
+### C1〜C8 既存コードの整理（Schema v10 維持・完了）
 
 - **C1（#31 / PR #46）**: `crates/wing-photovault-db/src/repo.rs`（約15,380行）を公開API・SQL・トランザクション境界を変更せずに機能別サブモジュール（`scan` / `derivatives` / `journal` / `backup` / `boxes` / `stats` / `find` + 既存 `standard` / `workloads`）へ分割し、単体テストも対応領域へ移動。
 - **C2（#23 / PR #47）**: `crates/wing-photovault-cli/src/storage_guard.rs` を新設し、操作別ポリシー（`ReadSource` / `ManagedWrite` / `MutableStorage` / `TierMove` / `ArchiveEvict` / `ConflictTarget` / `BackupWrite`）、online・`.wing-volume-id` 検証、保護ルート包含判定を各CLIコマンドへ共通化。
 - **C3（#34 / PR #48）**: `JournalOpType`（18種）・`JournalState`（8種）を導入し、ジャーナル書込APIを型安全化。読込側 `JournalRow` は未知値をそのまま保持してDB・JSON契約を維持。
-- **C4（#32）**: `commands/stats.rs`（5箇所）および `commands/status.rs` の集計キャッシュ読取・スピナー・計算・世代付き保存の定型処理を `SummaryCacheLoader` に共通化（`check` の別ポリシーキャッシュは対象外）。
+- **C4（#32 / PR #49）**: `commands/stats.rs`（5箇所）および `commands/status.rs` の集計キャッシュ読取・スピナー・計算・世代付き保存の定型処理を `SummaryCacheLoader` に共通化（`check` の別ポリシーキャッシュは対象外）。
+- **C5（#25 / PR #50）**: `trash.rs` を `record_selector` / `box_transfer` / `restore_destination` / `report` / `box_ops` に責務別分割し、他コマンドからの共通部品参照を直接接続。
+- **C6（#26 / PR #51）**: `trash/box_transfer.rs` に結果型（`ExistingDestPolicy`, `TransferMethod`, `SourceRemoval`, `BoxTransferOutcome`）と共通手順を導入し、隔離復元での元残存報告を明示化。
+- **C7（#30 / PR #52）**: `commands/move_cmd.rs` を `plan` / `execute` / `render` へ分離し、通常移動とカスケード移動が共通の `MoveExecutionPlan` → `execute_move_plan` を使う構造へ統一。
+- **C8（#24）**: `commands/conflict.rs` の単体・一括解決の 1 件実行処理（`use-backup` / `rename`）を共通関数（`execute_conflict_use_backup_pair`, `execute_conflict_rename_pair`）へ統合。
 
 ### B10-5 新旧DBでの検索・集計・固定更新
 

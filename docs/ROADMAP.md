@@ -59,16 +59,16 @@ A1・A2・A5〜A8 の実装と A3・A4 の比較を完了した。[B3の比較](
 
 **互換性を失う場合は切替前にB10を完成させる。** 旧DBを保存し、整合したスナップショットから別ファイルへ変換する。ID・評価・所属・退避先・操作履歴を照合し、未完了操作や移行不能データが残る場合は切替を止める。事前確認、中断後の再実行、旧DBへ戻す手順をテストする。
 
-### 5-3. C工程 — v10のまま責務を分割する（進行中：C1〜C4完了）
+### 5-3. C工程 — v10のまま責務を分割する（完了：C1〜C8）
 
-C1〜C4を完了した。次はC5–C6へ進む。B10-5までの検証結果を比較基準にする。各変更で既存のCLI引数、JSON出力、DB更新結果を維持し、対象の回帰テストを通す。構造変更と仕様変更は分ける。
+C1〜C8をすべて完了した。B10-5までの検証結果を比較基準に、既存のCLI引数、JSON出力、DB更新結果を維持したまま責務分割と共通化を完了した。
 
 | 順序 | 状態 | 対象 | 完了条件 |
 |---|---|---|---|
 | C1 | 完了 | #31 DBのrepo.rs | 公開APIを維持して検索・集計・登録・退避・履歴を機能別に分割し、新旧比較テストを再実行できる |
 | C2–C4 | 完了 | #23 ストレージ確認、#34 ジャーナル型、#32 集計キャッシュ | 接続判定、状態遷移、キャッシュ失効の規則が各呼び出し元で一致する |
-| C5–C6 | 次に着手 | #25 ゴミ箱、#26 箱間移動・復元 | 元パス再利用時の上書き防止と元削除条件を共通テストで確認する |
-| C7–C8 | 未着手 | #30 move、#24 conflict | 計画と実行、単体と一括の結果が一致する |
+| C5–C6 | 完了 | #25 ゴミ箱、#26 箱間移動・復元 | 元パス再利用時の上書き防止と元削除条件を共通テストで確認する |
+| C7–C8 | 完了 | #30 move、#24 conflict | 計画と実行、単体と一括の結果が一致する |
 
 #27・#28（Mini UI）、#29（統計要求型）、#33（CLI依存整理）は独立して進められる。関連Issueは下記を参照。
 
@@ -77,15 +77,15 @@ C1〜C4を完了した。次はC5–C6へ進む。B10-5までの検証結果を�
 構造変更と挙動変更を別PRに分ける。特にDBのファイル分割とスキーマ移行は独立させる。
 
 - [#23](https://github.com/yshdsnd/wing-photovault/issues/23) ストレージ安全確認の共通化（完了 / PR #47）
-- [#24](https://github.com/yshdsnd/wing-photovault/issues/24) conflictの単体・一括処理の共通化
-- [#25](https://github.com/yshdsnd/wing-photovault/issues/25) trash.rsの責務別分割
-- [#26](https://github.com/yshdsnd/wing-photovault/issues/26) 箱間移動・復元と元削除条件の整理
+- [#24](https://github.com/yshdsnd/wing-photovault/issues/24) conflictの単体・一括処理の共通化（完了）
+- [#25](https://github.com/yshdsnd/wing-photovault/issues/25) trash.rsの責務別分割（完了 / PR #50）
+- [#26](https://github.com/yshdsnd/wing-photovault/issues/26) 箱間移動・復元と元削除条件の整理（完了 / PR #51）
 - [#27](https://github.com/yshdsnd/wing-photovault/issues/27) Mini UIの統計選択の修正
 - [#28](https://github.com/yshdsnd/wing-photovault/issues/28) Mini UIの旧名称と引数生成の整理
 - [#29](https://github.com/yshdsnd/wing-photovault/issues/29) statsのカテゴリ別要求型
-- [#30](https://github.com/yshdsnd/wing-photovault/issues/30) moveの計画・実行・表示の分離
+- [#30](https://github.com/yshdsnd/wing-photovault/issues/30) moveの計画・実行・表示の分離（完了 / PR #52）
 - [#31](https://github.com/yshdsnd/wing-photovault/issues/31) DBのrepo.rsの機能別分割（完了 / PR #46）
-- [#32](https://github.com/yshdsnd/wing-photovault/issues/32) statsのキャッシュ読取・計算・保存の共通化（完了）
+- [#32](https://github.com/yshdsnd/wing-photovault/issues/32) statsのキャッシュ読取・計算・保存の共通化（完了 / PR #49）
 - [#33](https://github.com/yshdsnd/wing-photovault/issues/33) CLIのモジュール依存の明示
 - [#34](https://github.com/yshdsnd/wing-photovault/issues/34) journalの操作・状態の型整理（完了 / PR #48）
 

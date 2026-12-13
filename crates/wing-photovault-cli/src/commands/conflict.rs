@@ -29,8 +29,8 @@ use crate::storage_guard::{
     StoragePolicy,
 };
 use wing_photovault_db::{
-    Database, JournalEntryInput, JournalOpType, JournalState, QuarantineRecordInput,
-    TrashRecordInput,
+    ConflictFileDetail, Database, JournalEntryInput, JournalOpType, JournalState,
+    QuarantineRecordInput, TrashRecordInput,
 };
 
 #[derive(Debug, Serialize)]
@@ -908,6 +908,7 @@ pub(crate) fn cmd_conflict_list(
     Ok(())
 }
 
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ConflictRemoveSrcItem {
     pub(crate) src_storage_id: String,
@@ -1356,6 +1357,253 @@ pub(crate) fn cmd_conflict_remove_src(
     Ok(())
 }
 
+
+/// Shared single-pair `use-backup` execution used by both single and batch conflict resolution.
+///
+/// Order: disk-vs-catalog hash verification -> journal `Planned` -> verified copy old src to
+/// quarantine -> remove old src -> verified copy backup original to src (with best-effort rollback
+/// from quarantine on failure) -> atomic DB + journal `Committed`.
+#[allow(clippy::too_many_arguments)]
+fn execute_conflict_use_backup_pair(
+    db: &mut Database,
+    host_id: &str,
+    default_algo: HashAlgorithm,
+    op_group_id: &str,
+    src_storage_id: &str,
+    src_rel_path: &str,
+    src_abs: &Path,
+    src_detail: &ConflictFileDetail,
+    dst_storage_id: &str,
+    dst_rel_path: &str,
+    dst_abs: &Path,
+    dst_detail: &ConflictFileDetail,
+    quarantine_abs: &Path,
+    failed_journal_id: Option<i64>,
+    spinner: Option<&ProgressBar>,
+) -> Result<i64> {
+    let src_algo = hash_algo_from_str(src_detail.hash_algo.as_deref(), default_algo);
+    let dst_algo = hash_algo_from_str(dst_detail.hash_algo.as_deref(), default_algo);
+
+    let src_disk_hash = hash_file(src_abs, src_algo, false)?.hash_hex;
+    if let Some(ref expected) = src_detail.hash_hex {
+        if !expected.eq_ignore_ascii_case(&src_disk_hash) {
+            anyhow::bail!(
+                "source file hash mismatch on disk vs catalog ({} != {}); run `wingpv scan {}` first (Fail Closed)",
+                src_disk_hash,
+                expected,
+                src_storage_id
+            );
+        }
+    }
+    let dst_disk_hash = hash_file(dst_abs, dst_algo, false)?.hash_hex;
+    if let Some(ref expected) = dst_detail.hash_hex {
+        if !expected.eq_ignore_ascii_case(&dst_disk_hash) {
+            anyhow::bail!(
+                "backup file hash mismatch on disk vs catalog ({} != {}); refusing replacement (Fail Closed)",
+                dst_disk_hash,
+                expected
+            );
+        }
+    }
+
+    let journal_id = db.insert_journal_entry(&JournalEntryInput {
+        op_group_id: op_group_id.to_string(),
+        op_type: JournalOpType::ResolveConflict,
+        state: JournalState::Planned,
+        host_id: Some(host_id.to_string()),
+        asset_id: dst_detail.asset_id,
+        file_id: Some(src_detail.file_id),
+        src_storage_id: Some(dst_storage_id.to_string()),
+        src_rel_path: Some(dst_rel_path.to_string()),
+        dst_storage_id: Some(src_storage_id.to_string()),
+        dst_rel_path: Some(src_rel_path.to_string()),
+        expected_algo: Some(dst_algo.as_str().to_string()),
+        expected_hash: Some(dst_disk_hash.clone()),
+        actual_hash: None,
+        byte_size: Some(dst_detail.byte_size),
+        error_message: None,
+    })?;
+
+    // Step A: Hash-verified copy of old src -> quarantine
+    if let Some(sp) = spinner {
+        sp.set_message("元ファイルを隔離フォルダへコピー＆ハッシュ検証中...");
+    }
+    let q_copy = verified_copy_file(
+        src_abs,
+        quarantine_abs,
+        src_algo,
+        Some(&src_disk_hash),
+        false,
+    );
+    if !matches!(q_copy.status, CopyStatus::Copied | CopyStatus::SkippedIdentical) {
+        let msg = format!(
+            "quarantine copy failed (status={:?}): {}",
+            q_copy.status,
+            q_copy.detail.as_deref().unwrap_or("")
+        );
+        let _ = db.update_journal_state(
+            journal_id,
+            JournalState::Failed,
+            q_copy.hash_hex.as_deref(),
+            Some(&msg),
+        );
+        anyhow::bail!("{msg}");
+    }
+
+    // Step B: Remove old src ONLY after quarantine copy is verified on disk
+    std::fs::remove_file(src_abs).with_context(|| {
+        format!(
+            "failed to remove old source file after quarantine (safe copy at {})",
+            quarantine_abs.display()
+        )
+    })?;
+
+    // Step C: Hash-verified copy of backup original -> src
+    if let Some(sp) = spinner {
+        sp.set_message("バックアップ原本を元パスへコピー＆ハッシュ検証中...");
+    }
+    let restore_copy = verified_copy_file(
+        dst_abs,
+        src_abs,
+        dst_algo,
+        Some(&dst_disk_hash),
+        false,
+    );
+    if restore_copy.status != CopyStatus::Copied {
+        let _ = verified_copy_file(
+            quarantine_abs,
+            src_abs,
+            src_algo,
+            Some(&src_disk_hash),
+            false,
+        );
+        let msg = format!(
+            "backup copy verification failed (status={:?}): {}",
+            restore_copy.status,
+            restore_copy.detail.as_deref().unwrap_or("")
+        );
+        let _ = db.update_journal_state(
+            journal_id,
+            JournalState::Failed,
+            restore_copy.hash_hex.as_deref(),
+            Some(&msg),
+        );
+        anyhow::bail!(
+            "{msg}; old source preserved in quarantine: {}",
+            quarantine_abs.display()
+        );
+    }
+
+    let new_meta = std::fs::metadata(src_abs)?;
+    let new_byte_size = new_meta.len() as i64;
+    let new_mtime_ns = new_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(dst_detail.mtime_ns);
+    let src_content_id = src_detail
+        .content_id
+        .context("source file has no content_id in catalog")?;
+
+    if let Some(sp) = spinner {
+        sp.set_message("カタログ DB とジャーナルを更新中...");
+    }
+    let qrec_id = db.commit_conflict_replace_from_backup(
+        &QuarantineRecordInput {
+            file_id: src_detail.file_id,
+            asset_id: src_detail.asset_id,
+            content_id: src_content_id,
+            orig_storage_id: src_storage_id.to_string(),
+            orig_rel_path: src_rel_path.to_string(),
+            orig_role: src_detail.role.clone(),
+            quarantine_path: quarantine_abs.to_string_lossy().into_owned(),
+            hash_algo: src_algo.as_str().to_string(),
+            hash_hex: src_disk_hash,
+            byte_size: src_detail.byte_size,
+            reason: format!(
+                "resolve-conflict: replaced from {}",
+                fmt_vault_path(dst_storage_id, dst_rel_path)
+            ),
+        },
+        src_detail.file_id,
+        dst_detail.content_id,
+        dst_detail.asset_id,
+        new_byte_size,
+        new_mtime_ns,
+        journal_id,
+        restore_copy.hash_hex.as_deref().unwrap_or(&dst_disk_hash),
+        failed_journal_id,
+    )?;
+    Ok(qrec_id)
+}
+
+/// Shared single-pair `rename` execution used by both single and batch conflict resolution.
+///
+/// Order: journal `Planned` -> TOCTOU destination check -> atomic `fs::rename` -> DB + journal `Committed`.
+#[allow(clippy::too_many_arguments)]
+fn execute_conflict_rename_pair(
+    db: &mut Database,
+    host_id: &str,
+    op_group_id: &str,
+    src_storage_id: &str,
+    src_rel_path: &str,
+    src_abs: &Path,
+    src_detail: &ConflictFileDetail,
+    new_rel_path: &str,
+    new_file_name: &str,
+    new_file_stem: &str,
+    new_abs: &Path,
+    failed_journal_id: Option<i64>,
+) -> Result<()> {
+    let journal_id = db.insert_journal_entry(&JournalEntryInput {
+        op_group_id: op_group_id.to_string(),
+        op_type: JournalOpType::ResolveConflict,
+        state: JournalState::Planned,
+        host_id: Some(host_id.to_string()),
+        asset_id: src_detail.asset_id,
+        file_id: Some(src_detail.file_id),
+        src_storage_id: Some(src_storage_id.to_string()),
+        src_rel_path: Some(src_rel_path.to_string()),
+        dst_storage_id: Some(src_storage_id.to_string()),
+        dst_rel_path: Some(new_rel_path.to_string()),
+        expected_algo: src_detail.hash_algo.clone(),
+        expected_hash: src_detail.hash_hex.clone(),
+        actual_hash: src_detail.hash_hex.clone(),
+        byte_size: Some(src_detail.byte_size),
+        error_message: None,
+    })?;
+
+    if new_abs.exists() {
+        let _ = db.update_journal_state(
+            journal_id,
+            JournalState::Failed,
+            None,
+            Some("destination appeared before rename"),
+        );
+        anyhow::bail!("destination appeared before rename: {}", new_abs.display());
+    }
+    std::fs::rename(src_abs, new_abs).with_context(|| {
+        format!(
+            "failed to rename {} -> {}",
+            src_abs.display(),
+            new_abs.display()
+        )
+    })?;
+
+    db.commit_conflict_rename_src(
+        src_detail.file_id,
+        src_storage_id,
+        new_rel_path,
+        new_file_name,
+        new_file_stem,
+        journal_id,
+        failed_journal_id,
+    )?;
+    Ok(())
+}
+
+
 pub(crate) fn cmd_resolve_conflict(
     config_path: &Path,
     args: &ResolveConflictArgs,
@@ -1588,160 +1836,26 @@ pub(crate) fn cmd_resolve_conflict(
                 }
             }
 
-            let src_algo = hash_algo_from_str(src_detail.hash_algo.as_deref(), cfg.hash.algorithm);
-            let dst_algo = hash_algo_from_str(dst_detail.hash_algo.as_deref(), cfg.hash.algorithm);
-
             let sp = start_spinner(quiet, "元ファイルとバックアップ原本のハッシュを検証中...");
-            let src_disk_hash = hash_file(&src_abs, src_algo, false)?.hash_hex;
-            if let Some(ref expected) = src_detail.hash_hex {
-                if !expected.eq_ignore_ascii_case(&src_disk_hash) {
-                    sp.finish_and_clear();
-                    anyhow::bail!(
-                        "source file hash mismatch on disk vs catalog ({} != {}); run `wingpv scan {}` first (Fail Closed)",
-                        src_disk_hash,
-                        expected,
-                        src_storage_id
-                    );
-                }
-            }
-            let dst_disk_hash = hash_file(&dst_abs, dst_algo, false)?.hash_hex;
-            if let Some(ref expected) = dst_detail.hash_hex {
-                if !expected.eq_ignore_ascii_case(&dst_disk_hash) {
-                    sp.finish_and_clear();
-                    anyhow::bail!(
-                        "backup file hash mismatch on disk vs catalog ({} != {}); refusing replacement (Fail Closed)",
-                        dst_disk_hash,
-                        expected
-                    );
-                }
-            }
-
-            let journal_id = db.insert_journal_entry(&JournalEntryInput {
-                op_group_id: op_group_id.clone(),
-                op_type: JournalOpType::ResolveConflict,
-                state: JournalState::Planned,
-                host_id: Some(cfg.host.id.clone()),
-                asset_id: dst_detail.asset_id,
-                file_id: Some(src_detail.file_id),
-                src_storage_id: Some(dst_st_id.clone()),
-                src_rel_path: Some(dst_rel.clone()),
-                dst_storage_id: Some(src_storage_id.clone()),
-                dst_rel_path: Some(src_rel_path.clone()),
-                expected_algo: Some(dst_algo.as_str().to_string()),
-                expected_hash: Some(dst_disk_hash.clone()),
-                actual_hash: None,
-                byte_size: Some(dst_detail.byte_size),
-                error_message: None,
-            })?;
-
-            // Step A: Hash-verified copy of old src -> quarantine
-            sp.set_message("元ファイルを隔離フォルダへコピー＆ハッシュ検証中...");
-            let q_copy = verified_copy_file(
+            let qrec_res = execute_conflict_use_backup_pair(
+                &mut db,
+                &cfg.host.id,
+                cfg.hash.algorithm,
+                &op_group_id,
+                &src_storage_id,
+                &src_rel_path,
                 &src_abs,
-                &quarantine_abs,
-                src_algo,
-                Some(&src_disk_hash),
-                false,
-            );
-            if !matches!(q_copy.status, CopyStatus::Copied | CopyStatus::SkippedIdentical) {
-                sp.finish_and_clear();
-                let msg = format!(
-                    "quarantine copy failed (status={:?}): {}",
-                    q_copy.status,
-                    q_copy.detail.as_deref().unwrap_or("")
-                );
-                let _ = db.update_journal_state(
-                    journal_id,
-                    JournalState::Failed,
-                    q_copy.hash_hex.as_deref(),
-                    Some(&msg),
-                );
-                anyhow::bail!("{msg}");
-            }
-
-            // Step B: Remove old src ONLY after quarantine copy is verified on disk
-            std::fs::remove_file(&src_abs).with_context(|| {
-                format!(
-                    "failed to remove old source file after quarantine (safe copy at {})",
-                    quarantine_abs.display()
-                )
-            })?;
-
-            // Step C: Hash-verified copy of backup original -> src
-            sp.set_message("バックアップ原本を元パスへコピー＆ハッシュ検証中...");
-            let restore_copy = verified_copy_file(
+                &src_detail,
+                &dst_st_id,
+                &dst_rel,
                 &dst_abs,
-                &src_abs,
-                dst_algo,
-                Some(&dst_disk_hash),
-                false,
-            );
-            if restore_copy.status != CopyStatus::Copied {
-                sp.finish_and_clear();
-                let _ = verified_copy_file(
-                    &quarantine_abs,
-                    &src_abs,
-                    src_algo,
-                    Some(&src_disk_hash),
-                    false,
-                );
-                let msg = format!(
-                    "backup copy verification failed (status={:?}): {}",
-                    restore_copy.status,
-                    restore_copy.detail.as_deref().unwrap_or("")
-                );
-                let _ = db.update_journal_state(
-                    journal_id,
-                    JournalState::Failed,
-                    restore_copy.hash_hex.as_deref(),
-                    Some(&msg),
-                );
-                anyhow::bail!(
-                    "{msg}; old source preserved in quarantine: {}",
-                    quarantine_abs.display()
-                );
-            }
-
-            let new_meta = std::fs::metadata(&src_abs)?;
-            let new_byte_size = new_meta.len() as i64;
-            let new_mtime_ns = new_meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(dst_detail.mtime_ns);
-            let src_content_id = src_detail
-                .content_id
-                .context("source file has no content_id in catalog")?;
-
-            sp.set_message("カタログ DB とジャーナルを更新中...");
-            let qrec_id = db.commit_conflict_replace_from_backup(
-                &QuarantineRecordInput {
-                    file_id: src_detail.file_id,
-                    asset_id: src_detail.asset_id,
-                    content_id: src_content_id,
-                    orig_storage_id: src_storage_id.clone(),
-                    orig_rel_path: src_rel_path.clone(),
-                    orig_role: src_detail.role.clone(),
-                    quarantine_path: quarantine_abs.to_string_lossy().into_owned(),
-                    hash_algo: src_algo.as_str().to_string(),
-                    hash_hex: src_disk_hash,
-                    byte_size: src_detail.byte_size,
-                    reason: format!(
-                        "resolve-conflict: replaced from {}",
-                        fmt_vault_path(&dst_st_id, &dst_rel)
-                    ),
-                },
-                src_detail.file_id,
-                dst_detail.content_id,
-                dst_detail.asset_id,
-                new_byte_size,
-                new_mtime_ns,
-                journal_id,
-                restore_copy.hash_hex.as_deref().unwrap_or(&dst_disk_hash),
+                &dst_detail,
+                &quarantine_abs,
                 failed_journal_id,
-            )?;
+                Some(&sp),
+            );
             sp.finish_and_clear();
+            let qrec_id = qrec_res?;
             refresh_summaries_with_spinner(&db, quiet);
 
             let report = ResolveConflictReport {
@@ -1818,48 +1932,18 @@ pub(crate) fn cmd_resolve_conflict(
             }
 
             let op_group_id = format!("resolve-conflict-{}", chrono::Utc::now().timestamp_millis());
-            let journal_id = db.insert_journal_entry(&JournalEntryInput {
-                op_group_id,
-                op_type: JournalOpType::ResolveConflict,
-                state: JournalState::Planned,
-                host_id: Some(cfg.host.id.clone()),
-                asset_id: src_detail.asset_id,
-                file_id: Some(src_detail.file_id),
-                src_storage_id: Some(src_storage_id.clone()),
-                src_rel_path: Some(src_rel_path.clone()),
-                dst_storage_id: Some(src_storage_id.clone()),
-                dst_rel_path: Some(new_rel_path.clone()),
-                expected_algo: src_detail.hash_algo.clone(),
-                expected_hash: src_detail.hash_hex.clone(),
-                actual_hash: src_detail.hash_hex.clone(),
-                byte_size: Some(src_detail.byte_size),
-                error_message: None,
-            })?;
-
-            if new_abs.exists() {
-                let _ = db.update_journal_state(
-                    journal_id,
-                    JournalState::Failed,
-                    None,
-                    Some("destination appeared before rename"),
-                );
-                anyhow::bail!("destination appeared before rename: {}", new_abs.display());
-            }
-            std::fs::rename(&src_abs, &new_abs).with_context(|| {
-                format!(
-                    "failed to rename {} -> {}",
-                    src_abs.display(),
-                    new_abs.display()
-                )
-            })?;
-
-            db.commit_conflict_rename_src(
-                src_detail.file_id,
+            execute_conflict_rename_pair(
+                &mut db,
+                &cfg.host.id,
+                &op_group_id,
                 &src_storage_id,
+                &src_rel_path,
+                &src_abs,
+                &src_detail,
                 &new_rel_path,
                 &new_file_name,
                 &new_file_stem,
-                journal_id,
+                &new_abs,
                 failed_journal_id,
             )?;
             refresh_summaries_with_spinner(&db, quiet);
@@ -1889,6 +1973,7 @@ pub(crate) fn cmd_resolve_conflict(
 
     Ok(())
 }
+
 
 pub(crate) fn print_resolve_conflict_report(
     report: &ResolveConflictReport,
@@ -1965,6 +2050,7 @@ pub(crate) fn print_resolve_conflict_report(
     }
     Ok(())
 }
+
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ResolveConflictBatchItem {
@@ -2256,130 +2342,21 @@ pub(crate) fn cmd_resolve_conflict_batch(
                     let quarantine_abs = safe_join_rel_path(q_root, &q_rel, false)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-                    let src_algo =
-                        hash_algo_from_str(src_detail.hash_algo.as_deref(), cfg.hash.algorithm);
-                    let dst_algo =
-                        hash_algo_from_str(dst_detail.hash_algo.as_deref(), cfg.hash.algorithm);
-                    let src_disk_hash = hash_file(&src_abs, src_algo, false)?.hash_hex;
-                    if let Some(ref expected) = src_detail.hash_hex {
-                        if !expected.eq_ignore_ascii_case(&src_disk_hash) {
-                            anyhow::bail!("source hash mismatch on disk vs catalog");
-                        }
-                    }
-                    let dst_disk_hash = hash_file(&dst_abs, dst_algo, false)?.hash_hex;
-                    if let Some(ref expected) = dst_detail.hash_hex {
-                        if !expected.eq_ignore_ascii_case(&dst_disk_hash) {
-                            anyhow::bail!("backup hash mismatch on disk vs catalog");
-                        }
-                    }
-
-                    let journal_id = db.insert_journal_entry(&JournalEntryInput {
-                        op_group_id: op_group_id.clone(),
-                        op_type: JournalOpType::ResolveConflict,
-                        state: JournalState::Planned,
-                        host_id: Some(cfg.host.id.clone()),
-                        asset_id: dst_detail.asset_id,
-                        file_id: Some(src_detail.file_id),
-                        src_storage_id: Some(dst_storage_id.clone()),
-                        src_rel_path: Some(dst_detail.rel_path.clone()),
-                        dst_storage_id: Some(src_storage_id.clone()),
-                        dst_rel_path: Some(src_detail.rel_path.clone()),
-                        expected_algo: Some(dst_algo.as_str().to_string()),
-                        expected_hash: Some(dst_disk_hash.clone()),
-                        actual_hash: None,
-                        byte_size: Some(dst_detail.byte_size),
-                        error_message: None,
-                    })?;
-
-                    let q_copy = verified_copy_file(
+                    let qrec_id = execute_conflict_use_backup_pair(
+                        &mut db,
+                        &cfg.host.id,
+                        cfg.hash.algorithm,
+                        &op_group_id,
+                        &src_storage_id,
+                        &src_detail.rel_path,
                         &src_abs,
-                        &quarantine_abs,
-                        src_algo,
-                        Some(&src_disk_hash),
-                        false,
-                    );
-                    if !matches!(q_copy.status, CopyStatus::Copied | CopyStatus::SkippedIdentical) {
-                        let msg = format!(
-                            "quarantine copy failed (status={:?}): {}",
-                            q_copy.status,
-                            q_copy.detail.as_deref().unwrap_or("")
-                        );
-                        let _ = db.update_journal_state(
-                            journal_id,
-                            JournalState::Failed,
-                            q_copy.hash_hex.as_deref(),
-                            Some(&msg),
-                        );
-                        anyhow::bail!("{msg}");
-                    }
-
-                    std::fs::remove_file(&src_abs)?;
-
-                    let restore_copy = verified_copy_file(
+                        &src_detail,
+                        &dst_storage_id,
+                        &dst_detail.rel_path,
                         &dst_abs,
-                        &src_abs,
-                        dst_algo,
-                        Some(&dst_disk_hash),
-                        false,
-                    );
-                    if restore_copy.status != CopyStatus::Copied {
-                        let _ = verified_copy_file(
-                            &quarantine_abs,
-                            &src_abs,
-                            src_algo,
-                            Some(&src_disk_hash),
-                            false,
-                        );
-                        let msg = format!(
-                            "backup copy verification failed (status={:?}): {}",
-                            restore_copy.status,
-                            restore_copy.detail.as_deref().unwrap_or("")
-                        );
-                        let _ = db.update_journal_state(
-                            journal_id,
-                            JournalState::Failed,
-                            restore_copy.hash_hex.as_deref(),
-                            Some(&msg),
-                        );
-                        anyhow::bail!("{msg}");
-                    }
-
-                    let new_meta = std::fs::metadata(&src_abs)?;
-                    let new_byte_size = new_meta.len() as i64;
-                    let new_mtime_ns = new_meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos() as i64)
-                        .unwrap_or(dst_detail.mtime_ns);
-                    let src_content_id = src_detail
-                        .content_id
-                        .context("source file has no content_id")?;
-
-                    let qrec_id = db.commit_conflict_replace_from_backup(
-                        &QuarantineRecordInput {
-                            file_id: src_detail.file_id,
-                            asset_id: src_detail.asset_id,
-                            content_id: src_content_id,
-                            orig_storage_id: src_storage_id.clone(),
-                            orig_rel_path: src_detail.rel_path.clone(),
-                            orig_role: src_detail.role.clone(),
-                            quarantine_path: quarantine_abs.to_string_lossy().into_owned(),
-                            hash_algo: src_algo.as_str().to_string(),
-                            hash_hex: src_disk_hash,
-                            byte_size: src_detail.byte_size,
-                            reason: format!(
-                                "resolve-conflict: replaced from {}",
-                                fmt_vault_path(&dst_storage_id, &dst_detail.rel_path)
-                            ),
-                        },
-                        src_detail.file_id,
-                        dst_detail.content_id,
-                        dst_detail.asset_id,
-                        new_byte_size,
-                        new_mtime_ns,
-                        journal_id,
-                        restore_copy.hash_hex.as_deref().unwrap_or(&dst_disk_hash),
+                        &dst_detail,
+                        &quarantine_abs,
+                        None,
                         None,
                     )?;
                     Ok(Some(format!("quarantine #{qrec_id}")))
@@ -2396,31 +2373,18 @@ pub(crate) fn cmd_resolve_conflict_batch(
                     {
                         anyhow::bail!("destination already exists: {new_rel_path}");
                     }
-                    let journal_id = db.insert_journal_entry(&JournalEntryInput {
-                        op_group_id: op_group_id.clone(),
-                        op_type: JournalOpType::ResolveConflict,
-                        state: JournalState::Planned,
-                        host_id: Some(cfg.host.id.clone()),
-                        asset_id: src_detail.asset_id,
-                        file_id: Some(src_detail.file_id),
-                        src_storage_id: Some(src_storage_id.clone()),
-                        src_rel_path: Some(src_detail.rel_path.clone()),
-                        dst_storage_id: Some(src_storage_id.clone()),
-                        dst_rel_path: Some(new_rel_path.clone()),
-                        expected_algo: src_detail.hash_algo.clone(),
-                        expected_hash: src_detail.hash_hex.clone(),
-                        actual_hash: src_detail.hash_hex.clone(),
-                        byte_size: Some(src_detail.byte_size),
-                        error_message: None,
-                    })?;
-                    std::fs::rename(&src_abs, &new_abs)?;
-                    db.commit_conflict_rename_src(
-                        src_detail.file_id,
+                    execute_conflict_rename_pair(
+                        &mut db,
+                        &cfg.host.id,
+                        &op_group_id,
                         &src_storage_id,
+                        &src_detail.rel_path,
+                        &src_abs,
+                        &src_detail,
                         &new_rel_path,
                         &new_file_name,
                         &new_file_stem,
-                        journal_id,
+                        &new_abs,
                         None,
                     )?;
                     Ok(Some(format!("-> {new_rel_path}")))
@@ -2486,6 +2450,7 @@ pub(crate) fn cmd_resolve_conflict_batch(
     print_resolve_conflict_batch_report(&report, args.limit, quarantine_root.is_some(), format)?;
     Ok(())
 }
+
 
 pub(crate) fn print_resolve_conflict_batch_report(
     report: &ResolveConflictBatchReport,
@@ -2564,5 +2529,235 @@ pub(crate) fn print_resolve_conflict_batch_report(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wing_photovault_core::config::StorageConfig;
+    use wing_photovault_core::model::{
+        AccessMode, FileRole, MediaKind, MediaType, StorageStatus,
+    };
+    use wing_photovault_db::{JournalFilter, UpsertFileInput};
+
+    fn mk_storage(id: &str, root: PathBuf, tier: StorageTier, bm: BackupMode) -> StorageConfig {
+        StorageConfig {
+            id: id.to_string(),
+            root,
+            media: MediaType::Ssd,
+            tier,
+            access_mode: if bm == BackupMode::External {
+                AccessMode::ReadOnly
+            } else {
+                AccessMode::Managed
+            },
+            backup_mode: bm,
+            failure_domain: Some(id.to_string()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        }
+    }
+
+    fn seed_pair(
+        db: &mut Database,
+        hot_root: &Path,
+        bak_root: &Path,
+        rel: &str,
+        src_bytes: &[u8],
+        dst_bytes: &[u8],
+    ) -> (PathBuf, PathBuf, ConflictFileDetail, ConflictFileDetail) {
+        let src_abs = hot_root.join(rel);
+        let dst_abs = bak_root.join(rel);
+        std::fs::create_dir_all(src_abs.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dst_abs.parent().unwrap()).unwrap();
+        std::fs::write(&src_abs, src_bytes).unwrap();
+        std::fs::write(&dst_abs, dst_bytes).unwrap();
+
+        let src_hash = hash_file(&src_abs, HashAlgorithm::Blake3, false)
+            .unwrap()
+            .hash_hex;
+        let dst_hash = hash_file(&dst_abs, HashAlgorithm::Blake3, false)
+            .unwrap()
+            .hash_hex;
+        let r_hot = db.start_scan_run("hot", "full").unwrap();
+        let r_bak = db.start_scan_run("bak", "full").unwrap();
+        let file_name = rel.rsplit('/').next().unwrap().to_string();
+        let file_stem = file_name.split('.').next().unwrap().to_string();
+        db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "hot".into(),
+                rel_path: rel.into(),
+                file_name: file_name.clone(),
+                file_stem: file_stem.clone(),
+                ext: ".jpg".into(),
+                byte_size: src_bytes.len() as u64,
+                mtime_ns: 100,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Original,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: src_hash,
+                partial_hash: None,
+                metadata: None,
+            }],
+            r_hot,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "bak".into(),
+                rel_path: rel.into(),
+                file_name,
+                file_stem,
+                ext: ".jpg".into(),
+                byte_size: dst_bytes.len() as u64,
+                mtime_ns: 200,
+                ctime_ns: None,
+                media_kind: MediaKind::Image,
+                format: "jpeg".into(),
+                role: FileRole::Backup,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: dst_hash,
+                partial_hash: None,
+                metadata: None,
+            }],
+            r_bak,
+        )
+        .unwrap();
+
+        let src_detail = db.get_file_conflict_detail("hot", rel).unwrap().unwrap();
+        let dst_detail = db.get_file_conflict_detail("bak", rel).unwrap().unwrap();
+        (src_abs, dst_abs, src_detail, dst_detail)
+    }
+
+    #[test]
+    fn shared_conflict_executors_handle_use_backup_rename_and_failure_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+        let q_root = dir.path().join("quarantine");
+        std::fs::create_dir_all(&hot_root).unwrap();
+        std::fs::create_dir_all(&bak_root).unwrap();
+        std::fs::create_dir_all(&q_root).unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("h1", "Host", "windows").unwrap();
+        let hot = mk_storage("hot", hot_root.clone(), StorageTier::Hot, BackupMode::None);
+        let bak = mk_storage("bak", bak_root.clone(), StorageTier::Backup, BackupMode::External);
+        db.upsert_storage(&hot, "h1", StorageStatus::Online).unwrap();
+        db.upsert_storage(&bak, "h1", StorageStatus::Online).unwrap();
+
+        // 1. use-backup happy path: old src moved to quarantine, dst copied to src, DB + journal committed
+        let (src1, dst1, sd1, dd1) = seed_pair(&mut db, &hot_root, &bak_root, "2024/A.JPG", b"small-src", b"full-backup-original");
+        let q1 = q_root.join("g1/hot/2024/A.JPG");
+        let qrec_id = execute_conflict_use_backup_pair(
+            &mut db,
+            "h1",
+            HashAlgorithm::Blake3,
+            "g1",
+            "hot",
+            "2024/A.JPG",
+            &src1,
+            &sd1,
+            "bak",
+            "2024/A.JPG",
+            &dst1,
+            &dd1,
+            &q1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(qrec_id > 0);
+        assert_eq!(std::fs::read(&src1).unwrap(), b"full-backup-original");
+        assert_eq!(std::fs::read(&q1).unwrap(), b"small-src");
+        let updated1 = db.get_file_conflict_detail("hot", "2024/A.JPG").unwrap().unwrap();
+        assert_eq!(updated1.content_id, dd1.content_id);
+
+        // 2. Quarantine copy collision (different content already at quarantine_abs) -> fails closed,
+        //    marks journal failed, leaves src untouched
+        let (src2, dst2, sd2, dd2) = seed_pair(&mut db, &hot_root, &bak_root, "2024/B.JPG", b"src-b", b"bak-b-full");
+        let q2 = q_root.join("g2/hot/2024/B.JPG");
+        std::fs::create_dir_all(q2.parent().unwrap()).unwrap();
+        std::fs::write(&q2, b"conflicting-quarantine-file").unwrap();
+        assert!(execute_conflict_use_backup_pair(
+            &mut db,
+            "h1",
+            HashAlgorithm::Blake3,
+            "g2",
+            "hot",
+            "2024/B.JPG",
+            &src2,
+            &sd2,
+            "bak",
+            "2024/B.JPG",
+            &dst2,
+            &dd2,
+            &q2,
+            None,
+            None,
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&src2).unwrap(), b"src-b");
+        let failed_rows = db
+            .list_journal_entries(&JournalFilter {
+                state: Some("failed".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(failed_rows.iter().any(|r| r.op_group_id == "g2"));
+
+        // 3. rename happy path & TOCTOU destination-exists refusal
+        let (src3, _, sd3, _) = seed_pair(&mut db, &hot_root, &bak_root, "2024/C.JPG", b"src-c", b"bak-c");
+        let (new_rel, new_name, new_stem) = build_renamed_rel_path("2024/C.JPG", "_local").unwrap();
+        let new_abs = hot_root.join(&new_rel);
+        // Pre-create destination to simulate TOCTOU race -> must fail and mark journal failed
+        std::fs::write(&new_abs, b"occupied").unwrap();
+        assert!(execute_conflict_rename_pair(
+            &mut db,
+            "h1",
+            "g3-race",
+            "hot",
+            "2024/C.JPG",
+            &src3,
+            &sd3,
+            &new_rel,
+            &new_name,
+            &new_stem,
+            &new_abs,
+            None,
+        )
+        .is_err());
+        assert!(src3.exists());
+        assert_eq!(std::fs::read(&new_abs).unwrap(), b"occupied");
+
+        // Remove blocker -> rename succeeds and updates DB
+        std::fs::remove_file(&new_abs).unwrap();
+        execute_conflict_rename_pair(
+            &mut db,
+            "h1",
+            "g3-ok",
+            "hot",
+            "2024/C.JPG",
+            &src3,
+            &sd3,
+            &new_rel,
+            &new_name,
+            &new_stem,
+            &new_abs,
+            None,
+        )
+        .unwrap();
+        assert!(!src3.exists());
+        assert_eq!(std::fs::read(&new_abs).unwrap(), b"src-c");
+        assert!(db.get_file_conflict_detail("hot", &new_rel).unwrap().is_some());
+    }
+}
+
 
 
