@@ -186,12 +186,20 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         let scan_run_id = db.start_scan_run(&storage.id, mode)?;
         let started = Instant::now();
 
-        let existing = db.load_storage_file_index(&storage.id)?;
+        let existing = if mode == "incremental" {
+            Some(db.load_scan_index(&storage.id)?)
+        } else {
+            None
+        };
         if !quiet {
+            let registered = match &existing {
+                Some(index) => index.registered_count(),
+                None => db.scan_file_count(&storage.id)?,
+            };
             eprintln!(
                 "[scan {storage_pos}/{total_targets}] {} 走査開始 (既登録: {} 件, mode={mode})",
                 storage.id,
-                existing.len()
+                registered
             );
         }
 
@@ -213,7 +221,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         };
         let role = storage.tier.default_file_role();
 
-        // Bounded channel capacities keep peak memory O(batch_size) even for 1M+ files (32-bit safe).
+        // Bound the pipeline queues independently of the incremental scan index.
         // When thermal cooldown is active, keep work queue tight so HDD I/O pauses immediately.
         let work_cap = if cooldown_enabled {
             (workers * 2).max(2)
@@ -254,7 +262,6 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
 
             // Stage 1: Streaming directory walker (never buffers whole catalog in a Vec)
             let done_tx_walker = done_tx.clone();
-            let existing_ref = &existing;
             let allowed_exts_ref = &allowed_exts;
             let gate_ref = &gate;
             let discovered_ref = &discovered_counter;
@@ -275,22 +282,14 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                             }
                         }
                         Ok(f) => {
-                            if mode == "incremental" {
-                                if let Some(prev) = existing_ref.get(&f.rel_path) {
-                                    if prev.byte_size == f.byte_size
-                                        && prev.mtime_ns == f.mtime_ns
-                                        && prev.content_id.is_some()
-                                    {
-                                        discovered_ref.fetch_add(1, Ordering::Relaxed);
-                                        if done_tx_walker
-                                            .send(PipelineMsg::Unchanged(prev.file_id))
-                                            .is_err()
-                                        {
-                                            return ControlFlow::Break(());
-                                        }
-                                        return ControlFlow::Continue(());
-                                    }
+                            if let Some(id) = existing.as_ref().and_then(|index| {
+                                index.unchanged_id(&f.rel_path, f.byte_size, f.mtime_ns)
+                            }) {
+                                discovered_ref.fetch_add(1, Ordering::Relaxed);
+                                if done_tx_walker.send(PipelineMsg::Unchanged(id)).is_err() {
+                                    return ControlFlow::Break(());
                                 }
+                                return ControlFlow::Continue(());
                             }
 
                             if let Some(limit) = max_files {

@@ -33,6 +33,36 @@ pub struct ExistingFileSig {
     pub asset_id: Option<i64>,
 }
 
+/// Compact, immutable snapshot for the incremental scan walker. Keep paths
+/// together and compare the full UTF-8 bytes, not just a path hash.
+#[derive(Default)]
+pub struct ScanIndex {
+    paths: String,
+    entries: Vec<ScanEntry>,
+    registered: usize,
+}
+
+struct ScanEntry {
+    path: std::ops::Range<usize>,
+    file_id: i64,
+    byte_size: u64,
+    mtime_ns: i64,
+}
+
+impl ScanIndex {
+    pub fn registered_count(&self) -> usize {
+        self.registered
+    }
+
+    pub fn unchanged_id(&self, path: &str, byte_size: u64, mtime_ns: i64) -> Option<i64> {
+        let i = self.entries.binary_search_by(|entry| {
+            self.paths[entry.path.clone()].cmp(path)
+        }).ok()?;
+        let entry = &self.entries[i];
+        (entry.byte_size == byte_size && entry.mtime_ns == mtime_ns).then_some(entry.file_id)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UpsertFileInput {
     pub storage_id: String,
@@ -1755,6 +1785,46 @@ impl Database {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn scan_file_count(&self, storage_id: &str) -> DbResult<usize> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM files INDEXED BY idx_files_storage_presence
+             WHERE storage_id = ?1 AND presence = 'present'
+             AND role NOT IN ('deleted', 'trashed', 'quarantined')",
+            [storage_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn load_scan_index(&self, storage_id: &str) -> DbResult<ScanIndex> {
+        // Read in rowid order within this storage, then sort the offsets
+        // in place. Ordering by path in SQLite can cause random table reads.
+        let mut stmt = self.conn.prepare(
+            "SELECT id, rel_path, byte_size, mtime_ns, content_id IS NOT NULL
+             FROM files INDEXED BY idx_files_storage_presence
+             WHERE storage_id = ?1 AND presence = 'present'
+               AND role NOT IN ('deleted', 'trashed', 'quarantined')",
+        )?;
+        let mut rows = stmt.query([storage_id])?;
+        let mut index = ScanIndex::default();
+        while let Some(row) = rows.next()? {
+            index.registered += 1;
+            if !row.get::<_, bool>(4)? {
+                continue; // A file without a Content must be processed again.
+            }
+            let start = index.paths.len();
+            index.paths.push_str(&row.get::<_, String>(1)?);
+            index.entries.push(ScanEntry {
+                path: start..index.paths.len(),
+                file_id: row.get(0)?,
+                byte_size: row.get::<_, i64>(2)? as u64,
+                mtime_ns: row.get(3)?,
+            });
+        }
+        let paths = &index.paths;
+        index.entries.sort_unstable_by(|a, b| paths[a.path.clone()].cmp(&paths[b.path.clone()]));
+        Ok(index)
     }
 
     pub fn load_storage_file_index(
@@ -8599,7 +8669,17 @@ fn dir_key(rel_path: &str) -> String {
 /// match are in the same coarse group (including nested RAW/JPEG folders).
 /// Keep every group of three or more: even one asset may be ambiguous.
 fn pairing_candidate_ids(conn: &Connection, storage_id: &str) -> DbResult<Option<Vec<i64>>> {
-    let mut groups: HashMap<(String, String), Vec<(i64, i64)>> = HashMap::new();
+    use std::collections::hash_map::Entry;
+
+    // Retain at most two IDs per group. Once a group needs an exact check,
+    // append its remaining files directly to the shared candidate list.
+    enum Group {
+        Single { file: i64, asset: i64 },
+        Paired(i64, i64),
+        Selected,
+    }
+    let mut groups = HashMap::new();
+    let mut ids = Vec::new();
     // Without the storage index SQLite may walk every present file across
     // all storages to satisfy content_id IS NOT NULL.
     let mut stmt = conn.prepare(
@@ -8618,16 +8698,32 @@ fn pairing_candidate_ids(conn: &Connection, storage_id: &str) -> DbResult<Option
             }
             folder.truncate(folder.rfind('/').unwrap_or(0));
         }
-        let stem = row.get::<_, String>(3)?.to_ascii_lowercase();
-        groups.entry((folder, stem)).or_default().push((row.get(0)?, row.get(1)?));
+        let mut stem: String = row.get(3)?;
+        stem.make_ascii_lowercase();
+        let file = row.get(0)?;
+        let asset: i64 = row.get(1)?;
         total += 1;
-    }
-    let mut ids = Vec::new();
-    for group in groups.into_values() {
-        if group.len() == 1 || (group.len() == 2 && group[0].1 == group[1].1) {
-            continue;
+        let group = match groups.entry((folder, stem)) {
+            Entry::Vacant(slot) => {
+                slot.insert(Group::Single { file, asset });
+                continue;
+            }
+            Entry::Occupied(slot) => slot.into_mut(),
+        };
+        match *group {
+            Group::Single { file: first, asset: prior } if prior == asset => {
+                *group = Group::Paired(first, file);
+            }
+            Group::Single { file: first, .. } => {
+                ids.extend([first, file]);
+                *group = Group::Selected;
+            }
+            Group::Paired(first, second) => {
+                ids.extend([first, second, file]);
+                *group = Group::Selected;
+            }
+            Group::Selected => ids.push(file),
         }
-        ids.extend(group.into_iter().map(|(id, _)| id));
     }
     // Prefer the original sequential sweep to many random lookups on a
     // largely unpaired storage.
@@ -9158,6 +9254,37 @@ mod tests {
     }
 
     #[test]
+    fn scan_index_matches_legacy_signatures_and_rejects_changed_files() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(60).unwrap();
+        db.conn.execute_batch(
+            "UPDATE files SET rel_path = '日本語/撮影.jpg' WHERE id = 1;
+             UPDATE files SET rel_path = '日本語/撮影.JPG' WHERE id = 2;
+             UPDATE files SET content_id = NULL WHERE id = 5;
+             UPDATE files SET presence = 'missing' WHERE id = 6;
+             UPDATE files SET role = 'quarantined' WHERE id = 9;
+             UPDATE files SET role = 'deleted' WHERE id = 10;
+             UPDATE files SET role = 'trashed' WHERE id = 13;"
+        ).unwrap();
+        for storage in ["ssd_hot_bench", "nas_backup_bench", "absent"] {
+            let old = db.load_storage_file_index(storage).unwrap();
+            let index = db.load_scan_index(storage).unwrap();
+            assert_eq!(db.scan_file_count(storage).unwrap(), old.len());
+            assert_eq!(index.registered_count(), old.len());
+            assert_eq!(index.entries.len(), old.values().filter(|s| s.content_id.is_some()).count());
+            for (path, sig) in old {
+                assert_eq!(
+                    index.unchanged_id(&path, sig.byte_size, sig.mtime_ns),
+                    sig.content_id.map(|_| sig.file_id)
+                );
+                assert_eq!(index.unchanged_id(&path, sig.byte_size + 1, sig.mtime_ns), None);
+                assert_eq!(index.unchanged_id(&path, sig.byte_size, sig.mtime_ns + 1), None);
+            }
+            assert_eq!(index.unchanged_id("日本語/撮影.jpG", 0, 0), None);
+        }
+    }
+
+    #[test]
     fn touch_unchanged_preserves_last_verified_at() {
         let mut db = Database::open_in_memory().unwrap();
         db.upsert_host("main-pc", "Main PC", "windows").unwrap();
@@ -9286,6 +9413,20 @@ mod tests {
             [], |r| r.get(0),
         ).unwrap();
         assert!(changed);
+    }
+
+    #[test]
+    fn pairing_reopens_a_paired_group_when_a_third_file_arrives() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(120).unwrap();
+        let storage = "ssd_hot_bench";
+        db.conn.execute_batch(
+            "UPDATE files SET file_stem = 'Photo', rel_path = 'folder/' || id || '.jpg'
+             WHERE id IN (1, 2, 5, 6);"
+        ).unwrap();
+        assert_eq!(pairing_candidate_ids(&db.conn, storage).unwrap(), Some(vec![1, 2, 5, 6]));
+        let report = db.pair_raw_jpeg_assets(storage).unwrap();
+        assert_eq!((report.pairs_merged, report.ambiguous_skipped), (0, 1));
     }
 
     #[test]
