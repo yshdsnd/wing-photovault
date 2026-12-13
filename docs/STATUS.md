@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-12-13
 - **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
-- ワークスペース108件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
+- ワークスペース109件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
 
 > - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
@@ -25,6 +25,8 @@ A1でストレージの確認日時だけが変わった場合の再集計を削
 [A4の比較](benchmarks/a4-index-review.md)では、索引3本の削減で使用ページが47.8 MiB減ったが、ストレージ別件数取得が遅くなり、マニフェスト出力の実行計画に一時ソートが加わった。スキーマはv10のまま維持する。
 
 [A3の比較](benchmarks/a3-sqlite-stats.md)では、PRAGMA optimize適用後にキャッシュを使わないstatusが平均2.34秒から1.56秒に短縮した（2・3周目）。通常検索の一時ソートは残り、統計作成の自動実行は保留した。
+
+[A5-4](benchmarks/a5-find.md#a5-4)で16条件を比較した。ISO 65535以上の検索は1,076 msから83 msに短縮した。役割指定で該当なしの場合は約318 msかかる。
 
 ### PR #35 時点の比較（A5 適用前）
 

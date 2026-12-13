@@ -1163,6 +1163,7 @@ enum FindPlan<'a> {
     DatedPrefix,
     MatchingAssets,
     MatchingContents,
+    ScanRoles,
     DateTail(&'a str),
 }
 
@@ -6909,6 +6910,13 @@ impl Database {
                 storage_id: filter.storage_id.clone(),
                 camera: filter.camera.clone(),
                 lens: filter.lens.clone(),
+                min_iso: filter.min_iso,
+                max_iso: filter.max_iso,
+                min_focal_mm: filter.min_focal_mm,
+                max_focal_mm: filter.max_focal_mm,
+                min_f_number: filter.min_f_number,
+                max_f_number: filter.max_f_number,
+                role: filter.role.clone(),
                 from_date: filter.from_date.clone(),
                 to_date: filter.to_date.clone(),
                 format: filter.format.clone(),
@@ -6940,21 +6948,42 @@ impl Database {
                         return self.query_find_page(filter, FindPlan::DateTail(&cursor.captured_at));
                     }
                 }
-                // A nonempty format cannot match a missing Content. For sparse
-                // formats, test each Content once before joining its copies.
-                if filter.format.as_ref().is_some_and(|s| !s.is_empty()) {
-                    return self.query_find_page(filter, FindPlan::MatchingContents);
-                }
-                // Date comparisons reject NULL. A literal gear prefix also
+                // Numeric and date comparisons reject NULL. A literal gear prefix also
                 // excludes unlinked files, whose gear is treated as empty.
-                if filter.from_date.is_some()
+                let requires_asset = filter.from_date.is_some()
                     || filter.to_date.is_some()
+                    || filter.min_iso.is_some()
+                    || filter.max_iso.is_some()
+                    || filter.min_focal_mm.is_some()
+                    || filter.max_focal_mm.is_some()
+                    || filter.min_f_number.is_some()
+                    || filter.max_f_number.is_some()
                     || [filter.camera.as_deref(), filter.lens.as_deref()]
                         .into_iter()
                         .flatten()
-                        .any(|s| s.starts_with(char::is_alphanumeric))
-                {
+                        .any(|s| s.starts_with(char::is_alphanumeric));
+                if let Some(fmt) = filter.format.as_deref().filter(|s| !s.is_empty()) {
+                    // A common format may have hundreds of thousands of copies.
+                    // For mixed filters use the covering format index to decide
+                    // whether to narrow down assets first. This is a cost hint
+                    // only; both plans apply the complete filter.
+                    let prefer_assets = requires_asset && self.conn.query_row(
+                        "SELECT EXISTS (
+                            SELECT 1 FROM contents INDEXED BY idx_contents_format
+                            WHERE LOWER(format) = LOWER(?) LIMIT 1 OFFSET ?
+                         )",
+                        rusqlite::params![fmt, FIND_PROBE_ASSETS],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if !prefer_assets {
+                        return self.query_find_page(filter, FindPlan::MatchingContents);
+                    }
+                }
+                if requires_asset {
                     return self.query_find_page(filter, FindPlan::MatchingAssets);
+                }
+                if filter.role.is_some() && filter.storage_id.is_none() {
+                    return self.query_find_page(filter, FindPlan::ScanRoles);
                 }
             }
         }
@@ -7028,8 +7057,11 @@ impl Database {
              LEFT JOIN assets a ON a.id = f.asset_id
              WHERE 1 = 1".to_owned()
         } else {
+            // No index covers role. Walking a presence index would fetch
+            // nearly every file in random order for a sparse role.
+            let scan = if plan == FindPlan::ScanRoles { "NOT INDEXED" } else { "" };
             format!(
-                "SELECT {} FROM files f
+                "SELECT {} FROM files f {scan}
                  LEFT JOIN contents c ON c.id = f.content_id
                  LEFT JOIN assets a ON a.id = f.asset_id
                  WHERE 1 = 1",
@@ -7149,15 +7181,20 @@ impl Database {
         for st in &filter.on_storages {
             let trimmed = st.trim();
             if !trimmed.is_empty() {
-                sql.push_str(
-                    " AND f.content_id IS NOT NULL
+                // Check once for an empty storage before probing each content.
+                let param = bind_values.len() + 1;
+                sql.push_str(&format!(
+                    " AND EXISTS (
+                          SELECT 1 FROM files WHERE storage_id = ?{param} AND presence = 'present'
+                      )
+                      AND f.content_id IS NOT NULL
                       AND EXISTS (
                           SELECT 1 FROM files fon
                           WHERE fon.presence = 'present'
                             AND fon.content_id = f.content_id
-                            AND fon.storage_id = ?
+                            AND fon.storage_id = ?{param}
                       )",
-                );
+                ));
                 bind_values.push(trimmed.to_string().into());
             }
         }
@@ -11849,6 +11886,29 @@ mod tests {
     }
 
     #[test]
+    fn sparse_exposure_matches_include_undated_assets_for_common_formats() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(2 * (FIND_PROBE_ASSETS as usize + 2)).unwrap();
+        db.conn.execute_batch(
+            "UPDATE assets SET iso = CASE WHEN id <= 3 THEN 65535 ELSE NULL END,
+                captured_at = CASE WHEN id <> 1 THEN '2025-01-01' END;"
+        ).unwrap();
+        let filter = FindFilter {
+            min_iso: Some(65535),
+            max_iso: Some(65535),
+            format: Some("JpEg".into()),
+            limit: Some(3),
+            ..Default::default()
+        };
+        let page = db.find_page(&filter).unwrap();
+        assert_eq!(page.items.len(), 3);
+        assert!(page.items[2].captured_at.is_none());
+        assert!(!page.has_more);
+        let reference = db.query_find_page(&filter, FindPlan::General).unwrap();
+        assert_eq!(serde_json::to_value(page).unwrap(), serde_json::to_value(reference).unwrap());
+    }
+
+    #[test]
     fn bounded_find_matches_unbounded_results_across_filters_and_sort_modes() {
         let mut db = Database::open_in_memory().unwrap();
         db.seed_synthetic_benchmark(120).unwrap();
@@ -11887,6 +11947,17 @@ mod tests {
             FindFilter { asset_id: Some(1), ..Default::default() },
             FindFilter { file_id: Some(13), ..Default::default() },
             FindFilter { role: Some("original".into()), ..Default::default() },
+            FindFilter { role: Some("unknown".into()), ..Default::default() },
+            FindFilter { min_iso: Some(100), max_iso: Some(800), ..Default::default() },
+            FindFilter { min_iso: Some(65536), ..Default::default() },
+            FindFilter { min_focal_mm: Some(10.0), max_focal_mm: Some(800.0), ..Default::default() },
+            FindFilter { min_f_number: Some(5.6), max_f_number: Some(5.6), ..Default::default() },
+            FindFilter { min_iso: Some(100), format: Some("JPEG".into()), ..Default::default() },
+            FindFilter {
+                role: Some("OrIgInAl".into()),
+                on_storages: vec!["ssd_hot_bench".into(), "absent".into()],
+                ..Default::default()
+            },
             FindFilter { unbacked_only: true, ..Default::default() },
             FindFilter { on_storages: vec!["nas_backup_bench".into()], ..Default::default() },
             FindFilter { not_on_storages: vec!["nas_backup_bench".into()], ..Default::default() },
