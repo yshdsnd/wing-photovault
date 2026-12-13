@@ -22,7 +22,7 @@ use crate::runner::{
     build_restore_args, build_scan_args, build_simple_args, build_stats_args, build_verify_args,
     detect_wingpv_binary, BackupParams, CommandRunner, FindParams, IngestParams, JournalParams,
     LinkDerivativesParams, PruneMissingParams, QuarantineParams, RecoverParams, ScanParams,
-    StatsUiParams, VerifyParams,
+    StatsCategoryUi, StatsUiParams, VerifyParams,
 };
 use crate::setup_view::{render_setup_screen, SetupAction, SetupViewState};
 
@@ -897,9 +897,10 @@ impl WingUiApp {
             };
             let args = build_journal_args(&self.config_path, false, &self.journal_params);
             self.run_cli(ctx, args, None);
-        } else if cmd.contains("stats --coverage") {
+        } else if cmd.contains("stats --coverage") || cmd.contains("stats storage --coverage") {
             self.view = ActiveView::Expert;
-            self.stats_params.coverage = true;
+            self.stats_params.category = StatsCategoryUi::Storage;
+            self.stats_params.storage.coverage = true;
             let args = build_stats_args(&self.config_path, false, &self.stats_params);
             self.run_cli(ctx, args, None);
         }
@@ -1953,23 +1954,58 @@ impl WingUiApp {
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                ui.small("stats 内訳:");
+                ui.small("stats カテゴリ:");
+                ui.selectable_value(
+                    &mut self.stats_params.category,
+                    StatsCategoryUi::Summary,
+                    "概要 (summary)",
+                );
+                ui.selectable_value(
+                    &mut self.stats_params.category,
+                    StatsCategoryUi::Storage,
+                    "ストレージ (storage)",
+                );
+                ui.selectable_value(
+                    &mut self.stats_params.category,
+                    StatsCategoryUi::Gear,
+                    "機材 (gear)",
+                );
+                ui.selectable_value(
+                    &mut self.stats_params.category,
+                    StatsCategoryUi::Photos,
+                    "撮影傾向 (photos)",
+                );
+                ui.separator();
                 ui.checkbox(&mut self.stats_params.percent, "--percent");
-                ui.checkbox(&mut self.stats_params.by_domain, "--by-domain");
-                ui.checkbox(&mut self.stats_params.by_format, "--by-format");
-                ui.checkbox(&mut self.stats_params.by_camera, "--by-camera");
-                ui.checkbox(&mut self.stats_params.by_lens, "--by-lens");
-                ui.checkbox(&mut self.stats_params.all, "--all");
-                ui.checkbox(&mut self.stats_params.by_year, "--by-year");
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.small("stats 詳細:");
-                ui.checkbox(&mut self.stats_params.gear_history, "--gear-history");
-                ui.checkbox(&mut self.stats_params.cost_per_shot, "--cost-per-shot");
-                ui.checkbox(&mut self.stats_params.split_extenders, "--split-extenders");
-                ui.checkbox(&mut self.stats_params.focal_dist, "--focal-dist");
-                ui.checkbox(&mut self.stats_params.focal_35mm, "--focal-35mm");
-                ui.checkbox(&mut self.stats_params.coverage, "--coverage");
+            ui.horizontal_wrapped(|ui| match self.stats_params.category {
+                StatsCategoryUi::Summary => {
+                    ui.small("全体サマリーを表示します（サブコマンドなし）。");
+                }
+                StatsCategoryUi::Storage => {
+                    ui.small("storage オプション:");
+                    ui.checkbox(&mut self.stats_params.storage.by_domain, "--by-domain");
+                    ui.checkbox(&mut self.stats_params.storage.by_format, "--by-format");
+                    ui.checkbox(&mut self.stats_params.storage.coverage, "--coverage");
+                    ui.small("（未選択時は全て表示）");
+                }
+                StatsCategoryUi::Gear => {
+                    ui.small("gear オプション:");
+                    ui.checkbox(&mut self.stats_params.gear.history, "--history");
+                    ui.checkbox(&mut self.stats_params.gear.cost, "--cost");
+                    ui.checkbox(
+                        &mut self.stats_params.gear.split_extenders,
+                        "--split-extenders",
+                    );
+                    ui.small("（カメラ・レンズ別内訳を常に表示）");
+                }
+                StatsCategoryUi::Photos => {
+                    ui.small("photos オプション:");
+                    ui.checkbox(&mut self.stats_params.photos.by_year, "--by-year");
+                    ui.checkbox(&mut self.stats_params.photos.focal, "--focal");
+                    ui.checkbox(&mut self.stats_params.photos.focal_35mm, "--35mm");
+                    ui.small("（未選択時は --by-year + --focal を表示）");
+                }
             });
         });
 

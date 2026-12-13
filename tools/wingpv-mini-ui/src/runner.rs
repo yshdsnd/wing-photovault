@@ -226,39 +226,53 @@ impl Default for RecoverParams {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct StatsUiParams {
-    pub percent: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatsCategoryUi {
+    #[default]
+    Summary,
+    Storage,
+    Gear,
+    Photos,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageStatsUiParams {
     pub by_domain: bool,
     pub by_format: bool,
-    pub by_camera: bool,
-    pub by_lens: bool,
-    pub all: bool,
-    pub by_year: bool,
-    pub gear_history: bool,
-    pub cost_per_shot: bool,
-    pub split_extenders: bool,
-    pub focal_dist: bool,
-    pub focal_35mm: bool,
     pub coverage: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GearStatsUiParams {
+    pub history: bool,
+    pub cost: bool,
+    pub split_extenders: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhotosStatsUiParams {
+    pub by_year: bool,
+    pub focal: bool,
+    pub focal_35mm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatsUiParams {
+    pub category: StatsCategoryUi,
+    pub percent: bool,
+    pub storage: StorageStatsUiParams,
+    pub gear: GearStatsUiParams,
+    pub photos: PhotosStatsUiParams,
 }
 
 impl Default for StatsUiParams {
     fn default() -> Self {
         Self {
+            category: StatsCategoryUi::Summary,
             percent: true,
-            by_domain: false,
-            by_format: false,
-            by_camera: false,
-            by_lens: false,
-            all: false,
-            by_year: false,
-            gear_history: false,
-            cost_per_shot: false,
-            split_extenders: false,
-            focal_dist: false,
-            focal_35mm: false,
-            coverage: false,
+            storage: StorageStatsUiParams::default(),
+            gear: GearStatsUiParams::default(),
+            photos: PhotosStatsUiParams::default(),
         }
     }
 }
@@ -608,46 +622,43 @@ pub fn build_stats_args(config_path: &Path, json: bool, params: &StatsUiParams) 
     if params.percent {
         args.push("--percent".to_string());
     }
-    let wants_photos = params.by_year || params.focal_dist || params.focal_35mm;
-    let wants_gear = params.by_camera
-        || params.by_lens
-        || params.gear_history
-        || params.cost_per_shot
-        || params.split_extenders;
-    let wants_storage = params.by_domain || params.by_format || params.coverage || params.all;
-
-    if wants_photos {
-        args.push("photos".to_string());
-        if params.by_year {
-            args.push("--by-year".to_string());
+    match params.category {
+        StatsCategoryUi::Summary => {}
+        StatsCategoryUi::Storage => {
+            args.push("storage".to_string());
+            if params.storage.by_domain {
+                args.push("--by-domain".to_string());
+            }
+            if params.storage.by_format {
+                args.push("--by-format".to_string());
+            }
+            if params.storage.coverage {
+                args.push("--coverage".to_string());
+            }
         }
-        if params.focal_dist {
-            args.push("--focal".to_string());
+        StatsCategoryUi::Gear => {
+            args.push("gear".to_string());
+            if params.gear.history {
+                args.push("--history".to_string());
+            }
+            if params.gear.cost {
+                args.push("--cost".to_string());
+            }
+            if params.gear.split_extenders {
+                args.push("--split-extenders".to_string());
+            }
         }
-        if params.focal_35mm {
-            args.push("--35mm".to_string());
-        }
-    } else if wants_gear && !wants_storage {
-        args.push("gear".to_string());
-        if params.gear_history {
-            args.push("--history".to_string());
-        }
-        if params.cost_per_shot {
-            args.push("--cost".to_string());
-        }
-        if params.split_extenders {
-            args.push("--split-extenders".to_string());
-        }
-    } else if wants_storage {
-        args.push("storage".to_string());
-        if params.by_domain || params.all {
-            args.push("--by-domain".to_string());
-        }
-        if params.by_format || params.all {
-            args.push("--by-format".to_string());
-        }
-        if params.coverage {
-            args.push("--coverage".to_string());
+        StatsCategoryUi::Photos => {
+            args.push("photos".to_string());
+            if params.photos.by_year {
+                args.push("--by-year".to_string());
+            }
+            if params.photos.focal {
+                args.push("--focal".to_string());
+            }
+            if params.photos.focal_35mm {
+                args.push("--35mm".to_string());
+            }
         }
     }
     args
@@ -1334,13 +1345,13 @@ mod tests {
         );
 
         let st = StatsUiParams {
+            category: StatsCategoryUi::Storage,
             percent: true,
-            by_domain: true,
-            by_format: true,
-            by_camera: false,
-            by_lens: false,
-            all: false,
-            coverage: true,
+            storage: StorageStatsUiParams {
+                by_domain: true,
+                by_format: true,
+                coverage: true,
+            },
             ..Default::default()
         };
         assert_eq!(
@@ -1356,6 +1367,309 @@ mod tests {
                 "--coverage",
             ]
         );
+    }
+
+    #[test]
+    fn stats_args_match_all_selectable_ui_states_and_prevent_cross_category_drops() {
+        let cfg = Path::new(r"C:\test\wing-photovault.toml");
+
+        for json in [false, true] {
+            for percent in [false, true] {
+                let mut prefix = vec![
+                    "--config".to_string(),
+                    r"C:\test\wing-photovault.toml".to_string(),
+                ];
+                if json {
+                    prefix.push("--format".to_string());
+                    prefix.push("json".to_string());
+                }
+                prefix.push("stats".to_string());
+                if percent {
+                    prefix.push("--percent".to_string());
+                }
+
+                // Summary category: emits no subcommand and ignores inactive category options
+                let summary = StatsUiParams {
+                    category: StatsCategoryUi::Summary,
+                    percent,
+                    storage: StorageStatsUiParams {
+                        by_domain: true,
+                        by_format: true,
+                        coverage: true,
+                    },
+                    gear: GearStatsUiParams {
+                        history: true,
+                        cost: true,
+                        split_extenders: true,
+                    },
+                    photos: PhotosStatsUiParams {
+                        by_year: true,
+                        focal: true,
+                        focal_35mm: true,
+                    },
+                };
+                assert_eq!(build_stats_args(cfg, json, &summary), prefix);
+
+                // Storage category: all 8 option combinations
+                for mask in 0u8..8 {
+                    let by_domain = (mask & 1) != 0;
+                    let by_format = (mask & 2) != 0;
+                    let coverage = (mask & 4) != 0;
+                    let params = StatsUiParams {
+                        category: StatsCategoryUi::Storage,
+                        percent,
+                        storage: StorageStatsUiParams {
+                            by_domain,
+                            by_format,
+                            coverage,
+                        },
+                        // Regression: inactive photos/gear flags must never hijack Storage
+                        gear: GearStatsUiParams {
+                            history: true,
+                            cost: true,
+                            split_extenders: true,
+                        },
+                        photos: PhotosStatsUiParams {
+                            by_year: true,
+                            focal: true,
+                            focal_35mm: true,
+                        },
+                    };
+                    let mut expected = prefix.clone();
+                    expected.push("storage".to_string());
+                    if by_domain {
+                        expected.push("--by-domain".to_string());
+                    }
+                    if by_format {
+                        expected.push("--by-format".to_string());
+                    }
+                    if coverage {
+                        expected.push("--coverage".to_string());
+                    }
+                    assert_eq!(build_stats_args(cfg, json, &params), expected);
+                }
+
+                // Gear category: all 8 option combinations
+                for mask in 0u8..8 {
+                    let history = (mask & 1) != 0;
+                    let cost = (mask & 2) != 0;
+                    let split_extenders = (mask & 4) != 0;
+                    let params = StatsUiParams {
+                        category: StatsCategoryUi::Gear,
+                        percent,
+                        // Regression: inactive storage/photos flags must never hijack Gear
+                        storage: StorageStatsUiParams {
+                            by_domain: true,
+                            by_format: true,
+                            coverage: true,
+                        },
+                        gear: GearStatsUiParams {
+                            history,
+                            cost,
+                            split_extenders,
+                        },
+                        photos: PhotosStatsUiParams {
+                            by_year: true,
+                            focal: true,
+                            focal_35mm: true,
+                        },
+                    };
+                    let mut expected = prefix.clone();
+                    expected.push("gear".to_string());
+                    if history {
+                        expected.push("--history".to_string());
+                    }
+                    if cost {
+                        expected.push("--cost".to_string());
+                    }
+                    if split_extenders {
+                        expected.push("--split-extenders".to_string());
+                    }
+                    assert_eq!(build_stats_args(cfg, json, &params), expected);
+                }
+
+                // Photos category: all 8 option combinations
+                for mask in 0u8..8 {
+                    let by_year = (mask & 1) != 0;
+                    let focal = (mask & 2) != 0;
+                    let focal_35mm = (mask & 4) != 0;
+                    let params = StatsUiParams {
+                        category: StatsCategoryUi::Photos,
+                        percent,
+                        // Regression: inactive storage/gear flags must never hijack Photos
+                        storage: StorageStatsUiParams {
+                            by_domain: true,
+                            by_format: true,
+                            coverage: true,
+                        },
+                        gear: GearStatsUiParams {
+                            history: true,
+                            cost: true,
+                            split_extenders: true,
+                        },
+                        photos: PhotosStatsUiParams {
+                            by_year,
+                            focal,
+                            focal_35mm,
+                        },
+                    };
+                    let mut expected = prefix.clone();
+                    expected.push("photos".to_string());
+                    if by_year {
+                        expected.push("--by-year".to_string());
+                    }
+                    if focal {
+                        expected.push("--focal".to_string());
+                    }
+                    if focal_35mm {
+                        expected.push("--35mm".to_string());
+                    }
+                    assert_eq!(build_stats_args(cfg, json, &params), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stats_args_parse_and_execute_with_real_wingpv_cli() {
+        let exe_name = if cfg!(windows) {
+            "wingpv.exe"
+        } else {
+            "wingpv"
+        };
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+        let wingpv = ["debug", "release"]
+            .iter()
+            .map(|p| repo_root.join("target").join(p).join(exe_name))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected built `{exe_name}` in `{}`; run `cargo build -p wing-photovault-cli` first",
+                    repo_root.join("target").display()
+                )
+            });
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wingpv_mini_ui_stats_test_{}_{}",
+            std::process::id(),
+            uniq
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("wing-photovault.toml");
+        let db_path = tmp_dir.join("photovault.db");
+        let db_toml = db_path.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[host]\nid = \"mini-ui-test\"\nname = \"Mini UI Test\"\n\n[general]\ndb_path = \"{db_toml}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let init_out = Command::new(&wingpv)
+            .args(["--config", &cfg_path.to_string_lossy(), "db", "init"])
+            .output()
+            .expect("spawn wingpv db init");
+        assert!(
+            init_out.status.success(),
+            "wingpv db init failed: {}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+
+        let cases = vec![
+            StatsUiParams {
+                category: StatsCategoryUi::Summary,
+                percent: false,
+                ..Default::default()
+            },
+            StatsUiParams {
+                category: StatsCategoryUi::Summary,
+                percent: true,
+                ..Default::default()
+            },
+            StatsUiParams {
+                category: StatsCategoryUi::Storage,
+                percent: false,
+                storage: StorageStatsUiParams::default(),
+                ..Default::default()
+            },
+            StatsUiParams {
+                category: StatsCategoryUi::Storage,
+                percent: true,
+                storage: StorageStatsUiParams {
+                    by_domain: true,
+                    by_format: true,
+                    coverage: true,
+                },
+                ..Default::default()
+            },
+            StatsUiParams {
+                category: StatsCategoryUi::Gear,
+                percent: false,
+                gear: GearStatsUiParams::default(),
+                ..Default::default()
+            },
+            StatsUiParams {
+                category: StatsCategoryUi::Gear,
+                percent: true,
+                gear: GearStatsUiParams {
+                    history: true,
+                    cost: true,
+                    split_extenders: true,
+                },
+                ..Default::default()
+            },
+            StatsUiParams {
+                category: StatsCategoryUi::Photos,
+                percent: false,
+                photos: PhotosStatsUiParams::default(),
+                ..Default::default()
+            },
+            StatsUiParams {
+                category: StatsCategoryUi::Photos,
+                percent: true,
+                photos: PhotosStatsUiParams {
+                    by_year: true,
+                    focal: true,
+                    focal_35mm: true,
+                },
+                ..Default::default()
+            },
+        ];
+
+        for params in &cases {
+            for json in [false, true] {
+                let args = build_stats_args(&cfg_path, json, params);
+                let out = Command::new(&wingpv)
+                    .args(&args)
+                    .output()
+                    .expect("spawn wingpv stats");
+                assert!(
+                    out.status.success(),
+                    "wingpv failed for args {:?}: status={:?}, stderr={}",
+                    args,
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if json {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(
+                        |e| panic!("invalid JSON for args {:?}: {e}\nstdout={stdout}", args),
+                    );
+                    assert!(parsed.is_object(), "expected JSON object for {:?}", args);
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
