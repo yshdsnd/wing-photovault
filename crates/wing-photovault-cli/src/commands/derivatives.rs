@@ -11,6 +11,7 @@ use wing_photovault_core::model::{
 };
 use wing_photovault_db::{
     Database, DerivativeConfidence, DerivativeLinkOptions, FindFilter, JournalEntryInput,
+    JournalOpType, JournalState,
     UnlinkAffectedFile,
 };
 
@@ -489,8 +490,8 @@ pub(crate) fn cmd_derivatives_unlink(
         let op_group_id = format!("unlink-derivative-{}", chrono::Utc::now().timestamp_millis());
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id,
-            op_type: "unlink_derivative".to_string(),
-            state: "committed".to_string(),
+            op_type: JournalOpType::UnlinkDerivative,
+            state: JournalState::Committed,
             host_id: Some(cfg.host.id.clone()),
             asset_id: Some(res.new_asset_id),
             file_id: Some(res.file_id),

@@ -23,7 +23,7 @@ use crate::storage_guard::{
     check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
 };
 use wing_photovault_db::{
-    Database, JournalEntryInput,
+    Database, JournalEntryInput, JournalOpType, JournalState,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -681,8 +681,8 @@ pub(crate) fn evict_backed_archive_folder(
     for t in verified_targets {
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
-            op_type: "archive_evict".to_string(),
-            state: "planned".to_string(),
+            op_type: JournalOpType::ArchiveEvict,
+            state: JournalState::Planned,
             host_id: Some(cfg.host.id.clone()),
             asset_id: t.cand.asset_id,
             file_id: Some(t.cand.file_id),
@@ -707,7 +707,7 @@ pub(crate) fn evict_backed_archive_folder(
                     &t.verified_hash[..t.verified_hash.len().min(12)],
                     &h.hash_hex[..h.hash_hex.len().min(12)]
                 );
-                let _ = db.update_journal_state(jid, "failed", Some(&h.hash_hex), Some(&msg));
+                let _ = db.update_journal_state(jid, JournalState::Failed, Some(&h.hash_hex), Some(&msg));
                 anyhow::bail!("{msg}");
             }
             Err(e) => {
@@ -715,7 +715,7 @@ pub(crate) fn evict_backed_archive_folder(
                     "failed to re-verify archive file {} before deletion: {e}",
                     t.abs.display()
                 );
-                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                let _ = db.update_journal_state(jid, JournalState::Failed, None, Some(&msg));
                 anyhow::bail!("{msg}");
             }
         }
@@ -2034,8 +2034,8 @@ pub(crate) fn execute_move_internal(
         };
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
-            op_type: "move".to_string(),
-            state: "planned".to_string(),
+            op_type: JournalOpType::Move,
+            state: JournalState::Planned,
             host_id: Some(cfg.host.id.clone()),
             asset_id: cand.asset_id,
             file_id: Some(cand.file_id),
@@ -2114,7 +2114,7 @@ pub(crate) fn execute_move_internal(
                         );
                         let _ = db.update_journal_state(
                             job.journal_id,
-                            "failed",
+                            JournalState::Failed,
                             None,
                             Some(&msg),
                         );
@@ -2129,7 +2129,7 @@ pub(crate) fn execute_move_internal(
                         });
                         continue;
                     };
-                    db.update_journal_state(job.journal_id, "verified", Some(verified_hash), None)?;
+                    db.update_journal_state(job.journal_id, JournalState::Verified, Some(verified_hash), None)?;
 
                     // Spec 12.1 Step 7: re-verify source right before deleting it so external edits
                     // or replacements during/after copy are never lost.
@@ -2146,7 +2146,7 @@ pub(crate) fn execute_move_internal(
                         } => {
                             let _ = db.update_journal_state(
                                 job.journal_id,
-                                "failed",
+                                JournalState::Failed,
                                 Some(&current_hash),
                                 Some(&reason),
                             );
@@ -2164,7 +2164,7 @@ pub(crate) fn execute_move_internal(
                         SourcePreDeleteCheck::Error(msg) => {
                             let _ = db.update_journal_state(
                                 job.journal_id,
-                                "failed",
+                                JournalState::Failed,
                                 Some(verified_hash),
                                 Some(&msg),
                             );
@@ -2209,7 +2209,7 @@ pub(crate) fn execute_move_internal(
                             );
                             let _ = db.update_journal_state(
                                 job.journal_id,
-                                "failed",
+                                JournalState::Failed,
                                 Some(verified_hash),
                                 Some(&msg),
                             );
@@ -2228,7 +2228,7 @@ pub(crate) fn execute_move_internal(
                 CopyStatus::ConflictDifferentContent => {
                     let _ = db.update_journal_state(
                         job.journal_id,
-                        "failed",
+                        JournalState::Failed,
                         None,
                         copy_res.detail.as_deref(),
                     );
@@ -2245,7 +2245,7 @@ pub(crate) fn execute_move_internal(
                 _ => {
                     let _ = db.update_journal_state(
                         job.journal_id,
-                        "failed",
+                        JournalState::Failed,
                         None,
                         copy_res.detail.as_deref(),
                     );

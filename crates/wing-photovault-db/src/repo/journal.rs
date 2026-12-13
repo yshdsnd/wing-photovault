@@ -1,10 +1,152 @@
+use std::fmt;
+
 use super::*;
+
+/// Known `operation_journal.op_type` values written by WING PhotoVault.
+///
+/// Stored as lowercase snake_case strings in SQLite to preserve existing DB and JSON contracts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalOpType {
+    Backup,
+    BackupRestore,
+    Ingest,
+    Move,
+    ArchiveEvict,
+    Copy,
+    Verify,
+    Quarantine,
+    Restore,
+    TrashPut,
+    TrashRestore,
+    TrashDelete,
+    QuarantineToTrash,
+    TrashToQuarantine,
+    ResolveConflict,
+    ConflictQuarantine,
+    ConflictTrash,
+    UnlinkDerivative,
+}
+
+impl JournalOpType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Backup => "backup",
+            Self::BackupRestore => "backup_restore",
+            Self::Ingest => "ingest",
+            Self::Move => "move",
+            Self::ArchiveEvict => "archive_evict",
+            Self::Copy => "copy",
+            Self::Verify => "verify",
+            Self::Quarantine => "quarantine",
+            Self::Restore => "restore",
+            Self::TrashPut => "trash_put",
+            Self::TrashRestore => "trash_restore",
+            Self::TrashDelete => "trash_delete",
+            Self::QuarantineToTrash => "quarantine_to_trash",
+            Self::TrashToQuarantine => "trash_to_quarantine",
+            Self::ResolveConflict => "resolve_conflict",
+            Self::ConflictQuarantine => "conflict_quarantine",
+            Self::ConflictTrash => "conflict_trash",
+            Self::UnlinkDerivative => "unlink_derivative",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "backup" => Some(Self::Backup),
+            "backup_restore" => Some(Self::BackupRestore),
+            "ingest" => Some(Self::Ingest),
+            "move" => Some(Self::Move),
+            "archive_evict" => Some(Self::ArchiveEvict),
+            "copy" => Some(Self::Copy),
+            "verify" => Some(Self::Verify),
+            "quarantine" => Some(Self::Quarantine),
+            "restore" => Some(Self::Restore),
+            "trash_put" => Some(Self::TrashPut),
+            "trash_restore" => Some(Self::TrashRestore),
+            "trash_delete" => Some(Self::TrashDelete),
+            "quarantine_to_trash" => Some(Self::QuarantineToTrash),
+            "trash_to_quarantine" => Some(Self::TrashToQuarantine),
+            "resolve_conflict" => Some(Self::ResolveConflict),
+            "conflict_quarantine" => Some(Self::ConflictQuarantine),
+            "conflict_trash" => Some(Self::ConflictTrash),
+            "unlink_derivative" => Some(Self::UnlinkDerivative),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for JournalOpType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Known `operation_journal.state` values written by WING PhotoVault.
+///
+/// Stored as lowercase snake_case strings in SQLite to preserve existing DB and JSON contracts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalState {
+    Planned,
+    Copied,
+    Verified,
+    Committed,
+    Failed,
+    RolledBack,
+    Resolved,
+    Ignored,
+}
+
+impl JournalState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Copied => "copied",
+            Self::Verified => "verified",
+            Self::Committed => "committed",
+            Self::Failed => "failed",
+            Self::RolledBack => "rolled_back",
+            Self::Resolved => "resolved",
+            Self::Ignored => "ignored",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "planned" => Some(Self::Planned),
+            "copied" => Some(Self::Copied),
+            "verified" => Some(Self::Verified),
+            "committed" => Some(Self::Committed),
+            "failed" => Some(Self::Failed),
+            "rolled_back" => Some(Self::RolledBack),
+            "resolved" => Some(Self::Resolved),
+            "ignored" => Some(Self::Ignored),
+            _ => None,
+        }
+    }
+
+    /// Returns true for terminal states excluded by `JournalFilter::incomplete_only`.
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Committed | Self::Failed | Self::RolledBack | Self::Resolved | Self::Ignored
+        )
+    }
+}
+
+impl fmt::Display for JournalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct JournalEntryInput {
     pub op_group_id: String,
-    pub op_type: String,
-    pub state: String,
+    pub op_type: JournalOpType,
+    pub state: JournalState,
     pub host_id: Option<String>,
     pub asset_id: Option<i64>,
     pub file_id: Option<i64>,
@@ -19,6 +161,12 @@ pub struct JournalEntryInput {
     pub error_message: Option<String>,
 }
 
+/// Row read from `operation_journal`.
+///
+/// Read-side unknown-value policy: `op_type` and `state` are preserved as raw `String`s so
+/// legacy or future values in existing SQLite catalogs never fail deserialization and the JSON
+/// contract remains unchanged. Callers that need typed matching can use `op_type_enum()` /
+/// `state_enum()`.
 #[derive(Debug, Clone, Serialize)]
 pub struct JournalRow {
     pub id: i64,
@@ -53,6 +201,18 @@ pub struct JournalRow {
     pub updated_at: String,
 }
 
+impl JournalRow {
+    /// Parse `op_type` into a known [`JournalOpType`], returning `None` for unknown values.
+    pub fn op_type_enum(&self) -> Option<JournalOpType> {
+        JournalOpType::parse_str(&self.op_type)
+    }
+
+    /// Parse `state` into a known [`JournalState`], returning `None` for unknown values.
+    pub fn state_enum(&self) -> Option<JournalState> {
+        JournalState::parse_str(&self.state)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct JournalFilter {
     pub op_type: Option<String>,
@@ -74,8 +234,8 @@ impl Database {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
             params![
                 input.op_group_id,
-                input.op_type,
-                input.state,
+                input.op_type.as_str(),
+                input.state.as_str(),
                 input.host_id,
                 input.asset_id,
                 input.file_id,
@@ -124,8 +284,8 @@ impl Database {
             for input in inputs {
                 stmt.execute(params![
                     input.op_group_id,
-                    input.op_type,
-                    input.state,
+                    input.op_type.as_str(),
+                    input.state.as_str(),
                     input.host_id,
                     input.asset_id,
                     input.file_id,
@@ -140,7 +300,7 @@ impl Database {
                     input.error_message,
                     now,
                 ])?;
-                if input.state.eq_ignore_ascii_case("committed") {
+                if input.state == JournalState::Committed {
                     if let (Some(dst_st), Some(dst_rel)) =
                         (input.dst_storage_id.as_deref(), input.dst_rel_path.as_deref())
                     {
@@ -156,7 +316,7 @@ impl Database {
     pub fn update_journal_state(
         &self,
         id: i64,
-        state: &str,
+        state: JournalState,
         actual_hash: Option<&str>,
         error_message: Option<&str>,
     ) -> DbResult<()> {
@@ -168,7 +328,7 @@ impl Database {
                  error_message = COALESCE(?3, error_message),
                  updated_at = ?4
              WHERE id = ?5",
-            params![state, actual_hash, error_message, now, id],
+            params![state.as_str(), actual_hash, error_message, now, id],
         )?;
         Ok(())
     }
@@ -320,7 +480,7 @@ impl Database {
     /// Batch-update multiple `operation_journal` entries inside a single SQLite transaction.
     pub fn batch_update_journal_states(
         &mut self,
-        updates: &[(i64, &str, Option<&str>, Option<&str>)],
+        updates: &[(i64, JournalState, Option<&str>, Option<&str>)],
     ) -> DbResult<usize> {
         if updates.is_empty() {
             return Ok(0);
@@ -338,7 +498,7 @@ impl Database {
                  WHERE id = ?5",
             )?;
             for (id, state, actual_hash, error_message) in updates {
-                changed += stmt.execute(params![state, actual_hash, error_message, now, id])?;
+                changed += stmt.execute(params![state.as_str(), actual_hash, error_message, now, id])?;
             }
         }
         tx.commit()?;
@@ -451,8 +611,8 @@ mod tests {
         let j1 = db
             .insert_journal_entry(&JournalEntryInput {
                 op_group_id: "grp-1".into(),
-                op_type: "copy".into(),
-                state: "planned".into(),
+                op_type: JournalOpType::Copy,
+                state: JournalState::Planned,
                 host_id: Some("h1".into()),
                 asset_id: rot.asset_id,
                 file_id: Some(rot.file_id),
@@ -467,14 +627,14 @@ mod tests {
                 error_message: None,
             })
             .unwrap();
-        db.update_journal_state(j1, "committed", Some("hash_rot"), None)
+        db.update_journal_state(j1, JournalState::Committed, Some("hash_rot"), None)
             .unwrap();
 
         let _j2 = db
             .insert_journal_entry(&JournalEntryInput {
                 op_group_id: "grp-2".into(),
-                op_type: "verify".into(),
-                state: "failed".into(),
+                op_type: JournalOpType::Verify,
+                state: JournalState::Failed,
                 host_id: Some("h1".into()),
                 asset_id: rot.asset_id,
                 file_id: Some(rot.file_id),
@@ -493,8 +653,8 @@ mod tests {
         let _j3 = db
             .insert_journal_entry(&JournalEntryInput {
                 op_group_id: "grp-3".into(),
-                op_type: "quarantine".into(),
-                state: "copied".into(),
+                op_type: JournalOpType::Quarantine,
+                state: JournalState::Copied,
                 host_id: Some("h1".into()),
                 asset_id: None,
                 file_id: None,
@@ -558,5 +718,71 @@ mod tests {
             .unwrap();
         assert_eq!(restored.asset_id, orig_aid);
         assert_eq!(restored.role, "original");
+    }
+
+    #[test]
+    fn journal_types_roundtrip_and_preserve_unknown_read_values() {
+        let all_ops = [
+            JournalOpType::Backup,
+            JournalOpType::BackupRestore,
+            JournalOpType::Ingest,
+            JournalOpType::Move,
+            JournalOpType::ArchiveEvict,
+            JournalOpType::Copy,
+            JournalOpType::Verify,
+            JournalOpType::Quarantine,
+            JournalOpType::Restore,
+            JournalOpType::TrashPut,
+            JournalOpType::TrashRestore,
+            JournalOpType::TrashDelete,
+            JournalOpType::QuarantineToTrash,
+            JournalOpType::TrashToQuarantine,
+            JournalOpType::ResolveConflict,
+            JournalOpType::ConflictQuarantine,
+            JournalOpType::ConflictTrash,
+            JournalOpType::UnlinkDerivative,
+        ];
+        for op in all_ops {
+            assert_eq!(JournalOpType::parse_str(op.as_str()), Some(op));
+            assert_eq!(
+                JournalOpType::parse_str(&op.as_str().to_ascii_uppercase()),
+                Some(op)
+            );
+            assert_eq!(op.to_string(), op.as_str());
+        }
+        assert_eq!(JournalOpType::parse_str("future_op"), None);
+
+        let all_states = [
+            (JournalState::Planned, false),
+            (JournalState::Copied, false),
+            (JournalState::Verified, false),
+            (JournalState::Committed, true),
+            (JournalState::Failed, true),
+            (JournalState::RolledBack, true),
+            (JournalState::Resolved, true),
+            (JournalState::Ignored, true),
+        ];
+        for (st, terminal) in all_states {
+            assert_eq!(JournalState::parse_str(st.as_str()), Some(st));
+            assert_eq!(st.is_terminal(), terminal);
+            assert_eq!(st.to_string(), st.as_str());
+        }
+        assert_eq!(JournalState::parse_str("future_state"), None);
+
+        // Unknown values already present in SQLite must be read without error and preserved verbatim.
+        let db = Database::open_in_memory().unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO operation_journal (op_group_id, op_type, state, created_at, updated_at)
+                 VALUES ('grp-legacy', 'legacy_custom_op', 'legacy_custom_state', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let rows = db.list_journal_entries(&JournalFilter::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].op_type, "legacy_custom_op");
+        assert_eq!(rows[0].state, "legacy_custom_state");
+        assert_eq!(rows[0].op_type_enum(), None);
+        assert_eq!(rows[0].state_enum(), None);
     }
 }

@@ -24,7 +24,7 @@ use crate::storage_guard::{
     check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
 };
 use wing_photovault_db::{
-    Database, JournalEntryInput, ScanRunSummary, UpsertFileInput,
+    Database, JournalEntryInput, JournalOpType, JournalState, ScanRunSummary, UpsertFileInput,
 };
 
 pub(crate) struct SyncBackupOpts<'a> {
@@ -345,8 +345,8 @@ pub(crate) fn cmd_sync_backup(
                     if !opts.dry_run {
                         pending_journals.push(JournalEntryInput {
                             op_group_id: op_group_id.clone(),
-                            op_type: "backup".to_string(),
-                            state: "committed".to_string(),
+                            op_type: JournalOpType::Backup,
+                            state: JournalState::Committed,
                             host_id: Some(cfg.host.id.clone()),
                             asset_id: cand.asset_id,
                             file_id: Some(cand.file_id),
@@ -400,8 +400,8 @@ pub(crate) fn cmd_sync_backup(
                     if !opts.dry_run {
                         pending_journals.push(JournalEntryInput {
                             op_group_id: op_group_id.clone(),
-                            op_type: "backup".to_string(),
-                            state: "failed".to_string(),
+                            op_type: JournalOpType::Backup,
+                            state: JournalState::Failed,
                             host_id: Some(cfg.host.id.clone()),
                             asset_id: cand.asset_id,
                             file_id: Some(cand.file_id),
@@ -429,8 +429,8 @@ pub(crate) fn cmd_sync_backup(
                     if !opts.dry_run {
                         pending_journals.push(JournalEntryInput {
                             op_group_id: op_group_id.clone(),
-                            op_type: "backup".to_string(),
-                            state: "failed".to_string(),
+                            op_type: JournalOpType::Backup,
+                            state: JournalState::Failed,
                             host_id: Some(cfg.host.id.clone()),
                             asset_id: cand.asset_id,
                             file_id: Some(cand.file_id),
@@ -1077,8 +1077,8 @@ pub(crate) fn cmd_backup_restore(
         let journal_id = if !args.dry_run {
             Some(db.insert_journal_entry(&JournalEntryInput {
                 op_group_id: op_group_id.clone(),
-                op_type: "backup_restore".to_string(),
-                state: "planned".to_string(),
+                op_type: JournalOpType::BackupRestore,
+                state: JournalState::Planned,
                 host_id: Some(cfg.host.id.clone()),
                 asset_id: cand.asset_id,
                 file_id: Some(cand.file_id),
@@ -1152,7 +1152,7 @@ pub(crate) fn cmd_backup_restore(
                 if let Some(jid) = journal_id {
                     let _ = db.update_journal_state(
                         jid,
-                        "failed",
+                        JournalState::Failed,
                         copy_res.hash_hex.as_deref(),
                         copy_res.detail.as_deref(),
                     );
@@ -1171,7 +1171,7 @@ pub(crate) fn cmd_backup_restore(
                 if let Some(jid) = journal_id {
                     let _ = db.update_journal_state(
                         jid,
-                        "failed",
+                        JournalState::Failed,
                         None,
                         copy_res.detail.as_deref(),
                     );

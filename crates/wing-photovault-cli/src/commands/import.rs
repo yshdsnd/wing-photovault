@@ -29,7 +29,7 @@ use crate::storage_guard::{
     check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
 };
 use wing_photovault_db::{
-    Database, JournalEntryInput, ScanRunSummary, UpsertFileInput,
+    Database, JournalEntryInput, JournalOpType, JournalState, ScanRunSummary, UpsertFileInput,
 };
 
 pub(crate) struct IngestOpts<'a> {
@@ -610,8 +610,8 @@ pub(crate) fn cmd_ingest(
 
                     journal_entries.push(JournalEntryInput {
                         op_group_id: op_group_id.clone(),
-                        op_type: "ingest".to_string(),
-                        state: "committed".to_string(),
+                        op_type: JournalOpType::Ingest,
+                        state: JournalState::Committed,
                         host_id: Some(cfg.host.id.clone()),
                         asset_id: None,
                         file_id: None,
@@ -666,8 +666,8 @@ pub(crate) fn cmd_ingest(
                     if !opts.dry_run {
                         journal_entries.push(JournalEntryInput {
                             op_group_id: op_group_id.clone(),
-                            op_type: "ingest".to_string(),
-                            state: "committed".to_string(),
+                            op_type: JournalOpType::Ingest,
+                            state: JournalState::Committed,
                             host_id: Some(cfg.host.id.clone()),
                             asset_id: None,
                             file_id: None,
@@ -695,8 +695,8 @@ pub(crate) fn cmd_ingest(
                     if !opts.dry_run {
                         journal_entries.push(JournalEntryInput {
                             op_group_id: op_group_id.clone(),
-                            op_type: "ingest".to_string(),
-                            state: "failed".to_string(),
+                            op_type: JournalOpType::Ingest,
+                            state: JournalState::Failed,
                             host_id: Some(cfg.host.id.clone()),
                             asset_id: None,
                             file_id: None,
@@ -724,8 +724,8 @@ pub(crate) fn cmd_ingest(
                     if !opts.dry_run {
                         journal_entries.push(JournalEntryInput {
                             op_group_id: op_group_id.clone(),
-                            op_type: "ingest".to_string(),
-                            state: "failed".to_string(),
+                            op_type: JournalOpType::Ingest,
+                            state: JournalState::Failed,
                             host_id: Some(cfg.host.id.clone()),
                             asset_id: None,
                             file_id: None,

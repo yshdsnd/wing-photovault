@@ -48,7 +48,7 @@ pub use find::{
     FindFilter, FindPage, FindRow, MoveCandidateRow, MoveFolderSummary, PruneMissingFilter,
     PruneMissingReport,
 };
-pub use journal::{JournalEntryInput, JournalFilter, JournalRow};
+pub use journal::{JournalEntryInput, JournalFilter, JournalOpType, JournalRow, JournalState};
 pub use scan::{
     ExistingFileSig, PairReport, ScanIndex, ScanRunSummary, SidecarConflict, SidecarLinkReport,
     UpsertFileInput,

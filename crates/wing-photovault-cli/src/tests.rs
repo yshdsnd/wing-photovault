@@ -12,7 +12,8 @@ use wing_photovault_core::model::{
 use wing_photovault_core::platform::{META_BACKUP_DIR_NAME, QUARANTINE_DIR_NAME, TRASH_DIR_NAME};
 use wing_photovault_db::{
     Database, DerivativeLinkOptions, FindFilter,
-    FocalDistributionReport, JournalEntryInput, JournalFilter, UpsertFileInput,
+    FocalDistributionReport, JournalEntryInput, JournalFilter, JournalOpType, JournalState,
+    UpsertFileInput,
 };
 use tempfile::tempdir;
 use wing_photovault_core::model::{ExtractedMetadata, MediaKind};
@@ -628,8 +629,8 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
     // Insert 2 incomplete journal rows: one superseded (dst present), one interrupted
     db.insert_journal_entry(&JournalEntryInput {
         op_group_id: "g1".into(),
-        op_type: "ingest".into(),
-        state: "planned".into(),
+        op_type: JournalOpType::Ingest,
+        state: JournalState::Planned,
         host_id: Some("test-host".into()),
         asset_id: None,
         file_id: None,
@@ -646,8 +647,8 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
     .unwrap();
     db.insert_journal_entry(&JournalEntryInput {
         op_group_id: "g2".into(),
-        op_type: "backup".into(),
-        state: "planned".into(),
+        op_type: JournalOpType::Backup,
+        state: JournalState::Planned,
         host_id: Some("test-host".into()),
         asset_id: None,
         file_id: None,
@@ -754,8 +755,8 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
     let failed_removed_src_id = db
         .insert_journal_entry(&JournalEntryInput {
             op_group_id: "g-fail".into(),
-            op_type: "backup".into(),
-            state: "failed".into(),
+            op_type: JournalOpType::Backup,
+            state: JournalState::Failed,
             host_id: Some("test-host".into()),
             asset_id: None,
             file_id: None,
@@ -773,8 +774,8 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
     let failed_conflict_id = db
         .insert_journal_entry(&JournalEntryInput {
             op_group_id: "g-fail".into(),
-            op_type: "ingest".into(),
-            state: "failed".into(),
+            op_type: JournalOpType::Ingest,
+            state: JournalState::Failed,
             host_id: Some("test-host".into()),
             asset_id: None,
             file_id: None,
@@ -1700,8 +1701,8 @@ failure_domain = "local"
     let jid_cr2 = db
         .insert_journal_entry(&JournalEntryInput {
             op_group_id: "g-conf".into(),
-            op_type: "backup".into(),
-            state: "failed".into(),
+            op_type: JournalOpType::Backup,
+            state: JournalState::Failed,
             host_id: Some("h1".into()),
             asset_id: None,
             file_id: None,
@@ -1719,8 +1720,8 @@ failure_domain = "local"
     let jid_jpg = db
         .insert_journal_entry(&JournalEntryInput {
             op_group_id: "g-conf".into(),
-            op_type: "backup".into(),
-            state: "failed".into(),
+            op_type: JournalOpType::Backup,
+            state: JournalState::Failed,
             host_id: Some("h1".into()),
             asset_id: None,
             file_id: None,
@@ -2686,8 +2687,8 @@ backup_mode = "none"
     let planned_id = db
         .insert_journal_entry(&JournalEntryInput {
             op_group_id: "g-planned".into(),
-            op_type: "backup".into(),
-            state: "planned".into(),
+            op_type: JournalOpType::Backup,
+            state: JournalState::Planned,
             host_id: Some("host1".into()),
             asset_id: None,
             file_id: None,
@@ -2705,8 +2706,8 @@ backup_mode = "none"
     let failed_id = db
         .insert_journal_entry(&JournalEntryInput {
             op_group_id: "g-failed".into(),
-            op_type: "backup".into(),
-            state: "failed".into(),
+            op_type: JournalOpType::Backup,
+            state: JournalState::Failed,
             host_id: Some("host1".into()),
             asset_id: None,
             file_id: None,

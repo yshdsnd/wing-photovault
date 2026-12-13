@@ -2166,8 +2166,8 @@ mod tests {
         let jid = db
             .insert_journal_entry(&JournalEntryInput {
                 op_group_id: "g-deriv".into(),
-                op_type: "backup".into(),
-                state: "committed".into(),
+                op_type: JournalOpType::Backup,
+                state: JournalState::Committed,
                 host_id: Some("h1".into()),
                 asset_id: Some(first_match.derivative_asset_id),
                 file_id: None,
