@@ -33,6 +33,36 @@ pub struct ExistingFileSig {
     pub asset_id: Option<i64>,
 }
 
+/// Compact, immutable snapshot for the incremental scan walker. Keep paths
+/// together and compare the full UTF-8 bytes, not just a path hash.
+#[derive(Default)]
+pub struct ScanIndex {
+    paths: String,
+    entries: Vec<ScanEntry>,
+    registered: usize,
+}
+
+struct ScanEntry {
+    path: std::ops::Range<usize>,
+    file_id: i64,
+    byte_size: u64,
+    mtime_ns: i64,
+}
+
+impl ScanIndex {
+    pub fn registered_count(&self) -> usize {
+        self.registered
+    }
+
+    pub fn unchanged_id(&self, path: &str, byte_size: u64, mtime_ns: i64) -> Option<i64> {
+        let i = self.entries.binary_search_by(|entry| {
+            self.paths[entry.path.clone()].cmp(path)
+        }).ok()?;
+        let entry = &self.entries[i];
+        (entry.byte_size == byte_size && entry.mtime_ns == mtime_ns).then_some(entry.file_id)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UpsertFileInput {
     pub storage_id: String,
@@ -1757,6 +1787,46 @@ impl Database {
         Ok(())
     }
 
+    pub fn scan_file_count(&self, storage_id: &str) -> DbResult<usize> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM files INDEXED BY idx_files_storage_presence
+             WHERE storage_id = ?1 AND presence = 'present'
+             AND role NOT IN ('deleted', 'trashed', 'quarantined')",
+            [storage_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn load_scan_index(&self, storage_id: &str) -> DbResult<ScanIndex> {
+        // Read in rowid order within this storage, then sort the offsets
+        // in place. Ordering by path in SQLite can cause random table reads.
+        let mut stmt = self.conn.prepare(
+            "SELECT id, rel_path, byte_size, mtime_ns, content_id IS NOT NULL
+             FROM files INDEXED BY idx_files_storage_presence
+             WHERE storage_id = ?1 AND presence = 'present'
+               AND role NOT IN ('deleted', 'trashed', 'quarantined')",
+        )?;
+        let mut rows = stmt.query([storage_id])?;
+        let mut index = ScanIndex::default();
+        while let Some(row) = rows.next()? {
+            index.registered += 1;
+            if !row.get::<_, bool>(4)? {
+                continue; // A file without a Content must be processed again.
+            }
+            let start = index.paths.len();
+            index.paths.push_str(&row.get::<_, String>(1)?);
+            index.entries.push(ScanEntry {
+                path: start..index.paths.len(),
+                file_id: row.get(0)?,
+                byte_size: row.get::<_, i64>(2)? as u64,
+                mtime_ns: row.get(3)?,
+            });
+        }
+        let paths = &index.paths;
+        index.entries.sort_unstable_by(|a, b| paths[a.path.clone()].cmp(&paths[b.path.clone()]));
+        Ok(index)
+    }
+
     pub fn load_storage_file_index(
         &self,
         storage_id: &str,
@@ -1796,16 +1866,20 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
         {
+            // Including presence in SET rewrites every index containing it,
+            // even for the common case of an already-present file.
             let mut stmt = tx.prepare_cached(
-                "UPDATE files SET
-                    presence = 'present',
-                    last_seen_scan_id = ?1,
-                    last_seen_at = ?2,
-                    updated_at = ?2
-                 WHERE id = ?3",
+                "UPDATE files SET last_seen_scan_id = ?1, last_seen_at = ?2, updated_at = ?2
+                 WHERE id = ?3 AND presence = 'present'",
+            )?;
+            let mut restore = tx.prepare_cached(
+                "UPDATE files SET presence = 'present', last_seen_scan_id = ?1,
+                    last_seen_at = ?2, updated_at = ?2 WHERE id = ?3",
             )?;
             for &fid in file_ids {
-                stmt.execute(params![scan_run_id, now, fid])?;
+                if stmt.execute(params![scan_run_id, now, fid])? == 0 {
+                    restore.execute(params![scan_run_id, now, fid])?;
+                }
             }
         }
         tx.commit()?;
@@ -1828,10 +1902,11 @@ impl Database {
 
         for item in items {
             // 1. Upsert content by (hash_algo, hash_hex)
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO contents (hash_algo, hash_hex, byte_size, partial_hash, media_kind, format, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(hash_algo, hash_hex) DO NOTHING",
+            )?.execute(
                 params![
                     item.hash_algo.as_str(),
                     item.hash_hex,
@@ -1843,15 +1918,16 @@ impl Database {
                 ],
             )?;
 
-            let content_id: i64 = tx.query_row(
+            let content_id: i64 = tx.prepare_cached(
                 "SELECT id FROM contents WHERE hash_algo = ?1 AND hash_hex = ?2",
+            )?.query_row(
                 params![item.hash_algo.as_str(), item.hash_hex],
                 |r| r.get(0),
             )?;
 
             // 2. Upsert content_metadata if available
             if let Some(meta) = item.metadata.as_ref() {
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO content_metadata (
                         content_id, extractor, captured_at, captured_subsec,
                         camera_make, camera_model, camera_serial,
@@ -1889,6 +1965,7 @@ impl Database {
                         fps = COALESCE(excluded.fps, content_metadata.fps),
                         raw_json = COALESCE(excluded.raw_json, content_metadata.raw_json),
                         extracted_at = excluded.extracted_at",
+                )?.execute(
                     params![
                         content_id,
                         meta.extractor,
@@ -1928,13 +2005,9 @@ impl Database {
             let asset_id: Option<i64> = if item.role == FileRole::Sidecar {
                 find_in_batch_sidecar_parent_asset(&tx, item)?
             } else {
-                let mut existing_asset_id: Option<i64> = tx
-                    .query_row(
-                        "SELECT asset_id FROM files WHERE content_id = ?1 AND asset_id IS NOT NULL LIMIT 1",
-                        params![content_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
+                let mut existing_asset_id: Option<i64> = tx.prepare_cached(
+                    "SELECT asset_id FROM files WHERE content_id = ?1 AND asset_id IS NOT NULL LIMIT 1",
+                )?.query_row(params![content_id], |r| r.get(0)).optional()?;
 
                 if existing_asset_id.is_none() {
                     existing_asset_id = find_in_batch_raw_jpeg_asset(&tx, item)?;
@@ -1942,7 +2015,9 @@ impl Database {
 
                 let resolved = if let Some(aid) = existing_asset_id {
                     if let Some(meta) = item.metadata.as_ref() {
-                        tx.execute(
+                        // Missing values retain the stored metadata. Only advance
+                        // the asset timestamp when at least one value changes.
+                        tx.prepare_cached(
                             "UPDATE assets SET
                                 captured_at = COALESCE(?1, captured_at),
                                 captured_subsec = COALESCE(?2, captured_subsec),
@@ -1966,7 +2041,30 @@ impl Database {
                                 duration_ms = COALESCE(?20, duration_ms),
                                 fps = COALESCE(?21, fps),
                                 updated_at = ?22
-                             WHERE id = ?23",
+                             WHERE id = ?23 AND (
+                                (?1 IS NOT NULL AND ?1 IS NOT captured_at) OR
+                                (?2 IS NOT NULL AND ?2 IS NOT captured_subsec) OR
+                                (?3 IS NOT NULL AND ?3 IS NOT camera_make) OR
+                                (?4 IS NOT NULL AND ?4 IS NOT camera_model) OR
+                                (?5 IS NOT NULL AND ?5 IS NOT camera_serial) OR
+                                (?6 IS NOT NULL AND ?6 IS NOT lens_model_raw) OR
+                                (?7 IS NOT NULL AND ?7 IS NOT lens_model) OR
+                                (?8 IS NOT NULL AND ?8 IS NOT focal_length_mm) OR
+                                (?9 IS NOT NULL AND ?9 IS NOT focal_length_35mm) OR
+                                (?10 IS NOT NULL AND ?10 IS NOT f_number) OR
+                                (?11 IS NOT NULL AND ?11 IS NOT shutter_speed_s) OR
+                                (?12 IS NOT NULL AND ?12 IS NOT shutter_speed_str) OR
+                                (?13 IS NOT NULL AND ?13 IS NOT iso) OR
+                                (?14 IS NOT NULL AND ?14 IS NOT exposure_bias) OR
+                                (?15 IS NOT NULL AND ?15 IS NOT width) OR
+                                (?16 IS NOT NULL AND ?16 IS NOT height) OR
+                                (?17 IS NOT NULL AND ?17 IS NOT orientation) OR
+                                (?18 IS NOT NULL AND ?18 IS NOT gps_lat) OR
+                                (?19 IS NOT NULL AND ?19 IS NOT gps_lon) OR
+                                (?20 IS NOT NULL AND ?20 IS NOT duration_ms) OR
+                                (?21 IS NOT NULL AND ?21 IS NOT fps)
+                             )",
+                        )?.execute(
                             params![
                                 meta.captured_at.as_deref(),
                                 meta.captured_subsec.as_deref(),
@@ -1998,7 +2096,7 @@ impl Database {
                 } else {
                     let public_id = Uuid::now_v7().to_string();
                     let meta = item.metadata.as_ref();
-                    tx.execute(
+                    tx.prepare_cached(
                         "INSERT INTO assets (
                             public_id, captured_at, captured_subsec, camera_make, camera_model,
                             camera_serial, lens_model_raw, lens_model, focal_length_mm,
@@ -2009,6 +2107,7 @@ impl Database {
                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                             ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23
                          )",
+                    )?.execute(
                         params![
                             public_id,
                             meta.and_then(|m| m.captured_at.as_deref()),
@@ -2041,16 +2140,30 @@ impl Database {
             };
 
             // 4. Upsert physical file record (sets both last_seen_at and last_verified_at since content was hashed)
-            let existed: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM files WHERE storage_id = ?1 AND rel_path = ?2",
-                    params![item.storage_id, item.rel_path],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            // A verified file still needs fresh timestamps. Keep indexed columns
+            // out of SET when their effective values did not change.
+            let existing = tx.prepare_cached(
+                "SELECT id, (file_name, file_stem, ext, byte_size, mtime_ns, ctime_ns,
+                             content_id, asset_id, role, presence)
+                         IS (?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(asset_id, ?10), ?11, 'present')
+                 FROM files WHERE storage_id = ?1 AND rel_path = ?2",
+            )?.query_row(
+                params![
+                    item.storage_id, item.rel_path, item.file_name, item.file_stem,
+                    item.ext, item.byte_size as i64, item.mtime_ns, item.ctime_ns,
+                    content_id, asset_id, item.role.as_str(),
+                ],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            ).optional()?;
 
-            if existed.is_some() {
-                tx.execute(
+            if let Some((id, true)) = existing {
+                tx.prepare_cached(
+                    "UPDATE files SET last_seen_scan_id = ?1, last_seen_at = ?2,
+                         last_verified_at = ?2, updated_at = ?2 WHERE id = ?3",
+                )?.execute(params![scan_run_id, now, id])?;
+                updated += 1;
+            } else if let Some((id, false)) = existing {
+                tx.prepare_cached(
                     "UPDATE files SET
                         file_name = ?1,
                         file_stem = ?2,
@@ -2066,7 +2179,8 @@ impl Database {
                         last_seen_at = ?11,
                         last_verified_at = ?11,
                         updated_at = ?11
-                     WHERE storage_id = ?12 AND rel_path = ?13",
+                     WHERE id = ?12",
+                )?.execute(
                     params![
                         item.file_name,
                         item.file_stem,
@@ -2079,13 +2193,12 @@ impl Database {
                         item.role.as_str(),
                         scan_run_id,
                         now,
-                        item.storage_id,
-                        item.rel_path,
+                        id,
                     ],
                 )?;
                 updated += 1;
             } else {
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO files (
                         storage_id, rel_path, file_name, file_stem, ext,
                         byte_size, mtime_ns, ctime_ns, content_id, asset_id,
@@ -2094,6 +2207,7 @@ impl Database {
                      ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'present', ?12, ?13, ?13, ?13, ?13
                      )",
+                )?.execute(
                     params![
                         item.storage_id,
                         item.rel_path,
@@ -2148,8 +2262,6 @@ impl Database {
         struct Candidate {
             asset_id: i64,
             media_kind: String,
-            rel_path: String,
-            file_stem: String,
             captured_at: Option<String>,
             captured_subsec: Option<String>,
             camera_model: Option<String>,
@@ -2157,48 +2269,51 @@ impl Database {
             priority_score: i64,
         }
 
-        let candidates: Vec<Candidate> = {
-            let mut stmt = self.conn.prepare(
+        // Keep the structural scan, metadata reads and merges on one snapshot.
+        let tx = self.conn.transaction()?;
+        let mut buckets: HashMap<(String, String), (Vec<Candidate>, Vec<Candidate>)> = HashMap::new();
+        {
+            let ids = pairing_candidate_ids(&tx, storage_id)?;
+            let source = if ids.is_some() { "f.id = ?1" } else { "f.storage_id = ?1" };
+            let mut stmt = tx.prepare(&format!(
                 "SELECT f.asset_id, c.media_kind, f.rel_path, f.file_stem,
                         a.captured_at, a.captured_subsec, a.camera_model, a.camera_serial,
                         (CASE WHEN a.rating > 0 OR a.pick_status != 'unreviewed' OR a.is_favorite != 0 OR a.hot_pinned != 0 THEN 1 ELSE 0 END)
                  FROM files f
                  JOIN contents c ON c.id = f.content_id
                  JOIN assets a ON a.id = f.asset_id
-                 WHERE f.storage_id = ?1
+                 WHERE {source}
                    AND f.presence = 'present'
                    AND c.media_kind IN ('raw', 'image')",
-            )?;
-            let rows = stmt.query_map(params![storage_id], |r| {
-                Ok(Candidate {
-                    asset_id: r.get(0)?,
-                    media_kind: r.get(1)?,
-                    rel_path: r.get(2)?,
-                    file_stem: r.get(3)?,
-                    captured_at: r.get(4)?,
-                    captured_subsec: r.get(5)?,
-                    camera_model: r.get(6)?,
-                    camera_serial: r.get(7)?,
-                    priority_score: r.get(8)?,
-                })
-            })?;
-            let mut list = Vec::new();
-            for row in rows {
-                list.push(row?);
-            }
-            list
-        };
-
-        // Group by (pairing_folder_key, lowercase_stem)
-        let mut buckets: HashMap<(String, String), (Vec<Candidate>, Vec<Candidate>)> = HashMap::new();
-        for cand in candidates {
-            let folder_key = pairing_folder_key(&cand.rel_path, &cand.media_kind);
-            let stem_key = cand.file_stem.to_ascii_lowercase();
-            let entry = buckets.entry((folder_key, stem_key)).or_default();
-            if cand.media_kind == "raw" {
-                entry.0.push(cand);
+            ))?;
+            let mut collect = |mut rows: rusqlite::Rows<'_>| -> DbResult<()> {
+                while let Some(r) = rows.next()? {
+                    let cand = Candidate {
+                        asset_id: r.get(0)?,
+                        media_kind: r.get(1)?,
+                        captured_at: r.get(4)?,
+                        captured_subsec: r.get(5)?,
+                        camera_model: r.get(6)?,
+                        camera_serial: r.get(7)?,
+                        priority_score: r.get(8)?,
+                    };
+                    let folder_key = pairing_folder_key(&r.get::<_, String>(2)?, &cand.media_kind);
+                    let stem_key = r.get::<_, String>(3)?.to_ascii_lowercase();
+                    let entry = buckets.entry((folder_key, stem_key)).or_default();
+                    if cand.media_kind == "raw" {
+                        entry.0.push(cand);
+                    } else {
+                        entry.1.push(cand);
+                    }
+                }
+                Ok(())
+            };
+            if let Some(ids) = ids {
+                for id in ids {
+                    collect(stmt.query([id])?)?;
+                }
             } else {
-                entry.1.push(cand);
+                collect(stmt.query([storage_id])?)?;
             }
         }
 
@@ -2255,7 +2370,6 @@ impl Database {
         }
 
         let now = Utc::now().to_rfc3339();
-        let tx = self.conn.transaction()?;
         for (keep, absorb) in merges {
             // Backfill any NULL metadata on the surviving asset from the absorbed asset
             tx.execute(
@@ -8550,6 +8664,76 @@ fn dir_key(rel_path: &str) -> String {
     }
 }
 
+/// A conservative first pass over files only. Without knowing the media kind,
+/// strip every trailing split-folder component so any two exact keys that can
+/// match are in the same coarse group (including nested RAW/JPEG folders).
+/// Keep every group of three or more: even one asset may be ambiguous.
+fn pairing_candidate_ids(conn: &Connection, storage_id: &str) -> DbResult<Option<Vec<i64>>> {
+    use std::collections::hash_map::Entry;
+
+    // Retain at most two IDs per group. Once a group needs an exact check,
+    // append its remaining files directly to the shared candidate list.
+    enum Group {
+        Single { file: i64, asset: i64 },
+        Paired(i64, i64),
+        Selected,
+    }
+    let mut groups = HashMap::new();
+    let mut ids = Vec::new();
+    // Without the storage index SQLite may walk every present file across
+    // all storages to satisfy content_id IS NOT NULL.
+    let mut stmt = conn.prepare(
+        "SELECT id, asset_id, rel_path, file_stem FROM files INDEXED BY idx_files_storage_presence
+         WHERE storage_id = ? AND presence = 'present'
+           AND asset_id IS NOT NULL AND content_id IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([storage_id])?;
+    let mut total = 0;
+    while let Some(row) = rows.next()? {
+        let mut folder = dir_key(&row.get::<_, String>(2)?);
+        loop {
+            let leaf = folder.rsplit('/').next().unwrap_or_default();
+            if !["raw", "jpeg", "jpg"].iter().any(|s| leaf.eq_ignore_ascii_case(s)) {
+                break;
+            }
+            folder.truncate(folder.rfind('/').unwrap_or(0));
+        }
+        let mut stem: String = row.get(3)?;
+        stem.make_ascii_lowercase();
+        let file = row.get(0)?;
+        let asset: i64 = row.get(1)?;
+        total += 1;
+        let group = match groups.entry((folder, stem)) {
+            Entry::Vacant(slot) => {
+                slot.insert(Group::Single { file, asset });
+                continue;
+            }
+            Entry::Occupied(slot) => slot.into_mut(),
+        };
+        match *group {
+            Group::Single { file: first, asset: prior } if prior == asset => {
+                *group = Group::Paired(first, file);
+            }
+            Group::Single { file: first, .. } => {
+                ids.extend([first, file]);
+                *group = Group::Selected;
+            }
+            Group::Paired(first, second) => {
+                ids.extend([first, second, file]);
+                *group = Group::Selected;
+            }
+            Group::Selected => ids.push(file),
+        }
+    }
+    // Prefer the original sequential sweep to many random lookups on a
+    // largely unpaired storage.
+    if ids.len() > total / 4 {
+        return Ok(None);
+    }
+    ids.sort_unstable();
+    Ok(Some(ids))
+}
+
 /// Normalize parent directory for RAW+JPEG pairing.
 /// Supports both same-directory pairs (`2026/2026_11_24/IMG_0001.{CR3,JPG}`)
 /// and legacy sibling `RAW/` + `JPEG/` (`JPG/`) folders (`2015/08_10/RAW/IMG_0001.CR2` + `2015/08_10/JPEG/IMG_0001.JPG`).
@@ -9070,6 +9254,37 @@ mod tests {
     }
 
     #[test]
+    fn scan_index_matches_legacy_signatures_and_rejects_changed_files() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(60).unwrap();
+        db.conn.execute_batch(
+            "UPDATE files SET rel_path = '日本語/撮影.jpg' WHERE id = 1;
+             UPDATE files SET rel_path = '日本語/撮影.JPG' WHERE id = 2;
+             UPDATE files SET content_id = NULL WHERE id = 5;
+             UPDATE files SET presence = 'missing' WHERE id = 6;
+             UPDATE files SET role = 'quarantined' WHERE id = 9;
+             UPDATE files SET role = 'deleted' WHERE id = 10;
+             UPDATE files SET role = 'trashed' WHERE id = 13;"
+        ).unwrap();
+        for storage in ["ssd_hot_bench", "nas_backup_bench", "absent"] {
+            let old = db.load_storage_file_index(storage).unwrap();
+            let index = db.load_scan_index(storage).unwrap();
+            assert_eq!(db.scan_file_count(storage).unwrap(), old.len());
+            assert_eq!(index.registered_count(), old.len());
+            assert_eq!(index.entries.len(), old.values().filter(|s| s.content_id.is_some()).count());
+            for (path, sig) in old {
+                assert_eq!(
+                    index.unchanged_id(&path, sig.byte_size, sig.mtime_ns),
+                    sig.content_id.map(|_| sig.file_id)
+                );
+                assert_eq!(index.unchanged_id(&path, sig.byte_size + 1, sig.mtime_ns), None);
+                assert_eq!(index.unchanged_id(&path, sig.byte_size, sig.mtime_ns + 1), None);
+            }
+            assert_eq!(index.unchanged_id("日本語/撮影.jpG", 0, 0), None);
+        }
+    }
+
+    #[test]
     fn touch_unchanged_preserves_last_verified_at() {
         let mut db = Database::open_in_memory().unwrap();
         db.upsert_host("main-pc", "Main PC", "windows").unwrap();
@@ -9133,6 +9348,126 @@ mod tests {
             )
             .unwrap();
         assert_eq!(verified_before, verified_after);
+        db.mark_file_presence(fid, Presence::Missing).unwrap();
+        db.touch_unchanged_files(&[fid], run2).unwrap();
+        let restored: (String, String) = db.conn.query_row(
+            "SELECT presence, last_verified_at FROM files WHERE id = ?",
+            [fid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(restored, ("present".into(), verified_before));
+    }
+
+    #[test]
+    fn repeated_scan_keeps_asset_timestamp_but_records_verification_and_changes() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(2).unwrap();
+        let mut item = UpsertFileInput {
+            storage_id: "ssd_hot_bench".into(),
+            rel_path: "repeat.jpg".into(),
+            file_name: "repeat.jpg".into(),
+            file_stem: "repeat".into(),
+            ext: ".jpg".into(),
+            byte_size: 100,
+            mtime_ns: 123,
+            ctime_ns: None,
+            media_kind: MediaKind::Image,
+            format: "jpeg".into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: "feedbeef".into(),
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                extractor: "test".into(),
+                iso: Some(400),
+                camera_model: Some("camera".into()),
+                ..Default::default()
+            }),
+        };
+        let run = db.start_scan_run(&item.storage_id, "ingest").unwrap();
+        assert_eq!(db.upsert_scanned_batch(std::slice::from_ref(&item), run).unwrap(), (1, 0));
+        db.conn.execute_batch(
+            "UPDATE assets SET updated_at = 'old' WHERE camera_model = 'camera';
+             UPDATE files SET last_verified_at = 'old' WHERE rel_path = 'repeat.jpg';
+             CREATE TEMP TRIGGER detect_reindex BEFORE UPDATE OF content_id, role, presence ON files
+             BEGIN SELECT RAISE(ABORT, 'unexpected indexed update'); END;"
+        ).unwrap();
+        let next = db.start_scan_run(&item.storage_id, "full").unwrap();
+        item.metadata.as_mut().unwrap().camera_model = None;
+        assert_eq!(db.upsert_scanned_batch(std::slice::from_ref(&item), next).unwrap(), (0, 1));
+        let observed: bool = db.conn.query_row(
+            "SELECT a.updated_at = 'old' AND a.camera_model = 'camera'
+                AND f.last_seen_scan_id = ? AND f.last_verified_at <> 'old'
+                AND f.last_verified_at = f.last_seen_at
+             FROM files f JOIN assets a ON a.id = f.asset_id WHERE f.rel_path = 'repeat.jpg'",
+            [next], |r| r.get(0),
+        ).unwrap();
+        assert!(observed);
+        db.conn.execute_batch("DROP TRIGGER detect_reindex").unwrap();
+        item.metadata.as_mut().unwrap().iso = Some(800);
+        item.ctime_ns = Some(456);
+        assert_eq!(db.upsert_scanned_batch(&[item], next).unwrap(), (0, 1));
+        let changed: bool = db.conn.query_row(
+            "SELECT a.iso = 800 AND a.updated_at <> 'old' AND f.ctime_ns = 456
+             FROM files f JOIN assets a ON a.id = f.asset_id WHERE f.rel_path = 'repeat.jpg'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(changed);
+    }
+
+    #[test]
+    fn pairing_reopens_a_paired_group_when_a_third_file_arrives() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(120).unwrap();
+        let storage = "ssd_hot_bench";
+        db.conn.execute_batch(
+            "UPDATE files SET file_stem = 'Photo', rel_path = 'folder/' || id || '.jpg'
+             WHERE id IN (1, 2, 5, 6);"
+        ).unwrap();
+        assert_eq!(pairing_candidate_ids(&db.conn, storage).unwrap(), Some(vec![1, 2, 5, 6]));
+        let report = db.pair_raw_jpeg_assets(storage).unwrap();
+        assert_eq!((report.pairs_merged, report.ambiguous_skipped), (0, 1));
+    }
+
+    #[test]
+    fn pairing_rechecks_ambiguous_groups_and_merges_after_removal() {
+        // The same group triggers the full sweep in a small catalog and
+        // targeted metadata reads when most other files are already paired.
+        for count in [8, 120] {
+            let mut db = Database::open_in_memory().unwrap();
+            db.seed_synthetic_benchmark(count).unwrap();
+            let storage = "ssd_hot_bench";
+            db.conn.execute_batch(
+                "UPDATE assets SET camera_model = 'Demo', captured_at = '2025-01-01'
+                   WHERE id IN (1, 2);
+                 UPDATE assets SET rating = 5 WHERE id = 2;
+                 UPDATE files SET rel_path = 'trip/RAW/RAW/A.cr2', file_stem = 'A'
+                   WHERE id = 1;
+                 UPDATE files SET rel_path = 'trip/RAW/Jpg/a.jpg', file_stem = 'a',
+                    asset_id = 2 WHERE id = 2;
+                 UPDATE files SET rel_path = 'trip/RAW/RAW/A.cr3', file_stem = 'A',
+                    asset_id = 1 WHERE id = 5;"
+            ).unwrap();
+            let ids = pairing_candidate_ids(&db.conn, storage).unwrap();
+            if count == 8 {
+                assert!(ids.is_none());
+            } else {
+                assert_eq!(ids, Some(vec![1, 2, 5]));
+            }
+            let ambiguous = db.pair_raw_jpeg_assets(storage).unwrap();
+            assert_eq!((ambiguous.pairs_merged, ambiguous.ambiguous_skipped), (0, 1));
+
+            db.mark_file_presence(5, Presence::Missing).unwrap();
+            let paired = db.pair_raw_jpeg_assets(storage).unwrap();
+            assert_eq!((paired.pairs_merged, paired.ambiguous_skipped), (1, 0));
+            let kept: i64 = db.conn.query_row(
+                "SELECT count(*) FROM files WHERE id IN (1, 2, 5) AND asset_id = 2",
+                [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(kept, 3);
+            assert_eq!(pairing_candidate_ids(&db.conn, storage).unwrap(), Some(vec![]));
+            assert_eq!(db.pair_raw_jpeg_assets(storage).unwrap().pairs_merged, 0);
+        }
     }
 
     #[test]

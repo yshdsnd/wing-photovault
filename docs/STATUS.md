@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-12-13
 - **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
-- ワークスペース109件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
+- ワークスペース113件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
 
 > - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
@@ -11,6 +11,18 @@
 ---
 
 ## Phase 5 の進捗
+
+### A8 ピークメモリ
+
+[A8の比較](benchmarks/a8-memory.md)では、423,143件の差分判定用一覧の作成とペアリングを続けて実行したプロセスのピークが114.19 MiBから40.98 MiBに減った。フルスキャンでは一覧を作成せず、進捗表示が必要なときだけ件数を取得する。
+
+### A7 RAW+JPEGペアリング
+
+[A7の比較](benchmarks/a7-pairing.md)では、約42万ファイルのストレージでペアリングの後処理が1,714 msから298 msに短縮した。対象ストレージのファイル一覧は引き続き確認し、撮影情報の取得対象を絞った。差分スキャンでファイルの消失だけがあった場合も再判定する。
+
+### A6 scan・importのDB書き込み
+
+[A6の比較](benchmarks/a6-scan-import.md)では実DBコピー上のJPEG 5,000件の再登録が880 msから144 ms、差分なしの存在確認が122 msから16 msに短縮した。ファイル読み取り・コピー・ハッシュ計算は計測外。Schema v10を維持した。
 
 ### A1・A3・A4・A5 の実装と検証
 
