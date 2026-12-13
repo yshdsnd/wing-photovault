@@ -205,6 +205,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--confidence <high|medium|low>`: 指定した単一の確証度のみ対象（例: `--candidates --confidence low`）
   - `--evidence <TEXT>`: 根拠文字列（`[HIGH] ...` / `[MED] ...` / `[LOW] ...`）に対する部分一致フィルタ（大文字小文字無視）
   - `--file-id <ID>`: `--unlink` 対象を `file_id` で直接指定
+  - `--all-copies`: `--unlink` 時、同一コンテンツの全コピーを 1 トランザクションで新 Asset へ移す（複数ストレージにコピーが存在する場合は単独解除を拒否するため必須）
 - `--evidence` に指定できる根拠フォーマットとトークン一覧:
   - 形式: `[<TIER>] [<PREFIX>]<一致シグナルを + 結合> [(<欠落シグナルを , 結合>)]`
   - **カテゴリプレフィックス**:

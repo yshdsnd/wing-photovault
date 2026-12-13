@@ -722,6 +722,10 @@ pub(crate) struct DerivativesArgs {
     #[arg(long)]
     pub(crate) file_id: Option<i64>,
 
+    /// With `--unlink`, unlink all copies sharing the same content across storages in one transaction (required when multiple copies exist)
+    #[arg(long)]
+    pub(crate) all_copies: bool,
+
     /// Only link/preview RAW-backed original Assets (skip JPEG-only -> JPEG-only and Video -> Video derivatives)
     #[arg(long)]
     pub(crate) raw_only: bool,
