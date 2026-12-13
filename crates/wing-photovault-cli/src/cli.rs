@@ -706,11 +706,11 @@ pub(crate) struct DerivativesArgs {
     #[arg(short = 'l', long)]
     pub(crate) list: bool,
 
-    /// Preview unlinked derivative (JPEG / Enhanced DNG) candidates without modifying the database
+    /// Preview unlinked derivative (JPEG / Enhanced DNG / Video) candidates without modifying the database
     #[arg(long)]
     pub(crate) candidates: bool,
 
-    /// Link candidate derivatives (JPEG / Enhanced DNG) to their original logical Assets (use `-n/--dry-run` to preview)
+    /// Link candidate derivatives (JPEG / Enhanced DNG / Video) to their original logical Assets (use `-n/--dry-run` to preview)
     #[arg(long)]
     pub(crate) link: bool,
 
@@ -722,7 +722,7 @@ pub(crate) struct DerivativesArgs {
     #[arg(long)]
     pub(crate) file_id: Option<i64>,
 
-    /// Only link/preview RAW-backed original Assets (skip JPEG-only -> JPEG-only derivatives)
+    /// Only link/preview RAW-backed original Assets (skip JPEG-only -> JPEG-only and Video -> Video derivatives)
     #[arg(long)]
     pub(crate) raw_only: bool,
 
@@ -734,7 +734,7 @@ pub(crate) struct DerivativesArgs {
     #[arg(long, value_enum)]
     pub(crate) confidence: Option<CliDerivativeConfidence>,
 
-    /// Case-insensitive substring filter against match evidence (e.g. "j2j:", "ts+model+stem+exposure", "no-serial")
+    /// Case-insensitive substring filter against match evidence (e.g. "j2j:", "v2v:", "ts+model+stem+exposure", "no-serial")
     #[arg(long)]
     pub(crate) evidence: Option<String>,
 

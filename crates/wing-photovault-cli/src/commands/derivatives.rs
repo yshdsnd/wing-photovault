@@ -81,6 +81,7 @@ pub(crate) fn cmd_derivatives(
                 path_contains: args.path_contains.clone(),
                 path_regex: args.path_regex.clone(),
                 include_jpeg_to_jpeg: !args.raw_only,
+                include_video_to_video: !args.raw_only,
                 min_confidence: args.min_confidence.into(),
                 exact_confidence: args.confidence.map(Into::into),
                 evidence_contains: args.evidence.clone(),
@@ -316,7 +317,7 @@ pub(crate) fn cmd_derivatives_list(
             let mut pager = ui::Pager::new();
             if report.groups.is_empty() {
                 pager.line("No linked derivative files (`role = exported`) found.")?;
-                pager.line(ui::dim("Tip: Run `wingpv derivatives --candidates` to preview linkable JPEG derivatives."))?;
+                pager.line(ui::dim("Tip: Run `wingpv derivatives --candidates` to preview linkable JPEG/DNG/Video derivatives."))?;
             } else {
                 pager.line(format!(
                     "{}: {} assets (showing {})",
@@ -549,13 +550,13 @@ pub(crate) fn cmd_link_derivatives(
 
     let report = if opts.dry_run {
         let db = Database::open_read_only(&cfg.general.db_path)?;
-        let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG）の一致候補を解析中...");
+        let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG / Video）の一致候補を解析中...");
         let res = db.plan_derivative_jpegs(&opts);
         sp.finish_and_clear();
         res?
     } else {
         let mut db = Database::open(&cfg.general.db_path)?;
-        let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG）の紐付けを解析・適用中...");
+        let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG / Video）の紐付けを解析・適用中...");
         let res = db.link_derivative_jpegs(&opts);
         sp.finish_and_clear();
         let rep = res?;
@@ -592,8 +593,9 @@ pub(crate) fn cmd_link_derivatives(
                 String::new()
             };
             println!(
-                "{prefix}Derivative linking (JPEG/DNG): scanned_candidates={}  {verb}={} assets ({} files){}{}  ambiguous_skipped={}",
-                report.scanned_jpeg_assets,
+                "{prefix}Derivative linking (JPEG/DNG/Video): scanned_candidates={} (video={})  {verb}={} assets ({} files){}{}  ambiguous_skipped={}",
+                report.scanned_jpeg_assets + report.scanned_video_assets,
+                report.scanned_video_assets,
                 report.linked_assets,
                 report.linked_files,
                 conf_filtered_note,

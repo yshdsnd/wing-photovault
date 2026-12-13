@@ -263,7 +263,7 @@ flowchart TD
 | コマンド | 確認系（読み取り専用） | 実行系 |
 |---|---|---|
 | `conflict` | `[--list]`（DB ヒント付き一覧） / `--diagnose`（実ファイル破損診断） | `--resolve use-backup\|rename\|quarantine\|trash`（`--only-corrupt` / `--allow-last-copy`） |
-| `derivatives` | `[--list]`（リンク済み一覧） / `--candidates`（確証度・根拠付き候補一覧、JPEG / Lightroom 強化 DNG 対応） | `--link` / `--unlink` |
+| `derivatives` | `[--list]`（リンク済み一覧） / `--candidates`（確証度・根拠付き候補一覧、JPEG / Lightroom 強化 DNG / 動画対応） | `--link` / `--unlink` |
 | `quarantine` | `[--list]`（隔離中一覧） | `--restore <SPEC>`・`--restore-all` / `--trash <SPEC>`・`--trash-all` |
 | `trash` | `[--list]`（ゴミ箱一覧・期限切れ通知・`LAST COPY` 表示） | `--put` / `--restore` / `--delete <SPEC>` / `--clean [--expired]` |
 | `journal` | `[--list]`（操作履歴・`failed` 原因診断） | `--recover` / `--resolve-failed` / `--ack` / `--ignore` / `--cleanup-tmp` |

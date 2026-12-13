@@ -13,8 +13,8 @@ use wing_photovault_core::metadata::{
     Focal35Source,
 };
 use wing_photovault_core::model::{
-    sidecar_parent_stem, ExtractedMetadata, FileRole, HashAlgorithm, MediaKind, Presence,
-    ScanManifestRecord, StorageStatus,
+    classify_extension, sidecar_parent_stem, ExtractedMetadata, FileRole, HashAlgorithm,
+    MediaKind, Presence, ScanManifestRecord, StorageStatus,
 };
 
 use crate::error::{DbError, DbResult};
@@ -148,6 +148,8 @@ pub struct DerivativeLinkOptions {
     pub path_regex: Option<String>,
     /// Also link retouched/resized JPEG derivatives to original JPEG-only assets (when no RAW exists).
     pub include_jpeg_to_jpeg: bool,
+    /// Also link transcoded/exported video derivatives (e.g. `.mp4`) to original video assets (e.g. `.MOV`/`.AVI`).
+    pub include_video_to_video: bool,
     /// Minimum confidence level required to link/include a match (`Low` = all).
     pub min_confidence: DerivativeConfidence,
     /// Optional exact confidence filter (e.g., inspect or apply only `low` or `medium` matches).
@@ -170,6 +172,7 @@ impl Default for DerivativeLinkOptions {
             path_contains: None,
             path_regex: None,
             include_jpeg_to_jpeg: true,
+            include_video_to_video: true,
             min_confidence: DerivativeConfidence::Low,
             exact_confidence: None,
             evidence_contains: None,
@@ -206,6 +209,8 @@ pub struct DerivativeAmbiguousRow {
 pub struct DerivativeLinkReport {
     pub dry_run: bool,
     pub scanned_jpeg_assets: u64,
+    #[serde(default)]
+    pub scanned_video_assets: u64,
     pub linked_assets: u64,
     pub linked_files: u64,
     pub by_confidence: BTreeMap<String, u64>,
@@ -2515,13 +2520,17 @@ impl Database {
     /// Rules (Fail Closed):
     /// - Same directory (case-insensitive on Windows).
     /// - Case-insensitive match between `sidecar_parent_stem(sidecar.file_name)` and parent `file_stem`.
-    /// - Only links when all matching parent files resolve to exactly ONE distinct `asset_id`
+    /// - Links when all matching parent files resolve to exactly ONE distinct `asset_id`
     ///   (e.g. a single RAW/Video or a paired RAW+JPEG sharing the same `asset_id`).
-    /// - Orphaned or ambiguous sidecars remain `asset_id = NULL` (never creating bogus Assets).
+    /// - For `.thm` sidecars specifically, when multiple distinct `asset_id`s share the stem
+    ///   (e.g. camera-original `MVI_4687.MOV` alongside transcoded `MVI_4687.mp4`), prefer
+    ///   camera-original non-exported formats (RAW, `.mov`, `.avi`) if they resolve to a unique
+    ///   `asset_id`.
+    /// - Orphaned or still-ambiguous sidecars remain `asset_id = NULL` (never creating bogus Assets).
     pub fn link_sidecar_files(&mut self, storage_id: &str) -> DbResult<SidecarLinkReport> {
-        let unlinked: Vec<(i64, String, String)> = {
+        let unlinked: Vec<(i64, String, String, String)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, rel_path, file_name
+                "SELECT id, rel_path, file_name, ext
                  FROM files
                  WHERE storage_id = ?1
                    AND presence = 'present'
@@ -2529,7 +2538,7 @@ impl Database {
                    AND asset_id IS NULL",
             )?;
             let rows = stmt.query_map(params![storage_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?;
             let mut out = Vec::new();
             for row in rows {
@@ -2542,11 +2551,11 @@ impl Database {
             return Ok(SidecarLinkReport::default());
         }
 
-        // Index parent assets by (dir_key, lowercase_stem) -> Option<i64> (None = ambiguous)
-        let mut parent_map: HashMap<(String, String), Option<i64>> = HashMap::new();
+        // Index parent assets by (dir_key, lowercase_stem) -> SidecarParentBucket
+        let mut parent_map: HashMap<(String, String), SidecarParentBucket> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT rel_path, file_stem, asset_id
+                "SELECT rel_path, file_stem, asset_id, ext, role
                  FROM files
                  WHERE storage_id = ?1
                    AND presence = 'present'
@@ -2558,34 +2567,32 @@ impl Database {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })?;
             for row in rows {
-                let (rel_path, stem, aid) = row?;
+                let (rel_path, stem, aid, ext, role) = row?;
                 let key = (dir_key(&rel_path), stem.to_ascii_lowercase());
-                parent_map
-                    .entry(key)
-                    .and_modify(|existing| {
-                        if *existing != Some(aid) {
-                            *existing = None; // Ambiguous: multiple distinct parent assets
-                        }
-                    })
-                    .or_insert(Some(aid));
+                parent_map.entry(key).or_default().record(aid, &ext, &role);
             }
         }
 
         let mut updates: Vec<(i64, i64)> = Vec::new(); // (file_id, parent_asset_id)
         let mut report = SidecarLinkReport::default();
 
-        for (file_id, rel_path, file_name) in unlinked {
+        for (file_id, rel_path, file_name, sidecar_ext) in unlinked {
             let Some(parent_stem) = sidecar_parent_stem(&file_name) else {
                 report.unmatched_or_ambiguous += 1;
                 continue;
             };
             let key = (dir_key(&rel_path), parent_stem.to_ascii_lowercase());
-            match parent_map.get(&key) {
-                Some(Some(parent_aid)) => updates.push((file_id, *parent_aid)),
-                _ => report.unmatched_or_ambiguous += 1,
+            match parent_map
+                .get(&key)
+                .and_then(|bucket| bucket.resolve_for_sidecar(&sidecar_ext))
+            {
+                Some(parent_aid) => updates.push((file_id, parent_aid)),
+                None => report.unmatched_or_ambiguous += 1,
             }
         }
 
@@ -2657,12 +2664,17 @@ impl Database {
             shutter_speed_str: Option<String>,
             iso: Option<i64>,
             pixel_area: i64,
+            duration_ms: Option<i64>,
             has_curation: bool,
             has_raw: bool,
             has_jpeg: bool,
             has_video: bool,
             files: Vec<FileBrief>,
         }
+
+        let is_valid_captured_at = |ts: &str| -> bool {
+            ts.len() >= 19 && &ts[..4] >= "1970" && &ts[..4] <= "2999"
+        };
 
         let mut files_by_asset: HashMap<i64, Vec<FileBrief>> = HashMap::new();
         {
@@ -2698,22 +2710,20 @@ impl Database {
         let mut raw_by_ts: HashMap<String, Vec<AssetBrief>> = HashMap::new();
         let mut dng_only: Vec<AssetBrief> = Vec::new();
         let mut jpg_only: Vec<AssetBrief> = Vec::new();
+        let mut video_only: Vec<AssetBrief> = Vec::new();
 
         {
             let mut stmt = self.conn.prepare(
                 "SELECT id, captured_at, captured_subsec, camera_model, camera_serial,
                         focal_length_mm, f_number, shutter_speed_str, iso, width, height,
+                        duration_ms,
                         (CASE WHEN rating > 0 OR pick_status != 'unreviewed' OR is_favorite != 0 OR hot_pinned != 0 THEN 1 ELSE 0 END)
-                 FROM assets
-                 WHERE captured_at IS NOT NULL
-                   AND length(captured_at) >= 19
-                   AND substr(captured_at, 1, 4) >= '1970'
-                   AND substr(captured_at, 1, 4) <= '2999'",
+                 FROM assets",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
@@ -2723,13 +2733,14 @@ impl Database {
                     r.get::<_, Option<i64>>(8)?,
                     r.get::<_, Option<i64>>(9)?,
                     r.get::<_, Option<i64>>(10)?,
-                    r.get::<_, i64>(11)? != 0,
+                    r.get::<_, Option<i64>>(11)?,
+                    r.get::<_, i64>(12)? != 0,
                 ))
             })?;
             for row in rows {
                 let (
                     asset_id,
-                    captured_at,
+                    captured_at_opt,
                     captured_subsec,
                     camera_model,
                     camera_serial,
@@ -2739,6 +2750,7 @@ impl Database {
                     iso,
                     width,
                     height,
+                    duration_ms,
                     has_curation,
                 ) = row?;
                 let Some(mut files) = files_by_asset.remove(&asset_id) else {
@@ -2754,6 +2766,11 @@ impl Database {
                     .any(|f| f.format.eq_ignore_ascii_case("dng"));
                 let has_jpeg = files.iter().any(|f| f.format == "jpeg");
                 let has_video = files.iter().any(|f| f.media_kind == "video");
+                let captured_at = captured_at_opt.unwrap_or_default();
+                let valid_ts = is_valid_captured_at(&captured_at);
+                if !has_video && !valid_ts {
+                    continue;
+                }
                 let pixel_area = width.unwrap_or(0).saturating_mul(height.unwrap_or(0));
                 let brief = AssetBrief {
                     asset_id,
@@ -2766,18 +2783,21 @@ impl Database {
                     shutter_speed_str,
                     iso,
                     pixel_area,
+                    duration_ms,
                     has_curation,
                     has_raw,
                     has_jpeg,
                     has_video,
                     files,
                 };
-                if has_non_dng_raw {
+                if has_non_dng_raw && valid_ts {
                     raw_by_ts.entry(captured_at).or_default().push(brief);
-                } else if has_dng && !brief.has_video {
+                } else if has_dng && !brief.has_video && valid_ts {
                     dng_only.push(brief);
-                } else if brief.has_jpeg && !brief.has_video {
+                } else if brief.has_jpeg && !brief.has_video && valid_ts {
                     jpg_only.push(brief);
+                } else if brief.has_video && !brief.has_raw && !brief.has_jpeg {
+                    video_only.push(brief);
                 }
             }
         }
@@ -2985,6 +3005,7 @@ impl Database {
         let mut report = DerivativeLinkReport {
             dry_run: opts.dry_run,
             scanned_jpeg_assets: jpg_only.iter().filter(|j| in_storage_scope(j)).count() as u64,
+            scanned_video_assets: 0,
             ..Default::default()
         };
         let mut handled_ids: HashSet<i64> = HashSet::new();
@@ -3213,6 +3234,422 @@ impl Database {
             }
         }
 
+        // Phase 3: Video-only -> Video-only derivatives (e.g. transcoded `.mp4` -> original `.MOV`/`.AVI`)
+        if opts.include_video_to_video && video_only.len() >= 2 {
+            video_only.sort_by_key(|a| a.asset_id);
+
+            let in_video_path_scope = |v: &AssetBrief| -> bool {
+                v.files.iter().any(|f| {
+                    let storage_ok = match &opts.storage_id {
+                        Some(sid) => f.storage_id == *sid,
+                        None => true,
+                    };
+                    storage_ok
+                        && matches_rel_path_filter_with_regex(
+                            &f.rel_path,
+                            opts.path_prefix.as_deref(),
+                            opts.path_contains.as_deref(),
+                            compiled_path_regex.as_ref(),
+                        )
+                })
+            };
+
+            let in_video_date_scope = |cand: &AssetBrief, target: Option<&AssetBrief>| -> bool {
+                if date_from.is_none() && date_to.is_none() {
+                    return true;
+                }
+                let eff_ts = if is_valid_captured_at(&cand.captured_at) {
+                    Some(cand.captured_at.as_str())
+                } else {
+                    target
+                        .map(|t| t.captured_at.as_str())
+                        .filter(|s| is_valid_captured_at(s))
+                };
+                let Some(ts) = eff_ts else {
+                    return false;
+                };
+                if let Some(ref f) = date_from {
+                    if ts < f.as_str() {
+                        return false;
+                    }
+                }
+                if let Some(ref t) = date_to {
+                    if ts > t.as_str() {
+                        return false;
+                    }
+                }
+                true
+            };
+
+            report.scanned_video_assets = video_only
+                .iter()
+                .filter(|v| in_video_path_scope(v))
+                .count() as u64;
+
+            let video_container_rank = |a: &AssetBrief| -> u8 {
+                if a.files
+                    .iter()
+                    .any(|f| matches!(f.format.as_str(), "mov" | "avi"))
+                {
+                    0
+                } else if a.files.iter().any(|f| f.format == "mp4") {
+                    1
+                } else {
+                    2
+                }
+            };
+
+            let video_anchor_cmp = |a: &AssetBrief, b: &AssetBrief| -> std::cmp::Ordering {
+                let a_deriv = is_derivative_like_path(&primary_path(a));
+                let b_deriv = is_derivative_like_path(&primary_path(b));
+                let a_max_sz = a.files.iter().map(|f| f.byte_size).max().unwrap_or(0);
+                let b_max_sz = b.files.iter().map(|f| f.byte_size).max().unwrap_or(0);
+                b.has_curation
+                    .cmp(&a.has_curation)
+                    .then_with(|| a_deriv.cmp(&b_deriv))
+                    .then_with(|| video_container_rank(a).cmp(&video_container_rank(b)))
+                    .then_with(|| b.pixel_area.cmp(&a.pixel_area))
+                    .then_with(|| b_max_sz.cmp(&a_max_sz))
+                    .then_with(|| a.asset_id.cmp(&b.asset_id))
+            };
+
+            let opt_duration_compatible_if_both = |a: Option<i64>, b: Option<i64>| -> bool {
+                match (a, b) {
+                    (Some(da), Some(db)) if da > 0 && db > 0 => {
+                        let tol = ((da.max(db) as u64) / 20).max(2_000);
+                        da.abs_diff(db) <= tol
+                    }
+                    _ => true,
+                }
+            };
+
+            let is_video_compatible = |cand: &AssetBrief, anc: &AssetBrief| -> bool {
+                opt_eq_ci_if_both(&cand.camera_model, &anc.camera_model)
+                    && opt_serial_eq_if_both(&cand.camera_serial, &anc.camera_serial)
+                    && opt_duration_compatible_if_both(cand.duration_ms, anc.duration_ms)
+                    && !has_conflicting_camera_frame_stems(
+                        cand.files.iter().map(|f| f.file_stem.as_str()),
+                        anc.files.iter().map(|f| f.file_stem.as_str()),
+                    )
+            };
+
+            let shares_dir = |a: &AssetBrief, b: &AssetBrief| -> bool {
+                a.files.iter().any(|af| {
+                    let ad = dir_key(&af.rel_path);
+                    b.files.iter().any(|bf| dir_key(&bf.rel_path) == ad)
+                })
+            };
+
+            let video_stems_related = |cand: &AssetBrief, anc: &AssetBrief| -> bool {
+                cand.files.iter().any(|cf| {
+                    anc.files.iter().any(|af| {
+                        derivative_stem_matches(&cf.file_stem, &af.file_stem)
+                            || derivative_stem_matches(&af.file_stem, &cf.file_stem)
+                    })
+                })
+            };
+
+            let evaluate_video_evidence =
+                |cand: &AssetBrief,
+                 target: &AssetBrief,
+                 reason: &str|
+                 -> (DerivativeConfidence, String, Vec<String>, Vec<String>) {
+                    let is_wpv = reason == "video_to_video:wpv_asset_id";
+                    let ts_matched = is_valid_captured_at(&cand.captured_at)
+                        && is_valid_captured_at(&target.captured_at)
+                        && cand.captured_at == target.captured_at;
+                    let same_dir = shares_dir(cand, target);
+                    let serial_matched =
+                        cand.camera_serial.is_some() && target.camera_serial.is_some();
+                    let model_matched =
+                        cand.camera_model.is_some() && target.camera_model.is_some();
+                    let duration_matched = matches!(
+                        (cand.duration_ms, target.duration_ms),
+                        (Some(a), Some(b)) if a > 0 && b > 0
+                    );
+                    let stem_matched = video_stems_related(cand, target);
+                    let fmt_upgrade = video_container_rank(target) < video_container_rank(cand);
+
+                    let mut matched = Vec::new();
+                    if is_wpv {
+                        matched.push("wpv_id".to_string());
+                    }
+                    if ts_matched {
+                        matched.push("ts".to_string());
+                    }
+                    if same_dir {
+                        matched.push("same_dir".to_string());
+                    }
+                    if serial_matched {
+                        matched.push("serial".to_string());
+                    }
+                    if model_matched {
+                        matched.push("model".to_string());
+                    }
+                    if duration_matched {
+                        matched.push("duration".to_string());
+                    }
+                    if stem_matched {
+                        matched.push("stem".to_string());
+                    }
+                    if fmt_upgrade {
+                        matched.push("fmt".to_string());
+                    }
+
+                    let mut missing = Vec::new();
+                    if !ts_matched {
+                        missing.push("no-ts".to_string());
+                    }
+                    if !duration_matched {
+                        missing.push("no-duration".to_string());
+                    }
+                    if !model_matched {
+                        missing.push("no-model".to_string());
+                    }
+
+                    let confidence = if is_wpv
+                        || serial_matched
+                        || (ts_matched
+                            && stem_matched
+                            && (model_matched || duration_matched || same_dir))
+                    {
+                        DerivativeConfidence::High
+                    } else if (same_dir
+                        && stem_matched
+                        && (duration_matched || model_matched || fmt_upgrade))
+                        || (ts_matched && stem_matched)
+                    {
+                        DerivativeConfidence::Medium
+                    } else {
+                        DerivativeConfidence::Low
+                    };
+
+                    let evidence = if missing.is_empty() {
+                        format!("v2v:{}", matched.join("+"))
+                    } else {
+                        format!("v2v:{} ({})", matched.join("+"), missing.join(","))
+                    };
+                    (confidence, evidence, matched, missing)
+                };
+
+            let mut video_absorbed: HashSet<i64> = HashSet::new();
+            let mut record_video_match = |cand: &AssetBrief,
+                                          target: &AssetBrief,
+                                          reason: &str,
+                                          absorbed_set: &mut HashSet<i64>| {
+                let (confidence, evidence, matched_signals, missing_signals) =
+                    evaluate_video_evidence(cand, target, reason);
+                if !confidence_passes(confidence) {
+                    report.filtered_by_confidence += 1;
+                    return;
+                }
+                let ev_key = format!("[{}] {}", confidence.short_label().trim(), evidence);
+                if !evidence_passes(&ev_key) {
+                    report.filtered_by_evidence += 1;
+                    return;
+                }
+                absorbed_set.insert(cand.asset_id);
+                report.linked_assets += 1;
+                report.linked_files += cand.files.len() as u64;
+                *report
+                    .by_confidence
+                    .entry(confidence.as_str().to_string())
+                    .or_insert(0) += 1;
+                *report.by_evidence.entry(ev_key).or_insert(0) += 1;
+                *report.by_reason.entry(reason.to_string()).or_insert(0) += 1;
+                let display_ts = if is_valid_captured_at(&cand.captured_at) {
+                    cand.captured_at.clone()
+                } else {
+                    target.captured_at.clone()
+                };
+                report.matches.push(DerivativeMatchRow {
+                    derivative_asset_id: cand.asset_id,
+                    target_asset_id: target.asset_id,
+                    derivative_file_ids: cand.files.iter().map(|f| f.file_id).collect(),
+                    derivative_path: primary_path(cand),
+                    target_path: primary_path(target),
+                    captured_at: display_ts,
+                    match_reason: reason.to_string(),
+                    confidence,
+                    evidence,
+                    matched_signals,
+                    missing_signals,
+                });
+            };
+
+            // Priority 0: Exact WPV_<ASSETID> prefix embedded by `find --copy-to --unique-names`
+            let video_by_id: HashMap<i64, &AssetBrief> =
+                video_only.iter().map(|v| (v.asset_id, v)).collect();
+            for cand in &video_only {
+                if video_absorbed.contains(&cand.asset_id) || !in_video_path_scope(cand) {
+                    continue;
+                }
+                let wpv_target = cand
+                    .files
+                    .iter()
+                    .find_map(|vf| {
+                        wing_photovault_core::copy::parse_wpv_asset_id_from_name(&vf.file_stem)
+                    })
+                    .and_then(|aid| {
+                        if aid == cand.asset_id || video_absorbed.contains(&aid) {
+                            None
+                        } else {
+                            video_by_id.get(&aid).copied()
+                        }
+                    })
+                    .filter(|anc| is_video_compatible(cand, anc));
+                if let Some(target) = wpv_target {
+                    if in_video_date_scope(cand, Some(target)) {
+                        record_video_match(
+                            cand,
+                            target,
+                            "video_to_video:wpv_asset_id",
+                            &mut video_absorbed,
+                        );
+                    }
+                }
+            }
+
+            // Priority 1: Exact captured_at + stem match (cross-directory & cross-storage)
+            let mut vid_by_ts: HashMap<String, Vec<&AssetBrief>> = HashMap::new();
+            for v in &video_only {
+                if !video_absorbed.contains(&v.asset_id) && is_valid_captured_at(&v.captured_at) {
+                    vid_by_ts.entry(v.captured_at.clone()).or_default().push(v);
+                }
+            }
+            let mut vid_ts_keys: Vec<String> = vid_by_ts.keys().cloned().collect();
+            vid_ts_keys.sort();
+
+            for ts in vid_ts_keys {
+                let grp = &vid_by_ts[&ts];
+                if grp.len() < 2 {
+                    continue;
+                }
+                let mut ordered = grp.clone();
+                ordered.sort_by(|a, b| video_anchor_cmp(a, b));
+
+                for idx in 1..ordered.len() {
+                    let cand = ordered[idx];
+                    if video_absorbed.contains(&cand.asset_id) || !in_video_path_scope(cand) {
+                        continue;
+                    }
+                    let anchors: Vec<&AssetBrief> = ordered[..idx]
+                        .iter()
+                        .copied()
+                        .filter(|anc| !video_absorbed.contains(&anc.asset_id))
+                        .filter(|anc| is_video_compatible(cand, anc))
+                        .filter(|anc| video_stems_related(cand, anc))
+                        .collect();
+                    if anchors.len() == 1 {
+                        let target = anchors[0];
+                        if in_video_date_scope(cand, Some(target)) {
+                            record_video_match(
+                                cand,
+                                target,
+                                "video_to_video:timestamp+stem",
+                                &mut video_absorbed,
+                            );
+                        }
+                    } else if anchors.len() > 1 && in_video_date_scope(cand, None) {
+                        report.ambiguous_skipped += 1;
+                        if report.ambiguous_samples.len() < 20 {
+                            report.ambiguous_samples.push(DerivativeAmbiguousRow {
+                                derivative_asset_id: cand.asset_id,
+                                derivative_path: primary_path(cand),
+                                captured_at: cand.captured_at.clone(),
+                                candidate_paths: anchors
+                                    .iter()
+                                    .take(4)
+                                    .map(|c| primary_path(c))
+                                    .collect(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Priority 2: Same directory + stem match (handles transcoded `.mp4` with stripped/shifted `captured_at`)
+            let mut vid_by_dir: HashMap<String, Vec<&AssetBrief>> = HashMap::new();
+            for v in &video_only {
+                if video_absorbed.contains(&v.asset_id) {
+                    continue;
+                }
+                let mut seen_dirs: HashSet<String> = HashSet::new();
+                for f in &v.files {
+                    let dk = dir_key(&f.rel_path);
+                    if seen_dirs.insert(dk.clone()) {
+                        vid_by_dir.entry(dk).or_default().push(v);
+                    }
+                }
+            }
+            let mut vid_dir_keys: Vec<String> = vid_by_dir.keys().cloned().collect();
+            vid_dir_keys.sort();
+
+            for dk in vid_dir_keys {
+                let grp = &vid_by_dir[&dk];
+                if grp.len() < 2 {
+                    continue;
+                }
+                let mut ordered = grp.clone();
+                ordered.sort_by(|a, b| video_anchor_cmp(a, b));
+
+                for idx in 1..ordered.len() {
+                    let cand = ordered[idx];
+                    if video_absorbed.contains(&cand.asset_id) || !in_video_path_scope(cand) {
+                        continue;
+                    }
+                    let anchors: Vec<&AssetBrief> = ordered[..idx]
+                        .iter()
+                        .copied()
+                        .filter(|anc| !video_absorbed.contains(&anc.asset_id))
+                        .filter(|anc| is_video_compatible(cand, anc))
+                        .filter(|anc| video_stems_related(cand, anc))
+                        .filter(|anc| {
+                            let fmt_upgrade =
+                                video_container_rank(anc) < video_container_rank(cand);
+                            let deriv_path = is_derivative_like_path(&primary_path(cand));
+                            let suffixed_stem = cand.files.iter().any(|cf| {
+                                anc.files.iter().any(|af| {
+                                    !cf.file_stem.eq_ignore_ascii_case(&af.file_stem)
+                                        && derivative_stem_matches(&cf.file_stem, &af.file_stem)
+                                })
+                            });
+                            fmt_upgrade || deriv_path || suffixed_stem
+                        })
+                        .collect();
+                    if anchors.len() == 1 {
+                        let target = anchors[0];
+                        if in_video_date_scope(cand, Some(target)) {
+                            record_video_match(
+                                cand,
+                                target,
+                                "video_to_video:same_dir+stem",
+                                &mut video_absorbed,
+                            );
+                        }
+                    } else if anchors.len() > 1 && in_video_date_scope(cand, anchors.first().copied()) {
+                        report.ambiguous_skipped += 1;
+                        if report.ambiguous_samples.len() < 20 {
+                            report.ambiguous_samples.push(DerivativeAmbiguousRow {
+                                derivative_asset_id: cand.asset_id,
+                                derivative_path: primary_path(cand),
+                                captured_at: if is_valid_captured_at(&cand.captured_at) {
+                                    cand.captured_at.clone()
+                                } else {
+                                    anchors[0].captured_at.clone()
+                                },
+                                candidate_paths: anchors
+                                    .iter()
+                                    .take(4)
+                                    .map(|c| primary_path(c))
+                                    .collect(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(report)
     }
 
@@ -3242,6 +3679,8 @@ impl Database {
             iso: Option<i64>,
             width: Option<i64>,
             height: Option<i64>,
+            duration_ms: Option<i64>,
+            fps: Option<f64>,
         }
 
         let tx = self.conn.transaction()?;
@@ -3298,7 +3737,7 @@ impl Database {
             tx.query_row(
                 "SELECT captured_at, captured_subsec, camera_make, camera_model, camera_serial,
                         lens_model_raw, lens_model, focal_length_mm, focal_length_35mm, f_number,
-                        shutter_speed_str, iso, width, height
+                        shutter_speed_str, iso, width, height, duration_ms, fps
                  FROM content_metadata
                  WHERE content_id = ?1
                  LIMIT 1",
@@ -3319,6 +3758,8 @@ impl Database {
                         iso: r.get(11)?,
                         width: r.get(12)?,
                         height: r.get(13)?,
+                        duration_ms: r.get(14)?,
+                        fps: r.get(15)?,
                     })
                 },
             )
@@ -3332,8 +3773,8 @@ impl Database {
                 "INSERT INTO assets (
                     public_id, captured_at, captured_subsec, camera_make, camera_model, camera_serial,
                     lens_model_raw, lens_model, focal_length_mm, focal_length_35mm, f_number,
-                    shutter_speed_str, iso, width, height, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+                    shutter_speed_str, iso, width, height, duration_ms, fps, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
                 params![
                     new_public_id,
                     m.captured_at,
@@ -3350,6 +3791,8 @@ impl Database {
                     m.iso,
                     m.width,
                     m.height,
+                    m.duration_ms,
+                    m.fps,
                     now
                 ],
             )?;
@@ -3383,8 +3826,21 @@ impl Database {
         }
 
         let now = Utc::now().to_rfc3339();
+        let mut affected_storages: HashSet<String> = HashSet::new();
         let tx = self.conn.transaction()?;
         for m in &report.matches {
+            {
+                let mut st_stmt = tx.prepare_cached(
+                    "SELECT DISTINCT storage_id FROM files WHERE asset_id IN (?1, ?2)",
+                )?;
+                let st_rows =
+                    st_stmt.query_map(params![m.target_asset_id, m.derivative_asset_id], |r| {
+                        r.get::<_, String>(0)
+                    })?;
+                for sr in st_rows {
+                    affected_storages.insert(sr?);
+                }
+            }
             // Preserve original Asset metadata; only backfill NULL columns from the absorbed asset
             tx.execute(
                 "UPDATE assets SET
@@ -3407,6 +3863,8 @@ impl Database {
                     orientation = COALESCE(orientation, (SELECT orientation FROM assets WHERE id = ?2)),
                     gps_lat = COALESCE(gps_lat, (SELECT gps_lat FROM assets WHERE id = ?2)),
                     gps_lon = COALESCE(gps_lon, (SELECT gps_lon FROM assets WHERE id = ?2)),
+                    duration_ms = COALESCE(duration_ms, (SELECT duration_ms FROM assets WHERE id = ?2)),
+                    fps = COALESCE(fps, (SELECT fps FROM assets WHERE id = ?2)),
                     updated_at = ?3
                  WHERE id = ?1",
                 params![m.target_asset_id, m.derivative_asset_id, now],
@@ -3446,6 +3904,13 @@ impl Database {
             bump_catalog_generation_conn(&tx)?;
         }
         tx.commit()?;
+
+        // Merging derivative assets can disambiguate previously-unlinked sidecars (`.thm`, `.xmp`)
+        let mut sorted_storages: Vec<String> = affected_storages.into_iter().collect();
+        sorted_storages.sort();
+        for sid in sorted_storages {
+            let _ = self.link_sidecar_files(&sid)?;
+        }
 
         Ok(report)
     }
@@ -8687,8 +9152,55 @@ fn find_in_batch_raw_jpeg_asset(
     Ok(matched_asset_id)
 }
 
+fn is_thm_camera_original_parent(ext: &str, role: &str) -> bool {
+    if role.eq_ignore_ascii_case("exported") {
+        return false;
+    }
+    let norm = ext.to_ascii_lowercase();
+    let (kind, fmt) = classify_extension(&norm);
+    kind == MediaKind::Raw || matches!(fmt, "mov" | "avi")
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SidecarParentBucket {
+    /// `None` = no candidate seen, `Some(Some(aid))` = unique parent, `Some(None)` = ambiguous
+    all: Option<Option<i64>>,
+    /// Same tracking restricted to camera-original non-exported formats (RAW / MOV / AVI) for `.thm`.
+    thm_original: Option<Option<i64>>,
+}
+
+impl SidecarParentBucket {
+    fn record(&mut self, aid: i64, ext: &str, role: &str) {
+        Self::merge_slot(&mut self.all, aid);
+        if is_thm_camera_original_parent(ext, role) {
+            Self::merge_slot(&mut self.thm_original, aid);
+        }
+    }
+
+    fn merge_slot(slot: &mut Option<Option<i64>>, aid: i64) {
+        match slot {
+            None => *slot = Some(Some(aid)),
+            Some(Some(prev)) if *prev == aid => {}
+            Some(_) => *slot = Some(None),
+        }
+    }
+
+    fn resolve_for_sidecar(&self, sidecar_ext: &str) -> Option<i64> {
+        if let Some(Some(aid)) = self.all {
+            return Some(aid);
+        }
+        if sidecar_ext.eq_ignore_ascii_case(".thm") {
+            if let Some(Some(aid)) = self.thm_original {
+                return Some(aid);
+            }
+        }
+        None
+    }
+}
+
 /// Fast O(1) indexed lookup for a parent asset in the same directory when ingesting a sidecar.
-/// Returns `Some(asset_id)` only if exactly one distinct parent asset matches (Fail Closed).
+/// Returns `Some(asset_id)` only if exactly one distinct parent asset matches (Fail Closed),
+/// with camera-original format preference (RAW / `.mov` / `.avi`) for `.thm` disambiguation.
 fn find_in_batch_sidecar_parent_asset(
     tx: &rusqlite::Transaction<'_>,
     item: &UpsertFileInput,
@@ -8701,7 +9213,7 @@ fn find_in_batch_sidecar_parent_asset(
     let target_dir = dir_key(&item.rel_path);
 
     let mut stmt = tx.prepare_cached(
-        "SELECT asset_id, rel_path
+        "SELECT asset_id, rel_path, ext, role
          FROM files
          WHERE file_stem IN (?1, ?2, ?3)
            AND storage_id = ?4
@@ -8711,22 +9223,25 @@ fn find_in_batch_sidecar_parent_asset(
     )?;
     let rows = stmt.query_map(
         params![parent_stem, stem_upper, stem_lower, item.storage_id],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        },
     )?;
 
-    let mut matched: Option<i64> = None;
+    let mut bucket = SidecarParentBucket::default();
     for row in rows {
-        let (aid, rel_path) = row?;
+        let (aid, rel_path, ext, role) = row?;
         if dir_key(&rel_path) != target_dir {
             continue;
         }
-        match matched {
-            None => matched = Some(aid),
-            Some(prev) if prev == aid => {}
-            Some(_) => return Ok(None), // Ambiguous
-        }
+        bucket.record(aid, &ext, &role);
     }
-    Ok(matched)
+    Ok(bucket.resolve_for_sidecar(&item.ext))
 }
 
 fn append_stats_asset_where(
@@ -13633,5 +14148,295 @@ mod tests {
             !joined.contains("USE TEMP B-TREE"),
             "expected no temp B-tree for GROUP BY content_id, got: {joined}"
         );
+    }
+
+    #[test]
+    fn thm_sidecar_prefers_camera_original_and_fails_closed_when_ambiguous() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+        let archive = StorageConfig {
+            id: "hdd_archive".into(),
+            root: PathBuf::from(r"F:\Photos"),
+            media: MediaType::Hdd,
+            tier: StorageTier::Archive,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc-hdd".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&archive, "pc", StorageStatus::Online).unwrap();
+        let run1 = db.start_scan_run(&archive.id, "full").unwrap();
+
+        let mk = |rel: &str,
+                  name: &str,
+                  stem: &str,
+                  ext: &str,
+                  kind: MediaKind,
+                  fmt: &str,
+                  role: FileRole,
+                  hash: &str| UpsertFileInput {
+            storage_id: archive.id.clone(),
+            rel_path: rel.into(),
+            file_name: name.into(),
+            file_stem: stem.into(),
+            ext: ext.into(),
+            byte_size: 4096,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: kind,
+            format: fmt.into(),
+            role,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: None,
+        };
+
+        // Case 1: MVI_4687.THM ingested BEFORE parents, with both MVI_4687.MOV and MVI_4687.mp4
+        // Case 2: MVI_5000.MOV + MVI_5000.mp4 ingested BEFORE MVI_5000.THM (in-batch resolution)
+        // Case 3: MVI_6000.MOV + MVI_6000.AVI + MVI_6000.THM (two camera-originals -> Fail Closed!)
+        // Case 4: MVI_7000.MOV + MVI_7000.mp4 + MVI_7000.xmp (.xmp stays Fail Closed!)
+        // Case 5: MVI_8000.mp4 + MVI_8000.THM (standalone mp4 -> links cleanly)
+        // Case 6: CRW_9000.CRW + unpaired CRW_9000.JPG + CRW_9000.THM (.THM prefers RAW)
+        let batch = vec![
+            mk("2012/2012_02_12/movie/MVI_4687.THM", "MVI_4687.THM", "MVI_4687", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm_4687"),
+            mk("2012/2012_02_12/movie/MVI_4687.MOV", "MVI_4687.MOV", "MVI_4687", ".mov", MediaKind::Video, "mov", FileRole::Original, "h_mov_4687"),
+            mk("2012/2012_02_12/movie/MVI_4687.mp4", "MVI_4687.mp4", "MVI_4687", ".mp4", MediaKind::Video, "mp4", FileRole::Original, "h_mp4_4687"),
+
+            mk("2012/2012_02_12/movie/MVI_5000.MOV", "MVI_5000.MOV", "MVI_5000", ".mov", MediaKind::Video, "mov", FileRole::Original, "h_mov_5000"),
+            mk("2012/2012_02_12/movie/MVI_5000.mp4", "MVI_5000.mp4", "MVI_5000", ".mp4", MediaKind::Video, "mp4", FileRole::Original, "h_mp4_5000"),
+            mk("2012/2012_02_12/movie/MVI_5000.THM", "MVI_5000.THM", "MVI_5000", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm_5000"),
+
+            mk("2012/2012_02_12/movie/MVI_6000.MOV", "MVI_6000.MOV", "MVI_6000", ".mov", MediaKind::Video, "mov", FileRole::Original, "h_mov_6000"),
+            mk("2012/2012_02_12/movie/MVI_6000.AVI", "MVI_6000.AVI", "MVI_6000", ".avi", MediaKind::Video, "avi", FileRole::Original, "h_avi_6000"),
+            mk("2012/2012_02_12/movie/MVI_6000.THM", "MVI_6000.THM", "MVI_6000", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm_6000"),
+
+            mk("2012/2012_02_12/movie/MVI_7000.MOV", "MVI_7000.MOV", "MVI_7000", ".mov", MediaKind::Video, "mov", FileRole::Original, "h_mov_7000"),
+            mk("2012/2012_02_12/movie/MVI_7000.mp4", "MVI_7000.mp4", "MVI_7000", ".mp4", MediaKind::Video, "mp4", FileRole::Original, "h_mp4_7000"),
+            mk("2012/2012_02_12/movie/MVI_7000.xmp", "MVI_7000.xmp", "MVI_7000", ".xmp", MediaKind::Other, "xmp", FileRole::Sidecar, "h_xmp_7000"),
+
+            mk("2012/2012_02_12/movie/MVI_8000.mp4", "MVI_8000.mp4", "MVI_8000", ".mp4", MediaKind::Video, "mp4", FileRole::Original, "h_mp4_8000"),
+            mk("2012/2012_02_12/movie/MVI_8000.THM", "MVI_8000.THM", "MVI_8000", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm_8000"),
+
+            mk("2004/2004_05_01/CRW_9000.CRW", "CRW_9000.CRW", "CRW_9000", ".crw", MediaKind::Raw, "crw", FileRole::Original, "h_crw_9000"),
+            mk("2004/2004_05_01/CRW_9000.JPG", "CRW_9000.JPG", "CRW_9000", ".jpg", MediaKind::Image, "jpeg", FileRole::Original, "h_jpg_9000"),
+            mk("2004/2004_05_01/CRW_9000.THM", "CRW_9000.THM", "CRW_9000", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm_9000"),
+        ];
+        db.upsert_scanned_batch(&batch, run1).unwrap();
+
+        let aid_of = |db: &Database, rel: &str| -> Option<i64> {
+            db.conn
+                .query_row(
+                    "SELECT asset_id FROM files WHERE rel_path = ?1",
+                    params![rel],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // In-batch resolution already linked MVI_5000.THM -> MVI_5000.MOV, MVI_8000.THM -> MVI_8000.mp4, CRW_9000.THM -> CRW_9000.CRW
+        assert_eq!(
+            aid_of(&db, "2012/2012_02_12/movie/MVI_5000.THM"),
+            aid_of(&db, "2012/2012_02_12/movie/MVI_5000.MOV")
+        );
+        assert_ne!(
+            aid_of(&db, "2012/2012_02_12/movie/MVI_5000.THM"),
+            aid_of(&db, "2012/2012_02_12/movie/MVI_5000.mp4")
+        );
+        assert_eq!(
+            aid_of(&db, "2012/2012_02_12/movie/MVI_8000.THM"),
+            aid_of(&db, "2012/2012_02_12/movie/MVI_8000.mp4")
+        );
+        assert_eq!(
+            aid_of(&db, "2004/2004_05_01/CRW_9000.THM"),
+            aid_of(&db, "2004/2004_05_01/CRW_9000.CRW")
+        );
+        // MVI_4687.THM was ingested before its parents -> still NULL until link_sidecar_files runs
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_4687.THM"), None);
+
+        // Post-scan link_sidecar_files links MVI_4687.THM -> MVI_4687.MOV, while keeping MVI_6000.THM & MVI_7000.xmp NULL
+        let rep = db.link_sidecar_files(&archive.id).unwrap();
+        assert_eq!(rep.linked, 1);
+        assert_eq!(rep.unmatched_or_ambiguous, 2);
+
+        assert_eq!(
+            aid_of(&db, "2012/2012_02_12/movie/MVI_4687.THM"),
+            aid_of(&db, "2012/2012_02_12/movie/MVI_4687.MOV")
+        );
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_6000.THM"), None);
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_7000.xmp"), None);
+    }
+
+    #[test]
+    fn video_derivatives_link_transcoded_mp4_to_original_mov_and_unlink_cleanly() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+        let archive = StorageConfig {
+            id: "hdd_archive".into(),
+            root: PathBuf::from(r"F:\Photos"),
+            media: MediaType::Hdd,
+            tier: StorageTier::Archive,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc-hdd".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&archive, "pc", StorageStatus::Online).unwrap();
+        let run1 = db.start_scan_run(&archive.id, "full").unwrap();
+
+        let mk_vid = |rel: &str,
+                      name: &str,
+                      stem: &str,
+                      ext: &str,
+                      fmt: &str,
+                      size: u64,
+                      hash: &str,
+                      captured_at: Option<&str>,
+                      duration_ms: Option<i64>,
+                      fps: Option<f64>| UpsertFileInput {
+            storage_id: archive.id.clone(),
+            rel_path: rel.into(),
+            file_name: name.into(),
+            file_stem: stem.into(),
+            ext: ext.into(),
+            byte_size: size,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Video,
+            format: fmt.into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                extractor: "test".into(),
+                captured_at: captured_at.map(str::to_string),
+                duration_ms,
+                fps,
+                ..Default::default()
+            }),
+        };
+
+        let batch = vec![
+            // Pair A: same dir, transcoded .mp4 lost captured_at (NULL) but has compatible duration_ms
+            mk_vid("2012/2012_02_12/movie/MVI_4687.MOV", "MVI_4687.MOV", "MVI_4687", ".mov", "mov", 50_000_000, "h_mov_4687", Some("2012-02-12T14:30:00"), Some(15_200), Some(29.97)),
+            mk_vid("2012/2012_02_12/movie/MVI_4687.mp4", "MVI_4687.mp4", "MVI_4687", ".mp4", "mp4", 12_000_000, "h_mp4_4687", None, Some(15_400), Some(29.97)),
+            UpsertFileInput {
+                storage_id: archive.id.clone(),
+                rel_path: "2012/2012_02_12/movie/MVI_4687.xmp".into(),
+                file_name: "MVI_4687.xmp".into(),
+                file_stem: "MVI_4687".into(),
+                ext: ".xmp".into(),
+                byte_size: 512,
+                mtime_ns: 1_700_000_000_000_000_000,
+                ctime_ns: None,
+                media_kind: MediaKind::Other,
+                format: "xmp".into(),
+                role: FileRole::Sidecar,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "h_xmp_4687".into(),
+                partial_hash: None,
+                metadata: None,
+            },
+
+            // Pair B: cross-dir export with exact captured_at + duration -> High confidence
+            mk_vid("2015/2015_08_01/MVI_1001.MOV", "MVI_1001.MOV", "MVI_1001", ".mov", "mov", 80_000_000, "h_mov_1001", Some("2015-08-01T11:00:00"), Some(30_000), Some(59.94)),
+            mk_vid("Export/MVI_1001_web.mp4", "MVI_1001_web.mp4", "MVI_1001_web", ".mp4", "mp4", 10_000_000, "h_mp4_1001", Some("2015-08-01T11:00:00"), Some(30_100), Some(29.97)),
+
+            // Non-match C: incompatible duration (60s vs 5s) must NOT link
+            mk_vid("2012/2012_02_12/movie/MVI_9999.MOV", "MVI_9999.MOV", "MVI_9999", ".mov", "mov", 90_000_000, "h_mov_9999", Some("2012-02-12T15:00:00"), Some(60_000), Some(29.97)),
+            mk_vid("2012/2012_02_12/movie/MVI_9999.mp4", "MVI_9999.mp4", "MVI_9999", ".mp4", "mp4", 3_000_000, "h_mp4_9999", None, Some(5_000), Some(29.97)),
+        ];
+        db.upsert_scanned_batch(&batch, run1).unwrap();
+
+        let aid_of = |db: &Database, rel: &str| -> Option<i64> {
+            db.conn
+                .query_row("SELECT asset_id FROM files WHERE rel_path = ?1", params![rel], |r| r.get(0))
+                .unwrap()
+        };
+        let mov_4687_aid = aid_of(&db, "2012/2012_02_12/movie/MVI_4687.MOV").unwrap();
+        let mp4_4687_aid = aid_of(&db, "2012/2012_02_12/movie/MVI_4687.mp4").unwrap();
+        assert_ne!(mov_4687_aid, mp4_4687_aid);
+        // .xmp is initially NULL because MOV and mp4 have different asset_ids
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_4687.xmp"), None);
+
+        // --raw-only (include_video_to_video = false) must skip video derivatives
+        let raw_only_plan = db
+            .plan_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: true,
+                include_jpeg_to_jpeg: false,
+                include_video_to_video: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(raw_only_plan.linked_assets, 0);
+
+        // Date filter `--year 2012` should still match MVI_4687.mp4 via target's captured_at
+        let year_2012_plan = db
+            .plan_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: true,
+                captured_from: Some("2012".into()),
+                captured_to: Some("2012".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(year_2012_plan.linked_assets, 1);
+        assert_eq!(year_2012_plan.matches[0].target_asset_id, mov_4687_aid);
+        assert_eq!(year_2012_plan.matches[0].derivative_asset_id, mp4_4687_aid);
+        assert_eq!(year_2012_plan.matches[0].confidence, DerivativeConfidence::Medium);
+        assert!(year_2012_plan.matches[0].evidence.starts_with("v2v:"));
+
+        // Full link merges Pair A and Pair B, skips Non-match C, and auto-links MVI_4687.xmp!
+        let link_rep = db
+            .link_derivative_jpegs(&DerivativeLinkOptions::default())
+            .unwrap();
+        assert_eq!(link_rep.linked_assets, 2);
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_4687.mp4"), Some(mov_4687_aid));
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_4687.xmp"), Some(mov_4687_aid));
+        assert_eq!(
+            aid_of(&db, "Export/MVI_1001_web.mp4"),
+            aid_of(&db, "2015/2015_08_01/MVI_1001.MOV")
+        );
+        assert_ne!(
+            aid_of(&db, "2012/2012_02_12/movie/MVI_9999.MOV"),
+            aid_of(&db, "2012/2012_02_12/movie/MVI_9999.mp4")
+        );
+
+        // Verify role = 'exported' on linked mp4 and unlink restores duration_ms / fps
+        let (mp4_fid, mp4_role): (i64, String) = db
+            .conn
+            .query_row(
+                "SELECT id, role FROM files WHERE rel_path = '2012/2012_02_12/movie/MVI_4687.mp4'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(mp4_role, "exported");
+
+        let (old_aid, new_aid, _, _) = db.unlink_derivative_file(mp4_fid).unwrap();
+        assert_eq!(old_aid, mov_4687_aid);
+        assert_ne!(new_aid, mov_4687_aid);
+        let (dur, fps): (Option<i64>, Option<f64>) = db
+            .conn
+            .query_row(
+                "SELECT duration_ms, fps FROM assets WHERE id = ?1",
+                params![new_aid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(dur, Some(15_400));
+        assert!((fps.unwrap() - 29.97).abs() < 0.01);
     }
 }
