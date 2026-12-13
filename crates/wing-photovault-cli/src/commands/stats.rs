@@ -18,31 +18,215 @@ use wing_photovault_db::{
     StorageCoverageReport,
 };
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct StatsOpts {
+/// Common filters and display/cache options shared across all `wingpv stats` categories.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StatsCommonOpts {
     pub(crate) show_percent: bool,
-    pub(crate) show_by_domain: bool,
-    pub(crate) show_by_format: bool,
-    pub(crate) show_by_camera: bool,
-    pub(crate) show_by_lens: bool,
-    pub(crate) show_all: bool,
-    pub(crate) show_by_year: bool,
-    pub(crate) show_gear_history: bool,
-    pub(crate) show_cost_per_shot: bool,
-    pub(crate) split_extenders: bool,
-    pub(crate) show_focal_dist: bool,
-    pub(crate) show_focal_35mm: bool,
     pub(crate) year: Option<String>,
     pub(crate) camera: Option<String>,
     pub(crate) lens: Option<String>,
+    pub(crate) no_cache: bool,
+    pub(crate) quiet: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StorageStatsRequest {
+    pub(crate) show_by_domain: bool,
+    pub(crate) show_by_format: bool,
+    pub(crate) show_coverage: bool,
+    pub(crate) coverage_by_bytes: bool,
+    pub(crate) export_coverage_svg: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GearStatsRequest {
+    pub(crate) show_gear_history: bool,
+    pub(crate) show_cost_per_shot: bool,
+    pub(crate) split_extenders: bool,
     pub(crate) export_timeline_svg: Option<PathBuf>,
     pub(crate) min_shots: i64,
     pub(crate) exclude_camera: Vec<String>,
-    pub(crate) show_coverage: bool,
-    pub(crate) export_coverage_svg: Option<PathBuf>,
-    pub(crate) coverage_by_bytes: bool,
-    pub(crate) no_cache: bool,
-    pub(crate) quiet: bool,
+}
+
+impl Default for GearStatsRequest {
+    fn default() -> Self {
+        Self {
+            show_gear_history: false,
+            show_cost_per_shot: false,
+            split_extenders: false,
+            export_timeline_svg: None,
+            min_shots: 100,
+            exclude_camera: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PhotosStatsRequest {
+    pub(crate) show_by_year: bool,
+    pub(crate) show_focal_dist: bool,
+    pub(crate) show_focal_35mm: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum StatsCategory {
+    #[default]
+    Summary,
+    Storage(StorageStatsRequest),
+    Gear(GearStatsRequest),
+    Photos(PhotosStatsRequest),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StatsRequest {
+    pub(crate) common: StatsCommonOpts,
+    pub(crate) category: StatsCategory,
+}
+
+impl StatsRequest {
+    /// Single conversion entry point from parsed CLI [`StatsArgs`] into a categorized [`StatsRequest`].
+    pub(crate) fn from_cli_args(args: StatsArgs, quiet: bool) -> Self {
+        let common = StatsCommonOpts {
+            show_percent: args.percent,
+            year: args.year,
+            camera: args.camera,
+            lens: args.lens,
+            no_cache: args.no_cache,
+            quiet,
+        };
+        let category = match args.subcommand {
+            None => StatsCategory::Summary,
+            Some(StatsSubcommand::Storage {
+                by_domain,
+                by_format,
+                coverage,
+                coverage_metric,
+                export_svg,
+            }) => {
+                let any_selected = by_domain || by_format || coverage || export_svg.is_some();
+                StatsCategory::Storage(StorageStatsRequest {
+                    show_by_domain: by_domain || !any_selected,
+                    show_by_format: by_format || !any_selected,
+                    show_coverage: coverage || !any_selected,
+                    coverage_by_bytes: matches!(coverage_metric, CoverageMetric::Bytes),
+                    export_coverage_svg: export_svg,
+                })
+            }
+            Some(StatsSubcommand::Gear {
+                history,
+                cost,
+                split_extenders,
+                export_svg,
+                min_shots,
+                exclude_camera,
+            }) => StatsCategory::Gear(GearStatsRequest {
+                show_gear_history: history,
+                show_cost_per_shot: cost,
+                split_extenders,
+                export_timeline_svg: export_svg,
+                min_shots,
+                exclude_camera,
+            }),
+            Some(StatsSubcommand::Photos {
+                by_year,
+                focal,
+                focal_35mm,
+            }) => {
+                let any_selected = by_year || focal || focal_35mm;
+                StatsCategory::Photos(PhotosStatsRequest {
+                    show_by_year: by_year || !any_selected,
+                    show_focal_dist: focal || !any_selected,
+                    show_focal_35mm: focal_35mm,
+                })
+            }
+        };
+        Self { common, category }
+    }
+
+    pub(crate) fn to_db_filter(&self) -> StatsFilter {
+        StatsFilter {
+            year: self.common.year.clone(),
+            camera: self.common.camera.clone(),
+            lens: self.common.lens.clone(),
+            split_extenders: self.split_extenders(),
+        }
+    }
+
+    pub(crate) fn show_by_domain(&self) -> bool {
+        matches!(&self.category, StatsCategory::Storage(s) if s.show_by_domain)
+    }
+
+    pub(crate) fn show_by_format(&self) -> bool {
+        matches!(&self.category, StatsCategory::Storage(s) if s.show_by_format)
+    }
+
+    pub(crate) fn show_by_camera(&self) -> bool {
+        matches!(&self.category, StatsCategory::Gear(_))
+    }
+
+    pub(crate) fn show_by_lens(&self) -> bool {
+        matches!(&self.category, StatsCategory::Gear(_))
+    }
+
+    pub(crate) fn show_by_year(&self) -> bool {
+        matches!(&self.category, StatsCategory::Photos(p) if p.show_by_year)
+    }
+
+    pub(crate) fn show_gear_history(&self) -> bool {
+        matches!(&self.category, StatsCategory::Gear(g) if g.show_gear_history)
+    }
+
+    pub(crate) fn show_cost_per_shot(&self) -> bool {
+        matches!(&self.category, StatsCategory::Gear(g) if g.show_cost_per_shot)
+    }
+
+    pub(crate) fn split_extenders(&self) -> bool {
+        matches!(&self.category, StatsCategory::Gear(g) if g.split_extenders)
+    }
+
+    pub(crate) fn show_focal_dist(&self) -> bool {
+        matches!(&self.category, StatsCategory::Photos(p) if p.show_focal_dist)
+    }
+
+    pub(crate) fn show_focal_35mm(&self) -> bool {
+        matches!(&self.category, StatsCategory::Photos(p) if p.show_focal_35mm)
+    }
+
+    pub(crate) fn show_coverage(&self) -> bool {
+        matches!(&self.category, StatsCategory::Storage(s) if s.show_coverage)
+    }
+
+    pub(crate) fn coverage_by_bytes(&self) -> bool {
+        matches!(&self.category, StatsCategory::Storage(s) if s.coverage_by_bytes)
+    }
+
+    pub(crate) fn export_coverage_svg(&self) -> Option<&Path> {
+        match &self.category {
+            StatsCategory::Storage(s) => s.export_coverage_svg.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn export_timeline_svg(&self) -> Option<&Path> {
+        match &self.category {
+            StatsCategory::Gear(g) => g.export_timeline_svg.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn min_shots(&self) -> i64 {
+        match &self.category {
+            StatsCategory::Gear(g) => g.min_shots,
+            _ => 100,
+        }
+    }
+
+    pub(crate) fn exclude_camera(&self) -> &[String] {
+        match &self.category {
+            StatsCategory::Gear(g) => &g.exclude_camera,
+            _ => &[],
+        }
+    }
 }
 
 pub(crate) fn calc_percent(part: i64, total: i64) -> f64 {
@@ -90,20 +274,16 @@ pub(crate) fn format_stats_text(
     gear_history: Option<&wing_photovault_db::GearHistoryReport>,
     focal_dist: Option<&FocalDistributionReport>,
     stats_cfg: &StatsConfig,
-    opts: &StatsOpts,
+    req: &StatsRequest,
 ) -> String {
     use std::fmt::Write as _;
 
-    let show_percent = opts.show_percent;
-    let show_cost = opts.show_cost_per_shot;
-    let show_domain = opts.show_by_domain || opts.show_all;
-    let show_format = opts.show_by_format || opts.show_all;
-    let show_camera =
-        opts.show_by_camera || opts.show_all || (opts.show_cost_per_shot && !opts.show_gear_history);
-    let show_lens = opts.show_by_lens
-        || opts.show_all
-        || (opts.show_cost_per_shot && !opts.show_gear_history)
-        || (opts.split_extenders && !opts.show_gear_history);
+    let show_percent = req.common.show_percent;
+    let show_cost = req.show_cost_per_shot();
+    let show_domain = req.show_by_domain();
+    let show_format = req.show_by_format();
+    let show_camera = req.show_by_camera();
+    let show_lens = req.show_by_lens();
     let currency = if stats_cfg.currency.trim().is_empty() {
         "JPY"
     } else {
@@ -112,13 +292,13 @@ pub(crate) fn format_stats_text(
 
     let mut out = String::new();
     let mut filter_parts: Vec<String> = Vec::new();
-    if let Some(y) = &opts.year {
+    if let Some(y) = &req.common.year {
         filter_parts.push(format!("year={y}"));
     }
-    if let Some(c) = &opts.camera {
+    if let Some(c) = &req.common.camera {
         filter_parts.push(format!("camera~\"{c}\""));
     }
-    if let Some(l) = &opts.lens {
+    if let Some(l) = &req.common.lens {
         filter_parts.push(format!("lens~\"{l}\""));
     }
     if !filter_parts.is_empty() {
@@ -246,7 +426,7 @@ pub(crate) fn format_stats_text(
     }
 
     if show_lens {
-        if opts.split_extenders {
+        if req.split_extenders() {
             let _ = writeln!(out, "\nBy Lens (Assets, split extenders):");
         } else {
             let _ = writeln!(out, "\nBy Lens (Assets):");
@@ -314,7 +494,7 @@ pub(crate) fn format_stats_text(
             );
         }
 
-        if opts.split_extenders {
+        if req.split_extenders() {
             let _ = writeln!(out, "\nLens Timeline (by first capture, split extenders):");
         } else {
             let _ = writeln!(out, "\nLens Timeline (by first capture):");
@@ -399,7 +579,7 @@ pub(crate) fn format_stats_text(
     }
 
     if let Some(fd) = focal_dist {
-        if opts.show_focal_dist {
+        if req.show_focal_dist() {
             let _ = writeln!(
                 out,
                 "\nFocal Length Distribution (Actual mm, Assets with EXIF focal length: {}):",
@@ -436,7 +616,7 @@ pub(crate) fn format_stats_text(
         }
 
         if let Some(eq) = &fd.equiv_35mm {
-            if opts.show_focal_35mm || eq.converted_non_ff_count > 0 {
+            if req.show_focal_35mm() || eq.converted_non_ff_count > 0 {
                 let _ = writeln!(
                     out,
                     "\nFocal Length Distribution (35mm Equivalent, resolved: {} / {}, non-FF converted: {}):",
@@ -498,7 +678,7 @@ pub(crate) fn format_stats_text(
                         eq.unresolved_cameras.join(", ")
                     );
                 }
-            } else if opts.show_focal_dist && eq.resolved_count > 0 {
+            } else if req.show_focal_dist() && eq.resolved_count > 0 {
                 let _ = writeln!(
                     out,
                     "\n35mm Equivalent: all {} resolved asset(s) are Full Frame (1.0x)",
@@ -560,7 +740,11 @@ impl<'a> SummaryCacheLoader<'a> {
     }
 }
 
-pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Result<()> {
+pub(crate) fn cmd_stats(
+    config_path: &Path,
+    req: StatsRequest,
+    format: OutputFormat,
+) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
@@ -570,23 +754,18 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
         db: &db,
         db_path: &cfg.general.db_path,
         db_gen: db.catalog_generation().unwrap_or(0),
-        no_cache: opts.no_cache,
-        quiet: opts.quiet,
+        no_cache: req.common.no_cache,
+        quiet: req.common.quiet,
     };
-    let filter = StatsFilter {
-        year: opts.year.clone(),
-        camera: opts.camera.clone(),
-        lens: opts.lens.clone(),
-        split_extenders: opts.split_extenders,
-    };
+    let filter = req.to_db_filter();
 
     let stats_key = filter.cache_key("stats", "");
     let report = cache.load_or_compute(&stats_key, "統計", || {
         db.stats_filtered_uncached(&filter)
     })?;
 
-    let need_year = opts.show_by_year || opts.export_timeline_svg.is_some();
-    let need_gear = opts.show_gear_history || opts.export_timeline_svg.is_some();
+    let need_year = req.show_by_year() || req.export_timeline_svg().is_some();
+    let need_gear = req.show_gear_history() || req.export_timeline_svg().is_some();
     let by_year = if need_year {
         let key = filter.cache_key("by_year", "");
         Some(cache.load_or_compute(&key, "年別統計", || db.stats_by_year_filtered(&filter))?)
@@ -603,7 +782,7 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
         None
     };
 
-    let focal_dist = if opts.show_focal_dist || opts.show_focal_35mm {
+    let focal_dist = if req.show_focal_dist() || req.show_focal_35mm() {
         let mut crop_pairs: Vec<String> = cfg
             .stats
             .camera_crop_factors
@@ -620,7 +799,7 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
         None
     };
 
-    let coverage = if opts.show_coverage || opts.export_coverage_svg.is_some() {
+    let coverage = if req.show_coverage() || req.export_coverage_svg().is_some() {
         Some(cache.load_or_compute("coverage", "ストレージカバレッジ", || {
             db.storage_coverage_matrix_uncached()
         })?)
@@ -629,8 +808,8 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
     };
 
     let mut coverage_svg_written_path: Option<String> = None;
-    if let (Some(cov_svg_path), Some(cov)) = (&opts.export_coverage_svg, &coverage) {
-        let metric = if opts.coverage_by_bytes {
+    if let (Some(cov_svg_path), Some(cov)) = (req.export_coverage_svg(), &coverage) {
+        let metric = if req.coverage_by_bytes() {
             CoverageSvgMetric::Bytes
         } else {
             CoverageSvgMetric::Count
@@ -694,12 +873,12 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
     }
 
     let mut svg_written_path: Option<String> = None;
-    if let Some(svg_path) = &opts.export_timeline_svg {
+    if let Some(svg_path) = req.export_timeline_svg() {
         let gh = gear_history.as_ref().unwrap();
         let ys = by_year.as_deref().unwrap_or(&[]);
-        let min_shots = opts.min_shots.max(1);
-        let excluded: Vec<String> = opts
-            .exclude_camera
+        let min_shots = req.min_shots().max(1);
+        let excluded: Vec<String> = req
+            .exclude_camera()
             .iter()
             .map(|s| s.to_ascii_lowercase())
             .collect();
@@ -734,7 +913,7 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
                 shots: l.assets,
                 active_days: l.active_days,
             };
-            if opts.split_extenders && is_extender_label(&l.name) {
+            if req.split_extenders() && is_extender_label(&l.name) {
                 extenders.push(bar);
             } else {
                 lenses.push(bar);
@@ -766,7 +945,7 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
             report.total_present_files,
             human_bytes(report.total_present_bytes.max(0) as u64),
             min_shots,
-            if opts.split_extenders { "  |  --split-extenders" } else { "" }
+            if req.split_extenders() { "  |  --split-extenders" } else { "" }
         );
 
         let svg = render_timeline_svg(&TimelineSvgInput {
@@ -787,21 +966,21 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
         eprintln!("Exported SVG timeline -> {}", svg_path.display());
     }
 
-    let show_percent = opts.show_percent;
-    let show_cost = opts.show_cost_per_shot;
-    let split_extenders = opts.split_extenders;
+    let show_percent = req.common.show_percent;
+    let show_cost = req.show_cost_per_shot();
+    let split_extenders = req.split_extenders();
     let currency = if cfg.stats.currency.trim().is_empty() {
         "JPY"
     } else {
         cfg.stats.currency.trim()
     };
 
-    let by_year_out = if opts.show_by_year {
+    let by_year_out = if req.show_by_year() {
         by_year.as_deref()
     } else {
         None
     };
-    let gear_history_out = if opts.show_gear_history {
+    let gear_history_out = if req.show_gear_history() {
         gear_history.as_ref()
     } else {
         None
@@ -1052,10 +1231,10 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
                     gear_history_out,
                     focal_dist.as_ref(),
                     &cfg.stats,
-                    &opts
+                    &req
                 )
             );
-            if opts.show_coverage {
+            if req.show_coverage() {
                 if let Some(cov) = &coverage {
                     println!("\nStorage Coverage & Overlap Matrix:");
                     println!(
@@ -1201,6 +1380,143 @@ mod tests {
             .load_or_compute("test:unsaved", "テスト", || Ok("computed-despite-save-err".to_string()))
             .unwrap();
         assert_eq!(v5, "computed-despite-save-err");
+    }
+
+    #[test]
+    fn stats_request_from_cli_args_maps_all_categories_and_defaults() {
+        // 1. Summary (no subcommand)
+        let summary = StatsRequest::from_cli_args(
+            StatsArgs {
+                subcommand: None,
+                percent: true,
+                year: Some("2025".into()),
+                camera: None,
+                lens: None,
+                no_cache: true,
+            },
+            true,
+        );
+        assert_eq!(summary.category, StatsCategory::Summary);
+        assert!(summary.common.show_percent);
+        assert!(summary.common.no_cache);
+        assert!(!summary.show_by_domain());
+        assert!(!summary.show_by_camera());
+        assert!(!summary.show_by_year());
+
+        // 2. Storage default (no flags -> domain + format + coverage all enabled)
+        let st_def = StatsRequest::from_cli_args(
+            StatsArgs {
+                subcommand: Some(StatsSubcommand::Storage {
+                    by_domain: false,
+                    by_format: false,
+                    coverage: false,
+                    coverage_metric: CoverageMetric::Assets,
+                    export_svg: None,
+                }),
+                percent: false,
+                year: None,
+                camera: None,
+                lens: None,
+                no_cache: false,
+            },
+            false,
+        );
+        assert!(st_def.show_by_domain());
+        assert!(st_def.show_by_format());
+        assert!(st_def.show_coverage());
+        assert!(!st_def.coverage_by_bytes());
+
+        // 3. Storage specific flag (only coverage + bytes + SVG)
+        let st_cov = StatsRequest::from_cli_args(
+            StatsArgs {
+                subcommand: Some(StatsSubcommand::Storage {
+                    by_domain: false,
+                    by_format: false,
+                    coverage: true,
+                    coverage_metric: CoverageMetric::Bytes,
+                    export_svg: Some(PathBuf::from("cov.svg")),
+                }),
+                percent: false,
+                year: None,
+                camera: None,
+                lens: None,
+                no_cache: false,
+            },
+            false,
+        );
+        assert!(!st_cov.show_by_domain());
+        assert!(!st_cov.show_by_format());
+        assert!(st_cov.show_coverage());
+        assert!(st_cov.coverage_by_bytes());
+        assert_eq!(st_cov.export_coverage_svg(), Some(Path::new("cov.svg")));
+
+        // 4. Gear
+        let gear = StatsRequest::from_cli_args(
+            StatsArgs {
+                subcommand: Some(StatsSubcommand::Gear {
+                    history: true,
+                    cost: true,
+                    split_extenders: true,
+                    export_svg: Some(PathBuf::from("tl.svg")),
+                    min_shots: 50,
+                    exclude_camera: vec!["iPhone".into()],
+                }),
+                percent: true,
+                year: None,
+                camera: Some("R5".into()),
+                lens: None,
+                no_cache: false,
+            },
+            false,
+        );
+        assert!(gear.show_by_camera());
+        assert!(gear.show_by_lens());
+        assert!(gear.show_gear_history());
+        assert!(gear.show_cost_per_shot());
+        assert!(gear.split_extenders());
+        assert_eq!(gear.min_shots(), 50);
+        assert_eq!(gear.exclude_camera(), &["iPhone".to_string()]);
+        assert_eq!(gear.export_timeline_svg(), Some(Path::new("tl.svg")));
+        assert!(gear.to_db_filter().split_extenders);
+
+        // 5. Photos default vs focal_35mm only
+        let photos_def = StatsRequest::from_cli_args(
+            StatsArgs {
+                subcommand: Some(StatsSubcommand::Photos {
+                    by_year: false,
+                    focal: false,
+                    focal_35mm: false,
+                }),
+                percent: false,
+                year: None,
+                camera: None,
+                lens: None,
+                no_cache: false,
+            },
+            false,
+        );
+        assert!(photos_def.show_by_year());
+        assert!(photos_def.show_focal_dist());
+        assert!(!photos_def.show_focal_35mm());
+
+        let photos_35 = StatsRequest::from_cli_args(
+            StatsArgs {
+                subcommand: Some(StatsSubcommand::Photos {
+                    by_year: false,
+                    focal: false,
+                    focal_35mm: true,
+                }),
+                percent: false,
+                year: None,
+                camera: None,
+                lens: None,
+                no_cache: false,
+            },
+            false,
+        );
+        assert!(!photos_35.show_by_year());
+        assert!(!photos_35.show_focal_dist());
+        assert!(photos_35.show_focal_35mm());
     }
 }
 
