@@ -18,6 +18,7 @@ use wing_photovault_core::model::{
     current_host_os, is_sidecar_extension, FileRole, ScanManifestRecord, StorageStatus,
 };
 use wing_photovault_core::scanner::{walk_storage_files, DiscoveredFile};
+use crate::storage_guard::resolve_expected_volume_id;
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
     Database, ScanRunSummary, UpsertFileInput,
@@ -147,10 +148,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             continue;
         }
 
-        let expected_vid = storage
-            .volume_id
-            .clone()
-            .or_else(|| db.get_storage_volume_id(&storage.id).ok().flatten());
+        let expected_vid = resolve_expected_volume_id(&db, storage);
         match verify_volume_identity(&storage.root, expected_vid.as_deref()) {
             VolumeCheck::Matched(_) => {}
             VolumeCheck::Unconstrained { detected } => {

@@ -9,7 +9,10 @@ use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::{safe_join_rel_path, verified_copy_file, CopyStatus};
 use wing_photovault_core::model::{current_host_os, HashAlgorithm, StorageTier};
 use wing_photovault_core::platform::{QUARANTINE_DIR_NAME, TRASH_DIR_NAME};
-use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
+use crate::storage_guard::{
+    assert_not_inside_protected_storage, canonicalize_nearest_existing, ensure_storage_online,
+    guard_storage, is_protected_storage, verify_storage_volume, StoragePolicy,
+};
 use wing_photovault_db::{
     Database, JournalEntryInput, RestoreCommitMode, TrashRecordInput, TrashRecordRow, TrashSummary,
     VaultRestoreDest,
@@ -172,106 +175,13 @@ impl ResolvedRestoreDest {
 
 /// Canonicalize the nearest existing ancestor of `path` and re-attach remaining components,
 /// so we can reliably detect whether a not-yet-created path falls inside a configured storage root.
-fn canonicalize_nearest_existing(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = abs.as_path();
-    loop {
-        if cur.exists() {
-            let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
-            for seg in missing_tail.into_iter().rev() {
-                base.push(seg);
-            }
-            return base;
-        }
-        match (cur.file_name(), cur.parent()) {
-            (Some(name), Some(parent)) => {
-                missing_tail.push(name.to_os_string());
-                cur = parent;
-            }
-            _ => return abs,
-        }
-    }
-}
-
-/// Check whether two paths refer to the exact same file on disk (handling Windows case-insensitivity,
-/// relative paths, `\\?\` prefixes, and symlink/junction aliases).
-pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        return ca == cb;
-    }
-    canonicalize_nearest_existing(a) == canonicalize_nearest_existing(b)
-}
-
-/// Fail-Closed guard: ensure `abs_path` does not fall inside ANY configured protected storage
-/// (`read_only`, `external`, or `tier = "backup"`), regardless of storage declaration order
-/// or nested/overlapping roots.
-pub(crate) fn assert_not_inside_protected_storage(
-    abs_path: &Path,
-    storages: &[StorageConfig],
-) -> Result<()> {
-    let probe_canon = canonicalize_nearest_existing(abs_path);
-    for st in storages {
-        if st.allows_mutation() && st.tier != StorageTier::Backup {
-            continue;
-        }
-        let root_canon = canonicalize_nearest_existing(&st.root);
-        if probe_canon.strip_prefix(&root_canon).is_ok() {
-            anyhow::bail!(
-                "refusing to restore into protected storage '{}' (tier={}, access_mode={}, backup_mode={}; Fail Closed)",
-                st.id,
-                st.tier,
-                st.access_mode,
-                st.backup_mode
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Verify that a storage is writable, online, and passes `.wing-volume-id` identity checks.
 fn verify_storage_writable_and_identity(
     db: &Database,
     st: &StorageConfig,
     role_label: &str,
 ) -> Result<()> {
-    if !st.allows_mutation() {
-        anyhow::bail!(
-            "{role_label} storage '{}' is read-only or external (Fail Closed)",
-            st.id
-        );
-    }
-    if !st.root.is_dir() {
-        anyhow::bail!(
-            "{role_label} storage '{}' is offline/inaccessible ({}; Fail Closed)",
-            st.id,
-            st.root.display()
-        );
-    }
-    let expected_vid = st
-        .volume_id
-        .clone()
-        .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-    match verify_volume_identity(&st.root, expected_vid.as_deref()) {
-        VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => Ok(()),
-        VolumeCheck::MissingMarker { expected } => anyhow::bail!(
-            "{role_label} storage '{}' is missing .wing-volume-id marker (expected '{}'; Fail Closed)",
-            st.id,
-            expected
-        ),
-        VolumeCheck::Mismatch { expected, found } => anyhow::bail!(
-            "{role_label} storage '{}' volume_id mismatch (expected '{}', found '{}'; Fail Closed)",
-            st.id,
-            expected,
-            found
-        ),
-    }
+    guard_storage(db, st, StoragePolicy::MutableStorage, role_label)
 }
 
 /// Parse `--to <DEST>` into either a Vault-managed target or an External local path.
@@ -327,7 +237,7 @@ pub(crate) fn parse_restore_to_spec(raw: &str, cfg: &Config) -> Result<ParsedRes
                 .replace('\\', "/")
                 .trim_matches('/')
                 .to_string();
-            let is_protected = !st.allows_mutation() || st.tier == StorageTier::Backup;
+            let is_protected = is_protected_storage(st);
             if is_protected {
                 if best_protected
                     .as_ref()
@@ -477,16 +387,7 @@ pub(crate) fn resolve_single_restore_dest(
             let Some(&st) = storage_map.get(orig_storage_id) else {
                 anyhow::bail!("original storage '{orig_storage_id}' not configured");
             };
-            if !st.allows_mutation() || st.tier == StorageTier::Backup || !st.root.is_dir() {
-                anyhow::bail!("original storage '{orig_storage_id}' is offline, backup, or read-only (Fail Closed)");
-            }
-            let expected_vid = st
-                .volume_id
-                .clone()
-                .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-            if !verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok() {
-                anyhow::bail!("original storage '{orig_storage_id}' volume_id check failed (Fail Closed)");
-            }
+            guard_storage(db, st, StoragePolicy::ManagedWrite, "original")?;
             let dst = safe_join_rel_path(&st.root, orig_rel_path, false)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             (
@@ -503,32 +404,7 @@ pub(crate) fn resolve_single_restore_dest(
             let Some(&st) = storage_map.get(storage_id.as_str()) else {
                 anyhow::bail!("destination storage '{storage_id}' not configured");
             };
-            if !st.allows_mutation() || st.tier == StorageTier::Backup {
-                anyhow::bail!(
-                    "refusing to restore into protected storage '{}' (tier={}, access_mode={}, backup_mode={}; Fail Closed)",
-                    st.id,
-                    st.tier,
-                    st.access_mode,
-                    st.backup_mode
-                );
-            }
-            if !st.root.is_dir() {
-                anyhow::bail!(
-                    "destination storage '{}' is offline/inaccessible ({}; Fail Closed)",
-                    st.id,
-                    st.root.display()
-                );
-            }
-            let expected_vid = st
-                .volume_id
-                .clone()
-                .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-            if !verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok() {
-                anyhow::bail!(
-                    "destination storage '{}' volume_id check failed (Fail Closed)",
-                    st.id
-                );
-            }
+            guard_storage(db, st, StoragePolicy::ManagedWrite, "destination")?;
 
             let existing_target = if rel_path.is_empty() {
                 st.root.clone()
@@ -1107,37 +983,10 @@ fn cmd_trash_put(
             continue;
         }
 
-        if !st.root.is_dir() {
-            anyhow::bail!(
-                "storage '{}' is offline/inaccessible ({}); refusing trash --put (Fail Closed)",
-                st.id,
-                st.root.display()
-            );
-        }
+        ensure_storage_online(st, "source")?;
 
         if verified_storages.insert(st.id.clone()) {
-            let expected_vid = st
-                .volume_id
-                .clone()
-                .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-            match verify_volume_identity(&st.root, expected_vid.as_deref()) {
-                VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
-                VolumeCheck::MissingMarker { expected } => {
-                    anyhow::bail!(
-                        "storage '{}' is missing .wing-volume-id marker (expected '{}'); refusing trash --put (Fail Closed)",
-                        st.id,
-                        expected
-                    );
-                }
-                VolumeCheck::Mismatch { expected, found } => {
-                    anyhow::bail!(
-                        "storage '{}' has wrong volume mounted (expected '{}', found '{}'); refusing trash --put (Fail Closed)",
-                        st.id,
-                        expected,
-                        found
-                    );
-                }
-            }
+            verify_storage_volume(&db, st, "source")?;
         }
 
         let abs_path = safe_join_rel_path(&st.root, &cand.rel_path, false)

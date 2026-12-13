@@ -3,6 +3,7 @@
 mod cli;
 mod commands;
 mod common;
+mod storage_guard;
 mod trash;
 mod ui;
 mod ux;

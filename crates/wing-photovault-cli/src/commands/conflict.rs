@@ -23,7 +23,10 @@ use wing_photovault_core::model::{
 use wing_photovault_core::platform::{
     QUARANTINE_DIR_NAME, TRASH_DIR_NAME,
 };
-use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
+use crate::storage_guard::{
+    check_storage_policy, ensure_storage_online, guard_storage, verify_storage_volume,
+    StoragePolicy,
+};
 use wing_photovault_db::{
     Database, JournalEntryInput, QuarantineRecordInput, TrashRecordInput,
 };
@@ -1415,43 +1418,7 @@ pub(crate) fn cmd_resolve_conflict(
         .iter()
         .find(|s| s.id == src_storage_id)
         .with_context(|| format!("source storage '{}' not found in config", src_storage_id))?;
-    if !src_storage.allows_mutation()
-        || src_storage.tier == StorageTier::Backup
-        || src_storage.backup_mode != BackupMode::None
-    {
-        anyhow::bail!(
-            "refusing to modify protected/backup storage '{}' (access_mode={:?}, tier={:?}, backup_mode={:?}); Fail Closed",
-            src_storage.id,
-            src_storage.access_mode,
-            src_storage.tier,
-            src_storage.backup_mode
-        );
-    }
-    if !src_storage.root.is_dir() {
-        anyhow::bail!(
-            "source storage '{}' is offline: {}",
-            src_storage.id,
-            src_storage.root.display()
-        );
-    }
-    match verify_volume_identity(&src_storage.root, src_storage.volume_id.as_deref()) {
-        VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
-        VolumeCheck::MissingMarker { expected } => {
-            anyhow::bail!(
-                "source storage '{}' missing volume_id marker (expected={}); Fail Closed",
-                src_storage.id,
-                expected
-            );
-        }
-        VolumeCheck::Mismatch { expected, found } => {
-            anyhow::bail!(
-                "source storage '{}' volume_id mismatch (expected={}, found={}); Fail Closed",
-                src_storage.id,
-                expected,
-                found
-            );
-        }
-    }
+    guard_storage(&db, src_storage, StoragePolicy::ConflictTarget, "source")?;
 
     let src_detail = db
         .get_file_conflict_detail(&src_storage_id, &src_rel_path)?
@@ -1520,31 +1487,7 @@ pub(crate) fn cmd_resolve_conflict(
                 .iter()
                 .find(|s| s.id == dst_st_id)
                 .with_context(|| format!("backup storage '{}' not found in config", dst_st_id))?;
-            if !dst_storage.root.is_dir() {
-                anyhow::bail!(
-                    "backup storage '{}' is offline: {}",
-                    dst_storage.id,
-                    dst_storage.root.display()
-                );
-            }
-            match verify_volume_identity(&dst_storage.root, dst_storage.volume_id.as_deref()) {
-                VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
-                VolumeCheck::MissingMarker { expected } => {
-                    anyhow::bail!(
-                        "backup storage '{}' missing volume_id marker (expected={}); Fail Closed",
-                        dst_storage.id,
-                        expected
-                    );
-                }
-                VolumeCheck::Mismatch { expected, found } => {
-                    anyhow::bail!(
-                        "backup storage '{}' volume_id mismatch (expected={}, found={}); Fail Closed",
-                        dst_storage.id,
-                        expected,
-                        found
-                    );
-                }
-            }
+            guard_storage(&db, dst_storage, StoragePolicy::ReadSource, "backup")?;
             let dst_detail = db
                 .get_file_conflict_detail(&dst_st_id, &dst_rel)?
                 .with_context(|| {
@@ -2090,74 +2033,15 @@ pub(crate) fn cmd_resolve_conflict_batch(
         .iter()
         .find(|s| s.id == src_storage_id)
         .with_context(|| format!("source storage '{}' not found in config", src_storage_id))?;
-    if !src_storage.allows_mutation()
-        || src_storage.tier == StorageTier::Backup
-        || src_storage.backup_mode != BackupMode::None
-    {
-        anyhow::bail!(
-            "refusing to modify protected/backup storage '{}' (access_mode={:?}, tier={:?}, backup_mode={:?}); Fail Closed",
-            src_storage.id,
-            src_storage.access_mode,
-            src_storage.tier,
-            src_storage.backup_mode
-        );
-    }
-    if !src_storage.root.is_dir() {
-        anyhow::bail!(
-            "source storage '{}' is offline: {}",
-            src_storage.id,
-            src_storage.root.display()
-        );
-    }
-    match verify_volume_identity(&src_storage.root, src_storage.volume_id.as_deref()) {
-        VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
-        VolumeCheck::MissingMarker { expected } => {
-            anyhow::bail!(
-                "source storage '{}' missing volume_id marker (expected={}); Fail Closed",
-                src_storage.id,
-                expected
-            );
-        }
-        VolumeCheck::Mismatch { expected, found } => {
-            anyhow::bail!(
-                "source storage '{}' volume_id mismatch (expected={}, found={}); Fail Closed",
-                src_storage.id,
-                expected,
-                found
-            );
-        }
-    }
+    check_storage_policy(src_storage, StoragePolicy::ConflictTarget, "source")?;
+    ensure_storage_online(src_storage, "source")?;
 
     let dst_storage = cfg
         .storages
         .iter()
         .find(|s| s.id == dst_storage_id)
         .with_context(|| format!("backup storage '{}' not found in config", dst_storage_id))?;
-    if !dst_storage.root.is_dir() {
-        anyhow::bail!(
-            "backup storage '{}' is offline: {}",
-            dst_storage.id,
-            dst_storage.root.display()
-        );
-    }
-    match verify_volume_identity(&dst_storage.root, dst_storage.volume_id.as_deref()) {
-        VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
-        VolumeCheck::MissingMarker { expected } => {
-            anyhow::bail!(
-                "backup storage '{}' missing volume_id marker (expected={}); Fail Closed",
-                dst_storage.id,
-                expected
-            );
-        }
-        VolumeCheck::Mismatch { expected, found } => {
-            anyhow::bail!(
-                "backup storage '{}' volume_id mismatch (expected={}, found={}); Fail Closed",
-                dst_storage.id,
-                expected,
-                found
-            );
-        }
-    }
+    ensure_storage_online(dst_storage, "backup")?;
 
     let quarantine_root: Option<PathBuf> = match args.mode {
         ResolveConflictMode::UseBackup => {
@@ -2184,6 +2068,8 @@ pub(crate) fn cmd_resolve_conflict_batch(
     } else {
         Database::open(&cfg.general.db_path)?
     };
+    verify_storage_volume(&db, src_storage, "source")?;
+    verify_storage_volume(&db, dst_storage, "backup")?;
 
     let sp = start_spinner(quiet, "同パス内容衝突をカタログから検索中...");
     let pairs = db.list_same_path_conflicts(
