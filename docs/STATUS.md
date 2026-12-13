@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-12-13
 - **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
-- ワークスペース117件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
+- ワークスペーステストとclippy成功。実画像コーパス1件は未実行。Mini UIは今回の検証対象外。
 
 > - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
@@ -15,6 +15,12 @@
 ### 標準集計の完全再生成
 
 [実DBコピーでの比較](benchmarks/full-summary-refresh.md)で、標準3集計の完全再生成は初回7.67秒から0.75秒に短縮し、4回とも2秒以内だった。Schema v10を維持した。
+
+### import の部分ハッシュ照合
+
+v10の照合改善を含む構成でワークスペース124件成功。部分ハッシュ不明時も完全ハッシュの確認候補に残す回帰テストを追加した。
+
+[サイズ・部分ハッシュ照合の比較](benchmarks/partial-hash-lookup.md)では、統計更新前の実DBコピーで部分ハッシュ照合22件が2.58秒から1.14 msになった。既存のサイズ索引から候補を絞る。Schema v10と完全ハッシュ検証の条件は維持した。
 
 ### A2 集計キャッシュの部分再生成（完全再生成の改善前）
 

@@ -1790,24 +1790,24 @@ impl Database {
         Ok(set)
     }
 
-    /// Fast O(log N) pre-filter via `idx_contents_size`: returns true if any present file
+    /// Pre-filter via `idx_contents_size`: returns true if any present file
     /// in the catalog has the exact same `byte_size`. If false, a content-hash match is impossible.
     pub fn has_present_content_size(&self, byte_size: u64) -> DbResult<bool> {
-        let exists: i64 = self.conn.query_row(
+        // Keep contents first in both probes. Without ANALYZE, SQLite can otherwise
+        // walk every present file before ruling out a single size or partial hash.
+        let mut stmt = self.conn.prepare_cached(
             "SELECT EXISTS(
                 SELECT 1
                 FROM contents c
-                JOIN files f ON f.content_id = c.id
+                CROSS JOIN files f ON f.content_id = c.id
                 WHERE c.byte_size = ?1
                   AND f.presence = 'present'
             )",
-            params![byte_size as i64],
-            |r| r.get(0),
         )?;
-        Ok(exists != 0)
+        Ok(stmt.query_row([byte_size as i64], |r| r.get(0))?)
     }
 
-    /// Fast O(log N) two-stage pre-filter via `idx_contents_size`:
+    /// Check same-size candidates via `idx_contents_size`:
     /// returns true if any present catalog entry with `byte_size` either matches `partial_hash`
     /// or has `partial_hash IS NULL` (Fail Closed fallback to full hash).
     pub fn has_present_content_size_and_partial(
@@ -1815,19 +1815,17 @@ impl Database {
         byte_size: u64,
         partial_hash: &str,
     ) -> DbResult<bool> {
-        let exists: i64 = self.conn.query_row(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT EXISTS(
                 SELECT 1
                 FROM contents c
-                JOIN files f ON f.content_id = c.id
+                CROSS JOIN files f ON f.content_id = c.id
                 WHERE c.byte_size = ?1
                   AND (c.partial_hash = ?2 OR c.partial_hash IS NULL)
                   AND f.presence = 'present'
             )",
-            params![byte_size as i64, partial_hash],
-            |r| r.get(0),
         )?;
-        Ok(exists != 0)
+        Ok(stmt.query_row(params![byte_size as i64, partial_hash], |r| r.get(0))?)
     }
 
     pub fn has_present_content_hash(
@@ -10113,6 +10111,42 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier};
+
+    #[test]
+    fn size_probes_require_a_present_copy_and_keep_unknown_partials() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(512).unwrap();
+        db.conn.execute_batch(
+            "UPDATE contents SET byte_size = 100, partial_hash = 'other';
+             UPDATE contents SET partial_hash = 'target' WHERE id = 1;
+             UPDATE contents SET byte_size = 200, partial_hash = NULL WHERE id = 2;
+             UPDATE files SET presence = 'missing' WHERE content_id IN (1, 2);",
+        ).unwrap();
+
+        for analyze in [false, true] {
+            if analyze {
+                db.conn.execute_batch("ANALYZE").unwrap();
+            }
+            assert!(db.has_present_content_size(100).unwrap());
+            assert!(db.has_present_content_size_and_partial(100, "other").unwrap());
+            assert!(!db.has_present_content_size_and_partial(100, "target").unwrap());
+            assert!(!db.has_present_content_size(200).unwrap());
+            assert!(!db.has_present_content_size_and_partial(200, "any").unwrap());
+            assert!(!db.has_present_content_size(300).unwrap());
+            assert!(!db.has_present_content_size_and_partial(300, "other").unwrap());
+
+            db.conn.execute_batch(
+                "UPDATE files SET presence = 'present' WHERE content_id IN (1, 2);",
+            ).unwrap();
+            assert!(db.has_present_content_size_and_partial(100, "target").unwrap());
+            assert!(!db.has_present_content_size_and_partial(100, "absent").unwrap());
+            assert!(db.has_present_content_size(200).unwrap());
+            assert!(db.has_present_content_size_and_partial(200, "any").unwrap());
+            db.conn.execute_batch(
+                "UPDATE files SET presence = 'missing' WHERE content_id IN (1, 2);",
+            ).unwrap();
+        }
+    }
 
     #[test]
     fn shares_content_and_asset_across_hot_and_backup_storages() {
