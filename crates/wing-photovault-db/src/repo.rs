@@ -1155,6 +1155,13 @@ pub struct CopyCandidateRow {
     pub hash_hex: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindPlan {
+    General,
+    DatedPrefix,
+    MatchingAssets,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FindPage {
     pub items: Vec<FindRow>,
@@ -6897,6 +6904,10 @@ impl Database {
                 limit: filter.limit,
                 cursor: filter.cursor.clone(),
                 storage_id: filter.storage_id.clone(),
+                // Both predicates are evaluated on assets before LIMIT. Sparse
+                // matches still fall back to the complete search below.
+                camera: filter.camera.clone(),
+                lens: filter.lens.clone(),
                 presence: filter.presence.clone(),
                 ..Default::default()
             };
@@ -6904,16 +6915,27 @@ impl Database {
                 && filter.presence.as_deref().is_none_or(|p| p.eq_ignore_ascii_case("present"))
                 && filter.cursor.as_ref().is_none_or(|c| !c.captured_at.is_empty())
             {
-                let page = self.query_find_page(filter, true)?;
+                let page = self.query_find_page(filter, FindPlan::DatedPrefix)?;
                 if page.has_more {
                     return Ok(page);
                 }
+                // A literal character cannot match the empty string produced
+                // by an unlinked file. Filter each asset once, including those
+                // without dates, before visiting its copies.
+                if [filter.camera.as_deref(), filter.lens.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| s.starts_with(char::is_alphanumeric))
+                {
+                    return self.query_find_page(filter, FindPlan::MatchingAssets);
+                }
             }
         }
-        self.query_find_page(filter, false)
+        self.query_find_page(filter, FindPlan::General)
     }
 
-    fn query_find_page(&self, filter: &FindFilter, dated_probe: bool) -> DbResult<FindPage> {
+    fn query_find_page(&self, filter: &FindFilter, plan: FindPlan) -> DbResult<FindPage> {
+        let dated_probe = plan == FindPlan::DatedPrefix;
         let projection = "f.id, f.asset_id, a.public_id, f.storage_id, f.rel_path, f.role,
                     COALESCE(c.format, f.ext), f.byte_size,
                     a.captured_at, a.camera_model, a.lens_model,
@@ -6942,6 +6964,10 @@ impl Database {
                        ORDER BY captured_at DESC LIMIT 1 OFFSET 2047
                    ), '')"
             )
+        } else if plan == FindPlan::MatchingAssets {
+            "SELECT f.id FROM assets a
+             CROSS JOIN files f INDEXED BY idx_files_asset_id ON f.asset_id = a.id
+             WHERE 1 = 1".to_owned()
         } else {
             format!(
                 "SELECT {} FROM files f
@@ -11630,6 +11656,44 @@ mod tests {
     }
 
     #[test]
+    fn gear_find_pages_match_full_search_across_date_cutoff() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(120).unwrap();
+        db.conn.execute_batch(
+            "UPDATE assets SET
+                camera_model = CASE WHEN id % 2 = 0 THEN 'Demo Camera' END,
+                lens_model = CASE WHEN id % 3 = 0 THEN 'Zoom 100' END,
+                captured_at = CASE WHEN id % 5 <> 0 THEN '2025-01-01' END;"
+        ).unwrap();
+        for (camera, lens) in [
+            (Some("cAm"), None),
+            (None, Some("OOM")),
+            (Some("cAm"), Some("OOM")),
+        ] {
+            let mut filter = FindFilter {
+                camera: camera.map(String::from),
+                lens: lens.map(String::from),
+                storage_id: Some("nas_backup_bench".into()),
+                ..Default::default()
+            };
+            let expected = db.find(&filter).unwrap();
+            assert!(expected.len() > 6);
+            assert!(expected.last().unwrap().captured_at.is_none());
+            filter.limit = Some(3);
+            assert!(db.query_find_page(&filter, FindPlan::DatedPrefix).unwrap().has_more);
+            for chunk in expected.chunks(3) {
+                let page = db.find_page(&filter).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&page.items).unwrap(),
+                    serde_json::to_value(chunk).unwrap()
+                );
+                filter.cursor = page.next_cursor.as_deref().map(|s| FindCursor::decode(s).unwrap());
+            }
+            assert!(filter.cursor.is_none());
+        }
+    }
+
+    #[test]
     fn find_probe_handles_cutoff_ties_and_sparse_matches() {
         let mut db = Database::open_in_memory().unwrap();
         db.seed_synthetic_benchmark(120).unwrap();
@@ -11682,6 +11746,8 @@ mod tests {
             FindFilter { presence: Some("corrupted".into()), ..Default::default() },
             FindFilter { storage_id: Some("ssd_hot_bench".into()), ..Default::default() },
             FindFilter { camera: Some("Canon".into()), lens: Some("100".into()), ..Default::default() },
+            FindFilter { camera: Some("%".into()), ..Default::default() },
+            FindFilter { lens: Some("missing-model".into()), ..Default::default() },
             FindFilter { format: Some("jpeg".into()), ..Default::default() },
             FindFilter { from_date: Some("2025-01-01".into()), ..Default::default() },
             FindFilter { to_date: Some("2024-12-31".into()), ..Default::default() },
