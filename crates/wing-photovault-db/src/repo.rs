@@ -13,8 +13,8 @@ use wing_photovault_core::metadata::{
     Focal35Source,
 };
 use wing_photovault_core::model::{
-    sidecar_parent_stem, ExtractedMetadata, FileRole, HashAlgorithm, MediaKind, Presence,
-    ScanManifestRecord, StorageStatus,
+    classify_extension, sidecar_parent_stem, ExtractedMetadata, FileRole, HashAlgorithm,
+    MediaKind, Presence, ScanManifestRecord, StorageStatus,
 };
 
 use crate::error::{DbError, DbResult};
@@ -90,10 +90,50 @@ pub struct PairReport {
     pub ambiguous_skipped: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SidecarConflict {
+    pub file_id: i64,
+    pub storage_id: String,
+    pub rel_path: String,
+    pub candidate_asset_id: i64,
+    pub existing_asset_ids: Vec<i64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SidecarLinkReport {
     pub linked: u64,
     pub unmatched_or_ambiguous: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<SidecarConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnlinkAffectedFile {
+    pub file_id: i64,
+    pub storage_id: String,
+    pub rel_path: String,
+    pub role: String,
+    pub presence: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnlinkDerivativePlan {
+    pub file_id: i64,
+    pub storage_id: String,
+    pub rel_path: String,
+    pub old_asset_id: i64,
+    pub content_id: Option<i64>,
+    pub affected_files: Vec<UnlinkAffectedFile>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnlinkDerivativeResult {
+    pub file_id: i64,
+    pub storage_id: String,
+    pub rel_path: String,
+    pub old_asset_id: i64,
+    pub new_asset_id: i64,
+    pub affected_files: Vec<UnlinkAffectedFile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -148,6 +188,8 @@ pub struct DerivativeLinkOptions {
     pub path_regex: Option<String>,
     /// Also link retouched/resized JPEG derivatives to original JPEG-only assets (when no RAW exists).
     pub include_jpeg_to_jpeg: bool,
+    /// Also link transcoded/exported video derivatives (e.g. `.mp4`) to original video assets (e.g. `.MOV`/`.AVI`).
+    pub include_video_to_video: bool,
     /// Minimum confidence level required to link/include a match (`Low` = all).
     pub min_confidence: DerivativeConfidence,
     /// Optional exact confidence filter (e.g., inspect or apply only `low` or `medium` matches).
@@ -170,6 +212,7 @@ impl Default for DerivativeLinkOptions {
             path_contains: None,
             path_regex: None,
             include_jpeg_to_jpeg: true,
+            include_video_to_video: true,
             min_confidence: DerivativeConfidence::Low,
             exact_confidence: None,
             evidence_contains: None,
@@ -206,6 +249,8 @@ pub struct DerivativeAmbiguousRow {
 pub struct DerivativeLinkReport {
     pub dry_run: bool,
     pub scanned_jpeg_assets: u64,
+    #[serde(default)]
+    pub scanned_video_assets: u64,
     pub linked_assets: u64,
     pub linked_files: u64,
     pub by_confidence: BTreeMap<String, u64>,
@@ -2069,7 +2114,7 @@ impl Database {
             //    - Media files reuse an existing asset for the same content (e.g. NAS backup) or
             //      perform O(1) indexed in-batch RAW+JPEG pairing.
             let asset_id: Option<i64> = if item.role == FileRole::Sidecar {
-                find_in_batch_sidecar_parent_asset(&tx, item)?
+                find_in_batch_sidecar_parent_asset(&tx, item, content_id)?
             } else {
                 let mut existing_asset_id: Option<i64> = tx.prepare_cached(
                     "SELECT asset_id FROM files WHERE content_id = ?1 AND asset_id IS NOT NULL LIMIT 1",
@@ -2479,13 +2524,17 @@ impl Database {
                 params![keep, absorb, now],
             )?;
 
-            // Re-point audit journal & quarantine records so FK constraints and Asset identity stay intact
+            // Re-point audit journal, quarantine & trash records so FK constraints and Asset identity stay intact
             tx.execute(
                 "UPDATE operation_journal SET asset_id = ?1 WHERE asset_id = ?2",
                 params![keep, absorb],
             )?;
             tx.execute(
                 "UPDATE quarantine_records SET asset_id = ?1 WHERE asset_id = ?2",
+                params![keep, absorb],
+            )?;
+            tx.execute(
+                "UPDATE trash_records SET asset_id = ?1 WHERE asset_id = ?2",
                 params![keep, absorb],
             )?;
 
@@ -2495,7 +2544,8 @@ impl Database {
                  WHERE id = ?1
                    AND NOT EXISTS (SELECT 1 FROM files WHERE asset_id = ?1)
                    AND NOT EXISTS (SELECT 1 FROM operation_journal WHERE asset_id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE asset_id = ?1)",
+                   AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE asset_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM trash_records WHERE asset_id = ?1)",
                 params![absorb],
             )?;
 
@@ -2515,13 +2565,17 @@ impl Database {
     /// Rules (Fail Closed):
     /// - Same directory (case-insensitive on Windows).
     /// - Case-insensitive match between `sidecar_parent_stem(sidecar.file_name)` and parent `file_stem`.
-    /// - Only links when all matching parent files resolve to exactly ONE distinct `asset_id`
+    /// - Links when all matching parent files resolve to exactly ONE distinct `asset_id`
     ///   (e.g. a single RAW/Video or a paired RAW+JPEG sharing the same `asset_id`).
-    /// - Orphaned or ambiguous sidecars remain `asset_id = NULL` (never creating bogus Assets).
+    /// - For `.thm` sidecars specifically, when multiple distinct `asset_id`s share the stem
+    ///   (e.g. camera-original `MVI_4687.MOV` alongside transcoded `MVI_4687.mp4`), prefer
+    ///   camera-original non-exported formats (RAW, `.mov`, `.avi`) if they resolve to a unique
+    ///   `asset_id`.
+    /// - Orphaned or still-ambiguous sidecars remain `asset_id = NULL` (never creating bogus Assets).
     pub fn link_sidecar_files(&mut self, storage_id: &str) -> DbResult<SidecarLinkReport> {
-        let unlinked: Vec<(i64, String, String)> = {
+        let unlinked: Vec<(i64, String, String, String, Option<i64>)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, rel_path, file_name
+                "SELECT id, rel_path, file_name, ext, content_id
                  FROM files
                  WHERE storage_id = ?1
                    AND presence = 'present'
@@ -2529,7 +2583,7 @@ impl Database {
                    AND asset_id IS NULL",
             )?;
             let rows = stmt.query_map(params![storage_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?;
             let mut out = Vec::new();
             for row in rows {
@@ -2542,11 +2596,11 @@ impl Database {
             return Ok(SidecarLinkReport::default());
         }
 
-        // Index parent assets by (dir_key, lowercase_stem) -> Option<i64> (None = ambiguous)
-        let mut parent_map: HashMap<(String, String), Option<i64>> = HashMap::new();
+        // Index parent assets by (dir_key, lowercase_stem) -> SidecarParentBucket
+        let mut parent_map: HashMap<(String, String), SidecarParentBucket> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT rel_path, file_stem, asset_id
+                "SELECT rel_path, file_stem, asset_id, ext, role
                  FROM files
                  WHERE storage_id = ?1
                    AND presence = 'present'
@@ -2558,35 +2612,105 @@ impl Database {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })?;
             for row in rows {
-                let (rel_path, stem, aid) = row?;
+                let (rel_path, stem, aid, ext, role) = row?;
                 let key = (dir_key(&rel_path), stem.to_ascii_lowercase());
+                parent_map.entry(key).or_default().record(aid, &ext, &role);
+            }
+        }
+
+        // Resolve candidate parent for each unlinked sidecar first, and collect content_ids
+        let mut resolved: Vec<(i64, String, Option<i64>, Option<i64>)> =
+            Vec::with_capacity(unlinked.len());
+        let mut content_ids: HashSet<i64> = HashSet::new();
+        for (file_id, rel_path, file_name, sidecar_ext, content_id) in unlinked {
+            let candidate = sidecar_parent_stem(&file_name).and_then(|parent_stem| {
+                let key = (dir_key(&rel_path), parent_stem.to_ascii_lowercase());
                 parent_map
-                    .entry(key)
-                    .and_modify(|existing| {
-                        if *existing != Some(aid) {
-                            *existing = None; // Ambiguous: multiple distinct parent assets
+                    .get(&key)
+                    .and_then(|bucket| bucket.resolve_for_sidecar(&sidecar_ext))
+            });
+            if candidate.is_some() {
+                if let Some(cid) = content_id {
+                    content_ids.insert(cid);
+                }
+            }
+            resolved.push((file_id, rel_path, content_id, candidate));
+        }
+
+        // Load existing non-null asset_ids across ALL storages for any involved content_id
+        // so linking a sidecar copy can never split one content across multiple Assets.
+        let mut existing_by_content: HashMap<i64, Vec<i64>> = HashMap::new();
+        if !content_ids.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT asset_id
+                 FROM files
+                 WHERE content_id = ?1
+                   AND asset_id IS NOT NULL
+                 ORDER BY asset_id ASC",
+            )?;
+            for cid in content_ids {
+                let aids: Vec<i64> = stmt
+                    .query_map(params![cid], |r| r.get::<_, i64>(0))?
+                    .collect::<Result<_, _>>()?;
+                if !aids.is_empty() {
+                    existing_by_content.insert(cid, aids);
+                }
+            }
+        }
+
+        // Also detect intra-call conflicts when two unlinked copies of the same content_id
+        // in this storage resolve to different candidate asset_ids.
+        let mut planned_by_content: HashMap<i64, Option<i64>> = HashMap::new();
+        for &(_, _, content_id, candidate) in &resolved {
+            if let (Some(cid), Some(cand_aid)) = (content_id, candidate) {
+                planned_by_content
+                    .entry(cid)
+                    .and_modify(|slot| {
+                        if *slot != Some(cand_aid) {
+                            *slot = None;
                         }
                     })
-                    .or_insert(Some(aid));
+                    .or_insert(Some(cand_aid));
             }
         }
 
         let mut updates: Vec<(i64, i64)> = Vec::new(); // (file_id, parent_asset_id)
         let mut report = SidecarLinkReport::default();
 
-        for (file_id, rel_path, file_name) in unlinked {
-            let Some(parent_stem) = sidecar_parent_stem(&file_name) else {
+        for (file_id, rel_path, content_id, candidate) in resolved {
+            let Some(parent_aid) = candidate else {
                 report.unmatched_or_ambiguous += 1;
                 continue;
             };
-            let key = (dir_key(&rel_path), parent_stem.to_ascii_lowercase());
-            match parent_map.get(&key) {
-                Some(Some(parent_aid)) => updates.push((file_id, *parent_aid)),
-                _ => report.unmatched_or_ambiguous += 1,
+            if let Some(cid) = content_id {
+                let mut conflicting: Vec<i64> = existing_by_content
+                    .get(&cid)
+                    .cloned()
+                    .unwrap_or_default();
+                let existing_conflict = conflicting.iter().any(|&aid| aid != parent_aid);
+                let intra_conflict = matches!(planned_by_content.get(&cid), Some(None));
+                if existing_conflict || intra_conflict {
+                    if intra_conflict && !conflicting.contains(&parent_aid) {
+                        conflicting.push(parent_aid);
+                        conflicting.sort_unstable();
+                    }
+                    report.unmatched_or_ambiguous += 1;
+                    report.conflicts.push(SidecarConflict {
+                        file_id,
+                        storage_id: storage_id.to_string(),
+                        rel_path,
+                        candidate_asset_id: parent_aid,
+                        existing_asset_ids: conflicting,
+                    });
+                    continue;
+                }
             }
+            updates.push((file_id, parent_aid));
         }
 
         if updates.is_empty() {
@@ -2657,12 +2781,17 @@ impl Database {
             shutter_speed_str: Option<String>,
             iso: Option<i64>,
             pixel_area: i64,
+            duration_ms: Option<i64>,
             has_curation: bool,
             has_raw: bool,
             has_jpeg: bool,
             has_video: bool,
             files: Vec<FileBrief>,
         }
+
+        let is_valid_captured_at = |ts: &str| -> bool {
+            ts.len() >= 19 && &ts[..4] >= "1970" && &ts[..4] <= "2999"
+        };
 
         let mut files_by_asset: HashMap<i64, Vec<FileBrief>> = HashMap::new();
         {
@@ -2698,22 +2827,20 @@ impl Database {
         let mut raw_by_ts: HashMap<String, Vec<AssetBrief>> = HashMap::new();
         let mut dng_only: Vec<AssetBrief> = Vec::new();
         let mut jpg_only: Vec<AssetBrief> = Vec::new();
+        let mut video_only: Vec<AssetBrief> = Vec::new();
 
         {
             let mut stmt = self.conn.prepare(
                 "SELECT id, captured_at, captured_subsec, camera_model, camera_serial,
                         focal_length_mm, f_number, shutter_speed_str, iso, width, height,
+                        duration_ms,
                         (CASE WHEN rating > 0 OR pick_status != 'unreviewed' OR is_favorite != 0 OR hot_pinned != 0 THEN 1 ELSE 0 END)
-                 FROM assets
-                 WHERE captured_at IS NOT NULL
-                   AND length(captured_at) >= 19
-                   AND substr(captured_at, 1, 4) >= '1970'
-                   AND substr(captured_at, 1, 4) <= '2999'",
+                 FROM assets",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
@@ -2723,13 +2850,14 @@ impl Database {
                     r.get::<_, Option<i64>>(8)?,
                     r.get::<_, Option<i64>>(9)?,
                     r.get::<_, Option<i64>>(10)?,
-                    r.get::<_, i64>(11)? != 0,
+                    r.get::<_, Option<i64>>(11)?,
+                    r.get::<_, i64>(12)? != 0,
                 ))
             })?;
             for row in rows {
                 let (
                     asset_id,
-                    captured_at,
+                    captured_at_opt,
                     captured_subsec,
                     camera_model,
                     camera_serial,
@@ -2739,6 +2867,7 @@ impl Database {
                     iso,
                     width,
                     height,
+                    duration_ms,
                     has_curation,
                 ) = row?;
                 let Some(mut files) = files_by_asset.remove(&asset_id) else {
@@ -2754,6 +2883,11 @@ impl Database {
                     .any(|f| f.format.eq_ignore_ascii_case("dng"));
                 let has_jpeg = files.iter().any(|f| f.format == "jpeg");
                 let has_video = files.iter().any(|f| f.media_kind == "video");
+                let captured_at = captured_at_opt.unwrap_or_default();
+                let valid_ts = is_valid_captured_at(&captured_at);
+                if !has_video && !valid_ts {
+                    continue;
+                }
                 let pixel_area = width.unwrap_or(0).saturating_mul(height.unwrap_or(0));
                 let brief = AssetBrief {
                     asset_id,
@@ -2766,18 +2900,21 @@ impl Database {
                     shutter_speed_str,
                     iso,
                     pixel_area,
+                    duration_ms,
                     has_curation,
                     has_raw,
                     has_jpeg,
                     has_video,
                     files,
                 };
-                if has_non_dng_raw {
+                if has_non_dng_raw && valid_ts {
                     raw_by_ts.entry(captured_at).or_default().push(brief);
-                } else if has_dng && !brief.has_video {
+                } else if has_dng && !brief.has_video && valid_ts {
                     dng_only.push(brief);
-                } else if brief.has_jpeg && !brief.has_video {
+                } else if brief.has_jpeg && !brief.has_video && valid_ts {
                     jpg_only.push(brief);
+                } else if brief.has_video && !brief.has_raw && !brief.has_jpeg {
+                    video_only.push(brief);
                 }
             }
         }
@@ -2985,6 +3122,7 @@ impl Database {
         let mut report = DerivativeLinkReport {
             dry_run: opts.dry_run,
             scanned_jpeg_assets: jpg_only.iter().filter(|j| in_storage_scope(j)).count() as u64,
+            scanned_video_assets: 0,
             ..Default::default()
         };
         let mut handled_ids: HashSet<i64> = HashSet::new();
@@ -3213,20 +3351,450 @@ impl Database {
             }
         }
 
+        // Phase 3: Video-only -> Video-only derivatives (e.g. transcoded `.mp4` -> original `.MOV`/`.AVI`)
+        if opts.include_video_to_video && video_only.len() >= 2 {
+            video_only.sort_by_key(|a| a.asset_id);
+
+            let in_video_path_scope = |v: &AssetBrief| -> bool {
+                v.files.iter().any(|f| {
+                    let storage_ok = match &opts.storage_id {
+                        Some(sid) => f.storage_id == *sid,
+                        None => true,
+                    };
+                    storage_ok
+                        && matches_rel_path_filter_with_regex(
+                            &f.rel_path,
+                            opts.path_prefix.as_deref(),
+                            opts.path_contains.as_deref(),
+                            compiled_path_regex.as_ref(),
+                        )
+                })
+            };
+
+            let in_video_date_scope = |cand: &AssetBrief, target: Option<&AssetBrief>| -> bool {
+                if date_from.is_none() && date_to.is_none() {
+                    return true;
+                }
+                let eff_ts = if is_valid_captured_at(&cand.captured_at) {
+                    Some(cand.captured_at.as_str())
+                } else {
+                    target
+                        .map(|t| t.captured_at.as_str())
+                        .filter(|s| is_valid_captured_at(s))
+                };
+                let Some(ts) = eff_ts else {
+                    return false;
+                };
+                if let Some(ref f) = date_from {
+                    if ts < f.as_str() {
+                        return false;
+                    }
+                }
+                if let Some(ref t) = date_to {
+                    if ts > t.as_str() {
+                        return false;
+                    }
+                }
+                true
+            };
+
+            report.scanned_video_assets = video_only
+                .iter()
+                .filter(|v| in_video_path_scope(v))
+                .count() as u64;
+
+            let video_container_rank = |a: &AssetBrief| -> u8 {
+                if a.files
+                    .iter()
+                    .any(|f| matches!(f.format.as_str(), "mov" | "avi"))
+                {
+                    0
+                } else if a.files.iter().any(|f| f.format == "mp4") {
+                    1
+                } else {
+                    2
+                }
+            };
+
+            let video_anchor_cmp = |a: &AssetBrief, b: &AssetBrief| -> std::cmp::Ordering {
+                let a_deriv = is_derivative_like_path(&primary_path(a));
+                let b_deriv = is_derivative_like_path(&primary_path(b));
+                let a_max_sz = a.files.iter().map(|f| f.byte_size).max().unwrap_or(0);
+                let b_max_sz = b.files.iter().map(|f| f.byte_size).max().unwrap_or(0);
+                b.has_curation
+                    .cmp(&a.has_curation)
+                    .then_with(|| a_deriv.cmp(&b_deriv))
+                    .then_with(|| video_container_rank(a).cmp(&video_container_rank(b)))
+                    .then_with(|| b.pixel_area.cmp(&a.pixel_area))
+                    .then_with(|| b_max_sz.cmp(&a_max_sz))
+                    .then_with(|| a.asset_id.cmp(&b.asset_id))
+            };
+
+            let opt_duration_compatible_if_both = |a: Option<i64>, b: Option<i64>| -> bool {
+                match (a, b) {
+                    (Some(da), Some(db)) if da > 0 && db > 0 => {
+                        let tol = ((da.max(db) as u64) / 20).max(2_000);
+                        da.abs_diff(db) <= tol
+                    }
+                    _ => true,
+                }
+            };
+
+            let is_video_compatible = |cand: &AssetBrief, anc: &AssetBrief| -> bool {
+                opt_eq_ci_if_both(&cand.camera_model, &anc.camera_model)
+                    && opt_serial_eq_if_both(&cand.camera_serial, &anc.camera_serial)
+                    && opt_duration_compatible_if_both(cand.duration_ms, anc.duration_ms)
+                    && !has_conflicting_camera_frame_stems(
+                        cand.files.iter().map(|f| f.file_stem.as_str()),
+                        anc.files.iter().map(|f| f.file_stem.as_str()),
+                    )
+            };
+
+            let shares_dir = |a: &AssetBrief, b: &AssetBrief| -> bool {
+                a.files.iter().any(|af| {
+                    let ad = dir_key(&af.rel_path);
+                    b.files.iter().any(|bf| dir_key(&bf.rel_path) == ad)
+                })
+            };
+
+            let video_stems_related = |cand: &AssetBrief, anc: &AssetBrief| -> bool {
+                cand.files.iter().any(|cf| {
+                    anc.files.iter().any(|af| {
+                        derivative_stem_matches(&cf.file_stem, &af.file_stem)
+                            || derivative_stem_matches(&af.file_stem, &cf.file_stem)
+                    })
+                })
+            };
+
+            let evaluate_video_evidence =
+                |cand: &AssetBrief,
+                 target: &AssetBrief,
+                 reason: &str|
+                 -> (DerivativeConfidence, String, Vec<String>, Vec<String>) {
+                    let is_wpv = reason == "video_to_video:wpv_asset_id";
+                    let ts_matched = is_valid_captured_at(&cand.captured_at)
+                        && is_valid_captured_at(&target.captured_at)
+                        && cand.captured_at == target.captured_at;
+                    let same_dir = shares_dir(cand, target);
+                    let serial_matched =
+                        cand.camera_serial.is_some() && target.camera_serial.is_some();
+                    let model_matched =
+                        cand.camera_model.is_some() && target.camera_model.is_some();
+                    let duration_matched = matches!(
+                        (cand.duration_ms, target.duration_ms),
+                        (Some(a), Some(b)) if a > 0 && b > 0
+                    );
+                    let stem_matched = video_stems_related(cand, target);
+                    let fmt_upgrade = video_container_rank(target) < video_container_rank(cand);
+
+                    let mut matched = Vec::new();
+                    if is_wpv {
+                        matched.push("wpv_id".to_string());
+                    }
+                    if ts_matched {
+                        matched.push("ts".to_string());
+                    }
+                    if same_dir {
+                        matched.push("same_dir".to_string());
+                    }
+                    if serial_matched {
+                        matched.push("serial".to_string());
+                    }
+                    if model_matched {
+                        matched.push("model".to_string());
+                    }
+                    if duration_matched {
+                        matched.push("duration".to_string());
+                    }
+                    if stem_matched {
+                        matched.push("stem".to_string());
+                    }
+                    if fmt_upgrade {
+                        matched.push("fmt".to_string());
+                    }
+
+                    let mut missing = Vec::new();
+                    if !ts_matched {
+                        missing.push("no-ts".to_string());
+                    }
+                    if !duration_matched {
+                        missing.push("no-duration".to_string());
+                    }
+                    if !model_matched {
+                        missing.push("no-model".to_string());
+                    }
+
+                    let confidence = if is_wpv
+                        || serial_matched
+                        || (ts_matched
+                            && stem_matched
+                            && (model_matched || duration_matched || same_dir))
+                    {
+                        DerivativeConfidence::High
+                    } else if (same_dir
+                        && stem_matched
+                        && (duration_matched || model_matched || fmt_upgrade))
+                        || (ts_matched && stem_matched)
+                    {
+                        DerivativeConfidence::Medium
+                    } else {
+                        DerivativeConfidence::Low
+                    };
+
+                    let evidence = if missing.is_empty() {
+                        format!("v2v:{}", matched.join("+"))
+                    } else {
+                        format!("v2v:{} ({})", matched.join("+"), missing.join(","))
+                    };
+                    (confidence, evidence, matched, missing)
+                };
+
+            let mut video_absorbed: HashSet<i64> = HashSet::new();
+            let mut record_video_match = |cand: &AssetBrief,
+                                          target: &AssetBrief,
+                                          reason: &str,
+                                          absorbed_set: &mut HashSet<i64>| {
+                let (confidence, evidence, matched_signals, missing_signals) =
+                    evaluate_video_evidence(cand, target, reason);
+                if !confidence_passes(confidence) {
+                    report.filtered_by_confidence += 1;
+                    return;
+                }
+                let ev_key = format!("[{}] {}", confidence.short_label().trim(), evidence);
+                if !evidence_passes(&ev_key) {
+                    report.filtered_by_evidence += 1;
+                    return;
+                }
+                absorbed_set.insert(cand.asset_id);
+                report.linked_assets += 1;
+                report.linked_files += cand.files.len() as u64;
+                *report
+                    .by_confidence
+                    .entry(confidence.as_str().to_string())
+                    .or_insert(0) += 1;
+                *report.by_evidence.entry(ev_key).or_insert(0) += 1;
+                *report.by_reason.entry(reason.to_string()).or_insert(0) += 1;
+                let display_ts = if is_valid_captured_at(&cand.captured_at) {
+                    cand.captured_at.clone()
+                } else {
+                    target.captured_at.clone()
+                };
+                report.matches.push(DerivativeMatchRow {
+                    derivative_asset_id: cand.asset_id,
+                    target_asset_id: target.asset_id,
+                    derivative_file_ids: cand.files.iter().map(|f| f.file_id).collect(),
+                    derivative_path: primary_path(cand),
+                    target_path: primary_path(target),
+                    captured_at: display_ts,
+                    match_reason: reason.to_string(),
+                    confidence,
+                    evidence,
+                    matched_signals,
+                    missing_signals,
+                });
+            };
+
+            // Priority 0: Exact WPV_<ASSETID> prefix embedded by `find --copy-to --unique-names`
+            let video_by_id: HashMap<i64, &AssetBrief> =
+                video_only.iter().map(|v| (v.asset_id, v)).collect();
+            for cand in &video_only {
+                if video_absorbed.contains(&cand.asset_id) || !in_video_path_scope(cand) {
+                    continue;
+                }
+                let wpv_target = cand
+                    .files
+                    .iter()
+                    .find_map(|vf| {
+                        wing_photovault_core::copy::parse_wpv_asset_id_from_name(&vf.file_stem)
+                    })
+                    .and_then(|aid| {
+                        if aid == cand.asset_id || video_absorbed.contains(&aid) {
+                            None
+                        } else {
+                            video_by_id.get(&aid).copied()
+                        }
+                    })
+                    .filter(|anc| is_video_compatible(cand, anc));
+                if let Some(target) = wpv_target {
+                    if in_video_date_scope(cand, Some(target)) {
+                        record_video_match(
+                            cand,
+                            target,
+                            "video_to_video:wpv_asset_id",
+                            &mut video_absorbed,
+                        );
+                    }
+                }
+            }
+
+            // Priority 1: Exact captured_at + stem match (cross-directory & cross-storage)
+            let mut vid_by_ts: HashMap<String, Vec<&AssetBrief>> = HashMap::new();
+            for v in &video_only {
+                if !video_absorbed.contains(&v.asset_id) && is_valid_captured_at(&v.captured_at) {
+                    vid_by_ts.entry(v.captured_at.clone()).or_default().push(v);
+                }
+            }
+            let mut vid_ts_keys: Vec<String> = vid_by_ts.keys().cloned().collect();
+            vid_ts_keys.sort();
+
+            for ts in vid_ts_keys {
+                let grp = &vid_by_ts[&ts];
+                if grp.len() < 2 {
+                    continue;
+                }
+                let mut ordered = grp.clone();
+                ordered.sort_by(|a, b| video_anchor_cmp(a, b));
+
+                for idx in 1..ordered.len() {
+                    let cand = ordered[idx];
+                    if video_absorbed.contains(&cand.asset_id) || !in_video_path_scope(cand) {
+                        continue;
+                    }
+                    let anchors: Vec<&AssetBrief> = ordered[..idx]
+                        .iter()
+                        .copied()
+                        .filter(|anc| !video_absorbed.contains(&anc.asset_id))
+                        .filter(|anc| is_video_compatible(cand, anc))
+                        .filter(|anc| video_stems_related(cand, anc))
+                        .collect();
+                    if anchors.len() == 1 {
+                        let target = anchors[0];
+                        if in_video_date_scope(cand, Some(target)) {
+                            record_video_match(
+                                cand,
+                                target,
+                                "video_to_video:timestamp+stem",
+                                &mut video_absorbed,
+                            );
+                        }
+                    } else if anchors.len() > 1 && in_video_date_scope(cand, None) {
+                        report.ambiguous_skipped += 1;
+                        if report.ambiguous_samples.len() < 20 {
+                            report.ambiguous_samples.push(DerivativeAmbiguousRow {
+                                derivative_asset_id: cand.asset_id,
+                                derivative_path: primary_path(cand),
+                                captured_at: cand.captured_at.clone(),
+                                candidate_paths: anchors
+                                    .iter()
+                                    .take(4)
+                                    .map(|c| primary_path(c))
+                                    .collect(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Priority 2: Same directory + stem match (handles transcoded `.mp4` with stripped/shifted `captured_at`)
+            let mut vid_by_dir: HashMap<String, Vec<&AssetBrief>> = HashMap::new();
+            for v in &video_only {
+                if video_absorbed.contains(&v.asset_id) {
+                    continue;
+                }
+                let mut seen_dirs: HashSet<String> = HashSet::new();
+                for f in &v.files {
+                    let dk = dir_key(&f.rel_path);
+                    if seen_dirs.insert(dk.clone()) {
+                        vid_by_dir.entry(dk).or_default().push(v);
+                    }
+                }
+            }
+            let mut vid_dir_keys: Vec<String> = vid_by_dir.keys().cloned().collect();
+            vid_dir_keys.sort();
+
+            for dk in vid_dir_keys {
+                let grp = &vid_by_dir[&dk];
+                if grp.len() < 2 {
+                    continue;
+                }
+                let mut ordered = grp.clone();
+                ordered.sort_by(|a, b| video_anchor_cmp(a, b));
+
+                for idx in 1..ordered.len() {
+                    let cand = ordered[idx];
+                    if video_absorbed.contains(&cand.asset_id) || !in_video_path_scope(cand) {
+                        continue;
+                    }
+                    let anchors: Vec<&AssetBrief> = ordered[..idx]
+                        .iter()
+                        .copied()
+                        .filter(|anc| !video_absorbed.contains(&anc.asset_id))
+                        .filter(|anc| is_video_compatible(cand, anc))
+                        .filter(|anc| video_stems_related(cand, anc))
+                        .filter(|anc| {
+                            let fmt_upgrade =
+                                video_container_rank(anc) < video_container_rank(cand);
+                            let deriv_path = is_derivative_like_path(&primary_path(cand));
+                            let suffixed_stem = cand.files.iter().any(|cf| {
+                                anc.files.iter().any(|af| {
+                                    !cf.file_stem.eq_ignore_ascii_case(&af.file_stem)
+                                        && derivative_stem_matches(&cf.file_stem, &af.file_stem)
+                                })
+                            });
+                            fmt_upgrade || deriv_path || suffixed_stem
+                        })
+                        .collect();
+                    if anchors.len() == 1 {
+                        let target = anchors[0];
+                        if in_video_date_scope(cand, Some(target)) {
+                            record_video_match(
+                                cand,
+                                target,
+                                "video_to_video:same_dir+stem",
+                                &mut video_absorbed,
+                            );
+                        }
+                    } else if anchors.len() > 1 && in_video_date_scope(cand, anchors.first().copied()) {
+                        report.ambiguous_skipped += 1;
+                        if report.ambiguous_samples.len() < 20 {
+                            report.ambiguous_samples.push(DerivativeAmbiguousRow {
+                                derivative_asset_id: cand.asset_id,
+                                derivative_path: primary_path(cand),
+                                captured_at: if is_valid_captured_at(&cand.captured_at) {
+                                    cand.captured_at.clone()
+                                } else {
+                                    anchors[0].captured_at.clone()
+                                },
+                                candidate_paths: anchors
+                                    .iter()
+                                    .take(4)
+                                    .map(|c| primary_path(c))
+                                    .collect(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(report)
     }
 
+    /// Preview unlinking a linked derivative (`role = 'exported'`) into a new independent logical Asset.
+    ///
+    /// Fail Closed: when multiple copies of the same `content_id` belong to the current Asset and
+    /// `all_copies` is `false`, refuses single-file unlinking and lists all affected copies so a
+    /// single content is never split across multiple Assets.
+    pub fn plan_unlink_derivative(
+        &self,
+        file_id: i64,
+        all_copies: bool,
+    ) -> DbResult<UnlinkDerivativePlan> {
+        resolve_unlink_derivative_plan(&self.conn, file_id, all_copies)
+    }
+
     /// Unlink a previously linked derivative (`role = 'exported'`) back into its own independent
-    /// logical Asset (`role = 'original'`) without touching disk.
-    pub fn unlink_derivative_file(&mut self, file_id: i64) -> DbResult<(i64, i64, String, String)> {
-        struct UnlinkTargetRow {
-            old_asset_opt: Option<i64>,
-            content_id_opt: Option<i64>,
-            storage_id: String,
-            rel_path: String,
-            role: String,
-            presence: String,
-        }
+    /// logical Asset without touching disk.
+    ///
+    /// When multiple copies share the same `content_id` on the current Asset, pass `all_copies = true`
+    /// to move all copies of that content atomically in one transaction (leaving other contents such as
+    /// original `.MOV` / `.THM` untouched on the old Asset). When `all_copies = false`, multi-copy
+    /// unlinking is refused (Fail Closed) with a list of all affected copies.
+    pub fn unlink_derivative_file_with_scope(
+        &mut self,
+        file_id: i64,
+        all_copies: bool,
+    ) -> DbResult<UnlinkDerivativeResult> {
         struct SeedMetaRow {
             captured_at: Option<String>,
             captured_subsec: Option<String>,
@@ -3242,63 +3810,22 @@ impl Database {
             iso: Option<i64>,
             width: Option<i64>,
             height: Option<i64>,
+            duration_ms: Option<i64>,
+            fps: Option<f64>,
         }
 
         let tx = self.conn.transaction()?;
-        let row = tx
-            .query_row(
-                "SELECT asset_id, content_id, storage_id, rel_path, role, presence
-                 FROM files
-                 WHERE id = ?1",
-                params![file_id],
-                |r| {
-                    Ok(UnlinkTargetRow {
-                        old_asset_opt: r.get(0)?,
-                        content_id_opt: r.get(1)?,
-                        storage_id: r.get(2)?,
-                        rel_path: r.get(3)?,
-                        role: r.get(4)?,
-                        presence: r.get(5)?,
-                    })
-                },
-            )
-            .optional()?;
-        let Some(UnlinkTargetRow {
-            old_asset_opt,
-            content_id_opt,
-            storage_id,
-            rel_path,
-            role,
-            presence,
-        }) = row
-        else {
-            return Err(DbError::InvalidInput(format!(
-                "file #{file_id} not found in catalog"
-            )));
-        };
-        if role != "exported" {
-            return Err(DbError::InvalidInput(format!(
-                "file #{file_id} ({storage_id}:{rel_path}) has role '{role}', not 'exported'"
-            )));
-        }
-        if presence != "present" {
-            return Err(DbError::InvalidInput(format!(
-                "file #{file_id} ({storage_id}:{rel_path}) is not present (presence={presence})"
-            )));
-        }
-        let old_asset_id = old_asset_opt.ok_or_else(|| {
-            DbError::InvalidInput(format!("file #{file_id} has no parent asset_id"))
-        })?;
+        let plan = resolve_unlink_derivative_plan(&tx, file_id, all_copies)?;
 
         let now = Utc::now().to_rfc3339();
         let new_public_id = Uuid::now_v7().to_string();
 
         // Seed the new independent asset from content_metadata when available
-        let meta_row = if let Some(cid) = content_id_opt {
+        let meta_row = if let Some(cid) = plan.content_id {
             tx.query_row(
                 "SELECT captured_at, captured_subsec, camera_make, camera_model, camera_serial,
                         lens_model_raw, lens_model, focal_length_mm, focal_length_35mm, f_number,
-                        shutter_speed_str, iso, width, height
+                        shutter_speed_str, iso, width, height, duration_ms, fps
                  FROM content_metadata
                  WHERE content_id = ?1
                  LIMIT 1",
@@ -3319,6 +3846,8 @@ impl Database {
                         iso: r.get(11)?,
                         width: r.get(12)?,
                         height: r.get(13)?,
+                        duration_ms: r.get(14)?,
+                        fps: r.get(15)?,
                     })
                 },
             )
@@ -3332,8 +3861,8 @@ impl Database {
                 "INSERT INTO assets (
                     public_id, captured_at, captured_subsec, camera_make, camera_model, camera_serial,
                     lens_model_raw, lens_model, focal_length_mm, focal_length_35mm, f_number,
-                    shutter_speed_str, iso, width, height, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+                    shutter_speed_str, iso, width, height, duration_ms, fps, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
                 params![
                     new_public_id,
                     m.captured_at,
@@ -3350,6 +3879,8 @@ impl Database {
                     m.iso,
                     m.width,
                     m.height,
+                    m.duration_ms,
+                    m.fps,
                     now
                 ],
             )?;
@@ -3361,13 +3892,68 @@ impl Database {
         }
         let new_asset_id = tx.last_insert_rowid();
 
-        tx.execute(
-            "UPDATE files SET asset_id = ?1, role = 'original', updated_at = ?2 WHERE id = ?3",
-            params![new_asset_id, now, file_id],
-        )?;
+        {
+            let mut upd = tx.prepare_cached(
+                "UPDATE files
+                 SET asset_id = ?1,
+                     role = CASE
+                         WHEN role = 'exported' AND (SELECT tier FROM storages WHERE id = files.storage_id) = 'backup' THEN 'backup'
+                         WHEN role = 'exported' THEN 'original'
+                         ELSE role
+                     END,
+                     updated_at = ?2
+                 WHERE id = ?3",
+            )?;
+            for af in &plan.affected_files {
+                upd.execute(params![new_asset_id, now, af.file_id])?;
+            }
+        }
+        if let Some(cid) = plan.content_id {
+            // Keep any trashed/quarantined copies of the same content aligned with the new Asset
+            // and restore their active `orig_role` from `exported` back to `original`/`backup`.
+            tx.execute(
+                "UPDATE trash_records
+                 SET asset_id = ?1,
+                     orig_role = CASE
+                         WHEN status = 'trashed' AND orig_role = 'exported'
+                              AND (SELECT tier FROM storages WHERE id = trash_records.orig_storage_id) = 'backup' THEN 'backup'
+                         WHEN status = 'trashed' AND orig_role = 'exported' THEN 'original'
+                         ELSE orig_role
+                     END
+                 WHERE content_id = ?2 AND asset_id = ?3",
+                params![new_asset_id, cid, plan.old_asset_id],
+            )?;
+            tx.execute(
+                "UPDATE quarantine_records
+                 SET asset_id = ?1,
+                     orig_role = CASE
+                         WHEN status = 'quarantined' AND orig_role = 'exported'
+                              AND (SELECT tier FROM storages WHERE id = quarantine_records.orig_storage_id) = 'backup' THEN 'backup'
+                         WHEN status = 'quarantined' AND orig_role = 'exported' THEN 'original'
+                         ELSE orig_role
+                     END
+                 WHERE content_id = ?2 AND asset_id = ?3",
+                params![new_asset_id, cid, plan.old_asset_id],
+            )?;
+        }
         bump_catalog_generation_conn(&tx)?;
         tx.commit()?;
-        Ok((old_asset_id, new_asset_id, storage_id, rel_path))
+        Ok(UnlinkDerivativeResult {
+            file_id: plan.file_id,
+            storage_id: plan.storage_id,
+            rel_path: plan.rel_path,
+            old_asset_id: plan.old_asset_id,
+            new_asset_id,
+            affected_files: plan.affected_files,
+        })
+    }
+
+    /// Unlink a single-copy linked derivative (`role = 'exported'`) back into its own independent
+    /// logical Asset (`role = 'original'`) without touching disk.
+    /// Refuses (Fail Closed) if multiple copies of the same content exist on the Asset.
+    pub fn unlink_derivative_file(&mut self, file_id: i64) -> DbResult<(i64, i64, String, String)> {
+        let res = self.unlink_derivative_file_with_scope(file_id, false)?;
+        Ok((res.old_asset_id, res.new_asset_id, res.storage_id, res.rel_path))
     }
 
     /// Link retouched/exported JPEG derivatives to their parent original Assets in the DB.
@@ -3383,8 +3969,21 @@ impl Database {
         }
 
         let now = Utc::now().to_rfc3339();
+        let mut affected_storages: HashSet<String> = HashSet::new();
         let tx = self.conn.transaction()?;
         for m in &report.matches {
+            {
+                let mut st_stmt = tx.prepare_cached(
+                    "SELECT DISTINCT storage_id FROM files WHERE asset_id IN (?1, ?2)",
+                )?;
+                let st_rows =
+                    st_stmt.query_map(params![m.target_asset_id, m.derivative_asset_id], |r| {
+                        r.get::<_, String>(0)
+                    })?;
+                for sr in st_rows {
+                    affected_storages.insert(sr?);
+                }
+            }
             // Preserve original Asset metadata; only backfill NULL columns from the absorbed asset
             tx.execute(
                 "UPDATE assets SET
@@ -3407,30 +4006,68 @@ impl Database {
                     orientation = COALESCE(orientation, (SELECT orientation FROM assets WHERE id = ?2)),
                     gps_lat = COALESCE(gps_lat, (SELECT gps_lat FROM assets WHERE id = ?2)),
                     gps_lon = COALESCE(gps_lon, (SELECT gps_lon FROM assets WHERE id = ?2)),
+                    duration_ms = COALESCE(duration_ms, (SELECT duration_ms FROM assets WHERE id = ?2)),
+                    fps = COALESCE(fps, (SELECT fps FROM assets WHERE id = ?2)),
                     updated_at = ?3
                  WHERE id = ?1",
                 params![m.target_asset_id, m.derivative_asset_id, now],
             )?;
 
-            // Re-point non-sidecar derivative files to target asset and mark role = 'exported'
+            // Re-point derivative files to target asset and mark active media rows `role = 'exported'`
+            // while preserving sidecar and hidden/lifecycle roles (`trashed`, `quarantined`, `deleted`)
+            // so pending trash/quarantine restores match `expected_hidden_role` cleanly.
             tx.execute(
                 "UPDATE files
                  SET asset_id = ?1,
-                     role = CASE WHEN role = 'sidecar' THEN 'sidecar' ELSE 'exported' END,
+                     role = CASE
+                         WHEN role IN ('sidecar', 'trashed', 'quarantined', 'deleted') THEN role
+                         ELSE 'exported'
+                     END,
                      updated_at = ?3
                  WHERE asset_id = ?2",
                 params![m.target_asset_id, m.derivative_asset_id, now],
             )?;
 
-            // Re-point audit journal & quarantine records from absorbed derivative asset -> target asset
+            // Re-point audit journal, quarantine & trash records from absorbed derivative asset -> target asset.
+            // Update active trash/quarantine `orig_role` to `'exported'` (except sidecars) so restoring them
+            // matches their sibling linked derivative copies.
             tx.execute(
                 "UPDATE operation_journal SET asset_id = ?1 WHERE asset_id = ?2",
                 params![m.target_asset_id, m.derivative_asset_id],
             )?;
             tx.execute(
-                "UPDATE quarantine_records SET asset_id = ?1 WHERE asset_id = ?2",
+                "UPDATE quarantine_records
+                 SET asset_id = ?1,
+                     orig_role = CASE
+                         WHEN status = 'quarantined' AND orig_role != 'sidecar' THEN 'exported'
+                         ELSE orig_role
+                     END
+                 WHERE asset_id = ?2",
                 params![m.target_asset_id, m.derivative_asset_id],
             )?;
+            tx.execute(
+                "UPDATE trash_records
+                 SET asset_id = ?1,
+                     orig_role = CASE
+                         WHEN status = 'trashed' AND orig_role != 'sidecar' THEN 'exported'
+                         ELSE orig_role
+                     END
+                 WHERE asset_id = ?2",
+                params![m.target_asset_id, m.derivative_asset_id],
+            )?;
+
+            // Fail Closed: abort the merge transaction if any active trashed record still points at the absorbed asset
+            let remaining_trashed: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM trash_records WHERE asset_id = ?1 AND status = 'trashed'",
+                params![m.derivative_asset_id],
+                |r| r.get(0),
+            )?;
+            if remaining_trashed > 0 {
+                return Err(DbError::InvalidInput(format!(
+                    "cannot merge derivative asset #{}: {} active trash record(s) still reference it",
+                    m.derivative_asset_id, remaining_trashed
+                )));
+            }
 
             // Clean up now-unreferenced absorbed asset row safely
             tx.execute(
@@ -3438,7 +4075,8 @@ impl Database {
                  WHERE id = ?1
                    AND NOT EXISTS (SELECT 1 FROM files WHERE asset_id = ?1)
                    AND NOT EXISTS (SELECT 1 FROM operation_journal WHERE asset_id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE asset_id = ?1)",
+                   AND NOT EXISTS (SELECT 1 FROM quarantine_records WHERE asset_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM trash_records WHERE asset_id = ?1)",
                 params![m.derivative_asset_id],
             )?;
         }
@@ -3446,6 +4084,13 @@ impl Database {
             bump_catalog_generation_conn(&tx)?;
         }
         tx.commit()?;
+
+        // Merging derivative assets can disambiguate previously-unlinked sidecars (`.thm`, `.xmp`)
+        let mut sorted_storages: Vec<String> = affected_storages.into_iter().collect();
+        sorted_storages.sort();
+        for sid in sorted_storages {
+            let _ = self.link_sidecar_files(&sid)?;
+        }
 
         Ok(report)
     }
@@ -8687,11 +9332,177 @@ fn find_in_batch_raw_jpeg_asset(
     Ok(matched_asset_id)
 }
 
+fn is_thm_camera_original_parent(ext: &str, role: &str) -> bool {
+    if role.eq_ignore_ascii_case("exported") {
+        return false;
+    }
+    let norm = ext.to_ascii_lowercase();
+    let (kind, fmt) = classify_extension(&norm);
+    kind == MediaKind::Raw || matches!(fmt, "mov" | "avi")
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SidecarParentBucket {
+    /// `None` = no candidate seen, `Some(Some(aid))` = unique parent, `Some(None)` = ambiguous
+    all: Option<Option<i64>>,
+    /// Same tracking restricted to camera-original non-exported formats (RAW / MOV / AVI) for `.thm`.
+    thm_original: Option<Option<i64>>,
+}
+
+impl SidecarParentBucket {
+    fn record(&mut self, aid: i64, ext: &str, role: &str) {
+        Self::merge_slot(&mut self.all, aid);
+        if is_thm_camera_original_parent(ext, role) {
+            Self::merge_slot(&mut self.thm_original, aid);
+        }
+    }
+
+    fn merge_slot(slot: &mut Option<Option<i64>>, aid: i64) {
+        match slot {
+            None => *slot = Some(Some(aid)),
+            Some(Some(prev)) if *prev == aid => {}
+            Some(_) => *slot = Some(None),
+        }
+    }
+
+    fn resolve_for_sidecar(&self, sidecar_ext: &str) -> Option<i64> {
+        if let Some(Some(aid)) = self.all {
+            return Some(aid);
+        }
+        if sidecar_ext.eq_ignore_ascii_case(".thm") {
+            if let Some(Some(aid)) = self.thm_original {
+                return Some(aid);
+            }
+        }
+        None
+    }
+}
+
+fn resolve_unlink_derivative_plan(
+    conn: &Connection,
+    file_id: i64,
+    all_copies: bool,
+) -> DbResult<UnlinkDerivativePlan> {
+    struct UnlinkTargetRow {
+        old_asset_opt: Option<i64>,
+        content_id_opt: Option<i64>,
+        storage_id: String,
+        rel_path: String,
+        role: String,
+        presence: String,
+    }
+
+    let row = conn
+        .query_row(
+            "SELECT asset_id, content_id, storage_id, rel_path, role, presence
+             FROM files
+             WHERE id = ?1",
+            params![file_id],
+            |r| {
+                Ok(UnlinkTargetRow {
+                    old_asset_opt: r.get(0)?,
+                    content_id_opt: r.get(1)?,
+                    storage_id: r.get(2)?,
+                    rel_path: r.get(3)?,
+                    role: r.get(4)?,
+                    presence: r.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(UnlinkTargetRow {
+        old_asset_opt,
+        content_id_opt,
+        storage_id,
+        rel_path,
+        role,
+        presence,
+    }) = row
+    else {
+        return Err(DbError::InvalidInput(format!(
+            "file #{file_id} not found in catalog"
+        )));
+    };
+    if role != "exported" {
+        return Err(DbError::InvalidInput(format!(
+            "file #{file_id} ({storage_id}:{rel_path}) has role '{role}', not 'exported'"
+        )));
+    }
+    if presence != "present" {
+        return Err(DbError::InvalidInput(format!(
+            "file #{file_id} ({storage_id}:{rel_path}) is not present (presence={presence})"
+        )));
+    }
+    let old_asset_id = old_asset_opt.ok_or_else(|| {
+        DbError::InvalidInput(format!("file #{file_id} has no parent asset_id"))
+    })?;
+
+    let affected_files: Vec<UnlinkAffectedFile> = if let Some(cid) = content_id_opt {
+        let mut stmt = conn.prepare(
+            "SELECT id, storage_id, rel_path, role, presence
+             FROM files
+             WHERE content_id = ?1
+               AND (asset_id = ?2 OR id = ?3)
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![cid, old_asset_id, file_id], |r| {
+                Ok(UnlinkAffectedFile {
+                    file_id: r.get(0)?,
+                    storage_id: r.get(1)?,
+                    rel_path: r.get(2)?,
+                    role: r.get(3)?,
+                    presence: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    } else {
+        vec![UnlinkAffectedFile {
+            file_id,
+            storage_id: storage_id.clone(),
+            rel_path: rel_path.clone(),
+            role,
+            presence,
+        }]
+    };
+
+    if affected_files.len() > 1 && !all_copies {
+        let copies_desc: Vec<String> = affected_files
+            .iter()
+            .map(|f| {
+                format!(
+                    "#{} {}:/{} (role={}, presence={})",
+                    f.file_id, f.storage_id, f.rel_path, f.role, f.presence
+                )
+            })
+            .collect();
+        return Err(DbError::InvalidInput(format!(
+            "refusing single-file unlink for file #{file_id} ({storage_id}:/{rel_path}): {} copies share the same content on asset #{old_asset_id} [{}]. Re-run with `--all-copies` to unlink all copies of this content together.",
+            affected_files.len(),
+            copies_desc.join(", ")
+        )));
+    }
+
+    Ok(UnlinkDerivativePlan {
+        file_id,
+        storage_id,
+        rel_path,
+        old_asset_id,
+        content_id: content_id_opt,
+        affected_files,
+    })
+}
+
 /// Fast O(1) indexed lookup for a parent asset in the same directory when ingesting a sidecar.
-/// Returns `Some(asset_id)` only if exactly one distinct parent asset matches (Fail Closed).
+/// Returns `Some(asset_id)` only if exactly one distinct parent asset matches (Fail Closed),
+/// with camera-original format preference (RAW / `.mov` / `.avi`) for `.thm` disambiguation.
+/// Also checks existing copies of the same `content_id` across storages and defers (`Ok(None)`)
+/// if any existing copy is already linked to a different `asset_id`.
 fn find_in_batch_sidecar_parent_asset(
     tx: &rusqlite::Transaction<'_>,
     item: &UpsertFileInput,
+    content_id: i64,
 ) -> DbResult<Option<i64>> {
     let Some(parent_stem) = sidecar_parent_stem(&item.file_name) else {
         return Ok(None);
@@ -8701,7 +9512,7 @@ fn find_in_batch_sidecar_parent_asset(
     let target_dir = dir_key(&item.rel_path);
 
     let mut stmt = tx.prepare_cached(
-        "SELECT asset_id, rel_path
+        "SELECT asset_id, rel_path, ext, role
          FROM files
          WHERE file_stem IN (?1, ?2, ?3)
            AND storage_id = ?4
@@ -8711,22 +9522,43 @@ fn find_in_batch_sidecar_parent_asset(
     )?;
     let rows = stmt.query_map(
         params![parent_stem, stem_upper, stem_lower, item.storage_id],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        },
     )?;
 
-    let mut matched: Option<i64> = None;
+    let mut bucket = SidecarParentBucket::default();
     for row in rows {
-        let (aid, rel_path) = row?;
+        let (aid, rel_path, ext, role) = row?;
         if dir_key(&rel_path) != target_dir {
             continue;
         }
-        match matched {
-            None => matched = Some(aid),
-            Some(prev) if prev == aid => {}
-            Some(_) => return Ok(None), // Ambiguous
+        bucket.record(aid, &ext, &role);
+    }
+    let Some(candidate_aid) = bucket.resolve_for_sidecar(&item.ext) else {
+        return Ok(None);
+    };
+
+    // Fail Closed: never split one sidecar content_id across multiple distinct Assets
+    let mut existing_stmt = tx.prepare_cached(
+        "SELECT DISTINCT asset_id
+         FROM files
+         WHERE content_id = ?1
+           AND asset_id IS NOT NULL",
+    )?;
+    let existing_rows = existing_stmt.query_map(params![content_id], |r| r.get::<_, i64>(0))?;
+    for er in existing_rows {
+        let existing_aid = er?;
+        if existing_aid != candidate_aid {
+            return Ok(None);
         }
     }
-    Ok(matched)
+    Ok(Some(candidate_aid))
 }
 
 fn append_stats_asset_where(
@@ -13633,5 +14465,877 @@ mod tests {
             !joined.contains("USE TEMP B-TREE"),
             "expected no temp B-tree for GROUP BY content_id, got: {joined}"
         );
+    }
+
+    #[test]
+    fn thm_sidecar_prefers_camera_original_and_fails_closed_when_ambiguous() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+        let archive = StorageConfig {
+            id: "hdd_archive".into(),
+            root: PathBuf::from(r"F:\Photos"),
+            media: MediaType::Hdd,
+            tier: StorageTier::Archive,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc-hdd".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&archive, "pc", StorageStatus::Online).unwrap();
+        let run1 = db.start_scan_run(&archive.id, "full").unwrap();
+
+        let mk = |rel: &str,
+                  name: &str,
+                  stem: &str,
+                  ext: &str,
+                  kind: MediaKind,
+                  fmt: &str,
+                  role: FileRole,
+                  hash: &str| UpsertFileInput {
+            storage_id: archive.id.clone(),
+            rel_path: rel.into(),
+            file_name: name.into(),
+            file_stem: stem.into(),
+            ext: ext.into(),
+            byte_size: 4096,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: kind,
+            format: fmt.into(),
+            role,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: None,
+        };
+
+        // Case 1: MVI_4687.THM ingested BEFORE parents, with both MVI_4687.MOV and MVI_4687.mp4
+        // Case 2: MVI_5000.MOV + MVI_5000.mp4 ingested BEFORE MVI_5000.THM (in-batch resolution)
+        // Case 3: MVI_6000.MOV + MVI_6000.AVI + MVI_6000.THM (two camera-originals -> Fail Closed!)
+        // Case 4: MVI_7000.MOV + MVI_7000.mp4 + MVI_7000.xmp (.xmp stays Fail Closed!)
+        // Case 5: MVI_8000.mp4 + MVI_8000.THM (standalone mp4 -> links cleanly)
+        // Case 6: CRW_9000.CRW + unpaired CRW_9000.JPG + CRW_9000.THM (.THM prefers RAW)
+        let batch = vec![
+            mk("2012/2012_02_12/movie/MVI_4687.THM", "MVI_4687.THM", "MVI_4687", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm_4687"),
+            mk("2012/2012_02_12/movie/MVI_4687.MOV", "MVI_4687.MOV", "MVI_4687", ".mov", MediaKind::Video, "mov", FileRole::Original, "h_mov_4687"),
+            mk("2012/2012_02_12/movie/MVI_4687.mp4", "MVI_4687.mp4", "MVI_4687", ".mp4", MediaKind::Video, "mp4", FileRole::Original, "h_mp4_4687"),
+
+            mk("2012/2012_02_12/movie/MVI_5000.MOV", "MVI_5000.MOV", "MVI_5000", ".mov", MediaKind::Video, "mov", FileRole::Original, "h_mov_5000"),
+            mk("2012/2012_02_12/movie/MVI_5000.mp4", "MVI_5000.mp4", "MVI_5000", ".mp4", MediaKind::Video, "mp4", FileRole::Original, "h_mp4_5000"),
+            mk("2012/2012_02_12/movie/MVI_5000.THM", "MVI_5000.THM", "MVI_5000", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm_5000"),
+
+            mk("2012/2012_02_12/movie/MVI_6000.MOV", "MVI_6000.MOV", "MVI_6000", ".mov", MediaKind::Video, "mov", FileRole::Original, "h_mov_6000"),
+            mk("2012/2012_02_12/movie/MVI_6000.AVI", "MVI_6000.AVI", "MVI_6000", ".avi", MediaKind::Video, "avi", FileRole::Original, "h_avi_6000"),
+            mk("2012/2012_02_12/movie/MVI_6000.THM", "MVI_6000.THM", "MVI_6000", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm_6000"),
+
+            mk("2012/2012_02_12/movie/MVI_7000.MOV", "MVI_7000.MOV", "MVI_7000", ".mov", MediaKind::Video, "mov", FileRole::Original, "h_mov_7000"),
+            mk("2012/2012_02_12/movie/MVI_7000.mp4", "MVI_7000.mp4", "MVI_7000", ".mp4", MediaKind::Video, "mp4", FileRole::Original, "h_mp4_7000"),
+            mk("2012/2012_02_12/movie/MVI_7000.xmp", "MVI_7000.xmp", "MVI_7000", ".xmp", MediaKind::Other, "xmp", FileRole::Sidecar, "h_xmp_7000"),
+
+            mk("2012/2012_02_12/movie/MVI_8000.mp4", "MVI_8000.mp4", "MVI_8000", ".mp4", MediaKind::Video, "mp4", FileRole::Original, "h_mp4_8000"),
+            mk("2012/2012_02_12/movie/MVI_8000.THM", "MVI_8000.THM", "MVI_8000", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm_8000"),
+
+            mk("2004/2004_05_01/CRW_9000.CRW", "CRW_9000.CRW", "CRW_9000", ".crw", MediaKind::Raw, "crw", FileRole::Original, "h_crw_9000"),
+            mk("2004/2004_05_01/CRW_9000.JPG", "CRW_9000.JPG", "CRW_9000", ".jpg", MediaKind::Image, "jpeg", FileRole::Original, "h_jpg_9000"),
+            mk("2004/2004_05_01/CRW_9000.THM", "CRW_9000.THM", "CRW_9000", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm_9000"),
+        ];
+        db.upsert_scanned_batch(&batch, run1).unwrap();
+
+        let aid_of = |db: &Database, rel: &str| -> Option<i64> {
+            db.conn
+                .query_row(
+                    "SELECT asset_id FROM files WHERE rel_path = ?1",
+                    params![rel],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // In-batch resolution already linked MVI_5000.THM -> MVI_5000.MOV, MVI_8000.THM -> MVI_8000.mp4, CRW_9000.THM -> CRW_9000.CRW
+        assert_eq!(
+            aid_of(&db, "2012/2012_02_12/movie/MVI_5000.THM"),
+            aid_of(&db, "2012/2012_02_12/movie/MVI_5000.MOV")
+        );
+        assert_ne!(
+            aid_of(&db, "2012/2012_02_12/movie/MVI_5000.THM"),
+            aid_of(&db, "2012/2012_02_12/movie/MVI_5000.mp4")
+        );
+        assert_eq!(
+            aid_of(&db, "2012/2012_02_12/movie/MVI_8000.THM"),
+            aid_of(&db, "2012/2012_02_12/movie/MVI_8000.mp4")
+        );
+        assert_eq!(
+            aid_of(&db, "2004/2004_05_01/CRW_9000.THM"),
+            aid_of(&db, "2004/2004_05_01/CRW_9000.CRW")
+        );
+        // MVI_4687.THM was ingested before its parents -> still NULL until link_sidecar_files runs
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_4687.THM"), None);
+
+        // Post-scan link_sidecar_files links MVI_4687.THM -> MVI_4687.MOV, while keeping MVI_6000.THM & MVI_7000.xmp NULL
+        let rep = db.link_sidecar_files(&archive.id).unwrap();
+        assert_eq!(rep.linked, 1);
+        assert_eq!(rep.unmatched_or_ambiguous, 2);
+
+        assert_eq!(
+            aid_of(&db, "2012/2012_02_12/movie/MVI_4687.THM"),
+            aid_of(&db, "2012/2012_02_12/movie/MVI_4687.MOV")
+        );
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_6000.THM"), None);
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_7000.xmp"), None);
+    }
+
+    #[test]
+    fn video_derivatives_link_transcoded_mp4_to_original_mov_and_unlink_cleanly() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+        let archive = StorageConfig {
+            id: "hdd_archive".into(),
+            root: PathBuf::from(r"F:\Photos"),
+            media: MediaType::Hdd,
+            tier: StorageTier::Archive,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc-hdd".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&archive, "pc", StorageStatus::Online).unwrap();
+        let run1 = db.start_scan_run(&archive.id, "full").unwrap();
+
+        let mk_vid = |rel: &str,
+                      name: &str,
+                      stem: &str,
+                      ext: &str,
+                      fmt: &str,
+                      size: u64,
+                      hash: &str,
+                      captured_at: Option<&str>,
+                      duration_ms: Option<i64>,
+                      fps: Option<f64>| UpsertFileInput {
+            storage_id: archive.id.clone(),
+            rel_path: rel.into(),
+            file_name: name.into(),
+            file_stem: stem.into(),
+            ext: ext.into(),
+            byte_size: size,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Video,
+            format: fmt.into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                extractor: "test".into(),
+                captured_at: captured_at.map(str::to_string),
+                duration_ms,
+                fps,
+                ..Default::default()
+            }),
+        };
+
+        let batch = vec![
+            // Pair A: same dir, transcoded .mp4 lost captured_at (NULL) but has compatible duration_ms
+            mk_vid("2012/2012_02_12/movie/MVI_4687.MOV", "MVI_4687.MOV", "MVI_4687", ".mov", "mov", 50_000_000, "h_mov_4687", Some("2012-02-12T14:30:00"), Some(15_200), Some(29.97)),
+            mk_vid("2012/2012_02_12/movie/MVI_4687.mp4", "MVI_4687.mp4", "MVI_4687", ".mp4", "mp4", 12_000_000, "h_mp4_4687", None, Some(15_400), Some(29.97)),
+            UpsertFileInput {
+                storage_id: archive.id.clone(),
+                rel_path: "2012/2012_02_12/movie/MVI_4687.xmp".into(),
+                file_name: "MVI_4687.xmp".into(),
+                file_stem: "MVI_4687".into(),
+                ext: ".xmp".into(),
+                byte_size: 512,
+                mtime_ns: 1_700_000_000_000_000_000,
+                ctime_ns: None,
+                media_kind: MediaKind::Other,
+                format: "xmp".into(),
+                role: FileRole::Sidecar,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: "h_xmp_4687".into(),
+                partial_hash: None,
+                metadata: None,
+            },
+
+            // Pair B: cross-dir export with exact captured_at + duration -> High confidence
+            mk_vid("2015/2015_08_01/MVI_1001.MOV", "MVI_1001.MOV", "MVI_1001", ".mov", "mov", 80_000_000, "h_mov_1001", Some("2015-08-01T11:00:00"), Some(30_000), Some(59.94)),
+            mk_vid("Export/MVI_1001_web.mp4", "MVI_1001_web.mp4", "MVI_1001_web", ".mp4", "mp4", 10_000_000, "h_mp4_1001", Some("2015-08-01T11:00:00"), Some(30_100), Some(29.97)),
+
+            // Non-match C: incompatible duration (60s vs 5s) must NOT link
+            mk_vid("2012/2012_02_12/movie/MVI_9999.MOV", "MVI_9999.MOV", "MVI_9999", ".mov", "mov", 90_000_000, "h_mov_9999", Some("2012-02-12T15:00:00"), Some(60_000), Some(29.97)),
+            mk_vid("2012/2012_02_12/movie/MVI_9999.mp4", "MVI_9999.mp4", "MVI_9999", ".mp4", "mp4", 3_000_000, "h_mp4_9999", None, Some(5_000), Some(29.97)),
+        ];
+        db.upsert_scanned_batch(&batch, run1).unwrap();
+
+        let aid_of = |db: &Database, rel: &str| -> Option<i64> {
+            db.conn
+                .query_row("SELECT asset_id FROM files WHERE rel_path = ?1", params![rel], |r| r.get(0))
+                .unwrap()
+        };
+        let mov_4687_aid = aid_of(&db, "2012/2012_02_12/movie/MVI_4687.MOV").unwrap();
+        let mp4_4687_aid = aid_of(&db, "2012/2012_02_12/movie/MVI_4687.mp4").unwrap();
+        assert_ne!(mov_4687_aid, mp4_4687_aid);
+        // .xmp is initially NULL because MOV and mp4 have different asset_ids
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_4687.xmp"), None);
+
+        // --raw-only (include_video_to_video = false) must skip video derivatives
+        let raw_only_plan = db
+            .plan_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: true,
+                include_jpeg_to_jpeg: false,
+                include_video_to_video: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(raw_only_plan.linked_assets, 0);
+
+        // Date filter `--year 2012` should still match MVI_4687.mp4 via target's captured_at
+        let year_2012_plan = db
+            .plan_derivative_jpegs(&DerivativeLinkOptions {
+                dry_run: true,
+                captured_from: Some("2012".into()),
+                captured_to: Some("2012".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(year_2012_plan.linked_assets, 1);
+        assert_eq!(year_2012_plan.matches[0].target_asset_id, mov_4687_aid);
+        assert_eq!(year_2012_plan.matches[0].derivative_asset_id, mp4_4687_aid);
+        assert_eq!(year_2012_plan.matches[0].confidence, DerivativeConfidence::Medium);
+        assert!(year_2012_plan.matches[0].evidence.starts_with("v2v:"));
+
+        // Full link merges Pair A and Pair B, skips Non-match C, and auto-links MVI_4687.xmp!
+        let link_rep = db
+            .link_derivative_jpegs(&DerivativeLinkOptions::default())
+            .unwrap();
+        assert_eq!(link_rep.linked_assets, 2);
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_4687.mp4"), Some(mov_4687_aid));
+        assert_eq!(aid_of(&db, "2012/2012_02_12/movie/MVI_4687.xmp"), Some(mov_4687_aid));
+        assert_eq!(
+            aid_of(&db, "Export/MVI_1001_web.mp4"),
+            aid_of(&db, "2015/2015_08_01/MVI_1001.MOV")
+        );
+        assert_ne!(
+            aid_of(&db, "2012/2012_02_12/movie/MVI_9999.MOV"),
+            aid_of(&db, "2012/2012_02_12/movie/MVI_9999.mp4")
+        );
+
+        // Verify role = 'exported' on linked mp4 and unlink restores duration_ms / fps
+        let (mp4_fid, mp4_role): (i64, String) = db
+            .conn
+            .query_row(
+                "SELECT id, role FROM files WHERE rel_path = '2012/2012_02_12/movie/MVI_4687.mp4'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(mp4_role, "exported");
+
+        let (old_aid, new_aid, _, _) = db.unlink_derivative_file(mp4_fid).unwrap();
+        assert_eq!(old_aid, mov_4687_aid);
+        assert_ne!(new_aid, mov_4687_aid);
+        let (dur, fps): (Option<i64>, Option<f64>) = db
+            .conn
+            .query_row(
+                "SELECT duration_ms, fps FROM assets WHERE id = ?1",
+                params![new_aid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(dur, Some(15_400));
+        assert!((fps.unwrap() - 29.97).abs() < 0.01);
+    }
+
+    #[test]
+    fn codex_pr41_unlink_multi_copy_refuses_single_and_moves_content_atomically() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+        let archive = StorageConfig {
+            id: "hdd_archive".into(),
+            root: PathBuf::from(r"F:\Photos"),
+            media: MediaType::Hdd,
+            tier: StorageTier::Archive,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc-hdd".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        let nas = StorageConfig {
+            id: "nas_backup".into(),
+            root: PathBuf::from(r"\\nas\photos"),
+            media: MediaType::Nas,
+            tier: StorageTier::Backup,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::Managed,
+            failure_domain: Some("nas-1".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&archive, "pc", StorageStatus::Online).unwrap();
+        db.upsert_storage(&nas, "pc", StorageStatus::Online).unwrap();
+        let run_a = db.start_scan_run(&archive.id, "full").unwrap();
+        let run_n = db.start_scan_run(&nas.id, "full").unwrap();
+
+        let mk_vid = |sid: &str, rel: &str, name: &str, ext: &str, fmt: &str, role: FileRole, hash: &str, ts: Option<&str>| UpsertFileInput {
+            storage_id: sid.into(),
+            rel_path: rel.into(),
+            file_name: name.into(),
+            file_stem: "MVI_4687".into(),
+            ext: ext.into(),
+            byte_size: 10_000_000,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Video,
+            format: fmt.into(),
+            role,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                extractor: "test".into(),
+                captured_at: ts.map(str::to_string),
+                duration_ms: Some(15_000),
+                fps: Some(29.97),
+                ..Default::default()
+            }),
+        };
+
+        db.upsert_scanned_batch(
+            &[
+                mk_vid("hdd_archive", "2012/2012_02_12/movie/MVI_4687.MOV", "MVI_4687.MOV", ".mov", "mov", FileRole::Original, "h_mov", Some("2012-02-12T18:44:34")),
+                mk_vid("hdd_archive", "2012/2012_02_12/movie/MVI_4687.mp4", "MVI_4687.mp4", ".mp4", "mp4", FileRole::Original, "h_mp4", None),
+                UpsertFileInput {
+                    storage_id: "hdd_archive".into(),
+                    rel_path: "2012/2012_02_12/movie/MVI_4687.THM".into(),
+                    file_name: "MVI_4687.THM".into(),
+                    file_stem: "MVI_4687".into(),
+                    ext: ".thm".into(),
+                    byte_size: 4096,
+                    mtime_ns: 1_700_000_000_000_000_000,
+                    ctime_ns: None,
+                    media_kind: MediaKind::Other,
+                    format: "thm".into(),
+                    role: FileRole::Sidecar,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: "h_thm".into(),
+                    partial_hash: None,
+                    metadata: None,
+                },
+            ],
+            run_a,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[mk_vid("nas_backup", "2012/2012_02_12/movie/MVI_4687.mp4", "MVI_4687.mp4", ".mp4", "mp4", FileRole::Backup, "h_mp4", None)],
+            run_n,
+        )
+        .unwrap();
+
+        let link_rep = db.link_derivative_jpegs(&DerivativeLinkOptions::default()).unwrap();
+        assert_eq!(link_rep.linked_assets, 1);
+
+        let (mov_aid, mp4_a_fid, mp4_n_fid, mp4_cid): (i64, i64, i64, i64) = {
+            let mov_aid: i64 = db.conn.query_row("SELECT asset_id FROM files WHERE rel_path LIKE '%MVI_4687.MOV'", [], |r| r.get(0)).unwrap();
+            let (mp4_a_fid, mp4_cid): (i64, i64) = db.conn.query_row("SELECT id, content_id FROM files WHERE storage_id = 'hdd_archive' AND ext = '.mp4'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let mp4_n_fid: i64 = db.conn.query_row("SELECT id FROM files WHERE storage_id = 'nas_backup' AND ext = '.mp4'", [], |r| r.get(0)).unwrap();
+            (mov_aid, mp4_a_fid, mp4_n_fid, mp4_cid)
+        };
+
+        // Single-file unlink must fail closed and report both affected copies
+        let err = db.unlink_derivative_file(mp4_a_fid).unwrap_err().to_string();
+        assert!(err.contains("--all-copies"), "expected --all-copies hint, got: {err}");
+        assert!(err.contains(&format!("#{mp4_a_fid}")));
+        assert!(err.contains(&format!("#{mp4_n_fid}")));
+
+        // Content-unit unlink (`all_copies = true`) moves both MP4 copies atomically and keeps MOV + THM on mov_aid
+        let res = db.unlink_derivative_file_with_scope(mp4_a_fid, true).unwrap();
+        assert_eq!(res.old_asset_id, mov_aid);
+        assert_ne!(res.new_asset_id, mov_aid);
+        assert_eq!(res.affected_files.len(), 2);
+
+        let distinct_mp4_assets: i64 = db.conn.query_row(
+            "SELECT COUNT(DISTINCT asset_id) FROM files WHERE content_id = ?1",
+            params![mp4_cid],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(distinct_mp4_assets, 1);
+
+        let (a_aid, a_role): (i64, String) = db.conn.query_row("SELECT asset_id, role FROM files WHERE id = ?1", params![mp4_a_fid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let (n_aid, n_role): (i64, String) = db.conn.query_row("SELECT asset_id, role FROM files WHERE id = ?1", params![mp4_n_fid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(a_aid, res.new_asset_id);
+        assert_eq!(a_role, "original");
+        assert_eq!(n_aid, res.new_asset_id);
+        assert_eq!(n_role, "backup");
+
+        // MOV and THM stay untouched on the original MOV asset
+        let mov_after: i64 = db.conn.query_row("SELECT asset_id FROM files WHERE ext = '.mov'", [], |r| r.get(0)).unwrap();
+        let thm_after: i64 = db.conn.query_row("SELECT asset_id FROM files WHERE ext = '.thm'", [], |r| r.get(0)).unwrap();
+        assert_eq!(mov_after, mov_aid);
+        assert_eq!(thm_after, mov_aid);
+    }
+
+    #[test]
+    fn codex_pr41_thm_cross_copy_conflict_defers_and_reports_details() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+        let make_st = |id: &str| StorageConfig {
+            id: id.into(),
+            root: PathBuf::from(format!(r"\\nas\{id}")),
+            media: MediaType::Nas,
+            tier: StorageTier::Backup,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::Managed,
+            failure_domain: Some(id.into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        let nas_a = make_st("nas_a");
+        let nas_b = make_st("nas_b");
+        db.upsert_storage(&nas_a, "pc", StorageStatus::Online).unwrap();
+        db.upsert_storage(&nas_b, "pc", StorageStatus::Online).unwrap();
+        let run_a = db.start_scan_run(&nas_a.id, "full").unwrap();
+        let run_b = db.start_scan_run(&nas_b.id, "full").unwrap();
+
+        let mk = |sid: &str, name: &str, ext: &str, kind: MediaKind, fmt: &str, role: FileRole, hash: &str, ts: Option<&str>| UpsertFileInput {
+            storage_id: sid.into(),
+            rel_path: format!("2012/2012_02_12/movie/{name}"),
+            file_name: name.into(),
+            file_stem: "MVI_4687".into(),
+            ext: ext.into(),
+            byte_size: 4096,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: kind,
+            format: fmt.into(),
+            role,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: if kind == MediaKind::Video {
+                Some(ExtractedMetadata {
+                    extractor: "test".into(),
+                    captured_at: ts.map(str::to_string),
+                    duration_ms: Some(15_000),
+                    ..Default::default()
+                })
+            } else {
+                None
+            },
+        };
+
+        // nas_a has MP4 registered first (no MOV) -> THM links to mp4_aid
+        db.upsert_scanned_batch(
+            &[
+                mk("nas_a", "MVI_4687.mp4", ".mp4", MediaKind::Video, "mp4", FileRole::Backup, "h_mp4", None),
+                mk("nas_a", "MVI_4687.THM", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm", None),
+            ],
+            run_a,
+        )
+        .unwrap();
+
+        let mp4_aid: i64 = db.conn.query_row("SELECT asset_id FROM files WHERE storage_id = 'nas_a' AND ext = '.mp4'", [], |r| r.get(0)).unwrap();
+        let thm_a_aid: Option<i64> = db.conn.query_row("SELECT asset_id FROM files WHERE storage_id = 'nas_a' AND ext = '.thm'", [], |r| r.get(0)).unwrap();
+        assert_eq!(thm_a_aid, Some(mp4_aid));
+
+        // nas_b has MOV + MP4 + same-content THM -> THM candidate is mov_aid, which conflicts with nas_a's mp4_aid!
+        db.upsert_scanned_batch(
+            &[
+                mk("nas_b", "MVI_4687.MOV", ".mov", MediaKind::Video, "mov", FileRole::Backup, "h_mov", Some("2012-02-12T18:44:34")),
+                mk("nas_b", "MVI_4687.mp4", ".mp4", MediaKind::Video, "mp4", FileRole::Backup, "h_mp4", None),
+                mk("nas_b", "MVI_4687.THM", ".thm", MediaKind::Other, "thm", FileRole::Sidecar, "h_thm", None),
+            ],
+            run_b,
+        )
+        .unwrap();
+
+        let mov_aid: i64 = db.conn.query_row("SELECT asset_id FROM files WHERE storage_id = 'nas_b' AND ext = '.mov'", [], |r| r.get(0)).unwrap();
+        let (thm_b_fid, thm_b_aid, thm_cid): (i64, Option<i64>, i64) = db.conn.query_row(
+            "SELECT id, asset_id, content_id FROM files WHERE storage_id = 'nas_b' AND ext = '.thm'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        // In-batch lookup deferred rather than splitting THM content across two Assets
+        assert_eq!(thm_b_aid, None);
+
+        // link_sidecar_files also defers and reports the exact conflict
+        let rep = db.link_sidecar_files("nas_b").unwrap();
+        assert_eq!(rep.linked, 0);
+        assert_eq!(rep.conflicts.len(), 1);
+        assert_eq!(rep.conflicts[0].file_id, thm_b_fid);
+        assert_eq!(rep.conflicts[0].candidate_asset_id, mov_aid);
+        assert_eq!(rep.conflicts[0].existing_asset_ids, vec![mp4_aid]);
+
+        let distinct_thm_assets: i64 = db.conn.query_row(
+            "SELECT COUNT(DISTINCT asset_id) FROM files WHERE content_id = ?1 AND asset_id IS NOT NULL",
+            params![thm_cid],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(distinct_thm_assets, 1);
+
+        // Once video derivative linking merges mp4_aid -> mov_aid, both THM copies unify cleanly on mov_aid
+        let link_rep = db.link_derivative_jpegs(&DerivativeLinkOptions::default()).unwrap();
+        assert_eq!(link_rep.linked_assets, 1);
+        let thm_a_after: Option<i64> = db.conn.query_row("SELECT asset_id FROM files WHERE storage_id = 'nas_a' AND ext = '.thm'", [], |r| r.get(0)).unwrap();
+        let thm_b_after: Option<i64> = db.conn.query_row("SELECT asset_id FROM files WHERE storage_id = 'nas_b' AND ext = '.thm'", [], |r| r.get(0)).unwrap();
+        assert_eq!(thm_a_after, Some(mov_aid));
+        assert_eq!(thm_b_after, Some(mov_aid));
+    }
+
+    #[test]
+    fn codex_pr41_derivative_merge_repoints_trash_records_and_rolls_back_on_failure() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+        let archive = StorageConfig {
+            id: "hdd_archive".into(),
+            root: PathBuf::from(r"F:\Photos"),
+            media: MediaType::Hdd,
+            tier: StorageTier::Archive,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc-hdd".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        let hot = StorageConfig {
+            id: "ssd_hot".into(),
+            root: PathBuf::from(r"G:\Photos"),
+            media: MediaType::Nvme,
+            tier: StorageTier::Hot,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some("pc-ssd".into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        db.upsert_storage(&archive, "pc", StorageStatus::Online).unwrap();
+        db.upsert_storage(&hot, "pc", StorageStatus::Online).unwrap();
+        let run_a = db.start_scan_run(&archive.id, "full").unwrap();
+        let run_h = db.start_scan_run(&hot.id, "full").unwrap();
+
+        let mk_vid = |sid: &str, name: &str, ext: &str, fmt: &str, hash: &str, ts: Option<&str>| UpsertFileInput {
+            storage_id: sid.into(),
+            rel_path: format!("2012/2012_02_12/movie/{name}"),
+            file_name: name.into(),
+            file_stem: "MVI_4687".into(),
+            ext: ext.into(),
+            byte_size: 10_000_000,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Video,
+            format: fmt.into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                extractor: "test".into(),
+                captured_at: ts.map(str::to_string),
+                duration_ms: Some(15_000),
+                ..Default::default()
+            }),
+        };
+
+        db.upsert_scanned_batch(
+            &[
+                mk_vid("hdd_archive", "MVI_4687.MOV", ".mov", "mov", "h_mov", Some("2012-02-12T18:44:34")),
+                mk_vid("hdd_archive", "MVI_4687.mp4", ".mp4", "mp4", "h_mp4", None),
+            ],
+            run_a,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[mk_vid("ssd_hot", "MVI_4687.mp4", ".mp4", "mp4", "h_mp4", None)],
+            run_h,
+        )
+        .unwrap();
+
+        let mov_aid: i64 = db.conn.query_row("SELECT asset_id FROM files WHERE ext = '.mov'", [], |r| r.get(0)).unwrap();
+        let (hot_mp4_fid, mp4_aid, mp4_cid): (i64, i64, i64) = db.conn.query_row(
+            "SELECT id, asset_id, content_id FROM files WHERE storage_id = 'ssd_hot' AND ext = '.mp4'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+
+        // Trash the ssd_hot copy while keeping hdd_archive copy present
+        let trash_id = db
+            .commit_trash_record(
+                &TrashRecordInput {
+                    file_id: hot_mp4_fid,
+                    asset_id: Some(mp4_aid),
+                    content_id: mp4_cid,
+                    orig_storage_id: "ssd_hot".into(),
+                    orig_rel_path: "2012/2012_02_12/movie/MVI_4687.mp4".into(),
+                    orig_role: "original".into(),
+                    trash_path: ".wing-photovault-trash/1_MVI_4687.mp4".into(),
+                    hash_algo: "blake3".into(),
+                    hash_hex: "h_mp4".into(),
+                    byte_size: 10_000_000,
+                    reason: "test".into(),
+                    is_last_copy: false,
+                    expires_at: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        // Part A: Failure while re-pointing trash_records must roll back the entire merge transaction
+        db.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_trash_repoint
+                 BEFORE UPDATE ON trash_records
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated trash repoint failure');
+                 END;",
+            )
+            .unwrap();
+        assert!(db.link_derivative_jpegs(&DerivativeLinkOptions::default()).is_err());
+        let (arch_mp4_aid_after_fail, arch_mp4_role_after_fail): (i64, String) = db.conn.query_row(
+            "SELECT asset_id, role FROM files WHERE storage_id = 'hdd_archive' AND ext = '.mp4'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(arch_mp4_aid_after_fail, mp4_aid);
+        assert_eq!(arch_mp4_role_after_fail, "original");
+        let trash_aid_after_fail: Option<i64> = db.conn.query_row(
+            "SELECT asset_id FROM trash_records WHERE id = ?1",
+            params![trash_id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(trash_aid_after_fail, Some(mp4_aid));
+
+        // Part B: Drop trigger, merge succeeds, trash_records.asset_id is re-pointed to mov_aid (NOT NULL),
+        // and restoring from trash attaches the restored file to mov_aid!
+        db.conn.execute_batch("DROP TRIGGER temp.fail_trash_repoint;").unwrap();
+        let link_rep = db.link_derivative_jpegs(&DerivativeLinkOptions::default()).unwrap();
+        assert_eq!(link_rep.linked_assets, 1);
+
+        let (trash_aid_after_merge, trash_orig_role_after_merge): (Option<i64>, String) = db.conn.query_row(
+            "SELECT asset_id, orig_role FROM trash_records WHERE id = ?1",
+            params![trash_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(trash_aid_after_merge, Some(mov_aid));
+        assert_eq!(trash_orig_role_after_merge, "exported");
+        let (hot_role_while_trashed, hot_presence_while_trashed): (String, String) = db.conn.query_row(
+            "SELECT role, presence FROM files WHERE id = ?1",
+            params![hot_mp4_fid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(hot_role_while_trashed, "trashed");
+        assert_eq!(hot_presence_while_trashed, "missing");
+
+        db.commit_trash_restore(trash_id, None).unwrap();
+        let (restored_aid, restored_presence, restored_role): (Option<i64>, String, String) = db.conn.query_row(
+            "SELECT asset_id, presence, role FROM files WHERE id = ?1",
+            params![hot_mp4_fid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(restored_aid, Some(mov_aid));
+        assert_eq!(restored_presence, "present");
+        assert_eq!(restored_role, "exported");
+        let trash_status_after: String = db.conn.query_row(
+            "SELECT status FROM trash_records WHERE id = ?1",
+            params![trash_id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(trash_status_after, "restored");
+    }
+
+    #[test]
+    fn codex_pr41_derivative_merge_preserves_quarantine_and_unlink_restore_roles() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+        let make_st = |id: &str, tier: StorageTier| StorageConfig {
+            id: id.into(),
+            root: PathBuf::from(format!(r"F:\{id}")),
+            media: MediaType::Hdd,
+            tier,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some(id.into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        let archive = make_st("hdd_archive", StorageTier::Archive);
+        let hot = make_st("ssd_hot", StorageTier::Hot);
+        db.upsert_storage(&archive, "pc", StorageStatus::Online).unwrap();
+        db.upsert_storage(&hot, "pc", StorageStatus::Online).unwrap();
+        let run_a = db.start_scan_run(&archive.id, "full").unwrap();
+        let run_h = db.start_scan_run(&hot.id, "full").unwrap();
+
+        let mk_vid = |sid: &str, name: &str, ext: &str, fmt: &str, hash: &str, ts: Option<&str>| UpsertFileInput {
+            storage_id: sid.into(),
+            rel_path: format!("2012/2012_02_12/movie/{name}"),
+            file_name: name.into(),
+            file_stem: "MVI_4687".into(),
+            ext: ext.into(),
+            byte_size: 10_000_000,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Video,
+            format: fmt.into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                extractor: "test".into(),
+                captured_at: ts.map(str::to_string),
+                duration_ms: Some(15_000),
+                ..Default::default()
+            }),
+        };
+
+        db.upsert_scanned_batch(
+            &[
+                mk_vid("hdd_archive", "MVI_4687.MOV", ".mov", "mov", "h_mov", Some("2012-02-12T18:44:34")),
+                mk_vid("hdd_archive", "MVI_4687.mp4", ".mp4", "mp4", "h_mp4", None),
+            ],
+            run_a,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[mk_vid("ssd_hot", "MVI_4687.mp4", ".mp4", "mp4", "h_mp4", None)],
+            run_h,
+        )
+        .unwrap();
+
+        let mov_aid: i64 = db.conn.query_row("SELECT asset_id FROM files WHERE ext = '.mov'", [], |r| r.get(0)).unwrap();
+        let arch_mp4_fid: i64 = db.conn.query_row("SELECT id FROM files WHERE storage_id = 'hdd_archive' AND ext = '.mp4'", [], |r| r.get(0)).unwrap();
+        let (hot_mp4_fid, mp4_aid, mp4_cid): (i64, i64, i64) = db.conn.query_row(
+            "SELECT id, asset_id, content_id FROM files WHERE storage_id = 'ssd_hot' AND ext = '.mp4'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+
+        // Quarantine the ssd_hot copy before linking
+        let qid = db
+            .commit_quarantine_record(&QuarantineRecordInput {
+                file_id: hot_mp4_fid,
+                asset_id: Some(mp4_aid),
+                content_id: mp4_cid,
+                orig_storage_id: "ssd_hot".into(),
+                orig_rel_path: "2012/2012_02_12/movie/MVI_4687.mp4".into(),
+                orig_role: "original".into(),
+                quarantine_path: ".wing-photovault-quarantine/1_MVI_4687.mp4".into(),
+                hash_algo: "blake3".into(),
+                hash_hex: "h_mp4".into(),
+                byte_size: 10_000_000,
+                reason: "duplicate".into(),
+            })
+            .unwrap();
+
+        // Link hdd_archive MP4 -> MOV: quarantined copy keeps role='quarantined', gets asset_id=mov_aid, orig_role='exported'
+        let link_rep = db.link_derivative_jpegs(&DerivativeLinkOptions::default()).unwrap();
+        assert_eq!(link_rep.linked_assets, 1);
+
+        let (q_aid, q_orig_role): (Option<i64>, String) = db.conn.query_row(
+            "SELECT asset_id, orig_role FROM quarantine_records WHERE id = ?1",
+            params![qid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(q_aid, Some(mov_aid));
+        assert_eq!(q_orig_role, "exported");
+        let (f_aid, f_role, f_pres): (Option<i64>, String, String) = db.conn.query_row(
+            "SELECT asset_id, role, presence FROM files WHERE id = ?1",
+            params![hot_mp4_fid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(f_aid, Some(mov_aid));
+        assert_eq!(f_role, "quarantined");
+        assert_eq!(f_pres, "missing");
+
+        // Restore from quarantine -> becomes present + exported on mov_aid
+        db.commit_quarantine_restore(qid).unwrap();
+        let (f_aid, f_role, f_pres): (Option<i64>, String, String) = db.conn.query_row(
+            "SELECT asset_id, role, presence FROM files WHERE id = ?1",
+            params![hot_mp4_fid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        let q_status: String = db.conn.query_row("SELECT status FROM quarantine_records WHERE id = ?1", params![qid], |r| r.get(0)).unwrap();
+        assert_eq!(f_aid, Some(mov_aid));
+        assert_eq!(f_role, "exported");
+        assert_eq!(f_pres, "present");
+        assert_eq!(q_status, "restored");
+
+        // Now quarantine ssd_hot copy again and unlink the content with `--all-copies`:
+        // active quarantine record must re-point to new_asset_id AND restore orig_role back to 'original'
+        let qid2 = db
+            .commit_quarantine_record(&QuarantineRecordInput {
+                file_id: hot_mp4_fid,
+                asset_id: Some(mov_aid),
+                content_id: mp4_cid,
+                orig_storage_id: "ssd_hot".into(),
+                orig_rel_path: "2012/2012_02_12/movie/MVI_4687.mp4".into(),
+                orig_role: "exported".into(),
+                quarantine_path: ".wing-photovault-quarantine/2_MVI_4687.mp4".into(),
+                hash_algo: "blake3".into(),
+                hash_hex: "h_mp4".into(),
+                byte_size: 10_000_000,
+                reason: "duplicate".into(),
+            })
+            .unwrap();
+
+        let unlink_res = db.unlink_derivative_file_with_scope(arch_mp4_fid, true).unwrap();
+        assert_ne!(unlink_res.new_asset_id, mov_aid);
+        let (q2_aid, q2_orig_role): (Option<i64>, String) = db.conn.query_row(
+            "SELECT asset_id, orig_role FROM quarantine_records WHERE id = ?1",
+            params![qid2],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(q2_aid, Some(unlink_res.new_asset_id));
+        assert_eq!(q2_orig_role, "original");
+
+        db.commit_quarantine_restore(qid2).unwrap();
+        let (f2_aid, f2_role, f2_pres): (Option<i64>, String, String) = db.conn.query_row(
+            "SELECT asset_id, role, presence FROM files WHERE id = ?1",
+            params![hot_mp4_fid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(f2_aid, Some(unlink_res.new_asset_id));
+        assert_eq!(f2_role, "original");
+        assert_eq!(f2_pres, "present");
     }
 }

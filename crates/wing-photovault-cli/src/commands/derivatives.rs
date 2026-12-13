@@ -11,6 +11,7 @@ use wing_photovault_core::model::{
 };
 use wing_photovault_db::{
     Database, DerivativeConfidence, DerivativeLinkOptions, FindFilter, JournalEntryInput,
+    UnlinkAffectedFile,
 };
 
 #[derive(Debug, Serialize)]
@@ -21,6 +22,7 @@ pub(crate) struct DerivativeUnlinkReport {
     pub(crate) rel_path: String,
     pub(crate) old_asset_id: i64,
     pub(crate) new_asset_id: Option<i64>,
+    pub(crate) affected_files: Vec<UnlinkAffectedFile>,
 }
 
 pub(crate) fn cmd_derivatives(
@@ -52,6 +54,7 @@ pub(crate) fn cmd_derivatives(
             resolved_storage.as_deref(),
             resolved_path.as_deref(),
             args.file_id,
+            args.all_copies,
             args.dry_run,
             quiet,
             format,
@@ -81,6 +84,7 @@ pub(crate) fn cmd_derivatives(
                 path_contains: args.path_contains.clone(),
                 path_regex: args.path_regex.clone(),
                 include_jpeg_to_jpeg: !args.raw_only,
+                include_video_to_video: !args.raw_only,
                 min_confidence: args.min_confidence.into(),
                 exact_confidence: args.confidence.map(Into::into),
                 evidence_contains: args.evidence.clone(),
@@ -316,7 +320,7 @@ pub(crate) fn cmd_derivatives_list(
             let mut pager = ui::Pager::new();
             if report.groups.is_empty() {
                 pager.line("No linked derivative files (`role = exported`) found.")?;
-                pager.line(ui::dim("Tip: Run `wingpv derivatives --candidates` to preview linkable JPEG derivatives."))?;
+                pager.line(ui::dim("Tip: Run `wingpv derivatives --candidates` to preview linkable JPEG/DNG/Video derivatives."))?;
             } else {
                 pager.line(format!(
                     "{}: {} assets (showing {})",
@@ -395,11 +399,13 @@ pub(crate) fn cmd_derivatives_list(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_derivatives_unlink(
     config_path: &Path,
     storage_id: Option<&str>,
     rel_path: Option<&str>,
     file_id: Option<i64>,
+    all_copies: bool,
     dry_run: bool,
     quiet: bool,
     format: OutputFormat,
@@ -467,27 +473,29 @@ pub(crate) fn cmd_derivatives_unlink(
     };
 
     let report = if dry_run {
+        let plan = db.plan_unlink_derivative(target_file_id, all_copies)?;
+        let _ = (st_id, rel, old_asset_id);
         DerivativeUnlinkReport {
             dry_run: true,
-            file_id: target_file_id,
-            storage_id: st_id,
-            rel_path: rel,
-            old_asset_id,
+            file_id: plan.file_id,
+            storage_id: plan.storage_id,
+            rel_path: plan.rel_path,
+            old_asset_id: plan.old_asset_id,
             new_asset_id: None,
+            affected_files: plan.affected_files,
         }
     } else {
-        let (old_aid, new_aid, unlinked_st, unlinked_rel) =
-            db.unlink_derivative_file(target_file_id)?;
+        let res = db.unlink_derivative_file_with_scope(target_file_id, all_copies)?;
         let op_group_id = format!("unlink-derivative-{}", chrono::Utc::now().timestamp_millis());
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id,
             op_type: "unlink_derivative".to_string(),
             state: "committed".to_string(),
             host_id: Some(cfg.host.id.clone()),
-            asset_id: Some(new_aid),
-            file_id: Some(target_file_id),
-            src_storage_id: Some(unlinked_st.clone()),
-            src_rel_path: Some(unlinked_rel.clone()),
+            asset_id: Some(res.new_asset_id),
+            file_id: Some(res.file_id),
+            src_storage_id: Some(res.storage_id.clone()),
+            src_rel_path: Some(res.rel_path.clone()),
             dst_storage_id: None,
             dst_rel_path: None,
             expected_algo: None,
@@ -495,18 +503,23 @@ pub(crate) fn cmd_derivatives_unlink(
             actual_hash: None,
             byte_size: None,
             error_message: Some(format!(
-                "unlinked file #{target_file_id} from asset #{old_aid} -> new asset #{new_aid}"
+                "unlinked {} copy(ies) for file #{} from asset #{} -> new asset #{}",
+                res.affected_files.len(),
+                res.file_id,
+                res.old_asset_id,
+                res.new_asset_id
             )),
         })?;
         let _ = jid;
         refresh_summaries_with_spinner(&db, quiet);
         DerivativeUnlinkReport {
             dry_run: false,
-            file_id: target_file_id,
-            storage_id: unlinked_st,
-            rel_path: unlinked_rel,
-            old_asset_id: old_aid,
-            new_asset_id: Some(new_aid),
+            file_id: res.file_id,
+            storage_id: res.storage_id,
+            rel_path: res.rel_path,
+            old_asset_id: res.old_asset_id,
+            new_asset_id: Some(res.new_asset_id),
+            affected_files: res.affected_files,
         }
     };
 
@@ -516,19 +529,32 @@ pub(crate) fn cmd_derivatives_unlink(
         OutputFormat::Text => {
             if report.dry_run {
                 println!(
-                    "[dry-run] Would unlink derivative file #{} ({}) from asset #{} into a new independent original Asset (DB-only).",
+                    "[dry-run] Would unlink {} copy(ies) for derivative file #{} ({}) from asset #{} into a new independent original Asset (DB-only).",
+                    report.affected_files.len(),
                     report.file_id,
                     fmt_vault_path(&report.storage_id, &report.rel_path),
                     report.old_asset_id
                 );
             } else {
                 println!(
-                    "Unlinked derivative file #{} ({}) from asset #{} -> new independent Asset #{} (role=original, DB-only).",
+                    "Unlinked {} copy(ies) for derivative file #{} ({}) from asset #{} -> new independent Asset #{} (DB-only).",
+                    report.affected_files.len(),
                     report.file_id,
                     fmt_vault_path(&report.storage_id, &report.rel_path),
                     report.old_asset_id,
                     report.new_asset_id.unwrap_or_default()
                 );
+            }
+            if report.affected_files.len() > 1 {
+                for af in &report.affected_files {
+                    println!(
+                        "  - #{} {} (role={}, presence={})",
+                        af.file_id,
+                        fmt_vault_path(&af.storage_id, &af.rel_path),
+                        af.role,
+                        af.presence
+                    );
+                }
             }
         }
     }
@@ -549,13 +575,13 @@ pub(crate) fn cmd_link_derivatives(
 
     let report = if opts.dry_run {
         let db = Database::open_read_only(&cfg.general.db_path)?;
-        let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG）の一致候補を解析中...");
+        let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG / Video）の一致候補を解析中...");
         let res = db.plan_derivative_jpegs(&opts);
         sp.finish_and_clear();
         res?
     } else {
         let mut db = Database::open(&cfg.general.db_path)?;
-        let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG）の紐付けを解析・適用中...");
+        let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG / Video）の紐付けを解析・適用中...");
         let res = db.link_derivative_jpegs(&opts);
         sp.finish_and_clear();
         let rep = res?;
@@ -592,8 +618,9 @@ pub(crate) fn cmd_link_derivatives(
                 String::new()
             };
             println!(
-                "{prefix}Derivative linking (JPEG/DNG): scanned_candidates={}  {verb}={} assets ({} files){}{}  ambiguous_skipped={}",
-                report.scanned_jpeg_assets,
+                "{prefix}Derivative linking (JPEG/DNG/Video): scanned_candidates={} (video={})  {verb}={} assets ({} files){}{}  ambiguous_skipped={}",
+                report.scanned_jpeg_assets + report.scanned_video_assets,
+                report.scanned_video_assets,
                 report.linked_assets,
                 report.linked_files,
                 conf_filtered_note,

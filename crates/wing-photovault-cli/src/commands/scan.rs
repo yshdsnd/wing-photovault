@@ -548,7 +548,18 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             Default::default()
         };
         let sidecar_report = if needs_post_sweep {
-            db.link_sidecar_files(&storage.id)?
+            let rep = db.link_sidecar_files(&storage.id)?;
+            for c in &rep.conflicts {
+                warn!(
+                    storage_id = %c.storage_id,
+                    file_id = c.file_id,
+                    rel_path = %c.rel_path,
+                    candidate_asset_id = c.candidate_asset_id,
+                    existing_asset_ids = ?c.existing_asset_ids,
+                    "deferred sidecar link due to cross-copy parent asset conflict"
+                );
+            }
+            rep
         } else {
             Default::default()
         };

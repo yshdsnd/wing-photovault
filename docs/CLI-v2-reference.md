@@ -190,23 +190,57 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   ```
 
 ### `wingpv derivatives [TARGET]`
-レタッチ・縮小書き出し JPEG および Lightroom Classic 由来強化 DNG（`-強化-NR` / `-Enhanced-NR` / `-Enhanced-SR` 等、ネイティブ DNG 原本は自動保護）を元の論理 Asset へ紐付け（`role = 'exported'`）・解除・確認します。
+レタッチ・縮小書き出し JPEG、Lightroom Classic 由来強化 DNG（`-強化-NR` / `-Enhanced-NR` / `-Enhanced-SR` 等、ネイティブ DNG 原本は自動保護）、およびトランスコード／書き出し動画（`.MOV`/`.AVI` 原本に対する `.mp4` 等）を元の論理 Asset へ紐付け（`role = 'exported'`）・解除・確認します。リンク適用後は影響ストレージの未紐付けサイドカー（`.thm` / `.xmp`）も自動で親 Asset へ再解決されます（`.thm` は同一フォルダに複数候補がある場合でもカメラ原本形式の RAW / `.mov` / `.avi` を優先して紐付け、原本同士が競合する場合は Fail Closed）。
 - 共通グループ: `[G]` `[M]` `[D]` `[P]`
 - アクションオプション:
   - `-l`, `--list`: 現在リンク済みの派生物一覧を表示（既定）
   - `--candidates`: 未リンクのリンク候補を確証度（`high`/`medium`/`low`）・根拠（`By Evidence`）付きで一覧表示
   - `--link`: 候補を元 Asset へリンク適用（`-n` でプレビュー）
-  - `--unlink`: 誤ってリンクした派生物を独立 Asset（`role = 'original'`）へ切り離し（ディスク非変更）
+  - `--unlink`: 誤ってリンクした派生物を独立 Asset（`role = 'original'`）へ切り離し（ディスク非変更、`duration_ms` / `fps` も復元）
 - 絞り込みオプション:
   - `--path <TEXT>`: 相対パスフィルタ（部分一致または `*`/`?` ワイルドカード、先頭 `/` 付きはルート前方一致）
   - `--path-regex <REGEX>`（エイリアス `--path-rx`）: 相対パスの正規表現フィルタ（既定で大文字小文字無視、`--path` とは AND 条件）
-  - `--raw-only`: RAW を持つ元 Asset への紐付けのみ対象（JPEG 同士をスキップ）
-  - `--min-confidence <high|medium|low>` / `--confidence <high|medium|low>` / `--evidence <TEXT>`
+  - `--raw-only`: RAW を持つ元 Asset への紐付けのみ対象（JPEG 同士・動画同士をスキップ）
+  - `--min-confidence <high|medium|low>`: 指定確証度以上の候補のみ対象（既定: `low`）
+  - `--confidence <high|medium|low>`: 指定した単一の確証度のみ対象（例: `--candidates --confidence low`）
+  - `--evidence <TEXT>`: 根拠文字列（`[HIGH] ...` / `[MED] ...` / `[LOW] ...`）に対する部分一致フィルタ（大文字小文字無視）
   - `--file-id <ID>`: `--unlink` 対象を `file_id` で直接指定
+  - `--all-copies`: `--unlink` 時、同一コンテンツの全コピーを 1 トランザクションで新 Asset へ移す（複数ストレージにコピーが存在する場合は単独解除を拒否するため必須）
+- `--evidence` に指定できる根拠フォーマットとトークン一覧:
+  - 形式: `[<TIER>] [<PREFIX>]<一致シグナルを + 結合> [(<欠落シグナルを , 結合>)]`
+  - **カテゴリプレフィックス**:
+    - プレフィックスなし: JPEG / 強化 DNG → RAW 原本 Asset（例: `ts+serial+model+stem`）
+    - `j2j:`: JPEG → JPEG 原本 Asset（例: `j2j:ts+model+stem`）
+    - `v2v:`: 動画 → 動画原本 Asset（例: `v2v:same_dir+duration+stem+fmt`）
+  - **確証度ラベル（先頭）**: `[HIGH]` / `[MED]` / `[LOW]`
+  - **一致シグナル（静止画: RAW 基準 / `j2j:`）**:
+    - `wpv_id`: `find --copy-to --unique-names` が付与した `WPV_<ASSETID>` プレフィックス一致
+    - `ts`: 撮影日時（`captured_at`）の秒単位一致
+    - `serial`: カメラシリアル番号一致（先頭 `0` 正規化）
+    - `subsec`: サブ秒（`captured_subsec`）一致（末尾 `0` 正規化）
+    - `model`: カメラ機種名一致
+    - `stem`: ファイル名 stem の一致／包含（例: `IMG_1234_edit` ↔ `IMG_1234`）
+    - `exposure`: 露出 4 値（焦点距離・F 値・シャッター速度・ISO）完全一致
+    - `unique`: 同一撮影秒の互換 RAW がカタログ全体で 1 件のみ
+  - **一致シグナル（動画: `v2v:`）**:
+    - `wpv_id`: `WPV_<ASSETID>` プレフィックス一致
+    - `ts`: 撮影日時（`captured_at`）一致
+    - `same_dir`: 同一相対ディレクトリ内
+    - `serial` / `model`: カメラシリアル番号・機種名一致
+    - `duration`: 再生時間（`duration_ms`）が許容誤差内（±max(5%, 2 秒)）で一致
+    - `stem`: ファイル名 stem の一致／包含
+    - `fmt`: カメラ原本コンテナ（`.mov`/`.avi`）→ 変換コンテナ（`.mp4`）
+  - **欠落シグナル（括弧内）**:
+    - 静止画: `no-serial`, `no-model`
+    - 動画: `no-ts`, `no-duration`, `no-model`
 - 使用例:
   ```powershell
   wingpv derivatives --candidates --path /2024/
+  wingpv derivatives --candidates --evidence v2v:
+  wingpv derivatives --candidates --evidence j2j:
+  wingpv derivatives --candidates --evidence no-serial --confidence medium
   wingpv derivatives --link --min-confidence high
+  wingpv derivatives --link --evidence v2v: -n
   wingpv derivatives --unlink hdd_archive_f:/Export/IMG_1234_edit.jpg -n
   ```
 
