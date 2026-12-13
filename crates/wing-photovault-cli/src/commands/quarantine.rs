@@ -1,6 +1,10 @@
 use crate::cli::*;
 use crate::common::*;
-use crate::trash::*;
+use crate::trash::box_transfer::move_file_to_hidden_box;
+use crate::trash::record_selector::parse_id_spec;
+use crate::trash::restore_destination::{
+    build_vault_restore_dest, parse_restore_to_spec, resolve_single_restore_dest,
+};
 use crate::ui;
 use crate::ux;
 use std::collections::{HashMap, HashSet};
