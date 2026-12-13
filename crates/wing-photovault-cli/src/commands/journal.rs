@@ -9,6 +9,7 @@ use wing_photovault_core::copy::find_wingpv_copy_tmp_files;
 use wing_photovault_db::{
     Database,
     JournalFilter,
+    JournalState,
 };
 
 pub(crate) struct FailedJournalDiagnosis {
@@ -440,7 +441,7 @@ pub(crate) fn cmd_recover(
     };
 
     let sp = start_spinner(quiet, "ジャーナルを確認中...");
-    let mut pending_journal_updates: Vec<(i64, &'static str, String)> = Vec::new();
+    let mut pending_journal_updates: Vec<(i64, JournalState, String)> = Vec::new();
     let incomplete = if opts.reconcile_incomplete {
         db.list_journal_entries(&JournalFilter {
             op_type: None,
@@ -505,7 +506,7 @@ pub(crate) fn cmd_recover(
         };
 
         if !opts.dry_run {
-            pending_journal_updates.push((row.id, "rolled_back", reason.clone()));
+            pending_journal_updates.push((row.id, JournalState::RolledBack, reason.clone()));
             summary.journal_reconciled += 1;
         }
 
@@ -558,7 +559,7 @@ pub(crate) fn cmd_recover(
                 _ => format!("resolved: {reason}"),
             };
             if !opts.dry_run {
-                pending_journal_updates.push((row.id, "resolved", merged_msg));
+                pending_journal_updates.push((row.id, JournalState::Resolved, merged_msg));
             }
             resolved_ids.insert(row.id);
             summary.failed_resolved += 1;
@@ -609,7 +610,7 @@ pub(crate) fn cmd_recover(
             _ => format!("resolved: {reason}"),
         };
         if !opts.dry_run {
-            pending_journal_updates.push((row.id, "resolved", merged_msg));
+            pending_journal_updates.push((row.id, JournalState::Resolved, merged_msg));
         }
         resolved_ids.insert(row.id);
         summary.failed_acked += 1;
@@ -659,7 +660,7 @@ pub(crate) fn cmd_recover(
             _ => format!("ignored: {reason}"),
         };
         if !opts.dry_run {
-            pending_journal_updates.push((row.id, "ignored", merged_msg));
+            pending_journal_updates.push((row.id, JournalState::Ignored, merged_msg));
         }
         resolved_ids.insert(row.id);
         summary.failed_ignored += 1;
@@ -685,7 +686,7 @@ pub(crate) fn cmd_recover(
             "ジャーナル更新をコミット中... ({}件)",
             pending_journal_updates.len()
         ));
-        let refs: Vec<(i64, &str, Option<&str>, Option<&str>)> = pending_journal_updates
+        let refs: Vec<(i64, JournalState, Option<&str>, Option<&str>)> = pending_journal_updates
             .iter()
             .map(|(id, st, msg)| (*id, *st, None, Some(msg.as_str())))
             .collect();

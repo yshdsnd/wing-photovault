@@ -28,7 +28,8 @@ use crate::storage_guard::{
     StoragePolicy,
 };
 use wing_photovault_db::{
-    Database, JournalEntryInput, QuarantineRecordInput, TrashRecordInput,
+    Database, JournalEntryInput, JournalOpType, JournalState, QuarantineRecordInput,
+    TrashRecordInput,
 };
 
 #[derive(Debug, Serialize)]
@@ -1212,8 +1213,12 @@ pub(crate) fn cmd_conflict_remove_src(
 
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
-            op_type: format!("conflict_{mode_label}"),
-            state: "planned".to_string(),
+            op_type: match mode {
+                ResolveConflictMode::Quarantine => JournalOpType::ConflictQuarantine,
+                ResolveConflictMode::Trash => JournalOpType::ConflictTrash,
+                _ => unreachable!(),
+            },
+            state: JournalState::Planned,
             host_id: Some(cfg.host.id.clone()),
             asset_id: src.asset_id,
             file_id: Some(src.file_id),
@@ -1245,7 +1250,7 @@ pub(crate) fn cmd_conflict_remove_src(
                             byte_size: src.byte_size,
                             reason: format!("conflict:{}", dst.storage_id),
                         })?;
-                        db.update_journal_state(jid, "committed", None, None)?;
+                        db.update_journal_state(jid, JournalState::Committed, None, None)?;
                         qid
                     }
                     ResolveConflictMode::Trash => db.commit_trash_record(
@@ -1283,7 +1288,7 @@ pub(crate) fn cmd_conflict_remove_src(
             }
             Err(err) => {
                 let msg = format!("{err}");
-                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                let _ = db.update_journal_state(jid, JournalState::Failed, None, Some(&msg));
                 report.errors += 1;
                 report.items.push(ConflictRemoveSrcItem {
                     src_storage_id: src.storage_id,
@@ -1612,8 +1617,8 @@ pub(crate) fn cmd_resolve_conflict(
 
             let journal_id = db.insert_journal_entry(&JournalEntryInput {
                 op_group_id: op_group_id.clone(),
-                op_type: "resolve_conflict".to_string(),
-                state: "planned".to_string(),
+                op_type: JournalOpType::ResolveConflict,
+                state: JournalState::Planned,
                 host_id: Some(cfg.host.id.clone()),
                 asset_id: dst_detail.asset_id,
                 file_id: Some(src_detail.file_id),
@@ -1646,7 +1651,7 @@ pub(crate) fn cmd_resolve_conflict(
                 );
                 let _ = db.update_journal_state(
                     journal_id,
-                    "failed",
+                    JournalState::Failed,
                     q_copy.hash_hex.as_deref(),
                     Some(&msg),
                 );
@@ -1686,7 +1691,7 @@ pub(crate) fn cmd_resolve_conflict(
                 );
                 let _ = db.update_journal_state(
                     journal_id,
-                    "failed",
+                    JournalState::Failed,
                     restore_copy.hash_hex.as_deref(),
                     Some(&msg),
                 );
@@ -1814,8 +1819,8 @@ pub(crate) fn cmd_resolve_conflict(
             let op_group_id = format!("resolve-conflict-{}", chrono::Utc::now().timestamp_millis());
             let journal_id = db.insert_journal_entry(&JournalEntryInput {
                 op_group_id,
-                op_type: "resolve_conflict".to_string(),
-                state: "planned".to_string(),
+                op_type: JournalOpType::ResolveConflict,
+                state: JournalState::Planned,
                 host_id: Some(cfg.host.id.clone()),
                 asset_id: src_detail.asset_id,
                 file_id: Some(src_detail.file_id),
@@ -1833,7 +1838,7 @@ pub(crate) fn cmd_resolve_conflict(
             if new_abs.exists() {
                 let _ = db.update_journal_state(
                     journal_id,
-                    "failed",
+                    JournalState::Failed,
                     None,
                     Some("destination appeared before rename"),
                 );
@@ -2269,8 +2274,8 @@ pub(crate) fn cmd_resolve_conflict_batch(
 
                     let journal_id = db.insert_journal_entry(&JournalEntryInput {
                         op_group_id: op_group_id.clone(),
-                        op_type: "resolve_conflict".to_string(),
-                        state: "planned".to_string(),
+                        op_type: JournalOpType::ResolveConflict,
+                        state: JournalState::Planned,
                         host_id: Some(cfg.host.id.clone()),
                         asset_id: dst_detail.asset_id,
                         file_id: Some(src_detail.file_id),
@@ -2300,7 +2305,7 @@ pub(crate) fn cmd_resolve_conflict_batch(
                         );
                         let _ = db.update_journal_state(
                             journal_id,
-                            "failed",
+                            JournalState::Failed,
                             q_copy.hash_hex.as_deref(),
                             Some(&msg),
                         );
@@ -2331,7 +2336,7 @@ pub(crate) fn cmd_resolve_conflict_batch(
                         );
                         let _ = db.update_journal_state(
                             journal_id,
-                            "failed",
+                            JournalState::Failed,
                             restore_copy.hash_hex.as_deref(),
                             Some(&msg),
                         );
@@ -2392,8 +2397,8 @@ pub(crate) fn cmd_resolve_conflict_batch(
                     }
                     let journal_id = db.insert_journal_entry(&JournalEntryInput {
                         op_group_id: op_group_id.clone(),
-                        op_type: "resolve_conflict".to_string(),
-                        state: "planned".to_string(),
+                        op_type: JournalOpType::ResolveConflict,
+                        state: JournalState::Planned,
                         host_id: Some(cfg.host.id.clone()),
                         asset_id: src_detail.asset_id,
                         file_id: Some(src_detail.file_id),

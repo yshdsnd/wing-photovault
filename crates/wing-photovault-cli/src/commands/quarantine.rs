@@ -23,7 +23,8 @@ use crate::storage_guard::{
 };
 use wing_photovault_db::{
     compile_path_regex, matches_rel_path_filter_with_regex, Database,
-    DuplicateFilter, JournalEntryInput, QuarantineRecordInput, RestoreCommitMode,
+    DuplicateFilter, JournalEntryInput, JournalOpType, JournalState, QuarantineRecordInput,
+    RestoreCommitMode,
 };
 
 pub(crate) struct QuarantineOpts<'a> {
@@ -438,8 +439,8 @@ pub(crate) fn cmd_quarantine(
             let journal_id = if !opts.dry_run {
                 Some(db.insert_journal_entry(&JournalEntryInput {
                     op_group_id: op_group_id.clone(),
-                    op_type: "quarantine".to_string(),
-                    state: "planned".to_string(),
+                    op_type: JournalOpType::Quarantine,
+                    state: JournalState::Planned,
                     host_id: Some(cfg.host.id.clone()),
                     asset_id: dup.asset_id,
                     file_id: Some(dup.file_id),
@@ -508,7 +509,7 @@ pub(crate) fn cmd_quarantine(
                 }
                 Ok(CopyStatus::Copied | CopyStatus::SkippedIdentical) => {
                     if let Some(jid) = journal_id {
-                        db.update_journal_state(jid, "verified", Some(&group.hash_hex), None)?;
+                        db.update_journal_state(jid, JournalState::Verified, Some(&group.hash_hex), None)?;
                     }
                     let qrec_id = db.commit_quarantine_record(&QuarantineRecordInput {
                         file_id: dup.file_id,
@@ -529,7 +530,7 @@ pub(crate) fn cmd_quarantine(
                             if let Some(jid) = journal_id {
                                 db.update_journal_state(
                                     jid,
-                                    "failed",
+                                    JournalState::Failed,
                                     Some(&group.hash_hex),
                                     Some(&format!("quarantine copy succeeded but remove_file failed: {err}")),
                                 )?;
@@ -549,7 +550,7 @@ pub(crate) fn cmd_quarantine(
                         }
                     }
                     if let Some(jid) = journal_id {
-                        db.update_journal_state(jid, "committed", Some(&group.hash_hex), None)?;
+                        db.update_journal_state(jid, JournalState::Committed, Some(&group.hash_hex), None)?;
                     }
                     report.quarantined += 1;
                     report.bytes_reclaimed += group.byte_size.max(0) as u64;
@@ -567,7 +568,7 @@ pub(crate) fn cmd_quarantine(
                 Ok(_) | Err(_) => {
                     let detail = move_status.err();
                     if let Some(jid) = journal_id {
-                        db.update_journal_state(jid, "failed", None, detail.as_deref())?;
+                        db.update_journal_state(jid, JournalState::Failed, None, detail.as_deref())?;
                     }
                     report.errors += 1;
                     report.items.push(QuarantineItemResult {
@@ -857,8 +858,8 @@ pub(crate) fn cmd_restore(
         };
         let journal_id = Some(db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
-            op_type: "restore".to_string(),
-            state: "planned".to_string(),
+            op_type: JournalOpType::Restore,
+            state: JournalState::Planned,
             host_id: Some(cfg.host.id.clone()),
             asset_id: rec.asset_id,
             file_id: Some(rec.file_id),
@@ -884,7 +885,7 @@ pub(crate) fn cmd_restore(
                 {
                     let msg = "refusing to remove quarantined source: destination is not a distinct verified file (Fail Closed)".to_string();
                     if let Some(jid) = journal_id {
-                        db.update_journal_state(jid, "failed", None, Some(&msg))?;
+                        db.update_journal_state(jid, JournalState::Failed, None, Some(&msg))?;
                     }
                     report.errors += 1;
                     report.items.push(RestoreItemResult {
@@ -899,7 +900,7 @@ pub(crate) fn cmd_restore(
                     continue;
                 }
                 if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "verified", Some(&rec.hash_hex), None)?;
+                    db.update_journal_state(jid, JournalState::Verified, Some(&rec.hash_hex), None)?;
                 }
                 let commit_mode = if !resolved.is_alternate_dest {
                     RestoreCommitMode::Original
@@ -932,7 +933,7 @@ pub(crate) fn cmd_restore(
             | CopyStatus::Failed
             | CopyStatus::WouldCopy => {
                 if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, "failed", None, copy_res.detail.as_deref())?;
+                    db.update_journal_state(jid, JournalState::Failed, None, copy_res.detail.as_deref())?;
                 }
                 report.errors += 1;
                 report.items.push(RestoreItemResult {

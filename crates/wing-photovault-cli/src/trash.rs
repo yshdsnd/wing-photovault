@@ -14,8 +14,8 @@ use crate::storage_guard::{
     guard_storage, is_protected_storage, verify_storage_volume, StoragePolicy,
 };
 use wing_photovault_db::{
-    Database, JournalEntryInput, RestoreCommitMode, TrashRecordInput, TrashRecordRow, TrashSummary,
-    VaultRestoreDest,
+    Database, JournalEntryInput, JournalOpType, JournalState, RestoreCommitMode, TrashRecordInput,
+    TrashRecordRow, TrashSummary, VaultRestoreDest,
 };
 
 use crate::{
@@ -1194,8 +1194,8 @@ fn cmd_trash_put(
 
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
-            op_type: "trash_put".to_string(),
-            state: "planned".to_string(),
+            op_type: JournalOpType::TrashPut,
+            state: JournalState::Planned,
             host_id: Some(cfg.host.id.clone()),
             asset_id: item.cand.asset_id,
             file_id: Some(item.cand.file_id),
@@ -1250,7 +1250,7 @@ fn cmd_trash_put(
             }
             Err(err) => {
                 let msg = format!("{err}");
-                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                let _ = db.update_journal_state(jid, JournalState::Failed, None, Some(&msg));
                 report.errors += 1;
                 report.items.push(TrashActionItemResult {
                     trash_record_id: None,
@@ -1498,8 +1498,8 @@ fn cmd_trash_restore(
         };
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
-            op_type: "trash_restore".to_string(),
-            state: "planned".to_string(),
+            op_type: JournalOpType::TrashRestore,
+            state: JournalState::Planned,
             host_id: Some(cfg.host.id.clone()),
             asset_id: rec.asset_id,
             file_id: rec.file_id,
@@ -1552,7 +1552,7 @@ fn cmd_trash_restore(
             }
             Err(err) => {
                 let msg = format!("{err}");
-                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                let _ = db.update_journal_state(jid, JournalState::Failed, None, Some(&msg));
                 report.errors += 1;
                 report.items.push(TrashActionItemResult {
                     trash_record_id: Some(rec.id),
@@ -1735,8 +1735,8 @@ fn cmd_trash_purge(
 
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
-            op_type: "trash_delete".to_string(),
-            state: "planned".to_string(),
+            op_type: JournalOpType::TrashDelete,
+            state: JournalState::Planned,
             host_id: Some(cfg.host.id.clone()),
             asset_id: rec.asset_id,
             file_id: rec.file_id,
@@ -1779,7 +1779,7 @@ fn cmd_trash_purge(
             }
             Err(err) => {
                 let msg = format!("failed to remove {}: {err}", trash_path.display());
-                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                let _ = db.update_journal_state(jid, JournalState::Failed, None, Some(&msg));
                 report.errors += 1;
                 report.items.push(TrashActionItemResult {
                     trash_record_id: Some(rec.id),
@@ -2033,8 +2033,8 @@ pub(crate) fn cmd_quarantine_to_trash(
 
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
-            op_type: "quarantine_to_trash".to_string(),
-            state: "planned".to_string(),
+            op_type: JournalOpType::QuarantineToTrash,
+            state: JournalState::Planned,
             host_id: Some(cfg.host.id.clone()),
             asset_id: rec.asset_id,
             file_id: Some(rec.file_id),
@@ -2087,7 +2087,7 @@ pub(crate) fn cmd_quarantine_to_trash(
             }
             Err(err) => {
                 let msg = format!("{err}");
-                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                let _ = db.update_journal_state(jid, JournalState::Failed, None, Some(&msg));
                 report.errors += 1;
                 report.items.push(TrashActionItemResult {
                     trash_record_id: None,
@@ -2372,8 +2372,8 @@ fn cmd_trash_to_quarantine(
 
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
-            op_type: "trash_to_quarantine".to_string(),
-            state: "planned".to_string(),
+            op_type: JournalOpType::TrashToQuarantine,
+            state: JournalState::Planned,
             host_id: Some(cfg.host.id.clone()),
             asset_id: rec.asset_id,
             file_id: rec.file_id,
@@ -2408,7 +2408,7 @@ fn cmd_trash_to_quarantine(
             }
             Err(err) => {
                 let msg = format!("{err}");
-                let _ = db.update_journal_state(jid, "failed", None, Some(&msg));
+                let _ = db.update_journal_state(jid, JournalState::Failed, None, Some(&msg));
                 report.errors += 1;
                 report.items.push(TrashActionItemResult {
                     trash_record_id: Some(rec.id),

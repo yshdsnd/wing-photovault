@@ -19,7 +19,7 @@ use wing_photovault_core::model::{
 use crate::storage_guard::resolve_expected_volume_id;
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
-    Database, JournalEntryInput,
+    Database, JournalEntryInput, JournalOpType, JournalState,
 };
 
 pub(crate) struct VerifyOpts<'a> {
@@ -361,8 +361,8 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                         if !opts.dry_run {
                             db.insert_journal_entry(&JournalEntryInput {
                                 op_group_id: op_group_id.clone(),
-                                op_type: "verify".to_string(),
-                                state: "failed".to_string(),
+                                op_type: JournalOpType::Verify,
+                                state: JournalState::Failed,
                                 host_id: Some(cfg.host.id.clone()),
                                 asset_id: cand.asset_id,
                                 file_id: Some(cand.file_id),
