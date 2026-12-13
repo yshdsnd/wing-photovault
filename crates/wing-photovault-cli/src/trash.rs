@@ -583,7 +583,7 @@ fn cmd_trash_put(
         })?;
 
         match move_file_to_hidden_box(&item.abs_path, &trash_abs, algo, &hash_hex, false) {
-            Ok(()) => {
+            Ok(_) => {
                 let tid = db.commit_trash_record(
                     &TrashRecordInput {
                         file_id: item.cand.file_id,
@@ -827,7 +827,7 @@ fn cmd_trash_restore(
                 &rec.hash_hex,
                 true,
             ) {
-                Ok(()) => {
+                Ok(_) => {
                     report.would_apply += 1;
                     report.total_bytes += sz;
                     report.items.push(TrashActionItemResult {
@@ -891,7 +891,7 @@ fn cmd_trash_restore(
             &rec.hash_hex,
             false,
         ) {
-            Ok(()) => {
+            Ok(_) => {
                 let commit_mode = if !resolved.is_alternate_dest {
                     RestoreCommitMode::Original
                 } else if let Some((dst_st, dst_rel)) = &resolved.vault_target {

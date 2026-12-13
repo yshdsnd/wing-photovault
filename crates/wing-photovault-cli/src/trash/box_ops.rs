@@ -254,7 +254,7 @@ pub(crate) fn cmd_quarantine_to_trash(
         })?;
 
         match move_file_to_hidden_box(&q_path, &trash_abs, algo, &rec.hash_hex, false) {
-            Ok(()) => {
+            Ok(_) => {
                 let tid = db.commit_quarantine_to_trash(
                     rec.id,
                     &TrashRecordInput {
@@ -539,7 +539,7 @@ pub(super) fn cmd_trash_to_quarantine(
 
         if dry_run {
             match move_file_to_hidden_box(&src_trash, &q_abs, algo, &rec.hash_hex, true) {
-                Ok(()) => {
+                Ok(_) => {
                     report.would_apply += 1;
                     report.total_bytes += sz;
                     report.items.push(TrashActionItemResult {
@@ -593,7 +593,7 @@ pub(super) fn cmd_trash_to_quarantine(
         })?;
 
         match move_file_to_hidden_box(&src_trash, &q_abs, algo, &rec.hash_hex, false) {
-            Ok(()) => {
+            Ok(_) => {
                 let qid = db.commit_trash_to_quarantine(rec.id, &q_abs_str, Some(jid))?;
                 report.succeeded += 1;
                 report.total_bytes += sz;
