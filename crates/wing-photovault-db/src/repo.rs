@@ -3910,15 +3910,28 @@ impl Database {
         }
         if let Some(cid) = plan.content_id {
             // Keep any trashed/quarantined copies of the same content aligned with the new Asset
+            // and restore their active `orig_role` from `exported` back to `original`/`backup`.
             tx.execute(
                 "UPDATE trash_records
-                 SET asset_id = ?1
+                 SET asset_id = ?1,
+                     orig_role = CASE
+                         WHEN status = 'trashed' AND orig_role = 'exported'
+                              AND (SELECT tier FROM storages WHERE id = trash_records.orig_storage_id) = 'backup' THEN 'backup'
+                         WHEN status = 'trashed' AND orig_role = 'exported' THEN 'original'
+                         ELSE orig_role
+                     END
                  WHERE content_id = ?2 AND asset_id = ?3",
                 params![new_asset_id, cid, plan.old_asset_id],
             )?;
             tx.execute(
                 "UPDATE quarantine_records
-                 SET asset_id = ?1
+                 SET asset_id = ?1,
+                     orig_role = CASE
+                         WHEN status = 'quarantined' AND orig_role = 'exported'
+                              AND (SELECT tier FROM storages WHERE id = quarantine_records.orig_storage_id) = 'backup' THEN 'backup'
+                         WHEN status = 'quarantined' AND orig_role = 'exported' THEN 'original'
+                         ELSE orig_role
+                     END
                  WHERE content_id = ?2 AND asset_id = ?3",
                 params![new_asset_id, cid, plan.old_asset_id],
             )?;
@@ -4000,27 +4013,46 @@ impl Database {
                 params![m.target_asset_id, m.derivative_asset_id, now],
             )?;
 
-            // Re-point non-sidecar derivative files to target asset and mark role = 'exported'
+            // Re-point derivative files to target asset and mark active media rows `role = 'exported'`
+            // while preserving sidecar and hidden/lifecycle roles (`trashed`, `quarantined`, `deleted`)
+            // so pending trash/quarantine restores match `expected_hidden_role` cleanly.
             tx.execute(
                 "UPDATE files
                  SET asset_id = ?1,
-                     role = CASE WHEN role = 'sidecar' THEN 'sidecar' ELSE 'exported' END,
+                     role = CASE
+                         WHEN role IN ('sidecar', 'trashed', 'quarantined', 'deleted') THEN role
+                         ELSE 'exported'
+                     END,
                      updated_at = ?3
                  WHERE asset_id = ?2",
                 params![m.target_asset_id, m.derivative_asset_id, now],
             )?;
 
-            // Re-point audit journal, quarantine & trash records from absorbed derivative asset -> target asset
+            // Re-point audit journal, quarantine & trash records from absorbed derivative asset -> target asset.
+            // Update active trash/quarantine `orig_role` to `'exported'` (except sidecars) so restoring them
+            // matches their sibling linked derivative copies.
             tx.execute(
                 "UPDATE operation_journal SET asset_id = ?1 WHERE asset_id = ?2",
                 params![m.target_asset_id, m.derivative_asset_id],
             )?;
             tx.execute(
-                "UPDATE quarantine_records SET asset_id = ?1 WHERE asset_id = ?2",
+                "UPDATE quarantine_records
+                 SET asset_id = ?1,
+                     orig_role = CASE
+                         WHEN status = 'quarantined' AND orig_role != 'sidecar' THEN 'exported'
+                         ELSE orig_role
+                     END
+                 WHERE asset_id = ?2",
                 params![m.target_asset_id, m.derivative_asset_id],
             )?;
             tx.execute(
-                "UPDATE trash_records SET asset_id = ?1 WHERE asset_id = ?2",
+                "UPDATE trash_records
+                 SET asset_id = ?1,
+                     orig_role = CASE
+                         WHEN status = 'trashed' AND orig_role != 'sidecar' THEN 'exported'
+                         ELSE orig_role
+                     END
+                 WHERE asset_id = ?2",
                 params![m.target_asset_id, m.derivative_asset_id],
             )?;
 
@@ -15114,19 +15146,196 @@ mod tests {
         let link_rep = db.link_derivative_jpegs(&DerivativeLinkOptions::default()).unwrap();
         assert_eq!(link_rep.linked_assets, 1);
 
-        let trash_aid_after_merge: Option<i64> = db.conn.query_row(
-            "SELECT asset_id FROM trash_records WHERE id = ?1",
+        let (trash_aid_after_merge, trash_orig_role_after_merge): (Option<i64>, String) = db.conn.query_row(
+            "SELECT asset_id, orig_role FROM trash_records WHERE id = ?1",
+            params![trash_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(trash_aid_after_merge, Some(mov_aid));
+        assert_eq!(trash_orig_role_after_merge, "exported");
+        let (hot_role_while_trashed, hot_presence_while_trashed): (String, String) = db.conn.query_row(
+            "SELECT role, presence FROM files WHERE id = ?1",
+            params![hot_mp4_fid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(hot_role_while_trashed, "trashed");
+        assert_eq!(hot_presence_while_trashed, "missing");
+
+        db.commit_trash_restore(trash_id, None).unwrap();
+        let (restored_aid, restored_presence, restored_role): (Option<i64>, String, String) = db.conn.query_row(
+            "SELECT asset_id, presence, role FROM files WHERE id = ?1",
+            params![hot_mp4_fid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(restored_aid, Some(mov_aid));
+        assert_eq!(restored_presence, "present");
+        assert_eq!(restored_role, "exported");
+        let trash_status_after: String = db.conn.query_row(
+            "SELECT status FROM trash_records WHERE id = ?1",
             params![trash_id],
             |r| r.get(0),
         ).unwrap();
-        assert_eq!(trash_aid_after_merge, Some(mov_aid));
+        assert_eq!(trash_status_after, "restored");
+    }
 
-        db.commit_trash_restore(trash_id, None).unwrap();
-        let restored_aid: Option<i64> = db.conn.query_row(
-            "SELECT asset_id FROM files WHERE id = ?1",
-            params![hot_mp4_fid],
-            |r| r.get(0),
+    #[test]
+    fn codex_pr41_derivative_merge_preserves_quarantine_and_unlink_restore_roles() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_host("pc", "PC", "windows").unwrap();
+        let make_st = |id: &str, tier: StorageTier| StorageConfig {
+            id: id.into(),
+            root: PathBuf::from(format!(r"F:\{id}")),
+            media: MediaType::Hdd,
+            tier,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            failure_domain: Some(id.into()),
+            backup_domain: None,
+            sealed: false,
+            min_free_gb: None,
+            volume_id: None,
+            priority: None,
+            io_workers: None,
+            exclude_paths: vec![],
+        };
+        let archive = make_st("hdd_archive", StorageTier::Archive);
+        let hot = make_st("ssd_hot", StorageTier::Hot);
+        db.upsert_storage(&archive, "pc", StorageStatus::Online).unwrap();
+        db.upsert_storage(&hot, "pc", StorageStatus::Online).unwrap();
+        let run_a = db.start_scan_run(&archive.id, "full").unwrap();
+        let run_h = db.start_scan_run(&hot.id, "full").unwrap();
+
+        let mk_vid = |sid: &str, name: &str, ext: &str, fmt: &str, hash: &str, ts: Option<&str>| UpsertFileInput {
+            storage_id: sid.into(),
+            rel_path: format!("2012/2012_02_12/movie/{name}"),
+            file_name: name.into(),
+            file_stem: "MVI_4687".into(),
+            ext: ext.into(),
+            byte_size: 10_000_000,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: None,
+            media_kind: MediaKind::Video,
+            format: fmt.into(),
+            role: FileRole::Original,
+            hash_algo: HashAlgorithm::Blake3,
+            hash_hex: hash.into(),
+            partial_hash: None,
+            metadata: Some(ExtractedMetadata {
+                extractor: "test".into(),
+                captured_at: ts.map(str::to_string),
+                duration_ms: Some(15_000),
+                ..Default::default()
+            }),
+        };
+
+        db.upsert_scanned_batch(
+            &[
+                mk_vid("hdd_archive", "MVI_4687.MOV", ".mov", "mov", "h_mov", Some("2012-02-12T18:44:34")),
+                mk_vid("hdd_archive", "MVI_4687.mp4", ".mp4", "mp4", "h_mp4", None),
+            ],
+            run_a,
+        )
+        .unwrap();
+        db.upsert_scanned_batch(
+            &[mk_vid("ssd_hot", "MVI_4687.mp4", ".mp4", "mp4", "h_mp4", None)],
+            run_h,
+        )
+        .unwrap();
+
+        let mov_aid: i64 = db.conn.query_row("SELECT asset_id FROM files WHERE ext = '.mov'", [], |r| r.get(0)).unwrap();
+        let arch_mp4_fid: i64 = db.conn.query_row("SELECT id FROM files WHERE storage_id = 'hdd_archive' AND ext = '.mp4'", [], |r| r.get(0)).unwrap();
+        let (hot_mp4_fid, mp4_aid, mp4_cid): (i64, i64, i64) = db.conn.query_row(
+            "SELECT id, asset_id, content_id FROM files WHERE storage_id = 'ssd_hot' AND ext = '.mp4'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).unwrap();
-        assert_eq!(restored_aid, Some(mov_aid));
+
+        // Quarantine the ssd_hot copy before linking
+        let qid = db
+            .commit_quarantine_record(&QuarantineRecordInput {
+                file_id: hot_mp4_fid,
+                asset_id: Some(mp4_aid),
+                content_id: mp4_cid,
+                orig_storage_id: "ssd_hot".into(),
+                orig_rel_path: "2012/2012_02_12/movie/MVI_4687.mp4".into(),
+                orig_role: "original".into(),
+                quarantine_path: ".wing-photovault-quarantine/1_MVI_4687.mp4".into(),
+                hash_algo: "blake3".into(),
+                hash_hex: "h_mp4".into(),
+                byte_size: 10_000_000,
+                reason: "duplicate".into(),
+            })
+            .unwrap();
+
+        // Link hdd_archive MP4 -> MOV: quarantined copy keeps role='quarantined', gets asset_id=mov_aid, orig_role='exported'
+        let link_rep = db.link_derivative_jpegs(&DerivativeLinkOptions::default()).unwrap();
+        assert_eq!(link_rep.linked_assets, 1);
+
+        let (q_aid, q_orig_role): (Option<i64>, String) = db.conn.query_row(
+            "SELECT asset_id, orig_role FROM quarantine_records WHERE id = ?1",
+            params![qid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(q_aid, Some(mov_aid));
+        assert_eq!(q_orig_role, "exported");
+        let (f_aid, f_role, f_pres): (Option<i64>, String, String) = db.conn.query_row(
+            "SELECT asset_id, role, presence FROM files WHERE id = ?1",
+            params![hot_mp4_fid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(f_aid, Some(mov_aid));
+        assert_eq!(f_role, "quarantined");
+        assert_eq!(f_pres, "missing");
+
+        // Restore from quarantine -> becomes present + exported on mov_aid
+        db.commit_quarantine_restore(qid).unwrap();
+        let (f_aid, f_role, f_pres): (Option<i64>, String, String) = db.conn.query_row(
+            "SELECT asset_id, role, presence FROM files WHERE id = ?1",
+            params![hot_mp4_fid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        let q_status: String = db.conn.query_row("SELECT status FROM quarantine_records WHERE id = ?1", params![qid], |r| r.get(0)).unwrap();
+        assert_eq!(f_aid, Some(mov_aid));
+        assert_eq!(f_role, "exported");
+        assert_eq!(f_pres, "present");
+        assert_eq!(q_status, "restored");
+
+        // Now quarantine ssd_hot copy again and unlink the content with `--all-copies`:
+        // active quarantine record must re-point to new_asset_id AND restore orig_role back to 'original'
+        let qid2 = db
+            .commit_quarantine_record(&QuarantineRecordInput {
+                file_id: hot_mp4_fid,
+                asset_id: Some(mov_aid),
+                content_id: mp4_cid,
+                orig_storage_id: "ssd_hot".into(),
+                orig_rel_path: "2012/2012_02_12/movie/MVI_4687.mp4".into(),
+                orig_role: "exported".into(),
+                quarantine_path: ".wing-photovault-quarantine/2_MVI_4687.mp4".into(),
+                hash_algo: "blake3".into(),
+                hash_hex: "h_mp4".into(),
+                byte_size: 10_000_000,
+                reason: "duplicate".into(),
+            })
+            .unwrap();
+
+        let unlink_res = db.unlink_derivative_file_with_scope(arch_mp4_fid, true).unwrap();
+        assert_ne!(unlink_res.new_asset_id, mov_aid);
+        let (q2_aid, q2_orig_role): (Option<i64>, String) = db.conn.query_row(
+            "SELECT asset_id, orig_role FROM quarantine_records WHERE id = ?1",
+            params![qid2],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(q2_aid, Some(unlink_res.new_asset_id));
+        assert_eq!(q2_orig_role, "original");
+
+        db.commit_quarantine_restore(qid2).unwrap();
+        let (f2_aid, f2_role, f2_pres): (Option<i64>, String, String) = db.conn.query_row(
+            "SELECT asset_id, role, presence FROM files WHERE id = ?1",
+            params![hot_mp4_fid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(f2_aid, Some(unlink_res.new_asset_id));
+        assert_eq!(f2_role, "original");
+        assert_eq!(f2_pres, "present");
     }
 }
