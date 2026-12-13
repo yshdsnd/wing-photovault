@@ -209,7 +209,7 @@ fn stats_text_formatting_toggles_percentages_cleanly_and_handles_zero_totals() {
         .lens_prices
         .insert("RF100-500mm F4.5-7.1 L IS USM".into(), 360_000.0);
 
-    let plain = format_stats_text(&report, None, None, None, &stats_cfg, &StatsOpts::default());
+    let plain = format_stats_text(&report, None, None, None, &stats_cfg, &StatsRequest::default());
     assert!(plain.contains("Backed-up Contents: 150 / 200 (unbacked: 50)\n"));
     assert!(!plain.contains('%'));
     assert!(!plain.contains("JPY/shot"));
@@ -279,8 +279,8 @@ fn stats_text_formatting_toggles_percentages_cleanly_and_handles_zero_totals() {
         }),
     };
 
-    // Default (no breakdown flags) prints only the concise summary
-    let concise = format_stats_text(&report, None, None, None, &stats_cfg, &StatsOpts::default());
+    // Default (Summary category) prints only the concise summary
+    let concise = format_stats_text(&report, None, None, None, &stats_cfg, &StatsRequest::default());
     assert!(concise.contains("Logical Assets    : 100"));
     assert!(concise.contains("Unique Contents   : 200"));
     assert!(!concise.contains("By Format:"));
@@ -288,45 +288,80 @@ fn stats_text_formatting_toggles_percentages_cleanly_and_handles_zero_totals() {
     assert!(!concise.contains("By Lens (Assets)"));
     assert!(!concise.contains("By Backup Domain"));
 
-    let with_pct = format_stats_text(
+    let common_2025 = StatsCommonOpts {
+        show_percent: true,
+        year: Some("2025".into()),
+        ..Default::default()
+    };
+    let storage_text = format_stats_text(
         &report,
-        Some(&yearly),
-        Some(&gh),
-        Some(&fd),
+        None,
+        None,
+        None,
         &stats_cfg,
-        &StatsOpts {
-            show_percent: true,
-            show_all: true,
-            show_by_year: true,
-            show_gear_history: true,
-            show_cost_per_shot: true,
-            split_extenders: true,
-            show_focal_dist: true,
-            year: Some("2025".into()),
-            ..Default::default()
+        &StatsRequest {
+            common: common_2025.clone(),
+            category: StatsCategory::Storage(StorageStatsRequest {
+                show_by_domain: true,
+                show_by_format: true,
+                ..Default::default()
+            }),
         },
     );
-    assert!(with_pct.contains("Filter            : year=2025"));
-    assert!(with_pct.contains("Backed-up Contents: 150 / 200 (75.00%, unbacked: 50)"));
+    assert!(storage_text.contains("Filter            : year=2025"));
+    assert!(storage_text.contains("Backed-up Contents: 150 / 200 (75.00%, unbacked: 50)"));
     assert!((calc_backup_percent(400_959, 400_960) - 99.99).abs() < 1e-9);
     assert!((calc_backup_percent(400_960, 400_960) - 100.0).abs() < 1e-9);
-    assert!(with_pct.contains("50.00%"));
-    assert!(with_pct.contains("80.00%"));
-    assert!(with_pct.contains("75.00%)"));
-    assert!(with_pct.contains("By Lens (Assets, split extenders):"));
-    assert!(with_pct.contains("By Year (Assets):"));
-    assert!(with_pct.contains("2025"));
-    assert!(with_pct.contains("Camera Timeline (by first capture):"));
-    assert!(with_pct.contains("2025-01-05 .. 2025-11-20"));
-    assert!(with_pct.contains("Lens Timeline (by first capture, split extenders):"));
-    assert!(with_pct.contains("[8000 JPY/shot]"));
-    assert!(with_pct.contains("[7200 JPY/shot]"));
-    assert!(with_pct.contains("Cost Per Shot Summary (JPY):"));
-    assert!(with_pct.contains("Focal Length Distribution"));
-    assert!(with_pct.contains("500mm"));
-    assert!(with_pct.contains("Focal Length Distribution (35mm Equivalent"));
-    assert!(with_pct.contains("800mm eq"));
-    assert!(with_pct.contains("Canon EOS R7"));
+    assert!(storage_text.contains("50.00%"));
+    assert!(storage_text.contains("80.00%"));
+
+    let gear_text = format_stats_text(
+        &report,
+        None,
+        Some(&gh),
+        None,
+        &stats_cfg,
+        &StatsRequest {
+            common: common_2025.clone(),
+            category: StatsCategory::Gear(GearStatsRequest {
+                show_gear_history: true,
+                show_cost_per_shot: true,
+                split_extenders: true,
+                ..Default::default()
+            }),
+        },
+    );
+    assert!(gear_text.contains("75.00%)"));
+    assert!(gear_text.contains("By Lens (Assets, split extenders):"));
+    assert!(gear_text.contains("Camera Timeline (by first capture):"));
+    assert!(gear_text.contains("2025-01-05 .. 2025-11-20"));
+    assert!(gear_text.contains("Lens Timeline (by first capture, split extenders):"));
+    assert!(gear_text.contains("[8000 JPY/shot]"));
+    assert!(gear_text.contains("[7200 JPY/shot]"));
+    assert!(gear_text.contains("Cost Per Shot Summary (JPY):"));
+
+    let photos_text = format_stats_text(
+        &report,
+        Some(&yearly),
+        None,
+        Some(&fd),
+        &stats_cfg,
+        &StatsRequest {
+            common: common_2025,
+            category: StatsCategory::Photos(PhotosStatsRequest {
+                show_by_year: true,
+                show_focal_dist: true,
+                show_focal_35mm: false,
+            }),
+        },
+    );
+    assert!(photos_text.contains("By Year (Assets):"));
+    assert!(photos_text.contains("2025"));
+    assert!(photos_text.contains("Focal Length Distribution"));
+    assert!(photos_text.contains("500mm"));
+    assert!(photos_text.contains("Focal Length Distribution (35mm Equivalent"));
+    assert!(photos_text.contains("800mm eq"));
+    assert!(photos_text.contains("Canon EOS R7"));
 
     // Zero-division guard on empty DB
     let empty = StatsReport {
@@ -348,10 +383,15 @@ fn stats_text_formatting_toggles_percentages_cleanly_and_handles_zero_totals() {
         None,
         None,
         &stats_cfg,
-        &StatsOpts {
-            show_percent: true,
-            show_cost_per_shot: true,
-            ..Default::default()
+        &StatsRequest {
+            common: StatsCommonOpts {
+                show_percent: true,
+                ..Default::default()
+            },
+            category: StatsCategory::Gear(GearStatsRequest {
+                show_cost_per_shot: true,
+                ..Default::default()
+            }),
         },
     );
     assert!(empty_pct.contains("Backed-up Contents: 0 / 0 (0.00%)"));
