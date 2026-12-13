@@ -1521,21 +1521,43 @@ impl Database {
         Ok(())
     }
 
-    /// Pre-compute and cache standard summaries (`status`, `coverage`, `stats:default`) right after
-    /// mutating operations so subsequent `check`, `status`, `stats`, and UI dashboard loads are instant.
+    /// Rebuild missing or invalid standard summaries after mutations. Reuse
+    /// current entries and publish the replacements together if still current.
     pub fn refresh_standard_summaries(&self) -> DbResult<()> {
         let gen = self.catalog_generation()?;
         if gen <= 0 {
             return Ok(());
         }
-        let status = self.status_uncached()?;
-        let coverage = self.storage_coverage_matrix_uncached()?;
-        let default_stats = self.stats_with_status(&StatsFilter::default(), status.clone())?;
+        let status = self.read_summary_cache::<StatusReport>("status")?;
+        let coverage = self.read_summary_cache::<StorageCoverageReport>("coverage")?;
+        let stats = self.read_summary_cache::<StatsReport>("stats:default")?;
+        if status.is_some() && coverage.is_some() && stats.is_some() {
+            return Ok(());
+        }
+        let write_status = status.is_none();
+        let status = match status {
+            Some(report) => report,
+            None => self.status_uncached()?,
+        };
+        let new_coverage = coverage
+            .is_none()
+            .then(|| self.storage_coverage_matrix_uncached())
+            .transpose()?;
+        let new_stats = stats
+            .is_none()
+            .then(|| self.stats_with_status(&StatsFilter::default(), status.clone()))
+            .transpose()?;
 
         self.publish_if_current(gen, || {
-            self.write_summary_cache("status", &status)?;
-            self.write_summary_cache("coverage", &coverage)?;
-            self.write_summary_cache("stats:default", &default_stats)?;
+            if write_status {
+                self.write_summary_cache("status", &status)?;
+            }
+            if let Some(report) = new_coverage {
+                self.write_summary_cache("coverage", &report)?;
+            }
+            if let Some(report) = new_stats {
+                self.write_summary_cache("stats:default", &report)?;
+            }
             self.conn.execute(
                 "DELETE FROM summary_cache WHERE generation < ?1",
                 params![gen],
@@ -1572,7 +1594,20 @@ impl Database {
         };
         let root_str = storage.root.to_string_lossy();
         let priority = storage.effective_priority();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn, rusqlite::TransactionBehavior::Immediate,
+        )?;
+        // Coverage depends on storage identity, ordering, kind and domains,
+        // but not on mount paths, access modes or online/offline status.
+        let same_coverage: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM storages WHERE id = ?1
+                AND media_type = ?2 AND tier = ?3 AND priority = ?4
+                AND failure_domain IS COALESCE(?5, failure_domain)
+                AND backup_domain IS ?6)",
+            params![storage.id, storage.media.as_str(), storage.tier.as_str(),
+                    priority, storage.failure_domain, storage.backup_domain],
+            |r| r.get(0),
+        )?;
         let changed = tx.execute(
             "INSERT INTO storages (
                 id, root_path, media_type, tier, priority, volume_id, access_mode, backup_mode,
@@ -1625,8 +1660,10 @@ impl Database {
                  WHERE id = ?3",
                 params![last_seen, now, storage.id],
             )?;
+        } else if same_coverage {
+            advance_summaries(&tx, SummaryChange::StorageDisplay)?;
         } else {
-            bump_catalog_generation_conn(&tx)?;
+            advance_summaries(&tx, SummaryChange::Placement)?;
         }
         tx.execute(
             "INSERT INTO storage_mounts (storage_id, host_id, root_path, created_at, updated_at)
@@ -1865,6 +1902,7 @@ impl Database {
         }
         let now = Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
+        let mut restored = false;
         {
             // Including presence in SET rewrites every index containing it,
             // even for the common case of an already-present file.
@@ -1878,9 +1916,12 @@ impl Database {
             )?;
             for &fid in file_ids {
                 if stmt.execute(params![scan_run_id, now, fid])? == 0 {
-                    restore.execute(params![scan_run_id, now, fid])?;
+                    restored |= restore.execute(params![scan_run_id, now, fid])? > 0;
                 }
             }
+        }
+        if restored {
+            advance_summaries(&tx, SummaryChange::Placement)?;
         }
         tx.commit()?;
         Ok(())
@@ -1899,6 +1940,9 @@ impl Database {
         let tx = self.conn.transaction()?;
         let mut added = 0u64;
         let mut updated = 0u64;
+        let mut placement_changed = false;
+        let mut metadata_changed = false;
+        let mut asset_created = false;
 
         for item in items {
             // 1. Upsert content by (hash_algo, hash_hex)
@@ -2017,7 +2061,7 @@ impl Database {
                     if let Some(meta) = item.metadata.as_ref() {
                         // Missing values retain the stored metadata. Only advance
                         // the asset timestamp when at least one value changes.
-                        tx.prepare_cached(
+                        metadata_changed |= tx.prepare_cached(
                             "UPDATE assets SET
                                 captured_at = COALESCE(?1, captured_at),
                                 captured_subsec = COALESCE(?2, captured_subsec),
@@ -2090,10 +2134,11 @@ impl Database {
                                 now,
                                 aid,
                             ],
-                        )?;
+                        )? > 0;
                     }
                     aid
                 } else {
+                    asset_created = true;
                     let public_id = Uuid::now_v7().to_string();
                     let meta = item.metadata.as_ref();
                     tx.prepare_cached(
@@ -2163,6 +2208,7 @@ impl Database {
                 )?.execute(params![scan_run_id, now, id])?;
                 updated += 1;
             } else if let Some((id, false)) = existing {
+                placement_changed = true;
                 tx.prepare_cached(
                     "UPDATE files SET
                         file_name = ?1,
@@ -2228,8 +2274,13 @@ impl Database {
             }
         }
 
-        if added + updated > 0 {
+        placement_changed |= added > 0;
+        if asset_created || (placement_changed && metadata_changed) {
             bump_catalog_generation_conn(&tx)?;
+        } else if placement_changed {
+            advance_summaries(&tx, SummaryChange::Placement)?;
+        } else if metadata_changed {
+            advance_summaries(&tx, SummaryChange::Metadata)?;
         }
         tx.commit()?;
         Ok((added, updated))
@@ -2237,15 +2288,17 @@ impl Database {
 
     pub fn mark_unseen_as_missing(&self, storage_id: &str, scan_run_id: i64) -> DbResult<u64> {
         let now = Utc::now().to_rfc3339();
-        let n = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute(
             "UPDATE files SET presence = 'missing', updated_at = ?1
              WHERE storage_id = ?2 AND presence = 'present'
                AND (last_seen_scan_id IS NULL OR last_seen_scan_id != ?3)",
             params![now, storage_id, scan_run_id],
         )?;
         if n > 0 {
-            bump_catalog_generation_conn(&self.conn)?;
+            advance_summaries(&tx, SummaryChange::Placement)?;
         }
+        tx.commit()?;
         Ok(n as u64)
     }
 
@@ -2427,7 +2480,7 @@ impl Database {
             report.pairs_merged += 1;
         }
         if report.pairs_merged > 0 {
-            bump_catalog_generation_conn(&tx)?;
+            advance_summaries(&tx, SummaryChange::AssetMerge)?;
         }
         tx.commit()?;
 
@@ -2528,6 +2581,9 @@ impl Database {
                 let n = stmt.execute(params![parent_aid, now, file_id])?;
                 report.linked += n as u64;
             }
+        }
+        if report.linked > 0 {
+            advance_summaries(&tx, SummaryChange::SidecarLink)?;
         }
         tx.commit()?;
 
@@ -4207,11 +4263,13 @@ impl Database {
     /// Update a file's presence state (e.g. `Corrupted` or `Missing` detected during `verify`).
     pub fn mark_file_presence(&self, file_id: i64, presence: Presence) -> DbResult<()> {
         let now = Utc::now().to_rfc3339();
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "UPDATE files SET presence = ?1, updated_at = ?2 WHERE id = ?3",
             params![presence.as_str(), now, file_id],
         )?;
-        bump_catalog_generation_conn(&self.conn)?;
+        advance_summaries(&tx, SummaryChange::Placement)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -8197,7 +8255,7 @@ impl Database {
             }
 
             if a_total + c_total > 0 {
-                bump_catalog_generation_conn(&tx)?;
+                advance_summaries(&tx, SummaryChange::Metadata)?;
             }
             tx.commit()?;
             (a_total, c_total)
@@ -8428,6 +8486,7 @@ impl Database {
                     }
                 }
             }
+            bump_catalog_generation_conn(&tx)?;
             tx.commit()?;
             asset_idx = chunk_end;
         }
@@ -9070,6 +9129,40 @@ fn apply_restore_files_update(
     }
 }
 
+/// Domains that can change independently. Unknown or mixed mutations still
+/// use bump_catalog_generation_conn directly and invalidate everything.
+enum SummaryChange {
+    Metadata,
+    AssetMerge,
+    SidecarLink,
+    Placement,
+    StorageDisplay,
+}
+
+/// Keep a single publication fence for old readers and concurrent writers.
+/// Never promote an already stale entry, even on consecutive partial changes.
+fn advance_summaries(tx: &rusqlite::Transaction<'_>, change: SummaryChange) -> DbResult<()> {
+    let next = bump_catalog_generation_conn(tx)?;
+    if next <= 1 {
+        return Ok(());
+    }
+    let keep_status = matches!(change, SummaryChange::Metadata | SummaryChange::SidecarLink);
+    let keep_coverage = !matches!(change, SummaryChange::Placement);
+    let keep_asset_stats = matches!(
+        change,
+        SummaryChange::Placement | SummaryChange::StorageDisplay | SummaryChange::SidecarLink
+    );
+    tx.execute(
+        "UPDATE summary_cache SET generation = ?1 WHERE generation = ?1 - 1 AND (
+             (?2 AND cache_key = 'status') OR (?3 AND cache_key = 'coverage') OR
+             (?4 AND (cache_key GLOB 'by_year:*' OR cache_key GLOB 'gear_history:*'
+                      OR cache_key GLOB 'focal_dist:*'))
+         )",
+        params![next, keep_status, keep_coverage, keep_asset_stats],
+    )?;
+    Ok(())
+}
+
 fn bump_catalog_generation_conn(conn: &Connection) -> DbResult<i64> {
     let now = Utc::now().to_rfc3339();
     let res = conn.execute(
@@ -9349,7 +9442,11 @@ mod tests {
             .unwrap();
         assert_eq!(verified_before, verified_after);
         db.mark_file_presence(fid, Presence::Missing).unwrap();
+        db.refresh_standard_summaries().unwrap();
+        assert_eq!(db.status().unwrap().total_missing_files, 1);
         db.touch_unchanged_files(&[fid], run2).unwrap();
+        assert_eq!(db.status().unwrap().total_missing_files, 0);
+        assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_none());
         let restored: (String, String) = db.conn.query_row(
             "SELECT presence, last_verified_at FROM files WHERE id = ?",
             [fid],
@@ -9393,8 +9490,11 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'unexpected indexed update'); END;"
         ).unwrap();
         let next = db.start_scan_run(&item.storage_id, "full").unwrap();
+        db.refresh_standard_summaries().unwrap();
+        let generation = db.catalog_generation().unwrap();
         item.metadata.as_mut().unwrap().camera_model = None;
         assert_eq!(db.upsert_scanned_batch(std::slice::from_ref(&item), next).unwrap(), (0, 1));
+        assert_eq!(db.catalog_generation().unwrap(), generation);
         let observed: bool = db.conn.query_row(
             "SELECT a.updated_at = 'old' AND a.camera_model = 'camera'
                 AND f.last_seen_scan_id = ? AND f.last_verified_at <> 'old'
@@ -9404,9 +9504,20 @@ mod tests {
         ).unwrap();
         assert!(observed);
         db.conn.execute_batch("DROP TRIGGER detect_reindex").unwrap();
+        item.metadata.as_mut().unwrap().camera_model = Some("replacement".into());
+        db.upsert_scanned_batch(std::slice::from_ref(&item), next).unwrap();
+        assert_eq!(db.catalog_generation().unwrap(), generation + 1);
+        assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_some());
+        assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_some());
+        assert!(db.read_summary_cache::<StatsReport>("stats:default").unwrap().is_none());
+        db.refresh_standard_summaries().unwrap();
+        assert_eq!(serde_json::to_value(db.stats().unwrap()).unwrap(),
+            serde_json::to_value(db.stats_filtered_uncached(&StatsFilter::default()).unwrap()).unwrap());
         item.metadata.as_mut().unwrap().iso = Some(800);
         item.ctime_ns = Some(456);
         assert_eq!(db.upsert_scanned_batch(&[item], next).unwrap(), (0, 1));
+        assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_none());
+        assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_none());
         let changed: bool = db.conn.query_row(
             "SELECT a.iso = 800 AND a.updated_at <> 'old' AND f.ctime_ns = 456
              FROM files f JOIN assets a ON a.id = f.asset_id WHERE f.rel_path = 'repeat.jpg'",
@@ -9458,7 +9569,10 @@ mod tests {
             assert_eq!((ambiguous.pairs_merged, ambiguous.ambiguous_skipped), (0, 1));
 
             db.mark_file_presence(5, Presence::Missing).unwrap();
+            db.refresh_standard_summaries().unwrap();
             let paired = db.pair_raw_jpeg_assets(storage).unwrap();
+            assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_some());
+            assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_none());
             assert_eq!((paired.pairs_merged, paired.ambiguous_skipped), (1, 0));
             let kept: i64 = db.conn.query_row(
                 "SELECT count(*) FROM files WHERE id IN (1, 2, 5) AND asset_id = 2",
@@ -9764,7 +9878,13 @@ mod tests {
         );
 
         // 2. Real apply updates both assets and content_metadata while preserving raw & public_id
+        db.refresh_standard_summaries().unwrap();
+        db.write_summary_cache("gear_history:default", &42).unwrap();
         let applied = db.reapply_lens_aliases(&aliases, false).unwrap();
+        assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_some());
+        assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_some());
+        assert!(db.read_summary_cache::<StatsReport>("stats:default").unwrap().is_none());
+        assert_eq!(db.read_summary_cache::<i64>("gear_history:default").unwrap(), None);
         assert!(!applied.dry_run);
         assert_eq!(applied.assets_updated, 2);
         assert_eq!(applied.contents_updated, 2);
@@ -10210,7 +10330,12 @@ mod tests {
 
         // Post-scan link links IMG_0001.xmp (which arrived before CR3);
         // IMG_0001.CR3.xmp and CRW_0010.THM were already linked in-batch; ORPHAN.xmp stays NULL.
+        db.refresh_standard_summaries().unwrap();
+        db.write_summary_cache("stats:y=2026|c=|l=|se=0|x=", &42).unwrap();
         let link_rep = db.link_sidecar_files(&st.id).unwrap();
+        assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_some());
+        assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_some());
+        assert_eq!(db.read_summary_cache::<i64>("stats:y=2026|c=|l=|se=0|x=").unwrap(), None);
         assert_eq!(link_rep.linked, 1);
         assert_eq!(link_rep.unmatched_or_ambiguous, 1);
 
@@ -12351,6 +12476,8 @@ mod tests {
         assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_some());
         db.upsert_storage(&st, "pc", StorageStatus::Offline).unwrap();
         assert_eq!(db.catalog_generation().unwrap(), gen + 1);
+        assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_some());
+        assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_none());
         assert_eq!(db.status().unwrap().storages[0].last_seen_at, seen);
         assert_eq!(db.status().unwrap().storages[0].status, "offline");
         db.upsert_storage(&st, "pc", StorageStatus::Offline).unwrap();
@@ -12358,6 +12485,56 @@ mod tests {
         st.backup_domain = Some("new".into());
         db.upsert_storage(&st, "pc", StorageStatus::Offline).unwrap();
         assert_eq!(db.catalog_generation().unwrap(), gen + 2);
+        assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_none());
+    }
+
+    #[test]
+    fn partial_refresh_does_not_rewrite_hits_or_revive_stale_entries() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(8).unwrap();
+        db.refresh_standard_summaries().unwrap();
+        db.conn.execute_batch(
+            "UPDATE summary_cache SET computed_at = 'original';
+             UPDATE summary_cache SET payload_json = 'invalid' WHERE cache_key = 'stats:default';"
+        ).unwrap();
+        db.refresh_standard_summaries().unwrap();
+        let untouched: i64 = db.conn.query_row(
+            "SELECT COUNT(*) FROM summary_cache WHERE computed_at = 'original'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(untouched, 2);
+        assert!(db.read_summary_cache::<StatsReport>("stats:default").unwrap().is_some());
+
+        for key in ["by_year:default", "gear_history:default", "focal_dist:default", "custom"] {
+            db.write_summary_cache(key, &42).unwrap();
+        }
+        db.mark_file_presence(1, Presence::Missing).unwrap();
+        for key in ["by_year:default", "gear_history:default", "focal_dist:default"] {
+            assert_eq!(db.read_summary_cache::<i64>(key).unwrap(), Some(42));
+        }
+        assert_eq!(db.read_summary_cache::<i64>("custom").unwrap(), None);
+        let tx = db.conn.transaction().unwrap();
+        advance_summaries(&tx, SummaryChange::Metadata).unwrap();
+        tx.commit().unwrap();
+        for key in ["status", "coverage", "stats:default", "by_year:default"] {
+            assert!(db.read_summary_cache::<serde_json::Value>(key).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn presence_and_summary_invalidation_roll_back_together() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(2).unwrap();
+        db.refresh_standard_summaries().unwrap();
+        let gen = db.catalog_generation().unwrap();
+        db.conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_generation BEFORE UPDATE ON catalog_meta
+             BEGIN SELECT RAISE(ABORT, 'fail generation'); END;"
+        ).unwrap();
+        assert!(db.mark_file_presence(1, Presence::Missing).is_err());
+        assert!(db.mark_unseen_as_missing("ssd_hot_bench", -1).is_err());
+        assert_eq!(db.catalog_generation().unwrap(), gen);
+        assert_eq!(db.status_uncached().unwrap().total_present_files, 2);
+        assert_eq!(db.status().unwrap().total_present_files, 2);
     }
 
     #[test]
