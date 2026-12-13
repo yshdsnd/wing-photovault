@@ -20,6 +20,8 @@ use wing_photovault_core::model::{
 use crate::error::{DbError, DbResult};
 use crate::migrations::run_migrations;
 
+mod standard;
+
 pub struct Database {
     conn: Connection,
 }
@@ -1534,6 +1536,11 @@ impl Database {
         if status.is_some() && coverage.is_some() && stats.is_some() {
             return Ok(());
         }
+        if status.is_none() && coverage.is_none() && stats.is_none() {
+            if let Some((status, coverage, stats)) = self.combined_summaries()? {
+                return self.publish_standard(gen, Some(&status), Some(&coverage), Some(&stats));
+            }
+        }
         let write_status = status.is_none();
         let status = match status {
             Some(report) => report,
@@ -1548,15 +1555,30 @@ impl Database {
             .then(|| self.stats_with_status(&StatsFilter::default(), status.clone()))
             .transpose()?;
 
+        self.publish_standard(
+            gen,
+            write_status.then_some(&status),
+            new_coverage.as_ref(),
+            new_stats.as_ref(),
+        )
+    }
+
+    fn publish_standard(
+        &self,
+        gen: i64,
+        status: Option<&StatusReport>,
+        coverage: Option<&StorageCoverageReport>,
+        stats: Option<&StatsReport>,
+    ) -> DbResult<()> {
         self.publish_if_current(gen, || {
-            if write_status {
-                self.write_summary_cache("status", &status)?;
+            if let Some(report) = status {
+                self.write_summary_cache("status", report)?;
             }
-            if let Some(report) = new_coverage {
-                self.write_summary_cache("coverage", &report)?;
+            if let Some(report) = coverage {
+                self.write_summary_cache("coverage", report)?;
             }
-            if let Some(report) = new_stats {
-                self.write_summary_cache("stats:default", &report)?;
+            if let Some(report) = stats {
+                self.write_summary_cache("stats:default", report)?;
             }
             self.conn.execute(
                 "DELETE FROM summary_cache WHERE generation < ?1",
@@ -5723,7 +5745,7 @@ impl Database {
             [],
             |r| r.get(0),
         )?;
-        let storages = self.storage_stats()?;
+        let storages = self.storage_stats(true)?;
 
         Ok(StatusReport {
             schema_version,
@@ -5750,7 +5772,7 @@ impl Database {
         self.storage_coverage_matrix_uncached()
     }
 
-    pub fn storage_coverage_matrix_uncached(&self) -> DbResult<StorageCoverageReport> {
+    fn coverage_storages(&self) -> DbResult<Vec<StorageCoverageStorage>> {
         // 1. Load non-quarantine storages ordered: backup rows first, then priority DESC, id ASC.
         let mut st_stmt = self.conn.prepare(
             "SELECT s.id, s.tier, s.media_type, s.priority,
@@ -5779,6 +5801,11 @@ impl Database {
             storages.push(row?);
         }
 
+        Ok(storages)
+    }
+
+    pub fn storage_coverage_matrix_uncached(&self) -> DbResult<StorageCoverageReport> {
+        let mut storages = self.coverage_storages()?;
         let storage_idx_map: HashMap<String, usize> = storages
             .iter()
             .enumerate()
@@ -5826,6 +5853,13 @@ impl Database {
             entry.1 += byte_size;
         }
 
+        Ok(Self::finish_coverage(storages, combo_map))
+    }
+
+    fn finish_coverage(
+        storages: Vec<StorageCoverageStorage>,
+        combo_map: HashMap<Vec<usize>, (u64, u64)>,
+    ) -> StorageCoverageReport {
         let mut total_contents = 0u64;
         let mut total_bytes = 0u64;
         let mut backed_up_contents = 0u64;
@@ -5905,7 +5939,7 @@ impl Database {
 
         let segments = raw_segments.into_iter().map(|(_, s)| s).collect();
 
-        Ok(StorageCoverageReport {
+        StorageCoverageReport {
             total_contents,
             total_bytes,
             backed_up_contents,
@@ -5917,7 +5951,7 @@ impl Database {
             local_overlap_bytes,
             storages,
             segments,
-        })
+        }
     }
 
     pub fn stats(&self) -> DbResult<StatsReport> {
@@ -6004,7 +6038,7 @@ impl Database {
                  LEFT JOIN contents c ON c.id = f.content_id
                  WHERE f.presence = 'present'
                  GROUP BY COALESCE(c.format, 'unknown')
-                 ORDER BY COUNT(*) DESC",
+                 ORDER BY COUNT(*) DESC, COALESCE(c.format, 'unknown') DESC",
             )?;
             (
                 st.total_assets,
@@ -6106,6 +6140,23 @@ impl Database {
             )
         };
 
+        let (by_camera, by_lens) = self.gear_buckets(filter)?;
+        Ok(StatsReport {
+            total_assets,
+            total_contents,
+            total_present_files,
+            total_present_bytes,
+            backed_up_contents,
+            backed_up_2plus_domains,
+            by_backup_domain,
+            by_format,
+            by_camera,
+            by_lens,
+            by_storage: st.storages,
+        })
+    }
+
+    fn gear_buckets(&self, filter: &StatsFilter) -> DbResult<(Vec<BucketCount>, Vec<BucketCount>)> {
         let mut asset_where = String::from("WHERE 1=1");
         let mut asset_binds: Vec<rusqlite::types::Value> = Vec::new();
         append_stats_asset_where("a", filter, &mut asset_where, &mut asset_binds);
@@ -6169,19 +6220,7 @@ impl Database {
             rows
         };
 
-        Ok(StatsReport {
-            total_assets,
-            total_contents,
-            total_present_files,
-            total_present_bytes,
-            backed_up_contents,
-            backed_up_2plus_domains,
-            by_backup_domain,
-            by_format,
-            by_camera,
-            by_lens,
-            by_storage: st.storages,
-        })
+        Ok((by_camera, by_lens))
     }
 
     /// Yearly asset counts, active shooting days, and top camera/lens per year.
@@ -8498,8 +8537,8 @@ impl Database {
         })
     }
 
-    fn storage_stats(&self) -> DbResult<Vec<StorageStatsRow>> {
-        let mut stmt = self.conn.prepare(
+    fn storage_stats(&self, with_counts: bool) -> DbResult<Vec<StorageStatsRow>> {
+        let mut stmt = self.conn.prepare(if with_counts {
             "SELECT s.id, s.root_path, s.media_type, s.tier, s.priority,
                     s.access_mode, s.backup_mode, s.status, s.failure_domain,
                     COALESCE(SUM(CASE WHEN f.presence = 'present' THEN 1 ELSE 0 END), 0),
@@ -8509,8 +8548,11 @@ impl Database {
              FROM storages s
              LEFT JOIN files f ON f.storage_id = s.id
              GROUP BY s.id
-             ORDER BY s.id ASC",
-        )?;
+             ORDER BY s.id ASC"
+        } else {
+            "SELECT id, root_path, media_type, tier, priority, access_mode, backup_mode,
+                    status, failure_domain, 0, 0, 0, last_seen_at FROM storages ORDER BY id"
+        })?;
         let rows = stmt.query_map([], |r| {
             Ok(StorageStatsRow {
                 storage_id: r.get(0)?,
