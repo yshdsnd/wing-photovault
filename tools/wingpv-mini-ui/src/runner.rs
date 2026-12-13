@@ -69,19 +69,20 @@ pub struct ScanParams {
 }
 
 #[derive(Debug, Clone)]
-pub struct IngestParams {
+pub struct ImportParams {
     pub source_dir: String,
-    /// Empty means auto-select highest-priority online hot storage when using `import`.
+    /// Empty means auto-select highest-priority online hot storage in standard mode.
     pub dst_storage_id: String,
     pub subdir: String,
-    /// When false, uses user-friendly `wingpv import`; when true, uses low-level `wingpv ingest`.
+    /// When false, builds standard `wingpv import` args (`--subdir`);
+    /// when true, enables advanced `wingpv import` options (`--layout`, `--event`, `--no-camera-dir`, `--no-sidecars`).
     pub advanced_mode: bool,
     pub date_layout: String,
     pub preserve_camera_dir: bool,
     pub include_sidecars: bool,
 }
 
-impl Default for IngestParams {
+impl Default for ImportParams {
     fn default() -> Self {
         Self {
             source_dir: String::new(),
@@ -100,7 +101,7 @@ pub struct BackupParams {
     /// Empty means all online Managed Backup storages when using `wingpv backup`.
     pub to_storage: String,
     pub from_storage: String,
-    /// When true, uses `wingpv sync-backup` with granular options.
+    /// When true, enables granular `wingpv backup` options (`--no-sidecars`, `--limit`, `--cooldown-every`/`--cooldown-secs`).
     pub advanced_mode: bool,
     pub include_sidecars: bool,
     pub limit: String,
@@ -329,75 +330,64 @@ pub fn build_simple_args(config_path: &Path, json: bool, subcommand: &str) -> Ve
     args
 }
 
-/// Build arguments for card import (`wingpv import` in standard mode, or `wingpv ingest` in advanced mode).
-pub fn build_import_or_ingest_args(
-    config_path: &Path,
-    params: &IngestParams,
-    dry_run: bool,
-) -> Vec<String> {
-    if params.advanced_mode {
-        build_ingest_args(config_path, params, dry_run)
-    } else {
-        let mut args = build_simple_args(config_path, false, "import");
-        if !params.dst_storage_id.trim().is_empty() {
-            args.push("--to".to_string());
-            args.push(params.dst_storage_id.trim().to_string());
-        }
-        if !params.subdir.trim().is_empty() {
-            args.push("--subdir".to_string());
-            args.push(params.subdir.trim().to_string());
-        }
-        if dry_run {
-            args.push("--dry-run".to_string());
-        } else {
-            args.push("--yes".to_string());
-        }
-        args.push("--".to_string());
-        args.push(params.source_dir.trim().to_string());
-        args
+fn push_opt_trimmed(args: &mut Vec<String>, flag: &str, value: &str) {
+    let trimmed = value.trim();
+    if !trimmed.is_empty() {
+        args.push(flag.to_string());
+        args.push(trimmed.to_string());
     }
 }
 
-pub fn build_ingest_args(config_path: &Path, params: &IngestParams, dry_run: bool) -> Vec<String> {
-    let mut args = build_simple_args(config_path, false, "import");
-    if !params.dst_storage_id.trim().is_empty() {
-        args.push("--to".to_string());
-        args.push(params.dst_storage_id.trim().to_string());
-    }
-    if !params.date_layout.trim().is_empty() {
-        args.push("--layout".to_string());
-        args.push(params.date_layout.trim().to_string());
-    }
-    if !params.subdir.trim().is_empty() {
-        args.push("--event".to_string());
-        args.push(params.subdir.trim().to_string());
-    }
-    if !params.preserve_camera_dir {
-        args.push("--no-camera-dir".to_string());
-    }
-    if !params.include_sidecars {
-        args.push("--no-sidecars".to_string());
-    }
+fn push_dry_run_or_yes(args: &mut Vec<String>, dry_run: bool) {
     if dry_run {
         args.push("--dry-run".to_string());
     } else {
         args.push("--yes".to_string());
     }
+}
+
+/// Build arguments for `wingpv import` in standard or advanced mode.
+///
+/// Mode differences (preserved intentionally):
+/// - Standard mode (`advanced_mode == false`): emits `--subdir` (if non-empty) and omits
+///   `--layout`, `--no-camera-dir`, and `--no-sidecars`.
+/// - Advanced mode (`advanced_mode == true`): emits `--layout`, `--event` (for `subdir`),
+///   `--no-camera-dir` (when `!preserve_camera_dir`), and `--no-sidecars` (when `!include_sidecars`).
+/// - Both modes share `--to`, `--dry-run` / `--yes`, and `-- <source_dir>`.
+pub fn build_import_args(config_path: &Path, params: &ImportParams, dry_run: bool) -> Vec<String> {
+    let mut args = build_simple_args(config_path, false, "import");
+    push_opt_trimmed(&mut args, "--to", &params.dst_storage_id);
+    if params.advanced_mode {
+        push_opt_trimmed(&mut args, "--layout", &params.date_layout);
+        push_opt_trimmed(&mut args, "--event", &params.subdir);
+        if !params.preserve_camera_dir {
+            args.push("--no-camera-dir".to_string());
+        }
+        if !params.include_sidecars {
+            args.push("--no-sidecars".to_string());
+        }
+    } else {
+        push_opt_trimmed(&mut args, "--subdir", &params.subdir);
+    }
+    push_dry_run_or_yes(&mut args, dry_run);
     args.push("--".to_string());
     args.push(params.source_dir.trim().to_string());
     args
 }
 
-/// Build arguments for backup (`wingpv backup` in standard or advanced mode).
+/// Build arguments for `wingpv backup` in standard or advanced mode.
+///
+/// Mode differences (preserved intentionally):
+/// - Standard mode (`advanced_mode == false`): omits `--no-sidecars`, `--limit`, and `--cooldown-*`.
+/// - Advanced mode (`advanced_mode == true`): emits `--no-sidecars` (when `!include_sidecars`),
+///   `--limit` (when parsed `> 0`), and `--cooldown-every` / `--cooldown-secs` (when both `> 0`).
+/// - Both modes share optional positional `<from_storage>`, `--to`, and `--dry-run` / `--yes`.
 pub fn build_backup_args(config_path: &Path, params: &BackupParams, dry_run: bool) -> Vec<String> {
     let mut args = build_simple_args(config_path, false, "backup");
     if !params.from_storage.trim().is_empty() {
         args.push(params.from_storage.trim().to_string());
     }
-    if !params.to_storage.trim().is_empty() {
-        args.push("--to".to_string());
-        args.push(params.to_storage.trim().to_string());
-    }
+    push_opt_trimmed(&mut args, "--to", &params.to_storage);
     if params.advanced_mode {
         if !params.include_sidecars {
             args.push("--no-sidecars".to_string());
@@ -415,11 +405,7 @@ pub fn build_backup_args(config_path: &Path, params: &BackupParams, dry_run: boo
             args.push(params.cooldown_secs.to_string());
         }
     }
-    if dry_run {
-        args.push("--dry-run".to_string());
-    } else {
-        args.push("--yes".to_string());
-    }
+    push_dry_run_or_yes(&mut args, dry_run);
     args
 }
 
@@ -1134,7 +1120,7 @@ mod tests {
             ]
         );
 
-        let card = IngestParams {
+        let card = ImportParams {
             source_dir: r"L:\DCIM".into(),
             dst_storage_id: "ssd_hot_j".into(),
             subdir: "haneda".into(),
@@ -1142,7 +1128,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            build_import_or_ingest_args(cfg, &card, true),
+            build_import_args(cfg, &card, true),
             vec![
                 "--config",
                 r"C:\test\wing-photovault.toml",
@@ -1157,7 +1143,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            build_import_or_ingest_args(cfg, &card, false),
+            build_import_args(cfg, &card, false),
             vec![
                 "--config",
                 r"C:\test\wing-photovault.toml",
@@ -1670,6 +1656,215 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn import_and_backup_args_preserve_standard_and_advanced_mode_differences() {
+        let cfg = Path::new(r"C:\test\wing-photovault.toml");
+
+        // Import standard mode: empty optional fields + option-like source path guarded by `--`
+        let std_empty = ImportParams {
+            source_dir: "  --dry-run-card  ".into(),
+            dst_storage_id: "   ".into(),
+            subdir: "".into(),
+            advanced_mode: false,
+            date_layout: "YYYY-MM-DD".into(),
+            preserve_camera_dir: false,
+            include_sidecars: false,
+        };
+        assert_eq!(
+            build_import_args(cfg, &std_empty, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "import",
+                "--dry-run",
+                "--",
+                "--dry-run-card",
+            ]
+        );
+        assert_eq!(
+            build_import_args(cfg, &std_empty, false),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "import",
+                "--yes",
+                "--",
+                "--dry-run-card",
+            ]
+        );
+
+        // Import advanced mode: emits --layout, --event (not --subdir), --no-camera-dir, --no-sidecars
+        let adv_full = ImportParams {
+            source_dir: "-DCIM".into(),
+            dst_storage_id: "ssd_hot_j".into(),
+            subdir: "tsukuba".into(),
+            advanced_mode: true,
+            date_layout: "YYYY/MM/YYYY_MM_DD".into(),
+            preserve_camera_dir: false,
+            include_sidecars: false,
+        };
+        assert_eq!(
+            build_import_args(cfg, &adv_full, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "import",
+                "--to",
+                "ssd_hot_j",
+                "--layout",
+                "YYYY/MM/YYYY_MM_DD",
+                "--event",
+                "tsukuba",
+                "--no-camera-dir",
+                "--no-sidecars",
+                "--dry-run",
+                "--",
+                "-DCIM",
+            ]
+        );
+        assert_eq!(
+            build_import_args(cfg, &adv_full, false),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "import",
+                "--to",
+                "ssd_hot_j",
+                "--layout",
+                "YYYY/MM/YYYY_MM_DD",
+                "--event",
+                "tsukuba",
+                "--no-camera-dir",
+                "--no-sidecars",
+                "--yes",
+                "--",
+                "-DCIM",
+            ]
+        );
+
+        // Import advanced mode with empty layout/subdir and preserve/include enabled
+        let adv_minimal = ImportParams {
+            source_dir: r"L:\DCIM".into(),
+            dst_storage_id: "".into(),
+            subdir: "   ".into(),
+            advanced_mode: true,
+            date_layout: " ".into(),
+            preserve_camera_dir: true,
+            include_sidecars: true,
+        };
+        assert_eq!(
+            build_import_args(cfg, &adv_minimal, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "import",
+                "--dry-run",
+                "--",
+                r"L:\DCIM",
+            ]
+        );
+
+        // Backup standard mode: empty storages and ignores advanced-only fields
+        let bk_std = BackupParams {
+            to_storage: " ".into(),
+            from_storage: "".into(),
+            advanced_mode: false,
+            include_sidecars: false,
+            limit: "50".into(),
+            cooldown_every: 100,
+            cooldown_secs: 5,
+        };
+        assert_eq!(
+            build_backup_args(cfg, &bk_std, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "backup",
+                "--dry-run",
+            ]
+        );
+        assert_eq!(
+            build_backup_args(cfg, &bk_std, false),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "backup",
+                "--yes",
+            ]
+        );
+
+        // Backup advanced mode: emits --no-sidecars, --limit, --cooldown-every/--cooldown-secs
+        let bk_adv = BackupParams {
+            to_storage: "nas_eagle".into(),
+            from_storage: "ssd_hot_j".into(),
+            advanced_mode: true,
+            include_sidecars: false,
+            limit: "200".into(),
+            cooldown_every: 500,
+            cooldown_secs: 10,
+        };
+        assert_eq!(
+            build_backup_args(cfg, &bk_adv, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "backup",
+                "ssd_hot_j",
+                "--to",
+                "nas_eagle",
+                "--no-sidecars",
+                "--limit",
+                "200",
+                "--cooldown-every",
+                "500",
+                "--cooldown-secs",
+                "10",
+                "--dry-run",
+            ]
+        );
+        assert_eq!(
+            build_backup_args(cfg, &bk_adv, false),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "backup",
+                "ssd_hot_j",
+                "--to",
+                "nas_eagle",
+                "--no-sidecars",
+                "--limit",
+                "200",
+                "--cooldown-every",
+                "500",
+                "--cooldown-secs",
+                "10",
+                "--yes",
+            ]
+        );
+
+        // Backup advanced mode with zero limit/cooldown and sidecars included omits those flags
+        let bk_adv_zero = BackupParams {
+            to_storage: "nas_eagle".into(),
+            from_storage: "".into(),
+            advanced_mode: true,
+            include_sidecars: true,
+            limit: "0".into(),
+            cooldown_every: 100,
+            cooldown_secs: 0,
+        };
+        assert_eq!(
+            build_backup_args(cfg, &bk_adv_zero, true),
+            vec![
+                "--config",
+                r"C:\test\wing-photovault.toml",
+                "backup",
+                "--to",
+                "nas_eagle",
+                "--dry-run",
+            ]
+        );
     }
 
     #[test]
