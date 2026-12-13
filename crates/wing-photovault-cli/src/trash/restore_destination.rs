@@ -6,6 +6,7 @@ use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::safe_join_rel_path;
 use wing_photovault_db::{Database, VaultRestoreDest};
 
+use crate::common::fmt_vault_path;
 use crate::storage_guard::{
     assert_not_inside_protected_storage, canonicalize_nearest_existing, guard_storage,
     is_protected_storage, StoragePolicy,
@@ -39,7 +40,7 @@ pub(crate) struct ResolvedRestoreDest {
 impl ResolvedRestoreDest {
     pub(crate) fn display_label(&self) -> String {
         match &self.vault_target {
-            Some((st, rel)) => crate::fmt_vault_path(st, rel),
+            Some((st, rel)) => fmt_vault_path(st, rel),
             None => self.abs_path.display().to_string(),
         }
     }

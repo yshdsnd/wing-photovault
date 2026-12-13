@@ -441,4 +441,11 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn format_resolution(w: Option<i64>, h: Option<i64>) -> Option<String> {
+    match (w, h) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{w}x{h}")),
+        _ => None,
+    }
+}
+
 

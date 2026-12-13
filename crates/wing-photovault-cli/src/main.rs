@@ -11,18 +11,39 @@ mod ux;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cli::*;
-#[allow(unused_imports)]
-pub(crate) use commands::*;
-pub(crate) use common::*;
-pub(crate) use trash::{cmd_quarantine_to_trash, cmd_trash};
-
 use std::thread;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
 use wing_photovault_core::platform::resolve_default_config_path;
 use wing_photovault_db::{DuplicateFilter, FindCursor, FindFilter, JournalFilter};
+
+use cli::{Cli, Commands, DbSubcommand, FindArgs, ManifestSubcommand};
+use commands::{
+    backup::cmd_backup,
+    benchmark::{cmd_benchmark, cmd_benchmark_db_scale},
+    conflict::cmd_conflict,
+    db::{cmd_db_backup, cmd_db_restore, cmd_normalize_lenses, DbBackupOpts, DbRestoreOpts},
+    derivatives::cmd_derivatives,
+    duplicates::cmd_duplicates,
+    find::{cmd_find, FindExecOpts},
+    import::cmd_import,
+    init::cmd_init,
+    journal::{cmd_journal, cmd_recover, RecoverOpts},
+    manifest::{cmd_emit_manifest, cmd_export_manifest, cmd_import_manifest},
+    missing::cmd_prune_missing,
+    move_cmd::cmd_move_dispatch,
+    quarantine::{cmd_quarantine, cmd_restore, QuarantineOpts},
+    scan::{cmd_scan, ScanOpts},
+    stats::{cmd_stats, StatsRequest},
+    status::cmd_status,
+    verify::{cmd_verify, VerifyOpts},
+};
+use common::{
+    init_logging, normalize_cli_date_from, normalize_cli_date_to, parse_since_rfc3339,
+    resolve_storage_and_path_target, resolve_storage_only_target, validate_cli_date_range,
+};
+use trash::{cmd_quarantine_to_trash, cmd_trash};
 
 fn main() -> Result<()> {
     // Windows default main-thread stack is 1 MiB, which can overflow in unoptimized debug builds

@@ -5,15 +5,14 @@ mod box_ops;
 mod report;
 
 pub(crate) use box_ops::cmd_quarantine_to_trash;
-#[allow(unused_imports)]
-pub(crate) use box_transfer::move_file_to_hidden_box;
-pub(crate) use record_selector::{compute_trash_expires_at, parse_id_spec};
-pub(crate) use restore_destination::{
-    build_vault_restore_dest, parse_restore_to_spec, resolve_single_restore_dest,
-};
 
 use box_ops::cmd_trash_to_quarantine;
+use box_transfer::move_file_to_hidden_box;
+use record_selector::{compute_trash_expires_at, parse_id_spec};
 use report::{print_trash_action_report, TrashActionItemResult, TrashActionReport, TrashListReport};
+use restore_destination::{
+    build_vault_restore_dest, parse_restore_to_spec, resolve_single_restore_dest,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,18 +23,18 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::safe_join_rel_path;
 use wing_photovault_core::model::{current_host_os, StorageTier};
-use wing_photovault_core::platform::{QUARANTINE_DIR_NAME, TRASH_DIR_NAME};
-use crate::storage_guard::{
-    ensure_storage_online, guard_storage, verify_storage_volume, StoragePolicy,
-};
+use wing_photovault_core::platform::TRASH_DIR_NAME;
+use crate::storage_guard::{ensure_storage_online, verify_storage_volume};
 use wing_photovault_db::{
     Database, JournalEntryInput, JournalOpType, JournalState, RestoreCommitMode, TrashRecordInput,
 };
 
-use crate::{
-    human_bytes, parse_hash_algo_str, refresh_summaries_with_spinner,
-    resolve_storage_and_path_target, ui, ux, OutputFormat, TrashArgs,
+use crate::cli::{OutputFormat, TrashArgs};
+use crate::common::{
+    fmt_vault_path, human_bytes, parse_hash_algo_str, refresh_summaries_with_spinner,
+    resolve_storage_and_path_target,
 };
+use crate::{ui, ux};
 
 pub(crate) fn cmd_trash(
     config_path: &Path,
@@ -204,7 +203,7 @@ fn cmd_trash_list(
                 }
                 if !pager.line(format!(
                     "      {} {}",
-                    ui::path(&crate::fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path)),
+                    ui::path(&fmt_vault_path(&r.orig_storage_id, &r.orig_rel_path)),
                     ui::dim(&format!(
                         "({}, expires={})",
                         human_bytes(r.byte_size.max(0) as u64),
@@ -309,7 +308,7 @@ fn cmd_trash_put(
                 anyhow::bail!(
                     "refusing to trash file #{} ({}): storage '{}' is protected (tier={}, access_mode={}, backup_mode={})",
                     cand.file_id,
-                    crate::fmt_vault_path(&cand.storage_id, &cand.rel_path),
+                    fmt_vault_path(&cand.storage_id, &cand.rel_path),
                     st.id,
                     st.tier,
                     st.access_mode,

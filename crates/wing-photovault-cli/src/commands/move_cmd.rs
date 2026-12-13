@@ -1,22 +1,14 @@
-mod execute;
-mod plan;
-mod render;
+pub(crate) mod execute;
+pub(crate) mod plan;
+pub(crate) mod render;
 
-#[allow(unused_imports)]
-pub(crate) use execute::{
-    evict_backed_archive_folder, execute_move_plan, verify_source_before_delete, MoveExecOptions,
-    SourcePreDeleteCheck,
-};
-#[allow(unused_imports)]
-pub(crate) use plan::{
+use execute::{evict_backed_archive_folder, execute_move_plan, MoveExecOptions};
+use plan::{
     evaluate_cascade_authorization, list_move_folders, plan_cascade_move, plan_from_cascade_step,
-    plan_single_move, CascadeArchiveEviction, CascadeAuthDecision, CascadeMovePlan,
-    CascadeMoveStep, CascadeSourceFilter, CascadeSpaceDelta, MoveSelectionFilter,
+    plan_single_move, CascadeAuthDecision, CascadeSourceFilter, MoveSelectionFilter,
 };
-#[allow(unused_imports)]
-pub(crate) use render::{
-    print_move_folders, print_move_report, MoveItemResult, MoveReport, TierListReport,
-    TierListStorageSummary, TierListTierSummary,
+use render::{
+    print_move_folders, MoveReport, TierListReport, TierListStorageSummary, TierListTierSummary,
 };
 
 use std::path::Path;
