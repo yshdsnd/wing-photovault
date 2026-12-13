@@ -729,15 +729,20 @@ pub(crate) fn cmd_link_derivatives(
                     report.matches.len()
                 );
                 for m in sample_rows {
+                    let ts_display = if m.captured_at.is_empty() {
+                        "-"
+                    } else {
+                        m.captured_at.as_str()
+                    };
                     println!(
-                        "  - [{} | {}] {}  ->  {}  (asset #{}, {})",
+                        "  - [{} | {}] (asset #{}, {})",
                         m.confidence.short_label().trim(),
                         m.evidence,
-                        m.derivative_path,
-                        m.target_path,
                         m.target_asset_id,
-                        m.captured_at
+                        ts_display
                     );
+                    println!("      from: {}", m.derivative_path);
+                    println!("        ->: {}", m.target_path);
                 }
             }
             if !report.ambiguous_samples.is_empty() {
@@ -747,12 +752,16 @@ pub(crate) fn cmd_link_derivatives(
                     report.ambiguous_skipped
                 );
                 for a in &report.ambiguous_samples {
-                    println!(
-                        "  - {} ({})  candidates=[{}]",
-                        a.derivative_path,
-                        a.captured_at,
-                        a.candidate_paths.join(", ")
-                    );
+                    let ts_display = if a.captured_at.is_empty() {
+                        "-"
+                    } else {
+                        a.captured_at.as_str()
+                    };
+                    println!("  - {} ({})", a.derivative_path, ts_display);
+                    println!("      candidates:");
+                    for cand in &a.candidate_paths {
+                        println!("        - {cand}");
+                    }
                 }
             }
         }
