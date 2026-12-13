@@ -1160,6 +1160,7 @@ enum FindPlan {
     General,
     DatedPrefix,
     MatchingAssets,
+    MatchingContents,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6897,17 +6898,17 @@ impl Database {
     /// Uses a keyset cursor and one lookahead row. The fixed index probe
     /// below is independent of the page number.
     pub fn find_page(&self, filter: &FindFilter) -> DbResult<FindPage> {
-        // Only trust a dated prefix if it includes the lookahead row. Otherwise
-        // the full LEFT JOIN must also consider undated and unlinked files.
+        // Only trust a dated prefix if it includes the lookahead row.
         if filter.limit.is_some_and(|n| (1..=1000).contains(&n)) {
             let browse = FindFilter {
                 limit: filter.limit,
                 cursor: filter.cursor.clone(),
                 storage_id: filter.storage_id.clone(),
-                // Both predicates are evaluated on assets before LIMIT. Sparse
-                // matches still fall back to the complete search below.
                 camera: filter.camera.clone(),
                 lens: filter.lens.clone(),
+                from_date: filter.from_date.clone(),
+                to_date: filter.to_date.clone(),
+                format: filter.format.clone(),
                 presence: filter.presence.clone(),
                 ..Default::default()
             };
@@ -6919,13 +6920,19 @@ impl Database {
                 if page.has_more {
                     return Ok(page);
                 }
-                // A literal character cannot match the empty string produced
-                // by an unlinked file. Filter each asset once, including those
-                // without dates, before visiting its copies.
-                if [filter.camera.as_deref(), filter.lens.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|s| s.starts_with(char::is_alphanumeric))
+                // A nonempty format cannot match a missing Content. For sparse
+                // formats, test each Content once before joining its copies.
+                if filter.format.as_ref().is_some_and(|s| !s.is_empty()) {
+                    return self.query_find_page(filter, FindPlan::MatchingContents);
+                }
+                // Date comparisons reject NULL. A literal gear prefix also
+                // excludes unlinked files, whose gear is treated as empty.
+                if filter.from_date.is_some()
+                    || filter.to_date.is_some()
+                    || [filter.camera.as_deref(), filter.lens.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|s| s.starts_with(char::is_alphanumeric))
                 {
                     return self.query_find_page(filter, FindPlan::MatchingAssets);
                 }
@@ -6945,12 +6952,23 @@ impl Database {
         // Sort only IDs for a bounded page. Loading full rows (and their Content metadata)
         // before LIMIT causes random reads and wide temporary sort records for the entire catalog.
         let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+        let content_join = if filter.format.is_some() {
+            "LEFT JOIN contents c ON c.id = f.content_id"
+        } else {
+            ""
+        };
         let mut sql = if dated_probe {
             // Drive the join from the date index. Bound work for sparse storages
             // by date, not asset ID, so ties at the cutoff are always complete.
             // Without INDEXED BY, SQLite can scan a storage for every asset.
-            let upper = if let Some(cursor) = &filter.cursor {
-                bind_values.push(cursor.captured_at.clone().into());
+            // Anchor the probe at the earlier of the cursor and the date
+            // ceiling. Otherwise an older interval would miss the entire probe.
+            let ceiling = filter.cursor.as_ref().map(|c| &c.captured_at)
+                .into_iter()
+                .chain(filter.to_date.as_ref())
+                .min();
+            let upper = if let Some(date) = ceiling {
+                bind_values.push(date.clone().into());
                 "AND captured_at <= ?1"
             } else {
                 ""
@@ -6958,6 +6976,7 @@ impl Database {
             format!(
                 "SELECT f.id FROM assets a
                  CROSS JOIN files f INDEXED BY idx_files_asset_id ON f.asset_id = a.id
+                 {content_join}
                  WHERE a.captured_at > '' {upper}
                    AND a.captured_at >= COALESCE((
                        SELECT captured_at FROM assets WHERE captured_at > '' {upper}
@@ -6965,8 +6984,15 @@ impl Database {
                    ), '')"
             )
         } else if plan == FindPlan::MatchingAssets {
-            "SELECT f.id FROM assets a
-             CROSS JOIN files f INDEXED BY idx_files_asset_id ON f.asset_id = a.id
+            format!(
+                "SELECT f.id FROM assets a
+                 CROSS JOIN files f INDEXED BY idx_files_asset_id ON f.asset_id = a.id
+                 {content_join} WHERE 1 = 1"
+            )
+        } else if plan == FindPlan::MatchingContents {
+            "SELECT f.id FROM contents c
+             CROSS JOIN files f INDEXED BY idx_files_content_id ON f.content_id = c.id
+             LEFT JOIN assets a ON a.id = f.asset_id
              WHERE 1 = 1".to_owned()
         } else {
             format!(
@@ -11656,6 +11682,35 @@ mod tests {
     }
 
     #[test]
+    fn date_and_format_probe_starts_at_the_requested_ceiling() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(120).unwrap();
+        db.conn.execute_batch(
+            "UPDATE assets SET captured_at = '2020-01-01';
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2100)
+             INSERT INTO assets(public_id, captured_at, created_at, updated_at)
+             SELECT 'newer-' || i, '2026-01-01', '2026-01-01', '2026-01-01' FROM n;"
+        ).unwrap();
+        let mut filter = FindFilter {
+            from_date: Some("2020-01-01".into()),
+            to_date: Some("2020-01-01".into()),
+            format: Some("JpEg".into()),
+            limit: Some(5),
+            ..Default::default()
+        };
+        let first = db.query_find_page(&filter, FindPlan::DatedPrefix).unwrap();
+        assert!(first.has_more);
+        filter.cursor = Some(FindCursor::decode(first.next_cursor.as_deref().unwrap()).unwrap());
+        let next = db.find_page(&filter).unwrap();
+        assert!(next.has_more);
+        assert!(next.items[0].file_id > first.items.last().unwrap().file_id);
+        assert_eq!(
+            serde_json::to_value(next).unwrap(),
+            serde_json::to_value(db.query_find_page(&filter, FindPlan::General).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
     fn gear_find_pages_match_full_search_across_date_cutoff() {
         let mut db = Database::open_in_memory().unwrap();
         db.seed_synthetic_benchmark(120).unwrap();
@@ -11737,7 +11792,8 @@ mod tests {
                 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN '2025-01-01T12:00:00'
                 ELSE '2024-01-01T12:00:00' END;
              UPDATE files SET presence = 'missing' WHERE id % 7 = 0;
-             UPDATE files SET asset_id = NULL, content_id = NULL WHERE id % 13 = 0;",
+             UPDATE files SET asset_id = NULL, content_id = NULL WHERE id % 13 = 0;
+             UPDATE files SET asset_id = NULL WHERE id % 17 = 0;",
         ).unwrap();
         let filters = vec![
             FindFilter::default(),
@@ -11749,6 +11805,15 @@ mod tests {
             FindFilter { camera: Some("%".into()), ..Default::default() },
             FindFilter { lens: Some("missing-model".into()), ..Default::default() },
             FindFilter { format: Some("jpeg".into()), ..Default::default() },
+            FindFilter { format: Some(String::new()), ..Default::default() },
+            FindFilter { format: Some("unknown-format".into()), ..Default::default() },
+            FindFilter {
+                format: Some("JPEG".into()),
+                from_date: Some("2024-01-01T12:00:00".into()),
+                to_date: Some("2025-01-01T12:00:00".into()),
+                storage_id: Some("ssd_hot_bench".into()),
+                ..Default::default()
+            },
             FindFilter { from_date: Some("2025-01-01".into()), ..Default::default() },
             FindFilter { to_date: Some("2024-12-31".into()), ..Default::default() },
             FindFilter { path_prefix: Some("no_match".into()), ..Default::default() },
