@@ -335,6 +335,8 @@ CREATE INDEX IF NOT EXISTS idx_trash_file_id ON trash_records(file_id);
 
 `catalog_generation` と同じ世代の集計を再利用する。Phase 5 の A1 ではストレージの確認日時だけが変わっても世代を進めず、status と stats の読み出し時に最新の確認日時を反映する。
 
+[A2](benchmarks/a2-summary-dependencies.md)では、変更内容に依存しない集計に限り、直前の有効世代から新世代へ `summary_cache.generation` を進める。保存データの変更と同じトランザクションで実施し、引き継いだ行の `computed_at` は元の計算日時を保つ。再計算結果の保存時は共通の `catalog_generation` を再確認する。世代用の列・テーブルの追加はない。
+
 ```sql
 CREATE TABLE IF NOT EXISTS catalog_meta (
     key         TEXT PRIMARY KEY,

@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-12-13
 - **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
-- ワークスペース113件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
+- ワークスペース115件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
 
 > - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
@@ -11,6 +11,10 @@
 ---
 
 ## Phase 5 の進捗
+
+### A2 集計キャッシュの部分再生成
+
+[A2の比較](benchmarks/a2-summary-dependencies.md)では、同一内容の再登録後に標準集計を更新する時間が7.33秒から0.19 ms、カメラ名だけの変更後は7.98秒から3.28秒になった（各1回の参考値）。ファイル消失後は全標準集計の再生成が必要で約7.58秒。Schema v10を維持した。
 
 ### A8 ピークメモリ
 
