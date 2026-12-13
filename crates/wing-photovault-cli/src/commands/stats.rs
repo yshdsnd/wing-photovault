@@ -3,6 +3,7 @@ use crate::common::*;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 use wing_photovault_core::config::StatsConfig;
 use wing_photovault_core::coverage_svg::{
@@ -518,13 +519,60 @@ pub(crate) fn is_extender_label(name: &str) -> bool {
         || lower.starts_with("tc ")
 }
 
+/// Shared CLI helper for generation-scoped summary cache read / compute / best-effort save.
+///
+/// Spinner presentation stays in the CLI layer while cache storage and generation fencing
+/// remain in `wing-photovault-db`. Intentionally does NOT cover `check`'s separate cache policy.
+pub(crate) struct SummaryCacheLoader<'a> {
+    pub(crate) db: &'a Database,
+    pub(crate) db_path: &'a Path,
+    pub(crate) db_gen: i64,
+    pub(crate) no_cache: bool,
+    pub(crate) quiet: bool,
+}
+
+impl<'a> SummaryCacheLoader<'a> {
+    pub(crate) fn load_or_compute<T, F>(
+        &self,
+        cache_key: &str,
+        spinner_label: &str,
+        compute: F,
+    ) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce() -> wing_photovault_db::DbResult<T>,
+    {
+        if !self.no_cache {
+            if let Some(cached) = self.db.read_summary_cache::<T>(cache_key)? {
+                return Ok(cached);
+            }
+            let sp = start_spinner(self.quiet, &format!("{spinner_label}を集計中..."));
+            let computed = compute()?;
+            sp.finish_and_clear();
+            Database::try_cache_summary_at_path(self.db_path, cache_key, self.db_gen, &computed);
+            Ok(computed)
+        } else {
+            let sp = start_spinner(self.quiet, &format!("{spinner_label}を再計算中..."));
+            let computed = compute()?;
+            sp.finish_and_clear();
+            Ok(computed)
+        }
+    }
+}
+
 pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputFormat) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
     let db = Database::open_read_only(&cfg.general.db_path)?;
-    let db_gen = db.catalog_generation().unwrap_or(0);
+    let cache = SummaryCacheLoader {
+        db: &db,
+        db_path: &cfg.general.db_path,
+        db_gen: db.catalog_generation().unwrap_or(0),
+        no_cache: opts.no_cache,
+        quiet: opts.quiet,
+    };
     let filter = StatsFilter {
         year: opts.year.clone(),
         camera: opts.camera.clone(),
@@ -533,67 +581,24 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
     };
 
     let stats_key = filter.cache_key("stats", "");
-    let report = if !opts.no_cache {
-        if let Some(cached) = db.read_summary_cache::<wing_photovault_db::StatsReport>(&stats_key)? {
-            cached
-        } else {
-            let sp = start_spinner(opts.quiet, "統計を集計中...");
-            let computed = db.stats_filtered_uncached(&filter)?;
-            sp.finish_and_clear();
-            Database::try_cache_summary_at_path(&cfg.general.db_path, &stats_key, db_gen, &computed);
-            computed
-        }
-    } else {
-        let sp = start_spinner(opts.quiet, "統計を再計算中...");
-        let computed = db.stats_filtered_uncached(&filter)?;
-        sp.finish_and_clear();
-        computed
-    };
+    let report = cache.load_or_compute(&stats_key, "統計", || {
+        db.stats_filtered_uncached(&filter)
+    })?;
 
     let need_year = opts.show_by_year || opts.export_timeline_svg.is_some();
     let need_gear = opts.show_gear_history || opts.export_timeline_svg.is_some();
     let by_year = if need_year {
         let key = filter.cache_key("by_year", "");
-        let val = if !opts.no_cache {
-            if let Some(cached) = db.read_summary_cache::<Vec<wing_photovault_db::YearStatsRow>>(&key)? {
-                cached
-            } else {
-                let sp = start_spinner(opts.quiet, "年別統計を集計中...");
-                let computed = db.stats_by_year_filtered(&filter)?;
-                sp.finish_and_clear();
-                Database::try_cache_summary_at_path(&cfg.general.db_path, &key, db_gen, &computed);
-                computed
-            }
-        } else {
-            let sp = start_spinner(opts.quiet, "年別統計を再計算中...");
-            let computed = db.stats_by_year_filtered(&filter)?;
-            sp.finish_and_clear();
-            computed
-        };
-        Some(val)
+        Some(cache.load_or_compute(&key, "年別統計", || db.stats_by_year_filtered(&filter))?)
     } else {
         None
     };
 
     let gear_history = if need_gear {
         let key = filter.cache_key("gear_history", "");
-        let val = if !opts.no_cache {
-            if let Some(cached) = db.read_summary_cache::<wing_photovault_db::GearHistoryReport>(&key)? {
-                cached
-            } else {
-                let sp = start_spinner(opts.quiet, "機材タイムラインを集計中...");
-                let computed = db.gear_history_filtered(&filter)?;
-                sp.finish_and_clear();
-                Database::try_cache_summary_at_path(&cfg.general.db_path, &key, db_gen, &computed);
-                computed
-            }
-        } else {
-            let sp = start_spinner(opts.quiet, "機材タイムラインを再計算中...");
-            let computed = db.gear_history_filtered(&filter)?;
-            sp.finish_and_clear();
-            computed
-        };
-        Some(val)
+        Some(cache.load_or_compute(&key, "機材タイムライン", || {
+            db.gear_history_filtered(&filter)
+        })?)
     } else {
         None
     };
@@ -608,56 +613,17 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
         crop_pairs.sort();
         let crop_sig = crop_pairs.join(",");
         let key = filter.cache_key("focal_dist", &crop_sig);
-        let val = if !opts.no_cache {
-            if let Some(cached) =
-                db.read_summary_cache::<wing_photovault_db::FocalDistributionReport>(&key)?
-            {
-                cached
-            } else {
-                let sp = start_spinner(opts.quiet, "焦点距離分布を集計中...");
-                let computed =
-                    db.focal_distribution_with_crops(&filter, &cfg.stats.camera_crop_factors)?;
-                sp.finish_and_clear();
-                Database::try_cache_summary_at_path(&cfg.general.db_path, &key, db_gen, &computed);
-                computed
-            }
-        } else {
-            let sp = start_spinner(opts.quiet, "焦点距離分布を再計算中...");
-            let computed =
-                db.focal_distribution_with_crops(&filter, &cfg.stats.camera_crop_factors)?;
-            sp.finish_and_clear();
-            computed
-        };
-        Some(val)
+        Some(cache.load_or_compute(&key, "焦点距離分布", || {
+            db.focal_distribution_with_crops(&filter, &cfg.stats.camera_crop_factors)
+        })?)
     } else {
         None
     };
 
     let coverage = if opts.show_coverage || opts.export_coverage_svg.is_some() {
-        let val = if !opts.no_cache {
-            if let Some(cached) =
-                db.read_summary_cache::<wing_photovault_db::StorageCoverageReport>("coverage")?
-            {
-                cached
-            } else {
-                let sp = start_spinner(opts.quiet, "ストレージカバレッジを集計中...");
-                let computed = db.storage_coverage_matrix_uncached()?;
-                sp.finish_and_clear();
-                Database::try_cache_summary_at_path(
-                    &cfg.general.db_path,
-                    "coverage",
-                    db_gen,
-                    &computed,
-                );
-                computed
-            }
-        } else {
-            let sp = start_spinner(opts.quiet, "ストレージカバレッジを再計算中...");
-            let computed = db.storage_coverage_matrix_uncached()?;
-            sp.finish_and_clear();
-            computed
-        };
-        Some(val)
+        Some(cache.load_or_compute("coverage", "ストレージカバレッジ", || {
+            db.storage_coverage_matrix_uncached()
+        })?)
     } else {
         None
     };
@@ -1136,5 +1102,107 @@ pub(crate) fn cmd_stats(config_path: &Path, opts: StatsOpts, format: OutputForma
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn summary_cache_loader_handles_hit_miss_no_cache_generation_and_save_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stats_cache_test.db");
+        let db_rw = Database::open(&db_path).unwrap();
+        let gen0 = db_rw.catalog_generation().unwrap();
+
+        let db_ro = Database::open_read_only(&db_path).unwrap();
+        let loader = SummaryCacheLoader {
+            db: &db_ro,
+            db_path: &db_path,
+            db_gen: gen0,
+            no_cache: false,
+            quiet: true,
+        };
+
+        // 1. Cache miss -> computes once and caches at db_path
+        let calls = Cell::new(0usize);
+        let v1: String = loader
+            .load_or_compute("test:key", "テスト", || {
+                calls.set(calls.get() + 1);
+                Ok("val-gen0".to_string())
+            })
+            .unwrap();
+        assert_eq!(v1, "val-gen0");
+        assert_eq!(calls.get(), 1);
+
+        // 2. Cache hit -> returns cached value without invoking compute
+        let v2: String = loader
+            .load_or_compute("test:key", "テスト", || {
+                calls.set(calls.get() + 1);
+                Ok("should-not-run".to_string())
+            })
+            .unwrap();
+        assert_eq!(v2, "val-gen0");
+        assert_eq!(calls.get(), 1);
+
+        // 3. no_cache = true -> bypasses cache and does not overwrite cached value
+        let no_cache_loader = SummaryCacheLoader {
+            db: &db_ro,
+            db_path: &db_path,
+            db_gen: gen0,
+            no_cache: true,
+            quiet: true,
+        };
+        let v3: String = no_cache_loader
+            .load_or_compute("test:key", "テスト", || {
+                calls.set(calls.get() + 1);
+                Ok("fresh-no-cache".to_string())
+            })
+            .unwrap();
+        assert_eq!(v3, "fresh-no-cache");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            db_ro.read_summary_cache::<String>("test:key").unwrap().as_deref(),
+            Some("val-gen0")
+        );
+
+        // 4. Generation bump -> old cache entry is missed; recomputed and saved under new generation
+        let gen1 = db_rw.bump_catalog_generation().unwrap();
+        let loader_gen1 = SummaryCacheLoader {
+            db: &db_ro,
+            db_path: &db_path,
+            db_gen: gen1,
+            no_cache: false,
+            quiet: true,
+        };
+        let v4: String = loader_gen1
+            .load_or_compute("test:key", "テスト", || {
+                calls.set(calls.get() + 1);
+                Ok("val-gen1".to_string())
+            })
+            .unwrap();
+        assert_eq!(v4, "val-gen1");
+        assert_eq!(calls.get(), 3);
+        assert_eq!(
+            db_ro.read_summary_cache::<String>("test:key").unwrap().as_deref(),
+            Some("val-gen1")
+        );
+
+        // 5. Save failure (non-existent parent directory) -> best-effort ignored, computed result returned
+        let bad_path = dir.path().join("missing_dir").join("cannot_open.db");
+        let bad_save_loader = SummaryCacheLoader {
+            db: &db_ro,
+            db_path: &bad_path,
+            db_gen: gen1,
+            no_cache: false,
+            quiet: true,
+        };
+        let v5: String = bad_save_loader
+            .load_or_compute("test:unsaved", "テスト", || Ok("computed-despite-save-err".to_string()))
+            .unwrap();
+        assert_eq!(v5, "computed-despite-save-err");
+    }
+}
+
 
 

@@ -1,4 +1,5 @@
 use crate::cli::*;
+use crate::commands::stats::SummaryCacheLoader;
 use crate::common::*;
 use std::path::Path;
 
@@ -12,17 +13,14 @@ pub(crate) fn cmd_status(config_path: &Path, quiet: bool, format: OutputFormat) 
     } else {
         Database::open(&cfg.general.db_path)?
     };
-    let db_gen = db.catalog_generation().unwrap_or(0);
-    let st = match db.read_summary_cache::<wing_photovault_db::StatusReport>("status")? {
-        Some(cached) => cached,
-        None => {
-            let sp = start_spinner(quiet, "ステータスを集計中...");
-            let computed = db.status_uncached()?;
-            sp.finish_and_clear();
-            Database::try_cache_summary_at_path(&cfg.general.db_path, "status", db_gen, &computed);
-            computed
-        }
+    let cache = SummaryCacheLoader {
+        db: &db,
+        db_path: &cfg.general.db_path,
+        db_gen: db.catalog_generation().unwrap_or(0),
+        no_cache: false,
+        quiet,
     };
+    let st = cache.load_or_compute("status", "ステータス", || db.status_uncached())?;
 
     match format {
         OutputFormat::Json | OutputFormat::Jsonl => {
