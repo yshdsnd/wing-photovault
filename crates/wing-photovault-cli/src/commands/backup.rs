@@ -20,7 +20,9 @@ use wing_photovault_core::model::{
     current_host_os, BackupMode, FileRole, StorageStatus, StorageTier,
 };
 use wing_photovault_core::platform::available_disk_bytes;
-use wing_photovault_core::volume::verify_volume_identity;
+use crate::storage_guard::{
+    check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
+};
 use wing_photovault_db::{
     Database, JournalEntryInput, ScanRunSummary, UpsertFileInput,
 };
@@ -94,31 +96,8 @@ pub(crate) fn cmd_sync_backup(
 
     // Core Safety Invariant (Fail Closed):
     // Only allow `backup` into a writable, non-sealed Managed Backup storage (NEVER external/read_only/sealed!).
-    if dst_storage.tier != StorageTier::Backup
-        || dst_storage.backup_mode != BackupMode::Managed
-        || !dst_storage.allows_backup_write()
-    {
-        if dst_storage.sealed {
-            anyhow::bail!(
-                "refusing to backup into sealed storage '{}': `sealed = true` freezes new writes (keep for coverage & `--restore`)",
-                dst_storage.id
-            );
-        }
-        anyhow::bail!(
-            "refusing to backup into '{}' (tier={}, backup_mode={}, access_mode={}): destination must be a Managed Backup (tier='backup', backup_mode='managed', access_mode='managed')",
-            dst_storage.id,
-            dst_storage.tier,
-            dst_storage.backup_mode,
-            dst_storage.access_mode
-        );
-    }
-    if !dst_storage.root.is_dir() {
-        anyhow::bail!(
-            "destination backup storage '{}' root is offline/inaccessible: {}",
-            dst_storage.id,
-            dst_storage.root.display()
-        );
-    }
+    check_storage_policy(dst_storage, StoragePolicy::BackupWrite, "destination")?;
+    ensure_storage_online(dst_storage, "destination backup")?;
 
     let mut db = if opts.dry_run {
         Database::open_read_only(&cfg.general.db_path)?
@@ -128,16 +107,7 @@ pub(crate) fn cmd_sync_backup(
         db
     };
 
-    let expected_vid = dst_storage
-        .volume_id
-        .clone()
-        .or_else(|| db.get_storage_volume_id(&dst_storage.id).ok().flatten());
-    if !verify_volume_identity(&dst_storage.root, expected_vid.as_deref()).is_ok() {
-        anyhow::bail!(
-            "destination backup storage '{}' failed .wing-volume-id check (Fail Closed)",
-            dst_storage.id
-        );
-    }
+    verify_storage_volume(&db, dst_storage, "destination backup")?;
 
     if !opts.dry_run {
         db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
@@ -1028,22 +998,8 @@ pub(crate) fn cmd_backup_restore(
     if backup_st.id == dst_st.id {
         anyhow::bail!("restore source and destination storage cannot be the same (`{}`)", backup_st.id);
     }
-    if !dst_st.allows_mutation() || dst_st.tier == StorageTier::Backup {
-        anyhow::bail!(
-            "refusing to restore into protected/backup storage '{}' (tier={}, access_mode={}, backup_mode={})",
-            dst_st.id,
-            dst_st.tier,
-            dst_st.access_mode,
-            dst_st.backup_mode
-        );
-    }
-    if !dst_st.root.is_dir() {
-        anyhow::bail!(
-            "destination storage '{}' is offline/inaccessible: {}",
-            dst_st.id,
-            dst_st.root.display()
-        );
-    }
+    check_storage_policy(dst_st, StoragePolicy::ManagedWrite, "destination")?;
+    ensure_storage_online(dst_st, "destination")?;
 
     let mut db = if args.dry_run {
         Database::open_read_only(&cfg.general.db_path)?
@@ -1053,18 +1009,8 @@ pub(crate) fn cmd_backup_restore(
         db
     };
 
-    for st in [backup_st, dst_st] {
-        let expected_vid = st
-            .volume_id
-            .clone()
-            .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-        if !verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok() {
-            anyhow::bail!(
-                "storage '{}' failed .wing-volume-id check (Fail Closed)",
-                st.id
-            );
-        }
-    }
+    verify_storage_volume(&db, backup_st, "backup")?;
+    verify_storage_volume(&db, dst_st, "destination")?;
 
     if !args.dry_run && !args.yes && !candidates.is_empty() && matches!(format, OutputFormat::Text) {
         let total_bytes: u64 = candidates.iter().map(|c| c.byte_size).sum();

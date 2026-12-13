@@ -19,7 +19,9 @@ use wing_photovault_core::model::{
     current_host_os, HashAlgorithm, StorageStatus, StorageTier,
 };
 use wing_photovault_core::platform::available_disk_bytes;
-use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
+use crate::storage_guard::{
+    check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
+};
 use wing_photovault_db::{
     Database, JournalEntryInput,
 };
@@ -442,25 +444,10 @@ pub(crate) fn evict_backed_archive_folder(
     storage: &StorageConfig,
     folder: &str,
 ) -> Result<(usize, u64)> {
-    if storage.tier != StorageTier::Archive || !storage.allows_mutation() || !storage.root.is_dir() {
-        anyhow::bail!(
-            "refusing archive eviction on storage '{}' (tier={}, access_mode={}); Fail Closed",
-            storage.id,
-            storage.tier,
-            storage.access_mode
-        );
-    }
+    check_storage_policy(storage, StoragePolicy::ArchiveEvict, "archive")?;
+    ensure_storage_online(storage, "archive")?;
     let mut db = Database::open(&cfg.general.db_path)?;
-    let expected_vid = storage
-        .volume_id
-        .clone()
-        .or_else(|| db.get_storage_volume_id(&storage.id).ok().flatten());
-    if !verify_volume_identity(&storage.root, expected_vid.as_deref()).is_ok() {
-        anyhow::bail!(
-            "archive storage '{}' failed .wing-volume-id check (Fail Closed)",
-            storage.id
-        );
-    }
+    verify_storage_volume(&db, storage, "archive")?;
     let cands = db.select_move_candidates_range(&storage.id, Some(folder), None, None, None)?;
     if cands.is_empty() {
         return Ok((0, 0));
@@ -597,21 +584,7 @@ pub(crate) fn evict_backed_archive_folder(
             let vid_ok = backup_vid_cache
                 .entry(bk_st.id.clone())
                 .or_insert_with(|| {
-                    let expected_bk_vid = bk_st
-                        .volume_id
-                        .clone()
-                        .or_else(|| db.get_storage_volume_id(&bk_st.id).ok().flatten());
-                    match verify_volume_identity(&bk_st.root, expected_bk_vid.as_deref()) {
-                        VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => Ok(()),
-                        VolumeCheck::MissingMarker { expected } => Err(format!(
-                            "{}: missing .wing-volume-id marker (expected '{expected}')",
-                            bk_st.id
-                        )),
-                        VolumeCheck::Mismatch { expected, found } => Err(format!(
-                            "{}: wrong volume mounted (expected '{expected}', found '{found}')",
-                            bk_st.id
-                        )),
-                    }
+                    verify_storage_volume(&db, bk_st, "backup").map_err(|e| format!("{}: {e}", bk_st.id))
                 });
             if let Err(reason) = vid_ok {
                 failure_reasons.push(reason.clone());
@@ -1828,25 +1801,8 @@ pub(crate) fn execute_move_internal(
 
     // Fail Closed: never move from or to read_only / external / backup / quarantine storages.
     for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
-        if !st.allows_mutation()
-            || st.tier == StorageTier::Backup
-            || st.tier == StorageTier::Quarantine
-        {
-            anyhow::bail!(
-                "refusing tier move: {label} storage '{}' is not a writable Hot/Warm/Archive storage (tier={}, access_mode={}, backup_mode={})",
-                st.id,
-                st.tier,
-                st.access_mode,
-                st.backup_mode
-            );
-        }
-        if !st.root.is_dir() {
-            anyhow::bail!(
-                "{label} storage '{}' root is offline/inaccessible: {}",
-                st.id,
-                st.root.display()
-            );
-        }
+        check_storage_policy(st, StoragePolicy::TierMove, label)?;
+        ensure_storage_online(st, label)?;
     }
 
     if opts.path_prefix.is_none()
@@ -1881,28 +1837,7 @@ pub(crate) fn execute_move_internal(
 
     // Enforce volume_id identity on BOTH source and destination storages (Fail Closed)
     for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
-        let expected_vid = st
-            .volume_id
-            .clone()
-            .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-        match verify_volume_identity(&st.root, expected_vid.as_deref()) {
-            VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
-            VolumeCheck::MissingMarker { expected } => {
-                anyhow::bail!(
-                    "{label} storage '{}' is missing .wing-volume-id marker (expected '{}'); refusing move (Fail Closed)",
-                    st.id,
-                    expected
-                );
-            }
-            VolumeCheck::Mismatch { expected, found } => {
-                anyhow::bail!(
-                    "{label} storage '{}' has wrong volume mounted (expected '{}', found '{}'); refusing move (Fail Closed)",
-                    st.id,
-                    expected,
-                    found
-                );
-            }
-        }
+        verify_storage_volume(&db, st, label)?;
     }
 
     let mut all_cands = db.select_move_candidates_range(

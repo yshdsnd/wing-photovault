@@ -18,7 +18,9 @@ use wing_photovault_core::model::{
     current_host_os, StorageTier,
 };
 use wing_photovault_core::platform::QUARANTINE_DIR_NAME;
-use wing_photovault_core::volume::verify_volume_identity;
+use crate::storage_guard::{
+    ensure_storage_online, paths_refer_to_same_file, verify_storage_volume,
+};
 use wing_photovault_db::{
     compile_path_regex, matches_rel_path_filter_with_regex, Database,
     DuplicateFilter, JournalEntryInput, QuarantineRecordInput, RestoreCommitMode,
@@ -206,15 +208,9 @@ pub(crate) fn cmd_quarantine(
         if let Some(&ok) = storage_volume_ok.get(&st.id) {
             return ok;
         }
-        let ok = if !st.root.is_dir() {
-            false
-        } else {
-            let expected_vid = st
-                .volume_id
-                .clone()
-                .or_else(|| db.get_storage_volume_id(&st.id).ok().flatten());
-            verify_volume_identity(&st.root, expected_vid.as_deref()).is_ok()
-        };
+        let ok = ensure_storage_online(st, "storage")
+            .and_then(|_| verify_storage_volume(db, st, "storage"))
+            .is_ok();
         storage_volume_ok.insert(st.id.clone(), ok);
         ok
     };

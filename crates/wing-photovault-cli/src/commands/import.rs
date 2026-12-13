@@ -25,7 +25,9 @@ use wing_photovault_core::model::{
     MediaType, StorageStatus, StorageTier,
 };
 use wing_photovault_core::scanner::{discover_storage_files, DiscoveredFile};
-use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
+use crate::storage_guard::{
+    check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
+};
 use wing_photovault_db::{
     Database, JournalEntryInput, ScanRunSummary, UpsertFileInput,
 };
@@ -105,22 +107,8 @@ pub(crate) fn cmd_ingest(
     };
 
     // Fail Closed: never ingest into read_only, backup tier, or external backup storages.
-    if !dst_storage.allows_mutation() || dst_storage.tier == StorageTier::Backup {
-        anyhow::bail!(
-            "refusing to import into storage '{}' (tier={}, access_mode={}, backup_mode={}): destination must be a writable non-backup storage",
-            dst_storage.id,
-            dst_storage.tier,
-            dst_storage.access_mode,
-            dst_storage.backup_mode
-        );
-    }
-    if !dst_storage.root.is_dir() {
-        anyhow::bail!(
-            "destination storage '{}' root is offline/inaccessible: {}",
-            dst_storage.id,
-            dst_storage.root.display()
-        );
-    }
+    check_storage_policy(dst_storage, StoragePolicy::ManagedWrite, "destination")?;
+    ensure_storage_online(dst_storage, "destination")?;
 
     let mut db = if opts.dry_run {
         if !cfg.general.db_path.exists() {
@@ -134,28 +122,7 @@ pub(crate) fn cmd_ingest(
     };
 
     // Enforce volume_id identity on destination storage if configured/recorded
-    let expected_vid = dst_storage
-        .volume_id
-        .clone()
-        .or_else(|| db.get_storage_volume_id(&dst_storage.id).ok().flatten());
-    match verify_volume_identity(&dst_storage.root, expected_vid.as_deref()) {
-        VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
-        VolumeCheck::MissingMarker { expected } => {
-            anyhow::bail!(
-                "destination storage '{}' is missing .wing-volume-id marker (expected '{}'); refusing import (Fail Closed)",
-                dst_storage.id,
-                expected
-            );
-        }
-        VolumeCheck::Mismatch { expected, found } => {
-            anyhow::bail!(
-                "destination storage '{}' has wrong volume mounted (expected '{}', found '{}'); refusing import (Fail Closed)",
-                dst_storage.id,
-                expected,
-                found
-            );
-        }
-    }
+    verify_storage_volume(&db, dst_storage, "destination")?;
 
     // Ensure destination storage row exists in DB before inserting journal entries (FK constraint)
     if !opts.dry_run {

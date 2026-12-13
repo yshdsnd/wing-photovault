@@ -16,6 +16,7 @@ use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::model::{
     current_host_os, Presence, StorageStatus,
 };
+use crate::storage_guard::resolve_expected_volume_id;
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
     Database, JournalEntryInput,
@@ -117,10 +118,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
             continue;
         }
 
-        let expected_vid = storage
-            .volume_id
-            .clone()
-            .or_else(|| db.get_storage_volume_id(&storage.id).ok().flatten());
+        let expected_vid = resolve_expected_volume_id(&db, storage);
         match verify_volume_identity(&storage.root, expected_vid.as_deref()) {
             VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
             VolumeCheck::MissingMarker { expected } => {
