@@ -1155,12 +1155,15 @@ pub struct CopyCandidateRow {
     pub hash_hex: Option<String>,
 }
 
+const FIND_PROBE_ASSETS: i64 = 2048;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FindPlan {
+enum FindPlan<'a> {
     General,
     DatedPrefix,
     MatchingAssets,
     MatchingContents,
+    DateTail(&'a str),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6914,11 +6917,28 @@ impl Database {
             };
             if filter == &browse
                 && filter.presence.as_deref().is_none_or(|p| p.eq_ignore_ascii_case("present"))
-                && filter.cursor.as_ref().is_none_or(|c| !c.captured_at.is_empty())
             {
+                if filter.cursor.as_ref().is_some_and(|c| c.captured_at.is_empty()) {
+                    return self.query_find_page(filter, FindPlan::DateTail(""));
+                }
                 let page = self.query_find_page(filter, FindPlan::DatedPrefix)?;
                 if page.has_more {
                     return Ok(page);
+                }
+                // A sparse match can exhaust the probe far from the end.
+                // Only expand the remaining dates when their range is small.
+                if let Some(cursor) = &filter.cursor {
+                    let near_end: bool = self.conn.query_row(
+                        "SELECT NOT EXISTS (
+                            SELECT 1 FROM assets WHERE captured_at > '' AND captured_at <= ?
+                            LIMIT 1 OFFSET ?
+                         )",
+                        rusqlite::params![cursor.captured_at, FIND_PROBE_ASSETS],
+                        |row| row.get(0),
+                    )?;
+                    if near_end {
+                        return self.query_find_page(filter, FindPlan::DateTail(&cursor.captured_at));
+                    }
                 }
                 // A nonempty format cannot match a missing Content. For sparse
                 // formats, test each Content once before joining its copies.
@@ -6941,7 +6961,7 @@ impl Database {
         self.query_find_page(filter, FindPlan::General)
     }
 
-    fn query_find_page(&self, filter: &FindFilter, plan: FindPlan) -> DbResult<FindPage> {
+    fn query_find_page(&self, filter: &FindFilter, plan: FindPlan<'_>) -> DbResult<FindPage> {
         let dated_probe = plan == FindPlan::DatedPrefix;
         let projection = "f.id, f.asset_id, a.public_id, f.storage_id, f.rel_path, f.role,
                     COALESCE(c.format, f.ext), f.byte_size,
@@ -6980,8 +7000,21 @@ impl Database {
                  WHERE a.captured_at > '' {upper}
                    AND a.captured_at >= COALESCE((
                        SELECT captured_at FROM assets WHERE captured_at > '' {upper}
-                       ORDER BY captured_at DESC LIMIT 1 OFFSET 2047
-                   ), '')"
+                       ORDER BY captured_at DESC LIMIT 1 OFFSET {}
+                   ), '')",
+                FIND_PROBE_ASSETS - 1
+            )
+        } else if let FindPlan::DateTail(ceiling) = plan {
+            // Include the entire cursor timestamp, NULL/empty dates and
+            // unlinked files. The shared cursor predicate breaks ties by ID.
+            bind_values.push(ceiling.to_owned().into());
+            format!(
+                "SELECT f.id FROM files f INDEXED BY idx_files_asset_id
+                 LEFT JOIN assets a ON a.id = f.asset_id
+                 {content_join}
+                 WHERE (f.asset_id IS NULL OR f.asset_id IN (
+                     SELECT id FROM assets WHERE captured_at IS NULL OR captured_at <= ?
+                 ))"
             )
         } else if plan == FindPlan::MatchingAssets {
             format!(
@@ -11742,6 +11775,39 @@ mod tests {
                     serde_json::to_value(&page.items).unwrap(),
                     serde_json::to_value(chunk).unwrap()
                 );
+                filter.cursor = page.next_cursor.as_deref().map(|s| FindCursor::decode(s).unwrap());
+            }
+            assert!(filter.cursor.is_none());
+        }
+    }
+
+    #[test]
+    fn date_tail_preserves_cursor_order_across_unlinked_null_and_empty_dates() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.seed_synthetic_benchmark(60).unwrap();
+        db.conn.execute_batch(
+            "UPDATE assets SET captured_at = CASE id % 3
+                WHEN 0 THEN NULL WHEN 1 THEN '' ELSE '2025-01-01' END;
+             UPDATE files SET asset_id = NULL WHERE id % 7 = 0;
+             UPDATE files SET presence = 'missing' WHERE id % 11 = 0;"
+        ).unwrap();
+        for format in [None, Some("jpeg".to_owned())] {
+            let mut filter = FindFilter { format, ..Default::default() };
+            let rows = db.find(&filter).unwrap();
+            let dated = rows.iter().take_while(|r| {
+                r.captured_at.as_deref().is_some_and(|s| !s.is_empty())
+            }).count();
+            assert!(dated > 1 && rows.len() > dated + 5);
+            filter.limit = Some(5);
+            filter.cursor = Some(FindCursor {
+                captured_at: "2025-01-01".into(),
+                file_id: rows[dated - 2].file_id,
+            });
+            for chunk in rows[dated - 1..].chunks(5) {
+                let page = db.find_page(&filter).unwrap();
+                let reference = db.query_find_page(&filter, FindPlan::General).unwrap();
+                assert_eq!(serde_json::to_value(&page).unwrap(), serde_json::to_value(reference).unwrap());
+                assert_eq!(serde_json::to_value(&page.items).unwrap(), serde_json::to_value(chunk).unwrap());
                 filter.cursor = page.next_cursor.as_deref().map(|s| FindCursor::decode(s).unwrap());
             }
             assert!(filter.cursor.is_none());

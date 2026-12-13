@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-12-13
 - **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
-- ワークスペース107件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
+- ワークスペース108件成功、実画像コーパス1件は未実行。clippy成功。Mini UIは今回の検証対象外。
 
 > - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
@@ -16,7 +16,7 @@
 
 通常検索は120万件を通過した位置でも0.71 msだった。[B3の比較](benchmarks/b3-find.md)を踏まえ、検索専用テーブルの導入は保留。[A5-1](benchmarks/a5-find.md#a5-1)でカメラ＋レンズ検索の先頭100件は0.92 ms、12件と該当なしの条件は約110 msになった。
 
-[A5-2](benchmarks/a5-find.md#a5-2)では2025年指定の先頭100件が0.41 ms、JPEG指定が0.56 msになった。撮影日時不明の境界は引き続きA5-3で扱う。
+[A5-2](benchmarks/a5-find.md#a5-2)では2025年指定の先頭100件が0.41 ms、JPEG指定が0.56 msになった。[A5-3](benchmarks/a5-find.md#a5-3)では日時不明の行に切り替わるページが5.44 msになり、末尾まで全4,134件のIDと順序を確認した。
 
 A1でストレージの確認日時だけが変わった場合の再集計を削減。statusとstatsはキャッシュ取得時に最新の確認日時を反映する。実DBコピーでの命中時の中央値（2〜5周目）はstatus 0.27ms、stats 0.08ms、coverage 0.02ms。差分なしのスキャン自体の所要時間は未計測。
 
