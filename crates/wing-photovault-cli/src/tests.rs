@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::trash::parse_id_spec;
+use crate::trash::record_selector::parse_id_spec;
 use crate::*;
 use clap::{CommandFactory, Parser};
 use wing_photovault_core::config::{Config, StatsConfig, StorageConfig};

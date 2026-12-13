@@ -1,6 +1,7 @@
 use crate::cli::*;
 use crate::common::*;
-use crate::trash::*;
+use crate::trash::box_transfer::move_file_to_hidden_box;
+use crate::trash::record_selector::compute_trash_expires_at;
 use crate::ui;
 use crate::ux;
 use std::io::{self, Write};
