@@ -542,12 +542,16 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         }
         let needs_post_sweep =
             mode == "full" || summary.files_added > 0 || summary.files_updated > 0;
-        let (pair_report, sidecar_report) = if needs_post_sweep {
-            let pr = db.pair_raw_jpeg_assets(&storage.id)?;
-            let sr = db.link_sidecar_files(&storage.id)?;
-            (pr, sr)
+        // Losing a duplicate can turn an ambiguous group into a unique pair.
+        let pair_report = if needs_post_sweep || summary.files_missing > 0 {
+            db.pair_raw_jpeg_assets(&storage.id)?
         } else {
-            (Default::default(), Default::default())
+            Default::default()
+        };
+        let sidecar_report = if needs_post_sweep {
+            db.link_sidecar_files(&storage.id)?
+        } else {
+            Default::default()
         };
         summary.raw_jpeg_merged = pair_report.pairs_merged;
         db.finish_scan_run(&summary, None)?;

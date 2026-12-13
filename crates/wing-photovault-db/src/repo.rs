@@ -2192,8 +2192,6 @@ impl Database {
         struct Candidate {
             asset_id: i64,
             media_kind: String,
-            rel_path: String,
-            file_stem: String,
             captured_at: Option<String>,
             captured_subsec: Option<String>,
             camera_model: Option<String>,
@@ -2201,48 +2199,51 @@ impl Database {
             priority_score: i64,
         }
 
-        let candidates: Vec<Candidate> = {
-            let mut stmt = self.conn.prepare(
+        // Keep the structural scan, metadata reads and merges on one snapshot.
+        let tx = self.conn.transaction()?;
+        let mut buckets: HashMap<(String, String), (Vec<Candidate>, Vec<Candidate>)> = HashMap::new();
+        {
+            let ids = pairing_candidate_ids(&tx, storage_id)?;
+            let source = if ids.is_some() { "f.id = ?1" } else { "f.storage_id = ?1" };
+            let mut stmt = tx.prepare(&format!(
                 "SELECT f.asset_id, c.media_kind, f.rel_path, f.file_stem,
                         a.captured_at, a.captured_subsec, a.camera_model, a.camera_serial,
                         (CASE WHEN a.rating > 0 OR a.pick_status != 'unreviewed' OR a.is_favorite != 0 OR a.hot_pinned != 0 THEN 1 ELSE 0 END)
                  FROM files f
                  JOIN contents c ON c.id = f.content_id
                  JOIN assets a ON a.id = f.asset_id
-                 WHERE f.storage_id = ?1
+                 WHERE {source}
                    AND f.presence = 'present'
                    AND c.media_kind IN ('raw', 'image')",
-            )?;
-            let rows = stmt.query_map(params![storage_id], |r| {
-                Ok(Candidate {
-                    asset_id: r.get(0)?,
-                    media_kind: r.get(1)?,
-                    rel_path: r.get(2)?,
-                    file_stem: r.get(3)?,
-                    captured_at: r.get(4)?,
-                    captured_subsec: r.get(5)?,
-                    camera_model: r.get(6)?,
-                    camera_serial: r.get(7)?,
-                    priority_score: r.get(8)?,
-                })
-            })?;
-            let mut list = Vec::new();
-            for row in rows {
-                list.push(row?);
-            }
-            list
-        };
-
-        // Group by (pairing_folder_key, lowercase_stem)
-        let mut buckets: HashMap<(String, String), (Vec<Candidate>, Vec<Candidate>)> = HashMap::new();
-        for cand in candidates {
-            let folder_key = pairing_folder_key(&cand.rel_path, &cand.media_kind);
-            let stem_key = cand.file_stem.to_ascii_lowercase();
-            let entry = buckets.entry((folder_key, stem_key)).or_default();
-            if cand.media_kind == "raw" {
-                entry.0.push(cand);
+            ))?;
+            let mut collect = |mut rows: rusqlite::Rows<'_>| -> DbResult<()> {
+                while let Some(r) = rows.next()? {
+                    let cand = Candidate {
+                        asset_id: r.get(0)?,
+                        media_kind: r.get(1)?,
+                        captured_at: r.get(4)?,
+                        captured_subsec: r.get(5)?,
+                        camera_model: r.get(6)?,
+                        camera_serial: r.get(7)?,
+                        priority_score: r.get(8)?,
+                    };
+                    let folder_key = pairing_folder_key(&r.get::<_, String>(2)?, &cand.media_kind);
+                    let stem_key = r.get::<_, String>(3)?.to_ascii_lowercase();
+                    let entry = buckets.entry((folder_key, stem_key)).or_default();
+                    if cand.media_kind == "raw" {
+                        entry.0.push(cand);
+                    } else {
+                        entry.1.push(cand);
+                    }
+                }
+                Ok(())
+            };
+            if let Some(ids) = ids {
+                for id in ids {
+                    collect(stmt.query([id])?)?;
+                }
             } else {
-                entry.1.push(cand);
+                collect(stmt.query([storage_id])?)?;
             }
         }
 
@@ -2299,7 +2300,6 @@ impl Database {
         }
 
         let now = Utc::now().to_rfc3339();
-        let tx = self.conn.transaction()?;
         for (keep, absorb) in merges {
             // Backfill any NULL metadata on the surviving asset from the absorbed asset
             tx.execute(
@@ -8594,6 +8594,50 @@ fn dir_key(rel_path: &str) -> String {
     }
 }
 
+/// A conservative first pass over files only. Without knowing the media kind,
+/// strip every trailing split-folder component so any two exact keys that can
+/// match are in the same coarse group (including nested RAW/JPEG folders).
+/// Keep every group of three or more: even one asset may be ambiguous.
+fn pairing_candidate_ids(conn: &Connection, storage_id: &str) -> DbResult<Option<Vec<i64>>> {
+    let mut groups: HashMap<(String, String), Vec<(i64, i64)>> = HashMap::new();
+    // Without the storage index SQLite may walk every present file across
+    // all storages to satisfy content_id IS NOT NULL.
+    let mut stmt = conn.prepare(
+        "SELECT id, asset_id, rel_path, file_stem FROM files INDEXED BY idx_files_storage_presence
+         WHERE storage_id = ? AND presence = 'present'
+           AND asset_id IS NOT NULL AND content_id IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([storage_id])?;
+    let mut total = 0;
+    while let Some(row) = rows.next()? {
+        let mut folder = dir_key(&row.get::<_, String>(2)?);
+        loop {
+            let leaf = folder.rsplit('/').next().unwrap_or_default();
+            if !["raw", "jpeg", "jpg"].iter().any(|s| leaf.eq_ignore_ascii_case(s)) {
+                break;
+            }
+            folder.truncate(folder.rfind('/').unwrap_or(0));
+        }
+        let stem = row.get::<_, String>(3)?.to_ascii_lowercase();
+        groups.entry((folder, stem)).or_default().push((row.get(0)?, row.get(1)?));
+        total += 1;
+    }
+    let mut ids = Vec::new();
+    for group in groups.into_values() {
+        if group.len() == 1 || (group.len() == 2 && group[0].1 == group[1].1) {
+            continue;
+        }
+        ids.extend(group.into_iter().map(|(id, _)| id));
+    }
+    // Prefer the original sequential sweep to many random lookups on a
+    // largely unpaired storage.
+    if ids.len() > total / 4 {
+        return Ok(None);
+    }
+    ids.sort_unstable();
+    Ok(Some(ids))
+}
+
 /// Normalize parent directory for RAW+JPEG pairing.
 /// Supports both same-directory pairs (`2026/2026_11_24/IMG_0001.{CR3,JPG}`)
 /// and legacy sibling `RAW/` + `JPEG/` (`JPG/`) folders (`2015/08_10/RAW/IMG_0001.CR2` + `2015/08_10/JPEG/IMG_0001.JPG`).
@@ -9242,6 +9286,47 @@ mod tests {
             [], |r| r.get(0),
         ).unwrap();
         assert!(changed);
+    }
+
+    #[test]
+    fn pairing_rechecks_ambiguous_groups_and_merges_after_removal() {
+        // The same group triggers the full sweep in a small catalog and
+        // targeted metadata reads when most other files are already paired.
+        for count in [8, 120] {
+            let mut db = Database::open_in_memory().unwrap();
+            db.seed_synthetic_benchmark(count).unwrap();
+            let storage = "ssd_hot_bench";
+            db.conn.execute_batch(
+                "UPDATE assets SET camera_model = 'Demo', captured_at = '2025-01-01'
+                   WHERE id IN (1, 2);
+                 UPDATE assets SET rating = 5 WHERE id = 2;
+                 UPDATE files SET rel_path = 'trip/RAW/RAW/A.cr2', file_stem = 'A'
+                   WHERE id = 1;
+                 UPDATE files SET rel_path = 'trip/RAW/Jpg/a.jpg', file_stem = 'a',
+                    asset_id = 2 WHERE id = 2;
+                 UPDATE files SET rel_path = 'trip/RAW/RAW/A.cr3', file_stem = 'A',
+                    asset_id = 1 WHERE id = 5;"
+            ).unwrap();
+            let ids = pairing_candidate_ids(&db.conn, storage).unwrap();
+            if count == 8 {
+                assert!(ids.is_none());
+            } else {
+                assert_eq!(ids, Some(vec![1, 2, 5]));
+            }
+            let ambiguous = db.pair_raw_jpeg_assets(storage).unwrap();
+            assert_eq!((ambiguous.pairs_merged, ambiguous.ambiguous_skipped), (0, 1));
+
+            db.mark_file_presence(5, Presence::Missing).unwrap();
+            let paired = db.pair_raw_jpeg_assets(storage).unwrap();
+            assert_eq!((paired.pairs_merged, paired.ambiguous_skipped), (1, 0));
+            let kept: i64 = db.conn.query_row(
+                "SELECT count(*) FROM files WHERE id IN (1, 2, 5) AND asset_id = 2",
+                [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(kept, 3);
+            assert_eq!(pairing_candidate_ids(&db.conn, storage).unwrap(), Some(vec![]));
+            assert_eq!(db.pair_raw_jpeg_assets(storage).unwrap().pairs_merged, 0);
+        }
     }
 
     #[test]
