@@ -1,8 +1,8 @@
 # WING PhotoVault — 現在の開発ステータス (`STATUS.md`)
 
-- Last Updated: 2026-12-13
+- Last Updated: 2026-12-14
 - **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
-- ワークスペーステストとclippy成功。実画像コーパス1件は未実行。Mini UIは今回の検証対象外。
+- ワークスペーステスト（135件成功・2件ignored）および Mini UI テスト（10件成功）と clippy 成功。実画像コーパス1件・実DB比較1件は未実行。
 
 > - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
@@ -18,13 +18,13 @@
 |---|---|---|
 | A 現行DB性能改善 | 完了 | Schema v10で標準3集計を初回0.75秒に短縮 |
 | B DB再設計・移行試作 | B10-5まで検証済み | 出力829.01 MiB（元DB比28.52%減）。製品CLIはv10のまま。検証形式1003への自動移行は行わない |
-| C 既存コードの整理 | 完了（C1〜C8） | C1〜C8を完了。次はD工程（次期スキーマの製品実装）または独立Issue（#27〜#29, #33）へ進む |
+| C 既存コードの整理 | 完了（C1〜C8 + #27〜#29, #33） | C1〜C8および独立Issue 4件（#27〜#29, #33）をすべて完了。次はD工程（次期スキーマの製品実装）へ進む |
 | D 次期スキーマの製品実装 | 未着手 | 版番号・仕様を確定し、全読み書き経路と変換ツールを製品化する |
 | E 統合試験・正式移行 | 未着手 | 実画像、実機、製品CLIの切替と復帰を確認して移行を判断する |
 
-作業順と完了条件は[ROADMAPのPhase 5](ROADMAP.md)に記載した。B系統の専用テストは21件成功（B10の9件を含む）。実DB比較は通常のテストから除外し、releaseで別途実行した。書き込み再開後の差分移行とMini UIは未検証。
+作業順と完了条件は[ROADMAPのPhase 5](ROADMAP.md)に記載した。B系統の専用テストは21件成功（B10の9件を含む）。実DB比較は通常のテストから除外し、releaseで別途実行した。書き込み再開後の差分移行と次期スキーマへのMini UI対応は未検証。
 
-### C1〜C8 既存コードの整理（Schema v10 維持・完了）
+### C1〜C8 および独立Issue（#27〜#29, #33）既存コードの整理（Schema v10 維持・完了）
 
 - **C1（#31 / PR #46）**: `crates/wing-photovault-db/src/repo.rs`（約15,380行）を公開API・SQL・トランザクション境界を変更せずに機能別サブモジュール（`scan` / `derivatives` / `journal` / `backup` / `boxes` / `stats` / `find` + 既存 `standard` / `workloads`）へ分割し、単体テストも対応領域へ移動。
 - **C2（#23 / PR #47）**: `crates/wing-photovault-cli/src/storage_guard.rs` を新設し、操作別ポリシー（`ReadSource` / `ManagedWrite` / `MutableStorage` / `TierMove` / `ArchiveEvict` / `ConflictTarget` / `BackupWrite`）、online・`.wing-volume-id` 検証、保護ルート包含判定を各CLIコマンドへ共通化。
@@ -33,7 +33,11 @@
 - **C5（#25 / PR #50）**: `trash.rs` を `record_selector` / `box_transfer` / `restore_destination` / `report` / `box_ops` に責務別分割し、他コマンドからの共通部品参照を直接接続。
 - **C6（#26 / PR #51）**: `trash/box_transfer.rs` に結果型（`ExistingDestPolicy`, `TransferMethod`, `SourceRemoval`, `BoxTransferOutcome`）と共通手順を導入し、隔離復元での元残存報告を明示化。
 - **C7（#30 / PR #52）**: `commands/move_cmd.rs` を `plan` / `execute` / `render` へ分離し、通常移動とカスケード移動が共通の `MoveExecutionPlan` → `execute_move_plan` を使う構造へ統一。
-- **C8（#24）**: `commands/conflict.rs` の単体・一括解決の 1 件実行処理（`use-backup` / `rename`）を共通関数（`execute_conflict_use_backup_pair`, `execute_conflict_rename_pair`）へ統合。
+- **C8（#24 / PR #53）**: `commands/conflict.rs` の単体・一括解決の 1 件実行処理（`use-backup` / `rename`）を共通関数（`execute_conflict_use_backup_pair`, `execute_conflict_rename_pair`）へ統合。
+- **#29（PR #54）**: `commands/stats.rs` のフラットな boolean 群 (`StatsOpts`) を `StatsCommonOpts` + `StatsCategory` (`Summary` / `Storage` / `Gear` / `Photos`) の `StatsRequest` に整理し、CLI 引数変換を `StatsRequest::from_cli_args` へ集約、未使用の `show_all` を除去。
+- **#33（PR #55）**: `commands/mod.rs`・`main.rs`・`trash.rs`・`commands/move_cmd.rs` の glob 再 export と `#[allow(unused_imports)]`（計23箇所）を全廃し、`format_resolution` を `common.rs` へ移動してモジュール依存を明示化。
+- **#27（PR #56）**: Mini UI の `stats` 設定を現行 CLI と一致する単一カテゴリ選択（`Summary` / `Storage` / `Gear` / `Photos`）＋カテゴリ別オプション構造へ修正し、全 UI 選択状態の網羅テストおよび実 `wingpv` バイナリによる引数解析・実行検証テストを追加。
+- **#28（PR #57）**: Mini UI の旧コマンド名（`IngestParams` / `build_import_or_ingest_args` / `build_ingest_args`・`ingest`/`sync-backup` コメント）を現行 `import` / `backup` へ整理し、標準／詳細モード差を維持したまま共通引数ヘルパを共有。
 
 ### B10-5 新旧DBでの検索・集計・固定更新
 
@@ -167,7 +171,7 @@ A1でストレージの確認日時だけが変わった場合の再集計を削
 - 標準設定探索順（`--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ OS 標準データ領域）、インストーラー（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）
 
 ### テスト・品質保証基盤
-- **自動テスト** ワークスペース104件（CLI 31、CLI E2E 3、包括E2E 8、Core 35、DB 27）。別途、実画像コーパスE2E 1件とMini UI 7件。
+- **自動テスト**: ワークスペース 135 件成功・2 件 ignored（実画像コーパス E2E 1 件・実 DB 比較 1 件）。別途、Mini UI 10 件成功（実 `wingpv` バイナリによる引数解析・実行検証を含む）。
 - **ブラインドテスト基盤**: ソース非公開・期待値非開示の ZIP キット一式（`scripts/blind-test-package.ps1` / `blind-test-init.ps1` / `blind-test-verify.ps1`、`docs/templates/BLIND_TEST_MISSION.md` / `test-env.psd1`、`docs/BLIND_TEST_ANSWER_KEY.md`）。別マシン実機（5 ストレージ＋SMB 2 台）で通常 M01〜M16 ＆敵対的 T01〜T20 を完走し、P0=0・発見した 19 件すべてを修正＆回帰テスト化済み（PR #8〜#12）。
 
 ---
