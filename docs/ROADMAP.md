@@ -59,9 +59,9 @@ A1・A2・A5〜A8 の実装と A3・A4 の比較を完了した。[B3の比較](
 
 **互換性を失う場合は切替前にB10を完成させる。** 旧DBを保存し、整合したスナップショットから別ファイルへ変換する。ID・評価・所属・退避先・操作履歴を照合し、未完了操作や移行不能データが残る場合は切替を止める。事前確認、中断後の再実行、旧DBへ戻す手順をテストする。
 
-### 5-3. C工程 — v10のまま責務を分割する（完了：C1〜C8）
+### 5-3. C工程 — v10のまま責務を分割する（完了：C1〜C8 + 独立Issue #27〜#29, #33）
 
-C1〜C8をすべて完了した。B10-5までの検証結果を比較基準に、既存のCLI引数、JSON出力、DB更新結果を維持したまま責務分割と共通化を完了した。
+C1〜C8 および独立Issue 4件（#27〜#29, #33）をすべて完了した。B10-5までの検証結果を比較基準に、既存のCLI引数、JSON出力、DB更新結果を維持したまま責務分割・共通化・Mini UI 整合性修正を完了した。
 
 | 順序 | 状態 | 対象 | 完了条件 |
 |---|---|---|---|
@@ -69,24 +69,23 @@ C1〜C8をすべて完了した。B10-5までの検証結果を比較基準に�
 | C2–C4 | 完了 | #23 ストレージ確認、#34 ジャーナル型、#32 集計キャッシュ | 接続判定、状態遷移、キャッシュ失効の規則が各呼び出し元で一致する |
 | C5–C6 | 完了 | #25 ゴミ箱、#26 箱間移動・復元 | 元パス再利用時の上書き防止と元削除条件を共通テストで確認する |
 | C7–C8 | 完了 | #30 move、#24 conflict | 計画と実行、単体と一括の結果が一致する |
+| 独立枠 | 完了 | #29 stats要求型、#33 CLI依存明示、#27/#28 Mini UI | CLIカテゴリ要求型・明示import・Mini UI統計選択と引数生成の整合をテストで確認する |
 
-#27・#28（Mini UI）、#29（統計要求型）、#33（CLI依存整理）は独立して進められる。関連Issueは下記を参照。
+#### 関連Issue（全12件完了）
 
-#### 関連Issue
-
-構造変更と挙動変更を別PRに分ける。特にDBのファイル分割とスキーマ移行は独立させる。
+構造変更と挙動変更を別PRに分けて実施済み。
 
 - [#23](https://github.com/yshdsnd/wing-photovault/issues/23) ストレージ安全確認の共通化（完了 / PR #47）
-- [#24](https://github.com/yshdsnd/wing-photovault/issues/24) conflictの単体・一括処理の共通化（完了）
+- [#24](https://github.com/yshdsnd/wing-photovault/issues/24) conflictの単体・一括処理の共通化（完了 / PR #53）
 - [#25](https://github.com/yshdsnd/wing-photovault/issues/25) trash.rsの責務別分割（完了 / PR #50）
 - [#26](https://github.com/yshdsnd/wing-photovault/issues/26) 箱間移動・復元と元削除条件の整理（完了 / PR #51）
-- [#27](https://github.com/yshdsnd/wing-photovault/issues/27) Mini UIの統計選択の修正
-- [#28](https://github.com/yshdsnd/wing-photovault/issues/28) Mini UIの旧名称と引数生成の整理
-- [#29](https://github.com/yshdsnd/wing-photovault/issues/29) statsのカテゴリ別要求型
+- [#27](https://github.com/yshdsnd/wing-photovault/issues/27) Mini UIの統計選択の修正（完了 / PR #56）
+- [#28](https://github.com/yshdsnd/wing-photovault/issues/28) Mini UIの旧名称と引数生成の整理（完了 / PR #57）
+- [#29](https://github.com/yshdsnd/wing-photovault/issues/29) statsのカテゴリ別要求型（完了 / PR #54）
 - [#30](https://github.com/yshdsnd/wing-photovault/issues/30) moveの計画・実行・表示の分離（完了 / PR #52）
 - [#31](https://github.com/yshdsnd/wing-photovault/issues/31) DBのrepo.rsの機能別分割（完了 / PR #46）
 - [#32](https://github.com/yshdsnd/wing-photovault/issues/32) statsのキャッシュ読取・計算・保存の共通化（完了 / PR #49）
-- [#33](https://github.com/yshdsnd/wing-photovault/issues/33) CLIのモジュール依存の明示
+- [#33](https://github.com/yshdsnd/wing-photovault/issues/33) CLIのモジュール依存の明示（完了 / PR #55）
 - [#34](https://github.com/yshdsnd/wing-photovault/issues/34) journalの操作・状態の型整理（完了 / PR #48）
 
 ### 5-4. D工程 — 次期スキーマの製品実装（計画）
