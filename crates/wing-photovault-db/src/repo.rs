@@ -21,6 +21,8 @@ use crate::error::{DbError, DbResult};
 use crate::migrations::run_migrations;
 
 mod standard;
+#[cfg(test)]
+mod workloads;
 
 pub struct Database {
     conn: Connection,
@@ -7853,6 +7855,10 @@ impl Database {
                     a.captured_at, a.camera_model, a.lens_model,
                     a.focal_length_mm, a.focal_length_35mm, a.f_number, a.shutter_speed_str, a.iso,
                     a.duration_ms, a.fps, f.presence";
+        #[cfg(test)]
+        let projection = workloads::projection(&self.conn, projection)?;
+        #[cfg(test)]
+        let projection = projection.as_str();
         let effective_limit = filter.limit.filter(|&l| l > 0);
         // Sort only IDs for a bounded page. Loading full rows (and their Content metadata)
         // before LIMIT causes random reads and wide temporary sort records for the entire catalog.

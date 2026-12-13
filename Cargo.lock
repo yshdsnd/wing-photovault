@@ -1318,6 +1318,7 @@ dependencies = [
 name = "wing-photovault-db"
 version = "0.2.0"
 dependencies = [
+ "blake3",
  "chrono",
  "regex",
  "rusqlite",
