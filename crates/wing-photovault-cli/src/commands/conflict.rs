@@ -1235,7 +1235,7 @@ pub(crate) fn cmd_conflict_remove_src(
         })?;
 
         match move_file_to_hidden_box(&src_abs, &box_abs, algo, &hash_hex, false) {
-            Ok(()) => {
+            Ok(_) => {
                 let rec_id = match mode {
                     ResolveConflictMode::Quarantine => {
                         let qid = db.commit_quarantine_record(&QuarantineRecordInput {

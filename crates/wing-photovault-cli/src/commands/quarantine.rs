@@ -1,6 +1,9 @@
 use crate::cli::*;
 use crate::common::*;
-use crate::trash::box_transfer::move_file_to_hidden_box;
+use crate::trash::box_transfer::{
+    ensure_distinct_source_and_dest, move_file_to_hidden_box, prepare_verified_copy_restore,
+    remove_box_source_after_commit, SourceRemoval,
+};
 use crate::trash::record_selector::parse_id_spec;
 use crate::trash::restore_destination::{
     build_vault_restore_dest, parse_restore_to_spec, resolve_single_restore_dest,
@@ -22,9 +25,7 @@ use wing_photovault_core::model::{
     current_host_os, StorageTier,
 };
 use wing_photovault_core::platform::QUARANTINE_DIR_NAME;
-use crate::storage_guard::{
-    ensure_storage_online, paths_refer_to_same_file, verify_storage_volume,
-};
+use crate::storage_guard::{ensure_storage_online, verify_storage_volume};
 use wing_photovault_db::{
     compile_path_regex, matches_rel_path_filter_with_regex, Database,
     DuplicateFilter, JournalEntryInput, JournalOpType, JournalState, QuarantineRecordInput,
@@ -473,7 +474,7 @@ pub(crate) fn cmd_quarantine(
                         &group.hash_hex,
                         false,
                     ) {
-                        Ok(()) => Ok(CopyStatus::Copied),
+                        Ok(_) => Ok(CopyStatus::Copied),
                         Err(err) => Err(err.to_string()),
                     }
                 }
@@ -791,7 +792,7 @@ pub(crate) fn cmd_restore(
         };
 
         let q_path = PathBuf::from(&rec.quarantine_path);
-        if paths_refer_to_same_file(&q_path, &resolved.abs_path) {
+        if let Err(err) = ensure_distinct_source_and_dest(&q_path, &resolved.abs_path) {
             report.errors += 1;
             report.items.push(RestoreItemResult {
                 quarantine_record_id: rec.id,
@@ -800,10 +801,7 @@ pub(crate) fn cmd_restore(
                 orig_storage_id: rec.orig_storage_id,
                 orig_rel_path: rec.orig_rel_path,
                 status: "error".into(),
-                detail: Some(format!(
-                    "refusing to restore quarantined file onto itself ({}; Fail Closed)",
-                    resolved.abs_path.display()
-                )),
+                detail: Some(err.to_string()),
             });
             continue;
         }
@@ -822,10 +820,14 @@ pub(crate) fn cmd_restore(
         };
 
         if dry_run {
-            let copy_res =
-                verified_copy_file(&q_path, &resolved.abs_path, algo, Some(&rec.hash_hex), true);
-            match copy_res.status {
-                CopyStatus::WouldCopy | CopyStatus::SkippedIdentical => {
+            match prepare_verified_copy_restore(
+                &q_path,
+                &resolved.abs_path,
+                algo,
+                &rec.hash_hex,
+                true,
+            ) {
+                Ok(_) => {
                     report.would_restore += 1;
                     report.items.push(RestoreItemResult {
                         quarantine_record_id: rec.id,
@@ -837,10 +839,7 @@ pub(crate) fn cmd_restore(
                         detail: dest_detail,
                     });
                 }
-                CopyStatus::ConflictDifferentContent
-                | CopyStatus::MissingSource
-                | CopyStatus::Failed
-                | CopyStatus::Copied => {
+                Err(err) => {
                     report.errors += 1;
                     report.items.push(RestoreItemResult {
                         quarantine_record_id: rec.id,
@@ -849,7 +848,7 @@ pub(crate) fn cmd_restore(
                         orig_storage_id: rec.orig_storage_id,
                         orig_rel_path: rec.orig_rel_path,
                         status: "error".into(),
-                        detail: copy_res.detail,
+                        detail: Some(err.to_string()),
                     });
                 }
             }
@@ -878,31 +877,14 @@ pub(crate) fn cmd_restore(
             error_message: None,
         })?);
 
-        let copy_res =
-            verified_copy_file(&q_path, &resolved.abs_path, algo, Some(&rec.hash_hex), false);
-        match copy_res.status {
-            CopyStatus::Copied | CopyStatus::SkippedIdentical => {
-                // Double-check safety invariant before removing quarantined source:
-                // destination MUST be a distinct existing file on disk.
-                if paths_refer_to_same_file(&q_path, &resolved.abs_path)
-                    || !resolved.abs_path.is_file()
-                {
-                    let msg = "refusing to remove quarantined source: destination is not a distinct verified file (Fail Closed)".to_string();
-                    if let Some(jid) = journal_id {
-                        db.update_journal_state(jid, JournalState::Failed, None, Some(&msg))?;
-                    }
-                    report.errors += 1;
-                    report.items.push(RestoreItemResult {
-                        quarantine_record_id: rec.id,
-                        file_id: rec.file_id,
-                        asset_id: rec.asset_id,
-                        orig_storage_id: rec.orig_storage_id,
-                        orig_rel_path: rec.orig_rel_path,
-                        status: "error".into(),
-                        detail: Some(msg),
-                    });
-                    continue;
-                }
+        match prepare_verified_copy_restore(
+            &q_path,
+            &resolved.abs_path,
+            algo,
+            &rec.hash_hex,
+            false,
+        ) {
+            Ok(_) => {
                 if let Some(jid) = journal_id {
                     db.update_journal_state(jid, JournalState::Verified, Some(&rec.hash_hex), None)?;
                 }
@@ -920,7 +902,20 @@ pub(crate) fn cmd_restore(
                 };
                 let restored_fid =
                     db.commit_quarantine_restore_ex(rec.id, &commit_mode, journal_id)?;
-                let _ = std::fs::remove_file(&q_path);
+                let final_detail = match remove_box_source_after_commit(&q_path, &resolved.abs_path)
+                {
+                    SourceRemoval::Retained(rem_err) => {
+                        let warn_note = format!(
+                            "restored, but quarantined source remained on disk ({}): {rem_err}",
+                            q_path.display()
+                        );
+                        Some(match dest_detail {
+                            Some(d) => format!("{d}; {warn_note}"),
+                            None => warn_note,
+                        })
+                    }
+                    _ => dest_detail,
+                };
                 report.restored += 1;
                 report.items.push(RestoreItemResult {
                     quarantine_record_id: rec.id,
@@ -929,15 +924,13 @@ pub(crate) fn cmd_restore(
                     orig_storage_id: rec.orig_storage_id,
                     orig_rel_path: rec.orig_rel_path,
                     status: "restored".into(),
-                    detail: dest_detail,
+                    detail: final_detail,
                 });
             }
-            CopyStatus::ConflictDifferentContent
-            | CopyStatus::MissingSource
-            | CopyStatus::Failed
-            | CopyStatus::WouldCopy => {
+            Err(err) => {
+                let msg = err.to_string();
                 if let Some(jid) = journal_id {
-                    db.update_journal_state(jid, JournalState::Failed, None, copy_res.detail.as_deref())?;
+                    db.update_journal_state(jid, JournalState::Failed, None, Some(&msg))?;
                 }
                 report.errors += 1;
                 report.items.push(RestoreItemResult {
@@ -947,7 +940,7 @@ pub(crate) fn cmd_restore(
                     orig_storage_id: rec.orig_storage_id,
                     orig_rel_path: rec.orig_rel_path,
                     status: "error".into(),
-                    detail: copy_res.detail,
+                    detail: Some(msg),
                 });
             }
         }
