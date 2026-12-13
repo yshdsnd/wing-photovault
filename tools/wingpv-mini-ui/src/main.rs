@@ -16,11 +16,11 @@ use crate::check_model::{human_bytes, CheckFetcher, CheckReport, StorageProbe};
 use crate::config_model::ConfigDraft;
 use crate::runner::{
     build_backup_args, build_duplicates_args, build_export_manifest_args, build_find_args,
-    build_import_manifest_args, build_import_or_ingest_args, build_journal_args,
+    build_import_args, build_import_manifest_args, build_journal_args,
     build_link_derivatives_args, build_normalize_lenses_args, build_prune_missing_args,
     build_quarantine_duplicates_args, build_quarantine_list_args, build_recover_args,
     build_restore_args, build_scan_args, build_simple_args, build_stats_args, build_verify_args,
-    detect_wingpv_binary, BackupParams, CommandRunner, FindParams, IngestParams, JournalParams,
+    detect_wingpv_binary, BackupParams, CommandRunner, FindParams, ImportParams, JournalParams,
     LinkDerivativesParams, PruneMissingParams, QuarantineParams, RecoverParams, ScanParams,
     StatsCategoryUi, StatsUiParams, VerifyParams,
 };
@@ -162,7 +162,7 @@ struct WingUiApp {
     setup_state: SetupViewState,
 
     // Task: Card Import
-    ingest_params: IngestParams,
+    import_params: ImportParams,
 
     // Task: Backup
     backup_params: BackupParams,
@@ -255,7 +255,7 @@ impl WingUiApp {
             initial_check_triggered: false,
             confirmed_preview_key: None,
             setup_state: SetupViewState::default(),
-            ingest_params: IngestParams::default(),
+            import_params: ImportParams::default(),
             backup_params: BackupParams::default(),
             find_params: FindParams::default(),
             organize_section: OrganizeSection::DuplicatesQuarantine,
@@ -936,21 +936,21 @@ impl WingUiApp {
                     ui.label("カード元フォルダ (DCIM 等):");
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.ingest_params.source_dir)
+                            egui::TextEdit::singleline(&mut self.import_params.source_dir)
                                 .desired_width(360.0)
                                 .hint_text(r"例: L:\DCIM"),
                         );
                         if ui.button("カード選択...").clicked() {
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                self.ingest_params.source_dir = dir.to_string_lossy().into_owned();
+                                self.import_params.source_dir = dir.to_string_lossy().into_owned();
                             }
                         }
                     });
                     ui.end_row();
 
                     ui.label("取り込み先ストレージ:");
-                    let selected_label = if self.ingest_params.dst_storage_id.trim().is_empty() {
-                        if self.ingest_params.advanced_mode {
+                    let selected_label = if self.import_params.dst_storage_id.trim().is_empty() {
+                        if self.import_params.advanced_mode {
                             "(選択してください)"
                         } else {
                             "自動選択（最優先のオンライン hot ストレージ）"
@@ -958,24 +958,24 @@ impl WingUiApp {
                     } else {
                         writable_storages
                             .iter()
-                            .find(|(id, _)| *id == self.ingest_params.dst_storage_id)
+                            .find(|(id, _)| *id == self.import_params.dst_storage_id)
                             .map(|(_, lbl)| lbl.as_str())
-                            .unwrap_or(self.ingest_params.dst_storage_id.as_str())
+                            .unwrap_or(self.import_params.dst_storage_id.as_str())
                     };
                     egui::ComboBox::from_id_salt("import_dst_storage")
                         .selected_text(selected_label)
                         .width(360.0)
                         .show_ui(ui, |ui| {
-                            if !self.ingest_params.advanced_mode {
+                            if !self.import_params.advanced_mode {
                                 ui.selectable_value(
-                                    &mut self.ingest_params.dst_storage_id,
+                                    &mut self.import_params.dst_storage_id,
                                     String::new(),
                                     "自動選択（最優先のオンライン hot ストレージ）",
                                 );
                             }
                             for (id, label) in &writable_storages {
                                 ui.selectable_value(
-                                    &mut self.ingest_params.dst_storage_id,
+                                    &mut self.import_params.dst_storage_id,
                                     id.clone(),
                                     label,
                                 );
@@ -985,7 +985,7 @@ impl WingUiApp {
 
                     ui.label("イベント名サフィックス (任意):");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.ingest_params.subdir)
+                        egui::TextEdit::singleline(&mut self.import_params.subdir)
                             .desired_width(220.0)
                             .hint_text("例: haneda → 2026_08_15_haneda"),
                     );
@@ -995,14 +995,14 @@ impl WingUiApp {
             ui.add_space(4.0);
             ui.collapsing("詳細オプション（日付レイアウト・カメラフォルダ・サイドカー）", |ui| {
                 ui.checkbox(
-                    &mut self.ingest_params.advanced_mode,
+                    &mut self.import_params.advanced_mode,
                     "詳細オプションを有効にする (--layout / --no-camera-dir / --no-sidecars)",
                 );
-                ui.add_enabled_ui(self.ingest_params.advanced_mode, |ui| {
+                ui.add_enabled_ui(self.import_params.advanced_mode, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("日付フォルダ形式:");
                         egui::ComboBox::from_id_salt("import_date_layout")
-                            .selected_text(&self.ingest_params.date_layout)
+                            .selected_text(&self.import_params.date_layout)
                             .width(190.0)
                             .show_ui(ui, |ui| {
                                 for opt in [
@@ -1012,18 +1012,18 @@ impl WingUiApp {
                                     "flat",
                                 ] {
                                     ui.selectable_value(
-                                        &mut self.ingest_params.date_layout,
+                                        &mut self.import_params.date_layout,
                                         opt.to_string(),
                                         opt,
                                     );
                                 }
                             });
                         ui.checkbox(
-                            &mut self.ingest_params.preserve_camera_dir,
+                            &mut self.import_params.preserve_camera_dir,
                             "カメラフォルダ維持 (100EOSR5等)",
                         );
                         ui.checkbox(
-                            &mut self.ingest_params.include_sidecars,
+                            &mut self.import_params.include_sidecars,
                             "サイドカー (.xmp/.thm) も取り込む",
                         );
                     });
@@ -1031,11 +1031,11 @@ impl WingUiApp {
             });
 
             ui.add_space(8.0);
-            let can_preview = !self.ingest_params.source_dir.trim().is_empty()
-                && (!self.ingest_params.advanced_mode
-                    || !self.ingest_params.dst_storage_id.trim().is_empty());
+            let can_preview = !self.import_params.source_dir.trim().is_empty()
+                && (!self.import_params.advanced_mode
+                    || !self.import_params.dst_storage_id.trim().is_empty());
             let preview_args =
-                build_import_or_ingest_args(&self.config_path, &self.ingest_params, true);
+                build_import_args(&self.config_path, &self.import_params, true);
             let preview_key = format!("import|{}", preview_args.join("\x1f"));
 
             match self.render_two_step_controls(
@@ -1049,7 +1049,7 @@ impl WingUiApp {
                 StepClick::Preview => self.run_cli(ctx, preview_args, Some(preview_key)),
                 StepClick::Execute => {
                     let exec_args =
-                        build_import_or_ingest_args(&self.config_path, &self.ingest_params, false);
+                        build_import_args(&self.config_path, &self.import_params, false);
                     self.run_cli(ctx, exec_args, None);
                 }
                 StepClick::None => {}
