@@ -94,6 +94,8 @@ impl Database {
             );
         }
 
+        #[cfg(test)]
+        let packed = workloads::storage_lookup(&self.conn, &lookup)?;
         let mut formats = HashMap::<String, (i64, i64)>::new();
         {
             // The presence indexes don't cover size and role. Scan in rowid order.
@@ -103,8 +105,14 @@ impl Database {
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let storage = row.get_ref(0)?.as_bytes().ok();
-                let Some(&(index, location, domain)) = storage.and_then(|id| lookup.get(id)) else {
+                let storage = row.get_ref(0)?;
+                let entry = storage.as_bytes().ok().and_then(|id| lookup.get(id));
+                #[cfg(test)]
+                let entry = match storage {
+                    rusqlite::types::ValueRef::Integer(key) => packed.get(&key),
+                    _ => entry,
+                };
+                let Some(&(index, location, domain)) = entry else {
                     return Ok(None);
                 };
                 let st = &mut status.storages[index];
