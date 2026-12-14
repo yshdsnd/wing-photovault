@@ -19,7 +19,7 @@
 | A 現行DB性能改善 | 完了 | Schema v10で標準3集計を初回0.75秒に短縮 |
 | B DB再設計・移行試作 | B10-5まで検証済み | 出力829.01 MiB（元DB比28.52%減）。製品CLIはv10のまま。検証形式1003への自動移行は行わない |
 | C 既存コードの整理 | 完了（C1〜C8 + #27〜#29, #33） | C1〜C8および独立Issue 4件（#27〜#29, #33）をすべて完了。次はD工程（次期スキーマの製品実装）へ進む |
-| D 次期スキーマの製品実装 | D0 実装済み（v10 保全・誤接続防止） | [親Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) と子16件を登録済み。[D0 #60](https://github.com/yshdsnd/wing-photovault/issues/60) で v10 の世代判定ガード（接続設定・DDL 前の拒否と入力不変）と [保全・分離・復帰手順](v10-preservation.md) を整備。main マージ後に保全タグ作成と `develop/v11` 分岐へ進む |
+| D 次期スキーマの製品実装 | D0 実装済み（v10 保全・誤接続防止） | [親Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) と子16件を登録済み。[D0 #60](https://github.com/yshdsnd/wing-photovault/issues/60) で v10 の世代判定ガード（接続設定・DDL 前の拒否と入力不変）と [保全・分離・復帰手順](v10-preservation.md) を整備。`c74e140` に `v10-preserved` を付与し `develop/v11` を分岐済み。[D1 #61の設計契約](schema-v11.md) をレビュー後、D2で世代判定と初期化を実装する |
 | E 統合試験・正式移行 | 未着手 | 実画像、実機、製品CLIの切替と復帰を確認して移行を判断する |
 
 [ROADMAP §5-4](ROADMAP.md#d-plan) に決定事項・依存関係・完了条件を記載した。製品本体はv11専用とし、独立した wingpv-migrate でv10を別ファイルに変換する計画。現行製品は引き続きv10。B系統の専用テストは21件成功（B10の9件を含む）。実DB比較は通常のテストから除外し、releaseで別途実行した。書き込み再開後の差分移行と次期スキーマへのMini UI対応は未検証。

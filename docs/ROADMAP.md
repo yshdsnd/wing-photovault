@@ -90,13 +90,13 @@ C1〜C8 および独立Issue 4件（#27〜#29, #33）をすべて完了した。
 
 <a id='d-plan'></a>
 
-### 5-4. D工程 — Schema v11 製品実装（計画確定・実装未着手）
+### 5-4. D工程 — Schema v11 製品実装（D0完了・D1設計）
 
 [親Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [マイルストーン](https://github.com/yshdsnd/wing-photovault/milestone/1) · [ブランチ運用](STATUS.md#d-git)
 
 **対象範囲**　既存機能の移植、安全性強化、データ基盤の刷新に限定する。製品本体はv11専用とし、独立した `wingpv-migrate` だけがv10を読み、別ファイルへ一方向変換する。自動移行、二重書き込み、逆変換、検証形式1003への製品接続は行わない。Live Photosのペアリング（[#42](https://github.com/yshdsnd/wing-photovault/issues/42)）、一括補正CLI、補正GUI、高度な時差検索は別途扱う。
 
-#### D1で仕様に反映する決定事項
+#### [D1設計契約・移行対応表](schema-v11.md) と決定事項
 
 - **B1**　Contentの所属は0または1 Asset。複数コピーの所属は一括更新し、統合元の公開IDは永続的に統合先へ解決する。所属や評価に曖昧さが残る場合は変換を止める。
 - **B2・B6**　Content別原本EXIF、代表IDと検索列、ユーザー補正を分離する。v10で補正有無が不明な既存値は由来を記録して保護する。撮影日時・サブ秒はTEXT、時差は符号付き分数（不明NULL、UTCは0）。日時と対応する時差だけを採用し、PCの時差で補完しない。検索・日付分類は現地日時、管理日時はUTCナノ秒整数。
