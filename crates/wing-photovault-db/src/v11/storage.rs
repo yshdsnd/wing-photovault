@@ -5,6 +5,7 @@
 //! Design contract: `docs/schema-v11.md` §D3a・D8 and `docs/benchmarks/b8-storage.md`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -160,16 +161,19 @@ pub enum V11StoragePolicy {
     /// requiring online + valid identity + current `probe_id`.
     ReadSource,
     /// Writable non-backup managed storage (`import`, `trash --put`, restore destination).
+    /// Explicit tier allowlist: `inbox`, `hot`, `warm`, `archive`, `quarantine`.
     ManagedWrite,
-    /// Writable managed storage including Quarantine box.
+    /// Writable managed storage including Quarantine and Managed Backup boxes.
+    /// Explicit tier allowlist: `inbox`, `hot`, `warm`, `archive`, `backup`, `quarantine`.
     MutableStorage,
-    /// Writable Hot/Warm/Archive storage for tier moves.
+    /// Writable Hot/Warm/Archive storage for tier moves (`inbox`, `backup`, `quarantine` excluded).
     TierMove,
-    /// Writable Archive storage for archive eviction.
+    /// Writable Archive storage for archive eviction (`tier == 'archive'` only).
     ArchiveEvict,
     /// Writable non-backup managed storage (`backup_mode == 'none'`) for conflict resolution.
+    /// Explicit tier allowlist: `inbox`, `hot`, `warm`, `archive`, `quarantine`.
     ConflictTarget,
-    /// Writable, non-sealed Managed Backup destination.
+    /// Writable, non-sealed Managed Backup destination (`tier == 'backup'`, `backup_mode == 'managed'`).
     BackupWrite,
 }
 
@@ -188,6 +192,47 @@ fn now_utc_ns() -> DbResult<i64> {
     Utc::now()
         .timestamp_nanos_opt()
         .ok_or_else(|| DbError::InvalidInput("current UTC timestamp out of i64 nanosecond range".into()))
+}
+
+/// Mint a strictly monotonic, lexicographically sortable `probe_id` so an older
+/// delayed probe can never overwrite a newer probe in `mount_probe`.
+fn next_monotonic_probe_id() -> DbResult<String> {
+    static LAST_START_NS: AtomicI64 = AtomicI64::new(0);
+    let now = now_utc_ns()?;
+    let mut prev = LAST_START_NS.load(Ordering::Relaxed);
+    let start_ns = loop {
+        let candidate = if now > prev { now } else { prev.saturating_add(1) };
+        match LAST_START_NS.compare_exchange_weak(
+            prev,
+            candidate,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break candidate,
+            Err(actual) => prev = actual,
+        }
+    };
+    Ok(format!("{start_ns:020}-{}", Uuid::now_v7()))
+}
+
+/// Validate a canonical identifier (`storage_id`, `host_id`) WITHOUT silently trimming.
+/// Rejects empty strings, leading/trailing whitespace, and control characters so
+/// `" disk "` can never alias or overwrite `"disk"`.
+fn validate_exact_identifier<'a>(label: &str, raw: &'a str) -> DbResult<&'a str> {
+    if raw.is_empty() {
+        return Err(DbError::InvalidInput(format!("{label} must not be empty")));
+    }
+    if raw.trim() != raw {
+        return Err(DbError::InvalidInput(format!(
+            "{label} '{raw}' must not have leading or trailing whitespace"
+        )));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(DbError::InvalidInput(format!(
+            "{label} '{raw}' must not contain control characters"
+        )));
+    }
+    Ok(raw)
 }
 
 fn normalize_non_empty(label: &str, raw: &str) -> DbResult<String> {
@@ -269,15 +314,20 @@ pub fn authorize_storage_operation(
 ) -> DbResult<()> {
     let st = &assessment.storage;
 
-    // 1. Operation-scoped policy check (Fail Closed on read_only / external / retired / tier / sealed).
+    // 1. Operation-scoped policy check (Fail Closed on read_only / external / retired / sealed
+    //    and ANY unknown tier, access_mode, or backup_mode).
     let is_managed_access = st.access_mode == "managed";
-    let is_external_backup = st.backup_mode == "external";
-    let allows_mutation = is_managed_access && !is_external_backup && !st.retired;
+    let is_known_writable_backup_mode = matches!(st.backup_mode.as_str(), "none" | "managed");
+    let allows_mutation = is_managed_access && is_known_writable_backup_mode && !st.retired;
 
     match policy {
         V11StoragePolicy::ReadSource => {}
         V11StoragePolicy::ManagedWrite => {
-            if !allows_mutation || st.tier == "backup" {
+            let allowed_tier = matches!(
+                st.tier.as_str(),
+                "inbox" | "hot" | "warm" | "archive" | "quarantine"
+            );
+            if !allows_mutation || !allowed_tier {
                 return Err(DbError::InvalidInput(format!(
                     "refusing managed write on storage '{}' (tier={}, access_mode={}, backup_mode={}, retired={}; Fail Closed)",
                     st.id, st.tier, st.access_mode, st.backup_mode, st.retired
@@ -285,15 +335,20 @@ pub fn authorize_storage_operation(
             }
         }
         V11StoragePolicy::MutableStorage => {
-            if !allows_mutation {
+            let allowed_tier = matches!(
+                st.tier.as_str(),
+                "inbox" | "hot" | "warm" | "archive" | "backup" | "quarantine"
+            );
+            if !allows_mutation || !allowed_tier {
                 return Err(DbError::InvalidInput(format!(
-                    "refusing mutation on protected/retired storage '{}' (access_mode={}, backup_mode={}, retired={}; Fail Closed)",
-                    st.id, st.access_mode, st.backup_mode, st.retired
+                    "refusing mutation on protected/retired/unknown storage '{}' (tier={}, access_mode={}, backup_mode={}, retired={}; Fail Closed)",
+                    st.id, st.tier, st.access_mode, st.backup_mode, st.retired
                 )));
             }
         }
         V11StoragePolicy::TierMove => {
-            if !allows_mutation || st.tier == "backup" || st.tier == "quarantine" {
+            let allowed_tier = matches!(st.tier.as_str(), "hot" | "warm" | "archive");
+            if !allows_mutation || !allowed_tier {
                 return Err(DbError::InvalidInput(format!(
                     "refusing tier move on storage '{}' (tier={}, access_mode={}, backup_mode={}, retired={}; Fail Closed)",
                     st.id, st.tier, st.access_mode, st.backup_mode, st.retired
@@ -309,7 +364,11 @@ pub fn authorize_storage_operation(
             }
         }
         V11StoragePolicy::ConflictTarget => {
-            if !allows_mutation || st.tier == "backup" || st.backup_mode != "none" {
+            let allowed_tier = matches!(
+                st.tier.as_str(),
+                "inbox" | "hot" | "warm" | "archive" | "quarantine"
+            );
+            if !allows_mutation || !allowed_tier || st.backup_mode != "none" {
                 return Err(DbError::InvalidInput(format!(
                     "refusing conflict resolution write on storage '{}' (tier={}, access_mode={}, backup_mode={}, retired={}; Fail Closed)",
                     st.id, st.tier, st.access_mode, st.backup_mode, st.retired
@@ -383,7 +442,7 @@ pub fn authorize_storage_operation(
 impl V11Database {
     /// Insert or update a host record in `hosts` using UTC nanosecond timestamps.
     pub fn upsert_host(&self, host_id: &str, name: &str, os: &str) -> DbResult<()> {
-        let host_id = normalize_non_empty("host_id", host_id)?;
+        let host_id = validate_exact_identifier("host_id", host_id)?;
         let name = normalize_non_empty("host name", name)?;
         let os = normalize_non_empty("host os", os)?;
         let now = now_utc_ns()?;
@@ -493,7 +552,7 @@ impl V11Database {
     /// - Changing `retired` or setting initial `volume_id` fires the `invalidate_identity`
     ///   trigger, clearing stale `mount_probe` rows across all hosts.
     pub fn upsert_storage_config(&self, cfg: &StorageConfig, retired: bool) -> DbResult<i64> {
-        let storage_id = normalize_non_empty("storage id", &cfg.id)?;
+        let storage_id = validate_exact_identifier("storage id", &cfg.id)?;
         let cfg_vid = cfg
             .volume_id
             .as_deref()
@@ -581,6 +640,7 @@ impl V11Database {
 
     /// Explicitly retire or un-retire a storage (triggers `invalidate_identity` on change).
     pub fn set_storage_retired(&self, storage_id: &str, retired: bool) -> DbResult<i64> {
+        let storage_id = validate_exact_identifier("storage id", storage_id)?;
         let now = now_utc_ns()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let key: i64 = tx
@@ -605,6 +665,7 @@ impl V11Database {
     /// `volume_id` is already registered (use `reregister_storage_volume_id` instead).
     /// Updating `volume_id` fires `invalidate_identity`, requiring a fresh probe before writes.
     pub fn register_storage_volume_id(&self, storage_id: &str, volume_id: &str) -> DbResult<i64> {
+        let storage_id = validate_exact_identifier("storage id", storage_id)?;
         let new_vid = normalize_volume_id(volume_id)?;
         let now = now_utc_ns()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
@@ -648,6 +709,7 @@ impl V11Database {
         expected_previous: &str,
         new_volume_id: &str,
     ) -> DbResult<i64> {
+        let storage_id = validate_exact_identifier("storage id", storage_id)?;
         let expected_prev = normalize_volume_id(expected_previous)?;
         let new_vid = normalize_volume_id(new_volume_id)?;
         let now = now_utc_ns()?;
@@ -687,11 +749,16 @@ impl V11Database {
 
     /// Read `<mount.root_path>/.wing-volume-id` on `host_id` and register it for an
     /// unregistered storage without modifying the storage filesystem (safe for `read_only`/`external`).
+    ///
+    /// Re-verifies `(storage_key, host_id, root_path, volume_id IS NULL)` inside the
+    /// registration transaction so a concurrent mount path change aborts registration.
     pub fn register_volume_id_from_mount_marker(
         &self,
         storage_id: &str,
         host_id: &str,
     ) -> DbResult<String> {
+        let storage_id = validate_exact_identifier("storage id", storage_id)?;
+        let host_id = validate_exact_identifier("host_id", host_id)?;
         let mount = self
             .get_storage_mount(storage_id, host_id)?
             .ok_or_else(|| {
@@ -714,8 +781,65 @@ impl V11Database {
                 )));
             }
         };
-        self.register_storage_volume_id(storage_id, &detected)?;
+        self.commit_volume_id_if_mount_unchanged(
+            mount.storage_key,
+            storage_id,
+            host_id,
+            &mount.root_path,
+            &detected,
+        )?;
         Ok(detected)
+    }
+
+    fn commit_volume_id_if_mount_unchanged(
+        &self,
+        storage_key: i64,
+        storage_id: &str,
+        host_id: &str,
+        expected_root: &Path,
+        volume_id: &str,
+    ) -> DbResult<i64> {
+        let new_vid = normalize_volume_id(volume_id)?;
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let current: Option<(Option<String>, String)> = tx
+            .query_row(
+                "SELECT c.volume_id, m.root_path
+                 FROM storage_config c
+                 JOIN storage_mounts m
+                   ON m.storage_key = c.storage_key AND m.host_id = ?2
+                 WHERE c.storage_key = ?1",
+                params![storage_key, host_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((existing_vid, cur_root)) = current else {
+            return Err(DbError::InvalidInput(format!(
+                "mount for storage '{storage_id}' on host '{host_id}' disappeared while reading marker; retry required"
+            )));
+        };
+        if Path::new(&cur_root) != expected_root {
+            return Err(DbError::InvalidInput(format!(
+                "mount root_path for storage '{storage_id}' on host '{host_id}' changed during marker registration (expected '{}', found '{}'); retry required",
+                expected_root.display(),
+                cur_root
+            )));
+        }
+        if let Some(prev) = existing_vid {
+            if prev == new_vid {
+                tx.commit()?;
+                return Ok(storage_key);
+            }
+            return Err(DbError::InvalidInput(format!(
+                "storage '{storage_id}' already has registered volume_id '{prev}'; use reregister_storage_volume_id to replace it"
+            )));
+        }
+        tx.execute(
+            "UPDATE storage_config SET volume_id = ?1, updated_at = ?2 WHERE storage_key = ?3",
+            params![new_vid, now, storage_key],
+        )?;
+        tx.commit()?;
+        Ok(storage_key)
     }
 
     /// Upsert a host-specific mount path in `storage_mounts`.
@@ -728,7 +852,8 @@ impl V11Database {
         host_id: &str,
         root_path: &Path,
     ) -> DbResult<i64> {
-        let host_id = normalize_non_empty("host_id", host_id)?;
+        let storage_id = validate_exact_identifier("storage id", storage_id)?;
+        let host_id = validate_exact_identifier("host_id", host_id)?;
         let root_str = root_path.to_string_lossy();
         if root_str.trim().is_empty() {
             return Err(DbError::InvalidInput("mount root_path must not be empty".into()));
@@ -801,7 +926,7 @@ impl V11Database {
             storage_key: storage.storage_key,
             storage_id: storage.id,
             host_id: mount.host_id,
-            probe_id: Uuid::now_v7().to_string(),
+            probe_id: next_monotonic_probe_id()?,
             root_path: mount.root_path,
             expected_volume_id: storage.volume_id,
             retired: storage.retired,
@@ -810,8 +935,9 @@ impl V11Database {
 
     /// Record a probe observation into `mount_probe` inside an `IMMEDIATE` transaction.
     ///
-    /// Re-verifies `(root_path, volume_id, retired)` against `ctx` before writing; if any
-    /// changed concurrently while probing, discards the stale observation cleanly.
+    /// Re-verifies `(root_path, volume_id, retired)` against `ctx` AND verifies that no
+    /// newer probe (greater or equal `probe_id`) has already been recorded for
+    /// `(storage_key, host_id)`; if stale, discards without mutating `mount_probe`.
     pub fn record_mount_probe(
         &self,
         ctx: &ProbeContext,
@@ -846,6 +972,21 @@ impl V11Database {
         {
             tx.commit()?;
             return Ok(ProbeRecordOutcome::DiscardedStale);
+        }
+
+        // Never let a delayed older probe overwrite a newer recorded probe.
+        let existing_probe_id: Option<String> = tx
+            .query_row(
+                "SELECT probe_id FROM mount_probe WHERE storage_key = ?1 AND host_id = ?2",
+                params![ctx.storage_key, ctx.host_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing_pid) = existing_probe_id {
+            if existing_pid.as_str() >= obs.probe_id.as_str() {
+                tx.commit()?;
+                return Ok(ProbeRecordOutcome::DiscardedStale);
+            }
         }
 
         tx.execute(
@@ -1679,5 +1820,264 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM mount_probe", [], |r| r.get(0))
             .unwrap();
         assert_eq!(probe_rows, 0);
+    }
+
+    #[test]
+    fn review_item1_whitespace_identifiers_rejected_without_aliasing_or_overwriting() {
+        let dir = tempdir().unwrap();
+        let root_a = dir.path().join("disk_a");
+        let root_b = dir.path().join("disk_b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("h1", "PC", "windows").unwrap();
+        assert!(db.upsert_host(" h1 ", "Spaced PC", "windows").is_err());
+
+        let ro_cfg = mk_storage(
+            "disk",
+            root_a.clone(),
+            StorageTier::Hot,
+            AccessMode::ReadOnly,
+            BackupMode::None,
+            Some("VID-1"),
+        );
+        let key = db.upsert_storage_config(&ro_cfg, false).unwrap();
+        db.upsert_storage_mount("disk", "h1", &root_a).unwrap();
+
+        // Attempting to register `" disk "` as managed must be REJECTED and must NOT overwrite `"disk"`.
+        let spaced_cfg = mk_storage(
+            " disk ",
+            root_b.clone(),
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            Some("VID-1"),
+        );
+        assert!(matches!(
+            db.upsert_storage_config(&spaced_cfg, false),
+            Err(DbError::InvalidInput(ref m)) if m.contains("whitespace")
+        ));
+        assert_eq!(db.resolve_storage_key(" disk ").unwrap(), None);
+        assert_eq!(db.resolve_storage_key("disk").unwrap(), Some(key));
+        assert_eq!(db.list_storage_configs().unwrap().len(), 1);
+        assert_eq!(
+            db.get_storage_config("disk").unwrap().unwrap().access_mode,
+            "read_only"
+        );
+
+        // Mount updates with padded storage_id or host_id must also be rejected and leave root_a intact.
+        assert!(db.upsert_storage_mount(" disk ", "h1", &root_b).is_err());
+        assert!(db.upsert_storage_mount("disk", " h1 ", &root_b).is_err());
+        assert_eq!(
+            db.get_storage_mount("disk", "h1")
+                .unwrap()
+                .unwrap()
+                .root_path,
+            root_a
+        );
+    }
+
+    #[test]
+    fn review_item2_unknown_tier_backup_access_mode_and_inbox_policy_matrix() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("s");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(VOLUME_ID_FILENAME), "VID-S\n").unwrap();
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("h1", "PC", "windows").unwrap();
+        let cfg = mk_storage(
+            "s1",
+            root.clone(),
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            Some("VID-S"),
+        );
+        db.upsert_storage_config(&cfg, false).unwrap();
+        db.upsert_storage_mount("s1", "h1", &root).unwrap();
+
+        let mutating = [
+            V11StoragePolicy::ManagedWrite,
+            V11StoragePolicy::MutableStorage,
+            V11StoragePolicy::TierMove,
+            V11StoragePolicy::ArchiveEvict,
+            V11StoragePolicy::ConflictTarget,
+            V11StoragePolicy::BackupWrite,
+        ];
+
+        // 1. Unknown tier, backup_mode, or access_mode must be rejected by ALL mutating policies.
+        for (label, sql) in [
+            ("unknown_tier", "UPDATE storage_config SET tier = 'unknown', backup_mode = 'none', access_mode = 'managed' WHERE id = 's1'"),
+            ("unknown_backup_mode", "UPDATE storage_config SET tier = 'hot', backup_mode = 'unknown', access_mode = 'managed' WHERE id = 's1'"),
+            ("unknown_access_mode", "UPDATE storage_config SET tier = 'hot', backup_mode = 'none', access_mode = 'unknown' WHERE id = 's1'"),
+        ] {
+            db.conn().execute(sql, []).unwrap();
+            for policy in mutating {
+                assert!(
+                    db.verify_live_for_operation(
+                        "s1",
+                        "h1",
+                        policy,
+                        IdentityRequirement::RequireVerified,
+                        false,
+                        false,
+                    )
+                    .is_err(),
+                    "{label} unexpectedly permitted {policy:?}"
+                );
+            }
+        }
+
+        // 2. Explicit Inbox behavior: writable for ManagedWrite/MutableStorage/ConflictTarget,
+        //    but NOT a Hot/Warm/Archive TierMove, ArchiveEvict, or BackupWrite target.
+        db.conn()
+            .execute(
+                "UPDATE storage_config SET tier = 'inbox', backup_mode = 'none', access_mode = 'managed' WHERE id = 's1'",
+                [],
+            )
+            .unwrap();
+        for allowed in [
+            V11StoragePolicy::ReadSource,
+            V11StoragePolicy::ManagedWrite,
+            V11StoragePolicy::MutableStorage,
+            V11StoragePolicy::ConflictTarget,
+        ] {
+            db.verify_live_for_operation(
+                "s1",
+                "h1",
+                allowed,
+                IdentityRequirement::RequireVerified,
+                false,
+                false,
+            )
+            .unwrap();
+        }
+        for denied in [
+            V11StoragePolicy::TierMove,
+            V11StoragePolicy::ArchiveEvict,
+            V11StoragePolicy::BackupWrite,
+        ] {
+            assert!(
+                db.verify_live_for_operation(
+                    "s1",
+                    "h1",
+                    denied,
+                    IdentityRequirement::RequireVerified,
+                    false,
+                    false,
+                )
+                .is_err(),
+                "inbox unexpectedly permitted {denied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_item3_delayed_older_probe_discarded_and_preserves_newer_mismatch() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("drive");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("h1", "PC", "windows").unwrap();
+        let cfg = mk_storage(
+            "hot_1",
+            root.clone(),
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            Some("vol-a"),
+        );
+        db.upsert_storage_config(&cfg, false).unwrap();
+        db.upsert_storage_mount("hot_1", "h1", &root).unwrap();
+
+        // 1. Start probe A, read matching marker 'vol-a', delay recording.
+        let ctx_a = db.begin_mount_probe("hot_1", "h1").unwrap();
+        let obs_a = execute_fs_probe(&ctx_a).unwrap();
+        assert_eq!(obs_a.detected_id.as_deref(), Some("vol-a"));
+
+        // 2. Swap disk marker to 'vol-b', run probe B and record Mismatch.
+        fs::write(root.join(VOLUME_ID_FILENAME), "vol-b\n").unwrap();
+        let ctx_b = db.begin_mount_probe("hot_1", "h1").unwrap();
+        let obs_b = execute_fs_probe(&ctx_b).unwrap();
+        assert_eq!(obs_b.detected_id.as_deref(), Some("vol-b"));
+        assert_eq!(
+            db.record_mount_probe(&ctx_b, &obs_b).unwrap(),
+            ProbeRecordOutcome::Recorded
+        );
+
+        // 3. Delayed save of probe A MUST be discarded as stale.
+        assert_eq!(
+            db.record_mount_probe(&ctx_a, &obs_a).unwrap(),
+            ProbeRecordOutcome::DiscardedStale
+        );
+
+        // 4. Stored assessment must retain probe B's probe_id and Mismatch state.
+        let current = db
+            .inspect_mount_assessment("hot_1", "h1", None)
+            .unwrap();
+        assert_eq!(current.probe_id.as_deref(), Some(ctx_b.probe_id.as_str()));
+        assert_eq!(
+            current.match_state,
+            IdentityMatchState::Mismatch {
+                expected_id: "vol-a".into(),
+                detected_id: "vol-b".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn review_item4_marker_registration_aborts_if_mount_path_changed_concurrently() {
+        let dir = tempdir().unwrap();
+        let root_a = dir.path().join("mount_a");
+        let root_b = dir.path().join("mount_b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        fs::write(root_a.join(VOLUME_ID_FILENAME), "VID-A\n").unwrap();
+        fs::write(root_b.join(VOLUME_ID_FILENAME), "VID-B\n").unwrap();
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("h1", "PC", "windows").unwrap();
+        let cfg = mk_storage(
+            "s_race",
+            root_a.clone(),
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            None,
+        );
+        let key = db.upsert_storage_config(&cfg, false).unwrap();
+        db.upsert_storage_mount("s_race", "h1", &root_a).unwrap();
+
+        // Simulate concurrent mount path change between reading marker at root_a and committing.
+        db.upsert_storage_mount("s_race", "h1", &root_b).unwrap();
+        let err = db
+            .commit_volume_id_if_mount_unchanged(key, "s_race", "h1", &root_a, "VID-A")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("changed during marker registration"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            db.get_storage_config("s_race").unwrap().unwrap().volume_id,
+            None
+        );
+
+        // Retrying from current mount (root_b) registers VID-B cleanly.
+        let registered = db
+            .register_volume_id_from_mount_marker("s_race", "h1")
+            .unwrap();
+        assert_eq!(registered, "VID-B");
+        assert_eq!(
+            db.get_storage_config("s_race")
+                .unwrap()
+                .unwrap()
+                .volume_id
+                .as_deref(),
+            Some("VID-B")
+        );
     }
 }
