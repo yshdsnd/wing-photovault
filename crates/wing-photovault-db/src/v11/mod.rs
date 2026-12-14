@@ -4,6 +4,7 @@
 //! callers never receive a v11 connection and no runtime v10/v11 branching is added.
 
 pub mod schema;
+pub mod storage;
 
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::Read;
@@ -16,6 +17,11 @@ use crate::error::{DbError, DbResult};
 use crate::repo::{configure_connection, register_regexp_function};
 
 pub use schema::{SCHEMA_V11_SQL, V11_MIGRATION_NAME, V11_SCHEMA_VERSION};
+pub use storage::{
+    authorize_storage_operation, execute_fs_probe, IdentityMatchState, IdentityRequirement,
+    LegacyLocationRow, MountAssessment, ProbeContext, ProbeObservation, ProbeRecordOutcome,
+    ProbeState, StorageMountRow, V11StorageConfigRow, V11StoragePolicy,
+};
 use schema::{read_and_validate_catalog_generation, validate_v11_schema};
 
 /// Exclusive Schema v11 database handle.
