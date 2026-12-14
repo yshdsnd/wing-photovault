@@ -85,8 +85,9 @@ impl ProbeState {
     }
 }
 
-/// Snapshot captured at the start of a probe so concurrent config/mount changes
-/// or intervening probe commits can be detected (clock-independent CAS) before recording.
+/// Snapshot captured at the start of a probe so concurrent config/mount changes,
+/// ABA invalidation round-trips, or intervening probe commits can be detected
+/// (clock-independent CAS) before recording.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeContext {
     pub storage_key: i64,
@@ -95,6 +96,10 @@ pub struct ProbeContext {
     pub probe_id: String,
     /// The `mount_probe.probe_id` observed when this probe began (`None` if unobserved).
     pub prior_probe_id: Option<String>,
+    /// Monotonic `storage_probe_epoch` observed in `catalog_meta` when this probe began.
+    /// Prevents ABA races where `mount_probe` is created and then deleted via retire/path
+    /// round-trips before a delayed probe commits.
+    pub prior_probe_epoch: i64,
     pub root_path: PathBuf,
     pub expected_volume_id: Option<String>,
     pub retired: bool,
@@ -187,6 +192,42 @@ pub enum IdentityRequirement {
     AllowUnregistered,
     /// Strict final mode: allows ONLY `Verified`. Rejects `Unregistered` and guides registration.
     RequireVerified,
+}
+
+const STORAGE_PROBE_EPOCH_KEY: &str = "storage_probe_epoch";
+
+fn read_storage_probe_epoch(conn: &rusqlite::Connection) -> DbResult<i64> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM catalog_meta WHERE key = ?1",
+            params![STORAGE_PROBE_EPOCH_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        None => Ok(0),
+        Some(s) => s.parse::<i64>().map_err(|_| {
+            DbError::UnsupportedSchema(format!(
+                "invalid catalog_meta {STORAGE_PROBE_EPOCH_KEY} value '{s}'"
+            ))
+        }),
+    }
+}
+
+fn bump_storage_probe_epoch(tx: &rusqlite::Transaction<'_>) -> DbResult<i64> {
+    let cur = read_storage_probe_epoch(tx)?;
+    let next = cur
+        .checked_add(1)
+        .ok_or_else(|| DbError::InvalidInput("storage_probe_epoch overflow".into()))?;
+    tx.execute(
+        "INSERT INTO catalog_meta (key, value, updated_at)
+         VALUES (?1, ?2, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at",
+        params![STORAGE_PROBE_EPOCH_KEY, next.to_string()],
+    )?;
+    Ok(next)
 }
 
 fn now_utc_ns() -> DbResult<i64> {
@@ -543,16 +584,16 @@ impl V11Database {
         let retired_int: i64 = i64::from(retired);
 
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let existing: Option<(i64, Option<String>)> = tx
+        let existing: Option<(i64, Option<String>, i64)> = tx
             .query_row(
-                "SELECT storage_key, volume_id FROM storage_config WHERE id = ?1",
+                "SELECT storage_key, volume_id, retired FROM storage_config WHERE id = ?1",
                 params![storage_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
 
-        let storage_key = if let Some((key, existing_vid)) = existing {
-            let effective_vid = match (existing_vid, cfg_vid) {
+        let storage_key = if let Some((key, existing_vid, existing_retired)) = existing {
+            let effective_vid = match (existing_vid.clone(), cfg_vid) {
                 (Some(old), Some(new)) if old != new => {
                     return Err(DbError::InvalidInput(format!(
                         "refusing to silently overwrite registered volume_id for storage '{}' (registered '{}', config '{}'); use explicit reregister_storage_volume_id",
@@ -562,6 +603,7 @@ impl V11Database {
                 (Some(old), _) => Some(old),
                 (None, new) => new,
             };
+            let identity_changed = effective_vid != existing_vid || retired_int != existing_retired;
             tx.execute(
                 "UPDATE storage_config
                  SET media_type = ?1,
@@ -589,6 +631,9 @@ impl V11Database {
                     key,
                 ],
             )?;
+            if identity_changed {
+                bump_storage_probe_epoch(&tx)?;
+            }
             key
         } else {
             tx.execute(
@@ -623,18 +668,22 @@ impl V11Database {
         let storage_id = validate_exact_identifier("storage id", storage_id)?;
         let now = now_utc_ns()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let key: i64 = tx
+        let (key, prev_retired): (i64, i64) = tx
             .query_row(
-                "SELECT storage_key FROM storage_config WHERE id = ?1",
+                "SELECT storage_key, retired FROM storage_config WHERE id = ?1",
                 params![storage_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| DbError::InvalidInput(format!("unknown storage '{storage_id}'")))?;
+        let next_retired = i64::from(retired);
         tx.execute(
             "UPDATE storage_config SET retired = ?1, updated_at = ?2 WHERE storage_key = ?3",
-            params![i64::from(retired), now, key],
+            params![next_retired, now, key],
         )?;
+        if next_retired != prev_retired {
+            bump_storage_probe_epoch(&tx)?;
+        }
         tx.commit()?;
         Ok(key)
     }
@@ -674,6 +723,7 @@ impl V11Database {
             "UPDATE storage_config SET volume_id = ?1, updated_at = ?2 WHERE storage_key = ?3",
             params![new_vid, now, key],
         )?;
+        bump_storage_probe_epoch(&tx)?;
         tx.commit()?;
         Ok(key)
     }
@@ -723,6 +773,7 @@ impl V11Database {
             "UPDATE storage_config SET volume_id = ?1, updated_at = ?2 WHERE storage_key = ?3",
             params![new_vid, now, key],
         )?;
+        bump_storage_probe_epoch(&tx)?;
         tx.commit()?;
         Ok(key)
     }
@@ -818,6 +869,7 @@ impl V11Database {
             "UPDATE storage_config SET volume_id = ?1, updated_at = ?2 WHERE storage_key = ?3",
             params![new_vid, now, storage_key],
         )?;
+        bump_storage_probe_epoch(&tx)?;
         tx.commit()?;
         Ok(storage_key)
     }
@@ -848,6 +900,13 @@ impl V11Database {
             )
             .optional()?
             .ok_or_else(|| DbError::InvalidInput(format!("unknown storage '{storage_id}'")))?;
+        let prev_root: Option<String> = tx
+            .query_row(
+                "SELECT root_path FROM storage_mounts WHERE storage_key = ?1 AND host_id = ?2",
+                params![key, host_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         tx.execute(
             "INSERT INTO storage_mounts (storage_key, host_id, root_path, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?4)
@@ -856,6 +915,9 @@ impl V11Database {
                updated_at = excluded.updated_at",
             params![key, host_id, root_str.as_ref(), now],
         )?;
+        if prev_root.as_deref() != Some(root_str.as_ref()) {
+            bump_storage_probe_epoch(&tx)?;
+        }
         tx.commit()?;
         Ok(key)
     }
@@ -912,12 +974,14 @@ impl V11Database {
                 |r| r.get(0),
             )
             .optional()?;
+        let prior_probe_epoch = read_storage_probe_epoch(&self.conn)?;
         Ok(ProbeContext {
             storage_key: storage.storage_key,
             storage_id: storage.id,
             host_id: mount.host_id,
             probe_id: Uuid::now_v7().to_string(),
             prior_probe_id,
+            prior_probe_epoch,
             root_path: mount.root_path,
             expected_volume_id: storage.volume_id,
             retired: storage.retired,
@@ -927,10 +991,10 @@ impl V11Database {
     /// Record a probe observation into `mount_probe` inside an `IMMEDIATE` transaction.
     ///
     /// Re-verifies `(root_path, volume_id, retired)` AND performs a clock-independent CAS
-    /// on `mount_probe.probe_id == ctx.prior_probe_id`. If config, mount, or another probe
-    /// commit changed the row after `begin_mount_probe`, discards as `DiscardedStale` without
-    /// mutating `mount_probe` so delayed probes can never overwrite newer results (even across
-    /// clock adjustments or separate processes) and subsequent fresh probes always succeed.
+    /// on both `storage_probe_epoch == ctx.prior_probe_epoch` (preventing ABA races across
+    /// retire/path/identity round-trips) and `mount_probe.probe_id == ctx.prior_probe_id`.
+    /// If anything changed after `begin_mount_probe`, discards as `DiscardedStale` without
+    /// mutating `mount_probe`.
     pub fn record_mount_probe(
         &self,
         ctx: &ProbeContext,
@@ -963,6 +1027,12 @@ impl V11Database {
             || (cur_retired != 0) != ctx.retired
             || Path::new(&cur_root) != ctx.root_path.as_path()
         {
+            tx.commit()?;
+            return Ok(ProbeRecordOutcome::DiscardedStale);
+        }
+
+        let cur_epoch = read_storage_probe_epoch(&tx)?;
+        if cur_epoch != ctx.prior_probe_epoch {
             tx.commit()?;
             return Ok(ProbeRecordOutcome::DiscardedStale);
         }
@@ -2159,5 +2229,115 @@ mod tests {
             }
         );
         assert_ne!(d.probe_id.as_deref(), Some("zzzz-future-clock-skew"));
+    }
+
+    #[test]
+    fn rereview2_aba_retire_and_path_roundtrip_discard_stale_probe_across_two_connections() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("aba-v11.db");
+        let root_a = dir.path().join("mount_a");
+        let root_b = dir.path().join("mount_b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        fs::write(root_a.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
+        fs::write(root_b.join(VOLUME_ID_FILENAME), "vol-b\n").unwrap();
+
+        let conn_a = V11Database::create_new(&db_path).unwrap();
+        conn_a.upsert_host("h1", "PC", "windows").unwrap();
+        let cfg = mk_storage(
+            "hot_aba",
+            root_a.clone(),
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            Some("vol-a"),
+        );
+        conn_a.upsert_storage_config(&cfg, false).unwrap();
+        conn_a.upsert_storage_mount("hot_aba", "h1", &root_a).unwrap();
+
+        let conn_b = V11Database::open(&db_path).unwrap();
+
+        // --- Case 1: Retire round-trip (true -> false) ABA ---
+        let ctx_a1 = conn_a.begin_mount_probe("hot_aba", "h1").unwrap();
+        let obs_a1 = execute_fs_probe(&ctx_a1).unwrap();
+        assert_eq!(obs_a1.detected_id.as_deref(), Some("vol-a"));
+
+        fs::write(root_a.join(VOLUME_ID_FILENAME), "vol-b\n").unwrap();
+        let b1 = conn_b.probe_mount_live("hot_aba", "h1", false).unwrap();
+        assert!(matches!(b1.match_state, IdentityMatchState::Mismatch { .. }));
+
+        conn_b.set_storage_retired("hot_aba", true).unwrap();
+        conn_b.set_storage_retired("hot_aba", false).unwrap();
+        assert_eq!(
+            conn_b
+                .inspect_mount_assessment("hot_aba", "h1", None)
+                .unwrap()
+                .match_state,
+            IdentityMatchState::Unobserved
+        );
+
+        assert_eq!(
+            conn_a.record_mount_probe(&ctx_a1, &obs_a1).unwrap(),
+            ProbeRecordOutcome::DiscardedStale
+        );
+        assert_eq!(
+            conn_b
+                .inspect_mount_assessment("hot_aba", "h1", None)
+                .unwrap()
+                .match_state,
+            IdentityMatchState::Unobserved
+        );
+
+        let fresh_after_retire = conn_b.probe_mount_live("hot_aba", "h1", false).unwrap();
+        assert_eq!(
+            fresh_after_retire.match_state,
+            IdentityMatchState::Mismatch {
+                expected_id: "vol-a".into(),
+                detected_id: "vol-b".into(),
+            }
+        );
+
+        // --- Case 2: Mount path round-trip (root_a -> root_b -> root_a) ABA ---
+        // Reset to unobserved with marker 'vol-a' at root_a.
+        fs::write(root_a.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
+        conn_b.set_storage_retired("hot_aba", true).unwrap();
+        conn_b.set_storage_retired("hot_aba", false).unwrap();
+
+        let ctx_a2 = conn_a.begin_mount_probe("hot_aba", "h1").unwrap();
+        let obs_a2 = execute_fs_probe(&ctx_a2).unwrap();
+        assert_eq!(obs_a2.detected_id.as_deref(), Some("vol-a"));
+
+        fs::write(root_a.join(VOLUME_ID_FILENAME), "vol-b\n").unwrap();
+        conn_b.probe_mount_live("hot_aba", "h1", false).unwrap();
+        conn_b.upsert_storage_mount("hot_aba", "h1", &root_b).unwrap();
+        conn_b.upsert_storage_mount("hot_aba", "h1", &root_a).unwrap();
+        assert_eq!(
+            conn_b
+                .inspect_mount_assessment("hot_aba", "h1", None)
+                .unwrap()
+                .match_state,
+            IdentityMatchState::Unobserved
+        );
+
+        assert_eq!(
+            conn_a.record_mount_probe(&ctx_a2, &obs_a2).unwrap(),
+            ProbeRecordOutcome::DiscardedStale
+        );
+        assert_eq!(
+            conn_b
+                .inspect_mount_assessment("hot_aba", "h1", None)
+                .unwrap()
+                .match_state,
+            IdentityMatchState::Unobserved
+        );
+
+        let fresh_after_path = conn_b.probe_mount_live("hot_aba", "h1", false).unwrap();
+        assert_eq!(
+            fresh_after_path.match_state,
+            IdentityMatchState::Mismatch {
+                expected_id: "vol-a".into(),
+                detected_id: "vol-b".into(),
+            }
+        );
     }
 }
