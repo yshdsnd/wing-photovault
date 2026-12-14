@@ -5,16 +5,18 @@
 
 pub mod schema;
 
-use std::fs::{self, OpenOptions};
-use std::path::Path;
+use std::fs::{self, Metadata, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
+use chrono::Utc;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::error::{DbError, DbResult};
 use crate::repo::{configure_connection, register_regexp_function};
 
 pub use schema::{SCHEMA_V11_SQL, V11_MIGRATION_NAME, V11_SCHEMA_VERSION};
-use schema::validate_v11_schema;
+use schema::{read_and_validate_catalog_generation, validate_v11_schema};
 
 /// Exclusive Schema v11 database handle.
 ///
@@ -29,11 +31,22 @@ impl V11Database {
     ///
     /// Fails closed if `path` already exists (including an existing 0-byte empty file)
     /// or if orphaned `-wal`/`-shm`/`-journal` sidecars exist for `path`.
+    ///
+    /// Initializes inside an exclusively created private staging file in the same directory,
+    /// checkpoints and closes it, and publishes exclusively via `hard_link` so `path` is never
+    /// partially written or blindly deleted on error. Cleanup of the staging file verifies
+    /// file identity before removing it and reports any preservation/removal failure.
     pub fn create_new(path: &Path) -> DbResult<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
+        }
+        if path.try_exists()? {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("v11 database path already exists: '{}'", path.display()),
+            )));
         }
         if has_any_sidecar(path)? {
             return Err(DbError::InvalidInput(format!(
@@ -42,28 +55,46 @@ impl V11Database {
             )));
         }
 
-        // Atomic exclusive creation: refuses any existing file (including 0-byte files).
-        OpenOptions::new().write(true).create_new(true).open(path)?;
+        let (tmp_path, tmp_identity) = create_exclusive_staging_file(path)?;
 
-        let init_res = (|| -> DbResult<Connection> {
+        let init_res = (|| -> DbResult<()> {
             let conn = Connection::open_with_flags(
-                path,
+                &tmp_path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             configure_connection(&conn)?;
             conn.execute_batch(SCHEMA_V11_SQL)?;
             validate_v11_schema(&conn)?;
-            register_regexp_function(&conn)?;
-            Ok(conn)
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok(())
         })();
 
-        match init_res {
-            Ok(conn) => Ok(Self { conn }),
-            Err(err) => {
-                cleanup_new_db_files(path);
-                Err(err)
-            }
+        if let Err(err) = init_res {
+            return Err(attach_cleanup_report(
+                err,
+                cleanup_owned_staging_file(&tmp_path, &tmp_identity),
+            ));
         }
+
+        // Publish atomically and exclusively to `path`; fails with AlreadyExists if `path`
+        // appeared concurrently, without touching `path`.
+        if let Err(link_err) = fs::hard_link(&tmp_path, path) {
+            let cleanup = cleanup_owned_staging_file(&tmp_path, &tmp_identity);
+            if cleanup.is_ok() {
+                return Err(link_err.into());
+            }
+            return Err(attach_cleanup_report(link_err.into(), cleanup));
+        }
+
+        // Remove our owned staging link (destination `path` now holds the initialized DB).
+        if let Err(cleanup_msg) = cleanup_owned_staging_file(&tmp_path, &tmp_identity) {
+            return Err(DbError::InvalidInput(format!(
+                "v11 database initialized at '{}', but staging cleanup could not complete: {cleanup_msg}",
+                path.display()
+            )));
+        }
+
+        Self::open(path)
     }
 
     /// Create an in-memory Schema v11 database for unit tests.
@@ -81,7 +112,8 @@ impl V11Database {
     ///
     /// Shared across normal open, read-only / `--dry-run`, and backup/restore validation.
     pub fn validate_candidate(path: &Path) -> DbResult<()> {
-        preflight_existing_v11_db(path)
+        let _conn = open_validated_read_only_conn(path)?;
+        Ok(())
     }
 
     /// Open an existing Schema v11 database in read-write mode.
@@ -90,8 +122,7 @@ impl V11Database {
     /// Validates the schema read-only before opening RW, and re-validates on the opened
     /// file handle before applying any connection PRAGMA (`journal_mode = WAL`, etc.).
     pub fn open(path: &Path) -> DbResult<Self> {
-        ensure_existing_regular_file(path)?;
-        preflight_existing_v11_db(path)?;
+        let _ = open_validated_read_only_conn(path)?;
 
         let conn = Connection::open_with_flags(
             path,
@@ -107,21 +138,11 @@ impl V11Database {
 
     /// Open an existing Schema v11 database strictly in read-only mode (`--dry-run` / inspect).
     ///
-    /// Rejects v10, prototype 1001..=1003, empty, missing, or structurally inconsistent
-    /// databases without mutating input bytes or creating sidecar files.
+    /// Reuses the zero-mutation validated connection (`immutable=1` for closed standalone files,
+    /// normal read-only for active WAL sessions with existing `-wal` + `-shm`) so opening a
+    /// closed WAL database never creates `-wal` or `-shm` sidecar files.
     pub fn open_read_only(path: &Path) -> DbResult<Self> {
-        ensure_existing_regular_file(path)?;
-        preflight_existing_v11_db(path)?;
-
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.execute_batch(
-            "PRAGMA query_only = ON;
-             PRAGMA busy_timeout = 5000;",
-        )?;
-        validate_v11_schema(&conn)?;
+        let conn = open_validated_read_only_conn(path)?;
         register_regexp_function(&conn)?;
         Ok(Self { conn })
     }
@@ -133,14 +154,9 @@ impl V11Database {
             .pragma_query_value(None, "user_version", |r| r.get(0))?)
     }
 
-    /// Return the current `catalog_generation` from `catalog_meta`.
+    /// Return the current `catalog_generation` from `catalog_meta` (strictly validated `>= 1`).
     pub fn catalog_generation(&self) -> DbResult<i64> {
-        let g: i64 = self.conn.query_row(
-            "SELECT CAST(value AS INTEGER) FROM catalog_meta WHERE key = 'catalog_generation'",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(g)
+        read_and_validate_catalog_generation(&self.conn)
     }
 
     /// Run SQLite `PRAGMA integrity_check` and return any reported issues (empty = healthy).
@@ -213,52 +229,232 @@ fn has_any_sidecar(path: &Path) -> DbResult<bool> {
     Ok(false)
 }
 
-fn cleanup_new_db_files(path: &Path) {
-    let _ = fs::remove_file(path);
-    for ext in ["-wal", "-shm", "-journal"] {
-        let mut side = path.as_os_str().to_owned();
-        side.push(ext);
-        let _ = fs::remove_file(Path::new(&side));
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(not(any(unix, windows)))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileIdentity {
+    fn from_metadata(meta: &Metadata) -> Option<Self> {
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Some(Self {
+                creation_time: meta.creation_time(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            meta.created().ok().map(|created| Self {
+                created: Some(created),
+            })
+        }
     }
 }
 
-/// Inspect an existing SQLite file strictly read-only before any RW open or PRAGMA change.
-///
-/// - When no `-wal`/`-shm`/`-journal` sidecars exist, opens with `immutable=1` so even a
-///   closed WAL-mode DB is inspected without creating sidecars or touching mtime.
-/// - When any sidecar exists (e.g. an active WAL DB), opens normal read-only (`query_only=ON`)
-///   so committed WAL frames are never ignored.
-fn preflight_existing_v11_db(path: &Path) -> DbResult<()> {
-    ensure_existing_regular_file(path)?;
-    let has_sidecar = has_any_sidecar(path)?;
+fn create_exclusive_staging_file(target_path: &Path) -> DbResult<(PathBuf, Option<FileIdentity>)> {
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("catalog.db");
+    let pid = std::process::id();
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
 
-    let ro_conn = if !has_sidecar {
-        if let Some(path_str) = path.to_str() {
-            #[cfg(windows)]
-            let norm = path_str
-                .strip_prefix(r"\\?\")
-                .unwrap_or(path_str)
-                .replace('\\', "/");
-            #[cfg(not(windows))]
-            let norm = path_str.to_string();
-            let escaped = norm
-                .replace('%', "%25")
-                .replace('?', "%3F")
-                .replace('#', "%23");
-            Connection::open_with_flags(
-                format!("file:{escaped}?mode=ro&immutable=1"),
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | OpenFlags::SQLITE_OPEN_URI
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?
-        } else {
-            open_ro_query_only(path)?
+    for attempt in 0u32..16 {
+        let candidate = parent.join(format!(
+            ".{base_name}.wingpv-v11-init-{pid}-{nanos}-{attempt}.tmp"
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => {
+                let id = file
+                    .metadata()
+                    .ok()
+                    .and_then(|m| FileIdentity::from_metadata(&m));
+                return Ok((candidate, id));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
         }
+    }
+    Err(DbError::InvalidInput(format!(
+        "failed to allocate unique staging file for '{}'",
+        target_path.display()
+    )))
+}
+
+fn cleanup_owned_staging_file(
+    staging_path: &Path,
+    expected_identity: &Option<FileIdentity>,
+) -> Result<(), String> {
+    let Some(expected) = expected_identity else {
+        return Err(format!(
+            "cannot verify ownership of staging file '{}'; preserved for safety",
+            staging_path.display()
+        ));
+    };
+    let meta = match fs::symlink_metadata(staging_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "failed to stat staging file '{}': {e}; preserved for safety",
+                staging_path.display()
+            ));
+        }
+    };
+    let actual = FileIdentity::from_metadata(&meta);
+    if actual.as_ref() != Some(expected) {
+        return Err(format!(
+            "staging file '{}' identity changed; refusing to delete and preserving file",
+            staging_path.display()
+        ));
+    }
+
+    let mut errors = Vec::new();
+    if let Err(e) = fs::remove_file(staging_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            errors.push(format!("{}: {e}", staging_path.display()));
+        }
+    }
+    for ext in ["-wal", "-shm", "-journal"] {
+        let mut side = staging_path.as_os_str().to_owned();
+        side.push(ext);
+        let side_path = Path::new(&side);
+        if let Err(e) = fs::remove_file(side_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                errors.push(format!("{}: {e}", side_path.display()));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
     } else {
-        open_ro_query_only(path)?
+        Err(format!("failed to remove staging file(s): {}", errors.join("; ")))
+    }
+}
+
+fn attach_cleanup_report(err: DbError, cleanup: Result<(), String>) -> DbError {
+    match cleanup {
+        Ok(()) => err,
+        Err(msg) => DbError::InvalidInput(format!("{err} (staging cleanup: {msg})")),
+    }
+}
+
+enum SidecarState {
+    Standalone,
+    ActiveWal,
+    Unrecovered(String),
+}
+
+fn inspect_sidecars(path: &Path) -> DbResult<SidecarState> {
+    let mut wal = false;
+    let mut shm = false;
+    let mut journal = false;
+    for (ext, slot) in [("-wal", &mut wal), ("-shm", &mut shm), ("-journal", &mut journal)] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(ext);
+        if Path::new(&side).try_exists()? {
+            *slot = true;
+        }
+    }
+    match (wal, shm, journal) {
+        (false, false, false) => Ok(SidecarState::Standalone),
+        (true, true, false) => Ok(SidecarState::ActiveWal),
+        (true, false, false) => Ok(SidecarState::Unrecovered(
+            "orphaned '-wal' file exists without '-shm' (opening would require WAL recovery and create '-shm')".to_string(),
+        )),
+        (false, true, false) => Ok(SidecarState::Unrecovered(
+            "orphaned '-shm' file exists without '-wal'".to_string(),
+        )),
+        (_, _, true) => Ok(SidecarState::Unrecovered(
+            "unrecovered '-journal' rollback journal exists".to_string(),
+        )),
+    }
+}
+
+fn is_sqlite_wal_header(path: &Path) -> DbResult<bool> {
+    let mut f = fs::File::open(path)?;
+    let mut header = [0u8; 20];
+    let n = f.read(&mut header)?;
+    Ok(n >= 20 && &header[..16] == b"SQLite format 3\0" && (header[18] == 2 || header[19] == 2))
+}
+
+/// Open an existing SQLite file strictly read-only and validate it as Schema v11 without
+/// mutating input bytes or creating any `-wal`/`-shm`/`-journal` sidecar files.
+///
+/// - Standalone files (no sidecars) are opened with `immutable=1`, guaranteeing zero sidecars
+///   even for WAL-mode databases while the connection remains open.
+/// - Active WAL sessions (both `-wal` and `-shm` exist) are opened read-only with `query_only=ON`
+///   so committed WAL frames are never ignored and no new sidecars are created.
+/// - Unrecovered/partial sidecars (`-wal` without `-shm`, `-shm` without `-wal`, or `-journal`)
+///   are rejected BEFORE calling SQLite so no recovery sidecars are created.
+fn open_validated_read_only_conn(path: &Path) -> DbResult<Connection> {
+    ensure_existing_regular_file(path)?;
+
+    let ro_conn = match inspect_sidecars(path)? {
+        SidecarState::Standalone => {
+            if let Some(path_str) = path.to_str() {
+                #[cfg(windows)]
+                let norm = path_str
+                    .strip_prefix(r"\\?\")
+                    .unwrap_or(path_str)
+                    .replace('\\', "/");
+                #[cfg(not(windows))]
+                let norm = path_str.to_string();
+                let escaped = norm
+                    .replace('%', "%25")
+                    .replace('?', "%3F")
+                    .replace('#', "%23");
+                let conn = Connection::open_with_flags(
+                    format!("file:{escaped}?mode=ro&immutable=1"),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | OpenFlags::SQLITE_OPEN_URI
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                conn.execute_batch("PRAGMA query_only = ON;")?;
+                conn
+            } else if is_sqlite_wal_header(path)? {
+                return Err(DbError::InvalidInput(format!(
+                    "cannot inspect non-UTF-8 WAL database '{}' read-only without creating sidecars",
+                    path.display()
+                )));
+            } else {
+                open_ro_query_only(path)?
+            }
+        }
+        SidecarState::ActiveWal => open_ro_query_only(path)?,
+        SidecarState::Unrecovered(reason) => {
+            return Err(DbError::InvalidInput(format!(
+                "cannot inspect database '{}' read-only without side-effects: {reason}",
+                path.display()
+            )));
+        }
     };
 
-    validate_v11_schema(&ro_conn)
+    validate_v11_schema(&ro_conn)?;
+    Ok(ro_conn)
 }
 
 fn open_ro_query_only(path: &Path) -> DbResult<Connection> {
@@ -371,7 +567,7 @@ mod tests {
             let table_count: i64 = db
                 .conn()
                 .query_row(
-                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND LOWER(name) NOT GLOB 'sqlite_*'",
                     [],
                     |r| r.get(0),
                 )
@@ -681,5 +877,234 @@ mod tests {
         drop(rtx);
         drop(reader);
         drop(writer);
+    }
+
+    fn list_dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn review_item1_open_read_only_and_orphaned_wal_create_no_sidecars() {
+        // Case A: Closed WAL-mode v11 DB opened via open_read_only() must NEVER create -wal/-shm
+        // either while the connection is live or after closing.
+        let dir_a = tempdir().unwrap();
+        let db_a = dir_a.path().join("closed-wal-v11.db");
+        make_standalone_v11(&db_a);
+        let entries_before_a = list_dir_names(dir_a.path());
+        let bytes_before_a = fs::read(&db_a).unwrap();
+
+        {
+            let ro = V11Database::open_read_only(&db_a).unwrap();
+            assert_eq!(ro.schema_version().unwrap(), V11_SCHEMA_VERSION);
+            assert_eq!(ro.catalog_generation().unwrap(), 1);
+            // Crucial: check directory contents WHILE `ro` is open!
+            assert_eq!(
+                list_dir_names(dir_a.path()),
+                entries_before_a,
+                "open_read_only must not create -wal/-shm while open"
+            );
+            assert_eq!(fs::read(&db_a).unwrap(), bytes_before_a);
+        }
+        assert_eq!(list_dir_names(dir_a.path()), entries_before_a);
+        assert_eq!(fs::read(&db_a).unwrap(), bytes_before_a);
+
+        // Case B: Invalid v11 DB (missing schema_version) + empty orphaned `-wal` (no `-shm`):
+        // validate_candidate / open_read_only / open must reject BEFORE opening SQLite
+        // and must NOT create `-shm` or modify existing files.
+        let dir_b = tempdir().unwrap();
+        let db_b = dir_b.path().join("orphan-wal.db");
+        make_standalone_v11(&db_b);
+        mutate_v11_fixture(&db_b, "DELETE FROM catalog_meta WHERE key = 'schema_version';");
+        let wal_b = dir_b.path().join("orphan-wal.db-wal");
+        fs::write(&wal_b, b"").unwrap();
+
+        let entries_before_b = list_dir_names(dir_b.path());
+        let db_bytes_before_b = fs::read(&db_b).unwrap();
+        let wal_bytes_before_b = fs::read(&wal_b).unwrap();
+
+        assert!(matches!(
+            V11Database::validate_candidate(&db_b),
+            Err(DbError::InvalidInput(ref m)) if m.contains("orphaned '-wal'")
+        ));
+        assert!(matches!(
+            V11Database::open_read_only(&db_b),
+            Err(DbError::InvalidInput(ref m)) if m.contains("orphaned '-wal'")
+        ));
+        assert!(matches!(
+            V11Database::open(&db_b),
+            Err(DbError::InvalidInput(ref m)) if m.contains("orphaned '-wal'")
+        ));
+        assert_eq!(
+            list_dir_names(dir_b.path()),
+            entries_before_b,
+            "rejection with orphaned -wal must not create -shm"
+        );
+        assert_eq!(fs::read(&db_b).unwrap(), db_bytes_before_b);
+        assert_eq!(fs::read(&wal_b).unwrap(), wal_bytes_before_b);
+
+        // Case C: Orphaned `-shm` without `-wal`, and `-journal` present -> rejected with zero changes.
+        fs::remove_file(&wal_b).unwrap();
+        let shm_b = dir_b.path().join("orphan-wal.db-shm");
+        fs::write(&shm_b, b"").unwrap();
+        let entries_shm = list_dir_names(dir_b.path());
+        assert!(matches!(
+            V11Database::validate_candidate(&db_b),
+            Err(DbError::InvalidInput(ref m)) if m.contains("orphaned '-shm'")
+        ));
+        assert_eq!(list_dir_names(dir_b.path()), entries_shm);
+
+        fs::remove_file(&shm_b).unwrap();
+        let journal_b = dir_b.path().join("orphan-wal.db-journal");
+        fs::write(&journal_b, b"").unwrap();
+        let entries_journal = list_dir_names(dir_b.path());
+        assert!(matches!(
+            V11Database::validate_candidate(&db_b),
+            Err(DbError::InvalidInput(ref m)) if m.contains("-journal")
+        ));
+        assert_eq!(list_dir_names(dir_b.path()), entries_journal);
+    }
+
+    #[test]
+    fn review_item2_sqlite_prefix_like_wildcard_bypass_is_rejected() {
+        let dir = tempdir().unwrap();
+
+        // `sqliteXextra` view must NOT be treated as an internal `sqlite_*` object.
+        let p_view = dir.path().join("sqliteXextra_view.db");
+        make_standalone_v11(&p_view);
+        mutate_v11_fixture(&p_view, "CREATE VIEW sqliteXextra AS SELECT 1;");
+        assert_v11_rejected_and_immutable(&p_view, "unexpected view(s)");
+
+        // Same check for a table whose name matches `sqlite_%` via LIKE wildcard `_`.
+        let p_tbl = dir.path().join("sqliteXextra_table.db");
+        make_standalone_v11(&p_tbl);
+        mutate_v11_fixture(&p_tbl, "CREATE TABLE sqliteXextra(id INTEGER PRIMARY KEY) STRICT;");
+        assert_v11_rejected_and_immutable(&p_tbl, "unexpected table 'sqliteXextra'");
+    }
+
+    #[test]
+    fn review_item3_catalog_generation_rejects_corrupt_missing_zero_negative_and_overflow() {
+        // 1. Direct method validation on an in-memory v11 DB.
+        let db = V11Database::create_in_memory().unwrap();
+        assert_eq!(db.catalog_generation().unwrap(), 1);
+
+        for (raw, expected) in [("42", 42i64), ("9223372036854775807", i64::MAX)] {
+            db.conn()
+                .execute(
+                    "UPDATE catalog_meta SET value = ?1 WHERE key = 'catalog_generation'",
+                    [raw],
+                )
+                .unwrap();
+            assert_eq!(db.catalog_generation().unwrap(), expected);
+        }
+
+        // Invalid values: non-numeric, zero, leading zero, negative, whitespace, overflow.
+        for (bad, expected_substr) in [
+            ("bad", "invalid catalog_meta catalog_generation"),
+            ("", "invalid catalog_meta catalog_generation"),
+            ("0", "must be >= 1, 0 is not allowed"),
+            ("01", "invalid catalog_meta catalog_generation"),
+            ("-1", "invalid catalog_meta catalog_generation"),
+            (" 1 ", "invalid catalog_meta catalog_generation"),
+            ("9223372036854775808", "overflows signed 64-bit integer"),
+        ] {
+            db.conn()
+                .execute(
+                    "UPDATE catalog_meta SET value = ?1 WHERE key = 'catalog_generation'",
+                    [bad],
+                )
+                .unwrap();
+            match db.catalog_generation() {
+                Err(DbError::UnsupportedSchema(msg)) => assert!(
+                    msg.contains(expected_substr),
+                    "catalog_generation('{bad}') error '{msg}' did not contain '{expected_substr}'"
+                ),
+                other => panic!("expected UnsupportedSchema for '{bad}', got {other:?}"),
+            }
+        }
+
+        // Missing row.
+        db.conn()
+            .execute("DELETE FROM catalog_meta WHERE key = 'catalog_generation'", [])
+            .unwrap();
+        assert!(matches!(
+            db.catalog_generation(),
+            Err(DbError::UnsupportedSchema(ref m)) if m.contains("missing required catalog_meta entry 'catalog_generation'")
+        ));
+
+        // 2. Standalone file validation also rejects corrupted/missing catalog_generation immutably.
+        let dir = tempdir().unwrap();
+        for (label, sql, expected_substr) in [
+            (
+                "bad",
+                "UPDATE catalog_meta SET value = 'bad' WHERE key = 'catalog_generation';",
+                "invalid catalog_meta catalog_generation",
+            ),
+            (
+                "zero",
+                "UPDATE catalog_meta SET value = '0' WHERE key = 'catalog_generation';",
+                "0 is not allowed",
+            ),
+            (
+                "negative",
+                "UPDATE catalog_meta SET value = '-5' WHERE key = 'catalog_generation';",
+                "invalid catalog_meta catalog_generation",
+            ),
+            (
+                "overflow",
+                "UPDATE catalog_meta SET value = '9223372036854775808' WHERE key = 'catalog_generation';",
+                "overflows signed 64-bit integer",
+            ),
+            (
+                "missing",
+                "DELETE FROM catalog_meta WHERE key = 'catalog_generation';",
+                "missing required catalog_meta entry 'catalog_generation'",
+            ),
+        ] {
+            let p = dir.path().join(format!("gen_{label}.db"));
+            make_standalone_v11(&p);
+            mutate_v11_fixture(&p, sql);
+            assert_v11_rejected_and_immutable(&p, expected_substr);
+        }
+    }
+
+    #[test]
+    fn review_item4_staging_cleanup_verifies_ownership_and_preserves_unowned_file() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.db");
+
+        // 1. Owned staging file is removed cleanly when identity matches.
+        let (staging_ok, id_ok) = create_exclusive_staging_file(&target).unwrap();
+        assert!(staging_ok.exists());
+        cleanup_owned_staging_file(&staging_ok, &id_ok).unwrap();
+        assert!(!staging_ok.exists());
+
+        // 2. When ownership cannot be verified (None), file is preserved and error is reported.
+        let unknown_file = dir.path().join("unknown-staging.tmp");
+        fs::write(&unknown_file, b"keep-me").unwrap();
+        let err = cleanup_owned_staging_file(&unknown_file, &None).unwrap_err();
+        assert!(err.contains("preserved for safety"), "unexpected error: {err}");
+        assert_eq!(fs::read(&unknown_file).unwrap(), b"keep-me");
+
+        // 3. When identity does not match (simulated concurrent replacement), file is preserved.
+        let replaced = dir.path().join("replaced-staging.tmp");
+        fs::write(&replaced, b"new-owner-data").unwrap();
+        #[cfg(unix)]
+        let wrong_id = Some(FileIdentity { dev: 0, ino: 0 });
+        #[cfg(windows)]
+        let wrong_id = Some(FileIdentity { creation_time: 0 });
+        #[cfg(not(any(unix, windows)))]
+        let wrong_id = Some(FileIdentity { created: None });
+
+        let err2 = cleanup_owned_staging_file(&replaced, &wrong_id).unwrap_err();
+        assert!(
+            err2.contains("identity changed") && err2.contains("preserving"),
+            "unexpected error: {err2}"
+        );
+        assert_eq!(fs::read(&replaced).unwrap(), b"new-owner-data");
     }
 }

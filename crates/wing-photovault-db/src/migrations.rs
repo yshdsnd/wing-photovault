@@ -363,7 +363,7 @@ pub(crate) fn validate_schema_for_v10(conn: &Connection, allow_empty_new: bool) 
     {
         let mut stmt = conn.prepare(
             "SELECT type, name FROM sqlite_master
-             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+             WHERE type IN ('table', 'view') AND LOWER(name) NOT GLOB 'sqlite_*'",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {

@@ -110,7 +110,7 @@ fn snapshot_schema(conn: &Connection) -> DbResult<SchemaSnapshot> {
     {
         let mut stmt = conn.prepare(
             "SELECT type, name, sql FROM sqlite_schema
-             WHERE name NOT LIKE 'sqlite_%'
+             WHERE LOWER(name) NOT GLOB 'sqlite_*'
              ORDER BY type, name",
         )?;
         let mut rows = stmt.query([])?;
@@ -288,7 +288,7 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
         0 => {
             let user_objects: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_schema
-                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+                 WHERE type IN ('table', 'view') AND LOWER(name) NOT GLOB 'sqlite_*'",
                 [],
                 |r| r.get(0),
             )?;
@@ -450,7 +450,8 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
         }
     }
 
-    // Indicator 3: `catalog_meta` must contain `('schema_version', '11')` as text.
+    // Indicator 3: `catalog_meta` must contain `('schema_version', '11')` as text
+    // and a valid positive base-10 integer `catalog_generation`.
     let meta_ver: Option<(String, String)> = conn
         .query_row(
             "SELECT typeof(value), value FROM catalog_meta WHERE key = 'schema_version'",
@@ -472,5 +473,54 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
         }
     }
 
+    let _ = read_and_validate_catalog_generation(conn)?;
+
     Ok(())
+}
+
+/// Strictly read and validate `catalog_meta.catalog_generation` as a positive base-10 integer (`>= 1`).
+///
+/// Rejects missing rows, non-TEXT storage types, empty/non-numeric strings, leading zeros (`"0"`, `"01"`),
+/// negative numbers, and `i64` overflow instead of silently coercing via SQLite `CAST(... AS INTEGER)`.
+pub(crate) fn read_and_validate_catalog_generation(conn: &Connection) -> DbResult<i64> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT typeof(value), value FROM catalog_meta WHERE key = 'catalog_generation'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((ty, raw)) = row else {
+        return Err(DbError::UnsupportedSchema(
+            "missing required catalog_meta entry 'catalog_generation'".to_string(),
+        ));
+    };
+    if ty != "text" {
+        return Err(DbError::UnsupportedSchema(format!(
+            "invalid catalog_meta catalog_generation type '{ty}' (expected text)"
+        )));
+    }
+    parse_positive_generation(&raw)
+}
+
+pub(crate) fn parse_positive_generation(raw: &str) -> DbResult<i64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return Err(DbError::UnsupportedSchema(format!(
+            "invalid catalog_meta catalog_generation value '{raw}' (expected positive base-10 integer >= 1)"
+        )));
+    }
+    let parsed = raw.parse::<i64>().map_err(|_| {
+        DbError::UnsupportedSchema(format!(
+            "catalog_meta catalog_generation value '{raw}' overflows signed 64-bit integer"
+        ))
+    })?;
+    if parsed < 1 {
+        return Err(DbError::UnsupportedSchema(format!(
+            "invalid catalog_meta catalog_generation value '{raw}' (must be >= 1, 0 is not allowed)"
+        )));
+    }
+    Ok(parsed)
 }
