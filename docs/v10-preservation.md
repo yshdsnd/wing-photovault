@@ -42,6 +42,8 @@
 
 ## 2. 保全する版の記録（コミット・タグ・ブランチ分岐）
 
+- 2026-12-14 に PR #77 マージ後の c74e140 を起点に 10-preserved と develop/v11 を作成・push済み。以下は作成時の手順。タグを再作成しない。
+
 - **D0 分岐元の `main` コミット**: `de61926`（`docs/STATUS.md`・`docs/ROADMAP.md` 更新後）
 - **D0 PR マージ後に実施・記録する手順**:
   1. `main` へ D0 PR をマージ後、ローカルの `main` を `git pull origin main` で最新化する。

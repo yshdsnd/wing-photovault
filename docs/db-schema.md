@@ -1,5 +1,7 @@
 # WING PhotoVault DB スキーマ仕様（Schema v10・Phase 5）
 
+> 次期仕様は [v11の変換対応表と不変条件](schema-v11.md)・[全表の参照DDL](schema-v11.sql) を参照。以下はD0保全版の仕様。
+
 - Version: 0.2.0-draft
 - Engine: SQLite 3（WAL モード、`rusqlite` bundled、**各ホストのローカル SSD 上に配置**）
 - Migration: `schema_migrations` テーブルによる前方マイグレーション
