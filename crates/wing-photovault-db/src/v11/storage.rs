@@ -5,7 +5,6 @@
 //! Design contract: `docs/schema-v11.md` §D3a・D8 and `docs/benchmarks/b8-storage.md`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -87,13 +86,15 @@ impl ProbeState {
 }
 
 /// Snapshot captured at the start of a probe so concurrent config/mount changes
-/// can be detected before recording the probe result.
+/// or intervening probe commits can be detected (clock-independent CAS) before recording.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeContext {
     pub storage_key: i64,
     pub storage_id: String,
     pub host_id: String,
     pub probe_id: String,
+    /// The `mount_probe.probe_id` observed when this probe began (`None` if unobserved).
+    pub prior_probe_id: Option<String>,
     pub root_path: PathBuf,
     pub expected_volume_id: Option<String>,
     pub retired: bool,
@@ -192,27 +193,6 @@ fn now_utc_ns() -> DbResult<i64> {
     Utc::now()
         .timestamp_nanos_opt()
         .ok_or_else(|| DbError::InvalidInput("current UTC timestamp out of i64 nanosecond range".into()))
-}
-
-/// Mint a strictly monotonic, lexicographically sortable `probe_id` so an older
-/// delayed probe can never overwrite a newer probe in `mount_probe`.
-fn next_monotonic_probe_id() -> DbResult<String> {
-    static LAST_START_NS: AtomicI64 = AtomicI64::new(0);
-    let now = now_utc_ns()?;
-    let mut prev = LAST_START_NS.load(Ordering::Relaxed);
-    let start_ns = loop {
-        let candidate = if now > prev { now } else { prev.saturating_add(1) };
-        match LAST_START_NS.compare_exchange_weak(
-            prev,
-            candidate,
-            Ordering::SeqCst,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break candidate,
-            Err(actual) => prev = actual,
-        }
-    };
-    Ok(format!("{start_ns:020}-{}", Uuid::now_v7()))
 }
 
 /// Validate a canonical identifier (`storage_id`, `host_id`) WITHOUT silently trimming.
@@ -909,9 +889,11 @@ impl V11Database {
             .map_err(Into::into)
     }
 
-    /// Begin a host-scoped probe by snapshotting `(root_path, volume_id, retired)` and
-    /// minting a fresh `probe_id`. Works on read-only connections.
+    /// Begin a host-scoped probe by snapshotting `(root_path, volume_id, retired, prior_probe_id)`
+    /// and minting a fresh `probe_id`. Works on read-only connections (zero DB writes).
     pub fn begin_mount_probe(&self, storage_id: &str, host_id: &str) -> DbResult<ProbeContext> {
+        let storage_id = validate_exact_identifier("storage id", storage_id)?;
+        let host_id = validate_exact_identifier("host_id", host_id)?;
         let storage = self
             .get_storage_config(storage_id)?
             .ok_or_else(|| DbError::InvalidInput(format!("unknown storage '{storage_id}'")))?;
@@ -922,11 +904,20 @@ impl V11Database {
                     "storage '{storage_id}' has no mount registered for host '{host_id}'"
                 ))
             })?;
+        let prior_probe_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT probe_id FROM mount_probe WHERE storage_key = ?1 AND host_id = ?2",
+                params![storage.storage_key, host_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         Ok(ProbeContext {
             storage_key: storage.storage_key,
             storage_id: storage.id,
             host_id: mount.host_id,
-            probe_id: next_monotonic_probe_id()?,
+            probe_id: Uuid::now_v7().to_string(),
+            prior_probe_id,
             root_path: mount.root_path,
             expected_volume_id: storage.volume_id,
             retired: storage.retired,
@@ -935,9 +926,11 @@ impl V11Database {
 
     /// Record a probe observation into `mount_probe` inside an `IMMEDIATE` transaction.
     ///
-    /// Re-verifies `(root_path, volume_id, retired)` against `ctx` AND verifies that no
-    /// newer probe (greater or equal `probe_id`) has already been recorded for
-    /// `(storage_key, host_id)`; if stale, discards without mutating `mount_probe`.
+    /// Re-verifies `(root_path, volume_id, retired)` AND performs a clock-independent CAS
+    /// on `mount_probe.probe_id == ctx.prior_probe_id`. If config, mount, or another probe
+    /// commit changed the row after `begin_mount_probe`, discards as `DiscardedStale` without
+    /// mutating `mount_probe` so delayed probes can never overwrite newer results (even across
+    /// clock adjustments or separate processes) and subsequent fresh probes always succeed.
     pub fn record_mount_probe(
         &self,
         ctx: &ProbeContext,
@@ -974,7 +967,8 @@ impl V11Database {
             return Ok(ProbeRecordOutcome::DiscardedStale);
         }
 
-        // Never let a delayed older probe overwrite a newer recorded probe.
+        // Clock-independent CAS: refuse to overwrite if another probe was recorded (or
+        // cleared) since `begin_mount_probe` captured `ctx.prior_probe_id`.
         let existing_probe_id: Option<String> = tx
             .query_row(
                 "SELECT probe_id FROM mount_probe WHERE storage_key = ?1 AND host_id = ?2",
@@ -982,11 +976,9 @@ impl V11Database {
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(existing_pid) = existing_probe_id {
-            if existing_pid.as_str() >= obs.probe_id.as_str() {
-                tx.commit()?;
-                return Ok(ProbeRecordOutcome::DiscardedStale);
-            }
+        if existing_probe_id != ctx.prior_probe_id {
+            tx.commit()?;
+            return Ok(ProbeRecordOutcome::DiscardedStale);
         }
 
         tx.execute(
@@ -2079,5 +2071,93 @@ mod tests {
                 .as_deref(),
             Some("VID-B")
         );
+    }
+
+    #[test]
+    fn rereview_clock_skew_future_probe_id_discarded_and_next_probe_succeeds() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("drive");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("h1", "PC", "windows").unwrap();
+        let cfg = mk_storage(
+            "hot_skew",
+            root.clone(),
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            Some("vol-a"),
+        );
+        db.upsert_storage_config(&cfg, false).unwrap();
+        db.upsert_storage_mount("hot_skew", "h1", &root).unwrap();
+
+        // 1. Start probe A before clock adjustment: simulate a +1 hour future-skewed
+        //    probe_id and checked_at from another process, read marker 'vol-a', delay save.
+        let mut ctx_a = db.begin_mount_probe("hot_skew", "h1").unwrap();
+        let mut obs_a = execute_fs_probe(&ctx_a).unwrap();
+        let future_id = "ffffffff-ffff-7fff-ffff-ffffffffffff".to_string();
+        ctx_a.probe_id = future_id.clone();
+        obs_a.probe_id = future_id;
+        obs_a.checked_at += 3_600_000_000_000;
+
+        // 2. Swap disk marker to 'vol-b' and run normal probe_mount_live (probe B) -> Mismatch.
+        fs::write(root.join(VOLUME_ID_FILENAME), "vol-b\n").unwrap();
+        let b = db.probe_mount_live("hot_skew", "h1", false).unwrap();
+        assert_eq!(
+            b.match_state,
+            IdentityMatchState::Mismatch {
+                expected_id: "vol-a".into(),
+                detected_id: "vol-b".into(),
+            }
+        );
+
+        // 3. Delayed save of future-skewed probe A MUST be discarded as stale, leaving B intact.
+        assert_eq!(
+            db.record_mount_probe(&ctx_a, &obs_a).unwrap(),
+            ProbeRecordOutcome::DiscardedStale
+        );
+        let after_a = db
+            .inspect_mount_assessment("hot_skew", "h1", None)
+            .unwrap();
+        assert_eq!(after_a.probe_id, b.probe_id);
+        assert_eq!(
+            after_a.match_state,
+            IdentityMatchState::Mismatch {
+                expected_id: "vol-a".into(),
+                detected_id: "vol-b".into(),
+            }
+        );
+
+        // 4. Subsequent normal probe_mount_live (probe C) MUST succeed without being blocked
+        //    even after restoring the correct marker 'vol-a'.
+        fs::write(root.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
+        let c = db.probe_mount_live("hot_skew", "h1", false).unwrap();
+        assert_eq!(
+            c.match_state,
+            IdentityMatchState::Verified {
+                volume_id: "vol-a".into()
+            }
+        );
+        assert_ne!(c.probe_id, b.probe_id);
+
+        // 5. Even if a lexicographically-larger future probe_id is already stored in DB,
+        //    the next normal probe_mount_live still succeeds because CAS checks equality.
+        db.conn()
+            .execute(
+                "UPDATE mount_probe SET probe_id = 'zzzz-future-clock-skew'
+                 WHERE host_id = 'h1'",
+                [],
+            )
+            .unwrap();
+        let d = db.probe_mount_live("hot_skew", "h1", false).unwrap();
+        assert_eq!(
+            d.match_state,
+            IdentityMatchState::Verified {
+                volume_id: "vol-a".into()
+            }
+        );
+        assert_ne!(d.probe_id.as_deref(), Some("zzzz-future-clock-skew"));
     }
 }
