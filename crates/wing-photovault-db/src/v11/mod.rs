@@ -107,20 +107,23 @@ impl V11Database {
         Ok(Self { conn })
     }
 
-    /// Validate an existing database candidate strictly in read-only mode without
-    /// mutating bytes or creating sidecar files.
+    /// Strictly validate a closed standalone database candidate in read-only mode
+    /// (`immutable=1`) without mutating any bytes or creating/expanding sidecar files.
     ///
-    /// Shared across normal open, read-only / `--dry-run`, and backup/restore validation.
+    /// Rejects any database with `-wal`, `-shm`, or `-journal` sidecars before calling
+    /// SQLite because opening a sidecar-bearing DB cannot guarantee zero mutation of `-shm`.
+    /// Use `open_read_only()` / `open()` for live catalogs with an active WAL session.
     pub fn validate_candidate(path: &Path) -> DbResult<()> {
-        let _conn = open_validated_read_only_conn(path)?;
+        let _conn = open_strict_standalone_validated_conn(path)?;
         Ok(())
     }
 
     /// Open an existing Schema v11 database in read-write mode.
     ///
     /// Never creates a missing file and never auto-initializes an empty or broken file.
-    /// Validates the schema read-only before opening RW, and re-validates on the opened
-    /// file handle before applying any connection PRAGMA (`journal_mode = WAL`, etc.).
+    /// Validates the schema read-only before opening RW (using `immutable=1` for standalone
+    /// files and strict WAL/SHM consistency checks for active WAL sessions), and re-validates
+    /// on the opened file handle before applying any connection PRAGMA (`journal_mode = WAL`, etc.).
     pub fn open(path: &Path) -> DbResult<Self> {
         let _ = open_validated_read_only_conn(path)?;
 
@@ -138,15 +141,15 @@ impl V11Database {
 
     /// Open an existing Schema v11 database in live read-only mode (`PRAGMA query_only = ON`).
     ///
-    /// Performs a zero-mutation preflight check via `validate_candidate` first so rejected
-    /// databases (v10, 1001..=1003, empty, corrupt, unrecovered sidecars, schema mismatch)
-    /// are never touched and gain no sidecar files.
+    /// Performs a read-only preflight check first so rejected standalone databases (v10,
+    /// 1001..=1003, empty, corrupt, schema mismatch) and invalid/truncated WAL+SHM pairs
+    /// are rejected before SQLite can mutate or create sidecars.
     ///
     /// Unlike `open_snapshot_read_only`, this connection does NOT set `immutable=1`, so
     /// subsequent commits from concurrent `V11Database::open()` writers become visible on
     /// the next read transaction.
     pub fn open_read_only(path: &Path) -> DbResult<Self> {
-        Self::validate_candidate(path)?;
+        let _ = open_validated_read_only_conn(path)?;
 
         let conn = open_ro_query_only(path)?;
         // Re-validate on the opened handle to defend against file replacement after preflight.
@@ -162,24 +165,7 @@ impl V11Database {
     /// creation both while open and after closing; rejects files that have active or
     /// unrecovered sidecars.
     pub fn open_snapshot_read_only(path: &Path) -> DbResult<Self> {
-        ensure_existing_regular_file(path)?;
-        match inspect_sidecars(path)? {
-            SidecarState::Standalone => {}
-            SidecarState::ActiveWal => {
-                return Err(DbError::InvalidInput(format!(
-                    "cannot open '{}' as an immutable snapshot while active WAL sidecars exist; use open_read_only() for live catalogs or take a closed snapshot",
-                    path.display()
-                )));
-            }
-            SidecarState::Unrecovered(reason) => {
-                return Err(DbError::InvalidInput(format!(
-                    "cannot open snapshot '{}' without side-effects: {reason}",
-                    path.display()
-                )));
-            }
-        }
-        let conn = open_standalone_immutable_conn(path)?;
-        validate_v11_schema(&conn)?;
+        let conn = open_strict_standalone_validated_conn(path)?;
         register_regexp_function(&conn)?;
         Ok(Self { conn })
     }
@@ -438,9 +424,9 @@ fn sidecar_path(path: &Path, ext: &str) -> PathBuf {
     PathBuf::from(side)
 }
 
-/// Verify that an existing `-wal` + `-shm` pair actually represents an initialized active
-/// WAL session rather than empty/uninitialized/truncated files that would cause SQLite to
-/// run WAL-index recovery and mutate `-shm` (e.g. expanding 0 -> 32,768 bytes).
+/// Verify that an existing `-wal` + `-shm` pair actually represents an initialized,
+/// length-consistent active WAL session rather than empty, uninitialized, or truncated
+/// files that would cause SQLite to run WAL-index recovery or ignore truncated frames.
 fn is_valid_active_wal_pair(wal_path: &Path, shm_path: &Path) -> DbResult<Result<(), String>> {
     let shm_len = fs::metadata(shm_path)?.len();
     if shm_len < 32_768 {
@@ -457,7 +443,15 @@ fn is_valid_active_wal_pair(wal_path: &Path, shm_path: &Path) -> DbResult<Result
     let copy2 = &shm_hdr[48..96];
     let version = u32::from_ne_bytes([copy1[0], copy1[1], copy1[2], copy1[3]]);
     let is_init = copy1[12];
+    let sz_page_raw = u16::from_ne_bytes([copy1[14], copy1[15]]);
+    let shm_page_size: u64 = if sz_page_raw == 1 {
+        65_536
+    } else {
+        u64::from(sz_page_raw)
+    };
     let mx_frame = u32::from_ne_bytes([copy1[16], copy1[17], copy1[18], copy1[19]]);
+    let shm_salt = &copy1[32..40];
+
     if copy1 != copy2 || version != 3_007_000 || is_init != 1 {
         return Ok(Err(
             "'-shm' WAL-index header is not initialized/consistent; opening would trigger WAL-index recovery and mutate '-shm'"
@@ -473,24 +467,101 @@ fn is_valid_active_wal_pair(wal_path: &Path, shm_path: &Path) -> DbResult<Result
                     .to_string(),
             ));
         }
+        // SQLite leaves `szPage = 0` in `-shm` when `mxFrame == 0` (no WAL frames written yet).
+        if shm_page_size != 0
+            && (!(512..=65_536).contains(&shm_page_size) || !shm_page_size.is_power_of_two())
+        {
+            return Ok(Err(format!(
+                "'-shm' WAL-index reports invalid page size {shm_page_size}"
+            )));
+        }
         return Ok(Ok(()));
+    }
+    if !(512..=65_536).contains(&shm_page_size) || !shm_page_size.is_power_of_two() {
+        return Ok(Err(format!(
+            "'-shm' WAL-index reports invalid page size {shm_page_size}"
+        )));
     }
     if wal_len < 32 {
         return Ok(Err(format!(
             "'-wal' file is truncated ({wal_len} bytes < 32); refusing unrecovered WAL state"
         )));
     }
-    let mut wal_magic = [0u8; 4];
+
+    let mut wal_hdr = [0u8; 32];
     {
         let mut f = fs::File::open(wal_path)?;
-        f.read_exact(&mut wal_magic)?;
+        f.read_exact(&mut wal_hdr)?;
     }
+    let wal_magic = &wal_hdr[0..4];
     if wal_magic != [0x37, 0x7F, 0x06, 0x82] && wal_magic != [0x37, 0x7F, 0x06, 0x83] {
         return Ok(Err(
             "'-wal' file has invalid WAL header magic; refusing unrecovered WAL state".to_string(),
         ));
     }
+    let wal_format = u32::from_be_bytes([wal_hdr[4], wal_hdr[5], wal_hdr[6], wal_hdr[7]]);
+    if wal_format != 3_007_000 {
+        return Ok(Err(format!(
+            "'-wal' file has unsupported format version {wal_format}"
+        )));
+    }
+    let wal_page_raw = u32::from_be_bytes([wal_hdr[8], wal_hdr[9], wal_hdr[10], wal_hdr[11]]);
+    let wal_page_size: u64 = if wal_page_raw == 1 {
+        65_536
+    } else {
+        u64::from(wal_page_raw)
+    };
+    if wal_page_size != shm_page_size {
+        return Ok(Err(format!(
+            "'-wal' page size ({wal_page_size}) does not match '-shm' page size ({shm_page_size})"
+        )));
+    }
+
+    if mx_frame > 0 {
+        if &wal_hdr[16..24] != shm_salt {
+            return Ok(Err(
+                "'-wal' header salt does not match '-shm' WAL-index salt; refusing inconsistent WAL state"
+                    .to_string(),
+            ));
+        }
+        let Some(min_wal_len) = 24u64
+            .checked_add(shm_page_size)
+            .and_then(|frame_size| u64::from(mx_frame).checked_mul(frame_size))
+            .and_then(|frames_bytes| 32u64.checked_add(frames_bytes))
+        else {
+            return Ok(Err(
+                "overflow computing required '-wal' minimum size from '-shm' mxFrame".to_string(),
+            ));
+        };
+        if wal_len < min_wal_len {
+            return Ok(Err(format!(
+                "'-wal' file is truncated ({wal_len} bytes < required {min_wal_len} bytes for mxFrame={mx_frame}, page_size={shm_page_size})"
+            )));
+        }
+    }
     Ok(Ok(()))
+}
+
+fn open_strict_standalone_validated_conn(path: &Path) -> DbResult<Connection> {
+    ensure_existing_regular_file(path)?;
+    match inspect_sidecars(path)? {
+        SidecarState::Standalone => {}
+        SidecarState::ActiveWal => {
+            return Err(DbError::InvalidInput(format!(
+                "cannot inspect '{}' strictly without side-effects while SQLite WAL sidecars (-wal/-shm) exist; close writers and validate a closed standalone snapshot, or use open_read_only() for live catalogs",
+                path.display()
+            )));
+        }
+        SidecarState::Unrecovered(reason) => {
+            return Err(DbError::InvalidInput(format!(
+                "cannot inspect database '{}' read-only without side-effects: {reason}",
+                path.display()
+            )));
+        }
+    }
+    let conn = open_standalone_immutable_conn(path)?;
+    validate_v11_schema(&conn)?;
+    Ok(conn)
 }
 
 fn is_sqlite_wal_header(path: &Path) -> DbResult<bool> {
@@ -927,7 +998,8 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM hosts", [], |r| r.get(0))
             .unwrap();
 
-        // 1. Valid commit in WAL -> open_read_only / validate_candidate succeed and see the row.
+        // 1. Valid commit in WAL -> live `open_read_only` succeeds and sees the committed row,
+        //    while strict zero-mutation `validate_candidate` refuses sidecar-bearing files.
         writer
             .execute(
                 "INSERT INTO hosts(id, name, os, created_at, updated_at)
@@ -938,7 +1010,10 @@ mod tests {
         let wal_path = dir.path().join("active-wal-v11.db-wal");
         assert!(wal_path.exists(), "WAL should exist while reader holds tx");
 
-        V11Database::validate_candidate(&db_path).unwrap();
+        assert!(matches!(
+            V11Database::validate_candidate(&db_path),
+            Err(DbError::InvalidInput(ref m)) if m.contains("WAL sidecars")
+        ));
         {
             let ro = V11Database::open_read_only(&db_path).unwrap();
             let count: i64 = ro
@@ -951,7 +1026,8 @@ mod tests {
         }
 
         // 2. Invalidating commit in WAL only (main DB still has schema_version='11')
-        //    -> must be rejected (proving WAL is never ignored) without mutating main or WAL.
+        //    -> live `open` / `open_read_only` reject with UnsupportedSchema (proving WAL is
+        //    never ignored) without mutating main or WAL; `validate_candidate` also rejects.
         writer
             .execute("DELETE FROM catalog_meta WHERE key = 'schema_version'", [])
             .unwrap();
@@ -960,7 +1036,7 @@ mod tests {
 
         assert!(matches!(
             V11Database::validate_candidate(&db_path),
-            Err(DbError::UnsupportedSchema(ref m)) if m.contains("schema_version")
+            Err(DbError::InvalidInput(ref m)) if m.contains("WAL sidecars")
         ));
         assert!(matches!(
             V11Database::open(&db_path),
@@ -1249,7 +1325,7 @@ mod tests {
         //    reserved for closed standalone snapshots only).
         assert!(matches!(
             V11Database::open_snapshot_read_only(&db_path),
-            Err(DbError::InvalidInput(ref m)) if m.contains("immutable snapshot")
+            Err(DbError::InvalidInput(ref m)) if m.contains("WAL sidecars")
         ));
 
         drop(ro2);
@@ -1313,5 +1389,109 @@ mod tests {
                 "'-shm' was mutated (e.g. expanded 0 -> 32768) for case {label}"
             );
         }
+    }
+
+    #[test]
+    fn rereview2_truncated_or_copied_wal_shm_rejected_without_mutating_shm() {
+        let dir = tempdir().unwrap();
+        let src_db = dir.path().join("src.db");
+        make_standalone_v11(&src_db);
+
+        // Hold an active connection that commits `DELETE FROM catalog_meta WHERE key='schema_version'`
+        // into WAL without checkpointing.
+        let writer = Connection::open(&src_db).unwrap();
+        let reader = Connection::open(&src_db).unwrap();
+        let rtx = reader.unchecked_transaction().unwrap();
+        let _: i64 = rtx
+            .query_row("SELECT COUNT(*) FROM hosts", [], |r| r.get(0))
+            .unwrap();
+        writer
+            .execute("DELETE FROM catalog_meta WHERE key = 'schema_version'", [])
+            .unwrap();
+
+        let src_wal = sidecar_path(&src_db, "-wal");
+        let src_shm = sidecar_path(&src_db, "-shm");
+        let full_wal_bytes = fs::read(&src_wal).unwrap();
+        let full_shm_bytes = fs::read(&src_shm).unwrap();
+        let full_db_bytes = fs::read(&src_db).unwrap();
+        assert!(
+            full_wal_bytes.len() > 32,
+            "expected committed WAL frames, got {} bytes",
+            full_wal_bytes.len()
+        );
+
+        // Live source DB is rejected by live `open_read_only` due to deleted schema_version in WAL.
+        assert!(matches!(
+            V11Database::open_read_only(&src_db),
+            Err(DbError::UnsupportedSchema(ref m)) if m.contains("schema_version")
+        ));
+
+        // Replicate the exact 3 copied cases (no open connection on copies):
+        // 1) full WAL unchanged
+        // 2) WAL truncated by 1 byte at the end
+        // 3) WAL truncated to 32-byte header only
+        let cases: &[(&str, &[u8], bool)] = &[
+            ("full_wal", &full_wal_bytes, false),
+            (
+                "truncated_minus_1",
+                &full_wal_bytes[..full_wal_bytes.len() - 1],
+                true,
+            ),
+            ("header_only_32", &full_wal_bytes[..32], true),
+        ];
+
+        for &(label, wal_slice, is_truncated) in cases {
+            let sub = dir.path().join(label);
+            fs::create_dir_all(&sub).unwrap();
+            let copy_db = sub.join("copy.db");
+            let copy_wal = sidecar_path(&copy_db, "-wal");
+            let copy_shm = sidecar_path(&copy_db, "-shm");
+
+            fs::write(&copy_db, &full_db_bytes).unwrap();
+            fs::write(&copy_wal, wal_slice).unwrap();
+            fs::write(&copy_shm, &full_shm_bytes).unwrap();
+
+            let entries_before = list_dir_names(&sub);
+
+            // 1) `validate_candidate` MUST reject all 3 cases AND leave db, -wal, -shm 100% unchanged!
+            let res = V11Database::validate_candidate(&copy_db);
+            assert!(
+                res.is_err(),
+                "validate_candidate unexpectedly succeeded for {label}"
+            );
+            assert_eq!(list_dir_names(&sub), entries_before);
+            assert_eq!(fs::read(&copy_db).unwrap(), full_db_bytes);
+            assert_eq!(fs::read(&copy_wal).unwrap(), wal_slice);
+            assert_eq!(
+                fs::read(&copy_shm).unwrap(),
+                full_shm_bytes,
+                "validate_candidate mutated '-shm' bytes for {label}"
+            );
+
+            // 2) For the 2 truncated WAL cases, `open_read_only` and `open` MUST also reject
+            //    BEFORE calling SQLite, leaving db, -wal, and -shm 100% unchanged!
+            if is_truncated {
+                assert!(matches!(
+                    V11Database::open_read_only(&copy_db),
+                    Err(DbError::InvalidInput(ref m)) if m.contains("truncated")
+                ));
+                assert!(matches!(
+                    V11Database::open(&copy_db),
+                    Err(DbError::InvalidInput(ref m)) if m.contains("truncated")
+                ));
+                assert_eq!(list_dir_names(&sub), entries_before);
+                assert_eq!(fs::read(&copy_db).unwrap(), full_db_bytes);
+                assert_eq!(fs::read(&copy_wal).unwrap(), wal_slice);
+                assert_eq!(
+                    fs::read(&copy_shm).unwrap(),
+                    full_shm_bytes,
+                    "open/open_read_only mutated '-shm' bytes for truncated case {label}"
+                );
+            }
+        }
+
+        drop(rtx);
+        drop(reader);
+        drop(writer);
     }
 }
