@@ -19,10 +19,10 @@
 | A 現行DB性能改善 | 完了 | Schema v10で標準3集計を初回0.75秒に短縮 |
 | B DB再設計・移行試作 | B10-5まで検証済み | 出力829.01 MiB（元DB比28.52%減）。製品CLIはv10のまま。検証形式1003への自動移行は行わない |
 | C 既存コードの整理 | 完了（C1〜C8 + #27〜#29, #33） | C1〜C8および独立Issue 4件（#27〜#29, #33）をすべて完了。次はD工程（次期スキーマの製品実装）へ進む |
-| D 次期スキーマの製品実装 | 未着手 | 版番号・仕様を確定し、全読み書き経路と変換ツールを製品化する |
+| D 次期スキーマの製品実装 | 計画確定・実装未着手 | [親Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) と子16件を登録済み。次は [D0 #60](https://github.com/yshdsnd/wing-photovault/issues/60) でv10を保全する |
 | E 統合試験・正式移行 | 未着手 | 実画像、実機、製品CLIの切替と復帰を確認して移行を判断する |
 
-作業順と完了条件は[ROADMAPのPhase 5](ROADMAP.md)に記載した。B系統の専用テストは21件成功（B10の9件を含む）。実DB比較は通常のテストから除外し、releaseで別途実行した。書き込み再開後の差分移行と次期スキーマへのMini UI対応は未検証。
+[ROADMAP §5-4](ROADMAP.md#d-plan) に決定事項・依存関係・完了条件を記載した。製品本体はv11専用とし、独立した wingpv-migrate でv10を別ファイルに変換する計画。現行製品は引き続きv10。B系統の専用テストは21件成功（B10の9件を含む）。実DB比較は通常のテストから除外し、releaseで別途実行した。書き込み再開後の差分移行と次期スキーマへのMini UI対応は未検証。
 
 ### C1〜C8 および独立Issue（#27〜#29, #33）既存コードの整理（Schema v10 維持・完了）
 
@@ -192,6 +192,13 @@ A1でストレージの確認日時だけが変わった場合の再集計を削
 
 ## 3. 複数マシン運用・Git ワークフロー
 
-- **`main` への直接 push 禁止（GitHub Ruleset 適用済み）**: 作業開始前に `git checkout main && git pull` で最新化し、必ずトピックブランチ（`feat/...`, `fix/...`, `docs/...`, `refactor/...`, `test/...`）を切って作業する。
-- 区切りごとに `cargo clippy --workspace --all-targets -- -D warnings` と `cargo test --workspace` を通したうえでトピックブランチを push し、**Pull Request 経由で `main` へマージ**する。
+<a id="d-git"></a>
+
+### D工程のブランチと引き継ぎ
+
+1. 計画文書とD0は最新の `main` からトピックを切り、PRで `main` に統合する。D0完了後にv10安定版のタグ・実行ファイル・設定と復帰手順を保全し、そのコミットから `develop/v11` を作成する。既配布版との誤接続を避けるため新旧のDB名、設定、実行ファイルを分ける。
+2. D1〜D12は最新の `develop/v11` からIssueごとにトピックを切り、PRのbaseを明示的に `develop/v11` に指定する。E工程で正式移行を承認するまで `main` はv10を維持する。統合先への直接pushは禁止。
+3. 着手前に AGENTS.md、GEMINI.md、[作業一覧](ROADMAP.md#d-plan)、対象Issueと前提PRを確認する。担当者・ブランチ・対象ファイルをIssueで共有し、他の担当者と重複する変更を調整する。D1の正準仕様確定まではB系試作を製品仕様とみなさない。
+4. 各PRに対象Issue、正常系・拒否系の再現手順、検証結果、未検証事項、後続への申し送りを記載する。`cargo test --workspace` と `cargo clippy --workspace --all-targets -- -D warnings` を実行し、UI変更時はMini UIもテストする。仕様・ADRを同期し、統合後に完了条件とIssueの状態を確認する。
+
 - ローカル専用設定（`wing-photovault.toml`, `eagle.toml`, `test-*.toml`）と DB（`*.db*`）は `.gitignore` 対象のため、各マシンで個別に配置して運用する。
