@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-12-14
 - **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
-- ワークスペーステスト（149件成功・2件ignored）および Mini UI テスト（10件成功）と clippy 成功。実画像コーパス1件・実DB比較1件は未実行。
+- ワークスペーステスト（151件成功・2件ignored）および Mini UI テスト（10件成功）と clippy 成功。実画像コーパス1件・実DB比較1件は未実行。
 
 > - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
@@ -171,7 +171,7 @@ A1でストレージの確認日時だけが変わった場合の再集計を削
 - 標準設定探索順（`--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ OS 標準データ領域）、インストーラー（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）
 
 ### テスト・品質保証基盤
-- **自動テスト**: ワークスペース 149 件成功・2 件 ignored（実画像コーパス E2E 1 件・実 DB 比較 1 件）。別途、Mini UI 10 件成功（実 `wingpv` バイナリによる引数解析・実行検証を含む）。
+- **自動テスト**: ワークスペース 151 件成功・2 件 ignored（実画像コーパス E2E 1 件・実 DB 比較 1 件）。別途、Mini UI 10 件成功（実 `wingpv` バイナリによる引数解析・実行検証を含む）。
 - **ブラインドテスト基盤**: ソース非公開・期待値非開示の ZIP キット一式（`scripts/blind-test-package.ps1` / `blind-test-init.ps1` / `blind-test-verify.ps1`、`docs/templates/BLIND_TEST_MISSION.md` / `test-env.psd1`、`docs/BLIND_TEST_ANSWER_KEY.md`）。別マシン実機（5 ストレージ＋SMB 2 台）で通常 M01〜M16 ＆敵対的 T01〜T20 を完走し、P0=0・発見した 19 件すべてを修正＆回帰テスト化済み（PR #8〜#12）。
 
 ---

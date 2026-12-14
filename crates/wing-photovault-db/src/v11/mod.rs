@@ -136,13 +136,50 @@ impl V11Database {
         Ok(Self { conn })
     }
 
-    /// Open an existing Schema v11 database strictly in read-only mode (`--dry-run` / inspect).
+    /// Open an existing Schema v11 database in live read-only mode (`PRAGMA query_only = ON`).
     ///
-    /// Reuses the zero-mutation validated connection (`immutable=1` for closed standalone files,
-    /// normal read-only for active WAL sessions with existing `-wal` + `-shm`) so opening a
-    /// closed WAL database never creates `-wal` or `-shm` sidecar files.
+    /// Performs a zero-mutation preflight check via `validate_candidate` first so rejected
+    /// databases (v10, 1001..=1003, empty, corrupt, unrecovered sidecars, schema mismatch)
+    /// are never touched and gain no sidecar files.
+    ///
+    /// Unlike `open_snapshot_read_only`, this connection does NOT set `immutable=1`, so
+    /// subsequent commits from concurrent `V11Database::open()` writers become visible on
+    /// the next read transaction.
     pub fn open_read_only(path: &Path) -> DbResult<Self> {
-        let conn = open_validated_read_only_conn(path)?;
+        Self::validate_candidate(path)?;
+
+        let conn = open_ro_query_only(path)?;
+        // Re-validate on the opened handle to defend against file replacement after preflight.
+        validate_v11_schema(&conn)?;
+        register_regexp_function(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Open a closed, standalone Schema v11 snapshot strictly read-only with `immutable=1`.
+    ///
+    /// Use this ONLY when the target file is guaranteed to have no concurrent writers
+    /// (e.g. a closed backup snapshot or dedicated copy). Guarantees zero `-wal`/`-shm`
+    /// creation both while open and after closing; rejects files that have active or
+    /// unrecovered sidecars.
+    pub fn open_snapshot_read_only(path: &Path) -> DbResult<Self> {
+        ensure_existing_regular_file(path)?;
+        match inspect_sidecars(path)? {
+            SidecarState::Standalone => {}
+            SidecarState::ActiveWal => {
+                return Err(DbError::InvalidInput(format!(
+                    "cannot open '{}' as an immutable snapshot while active WAL sidecars exist; use open_read_only() for live catalogs or take a closed snapshot",
+                    path.display()
+                )));
+            }
+            SidecarState::Unrecovered(reason) => {
+                return Err(DbError::InvalidInput(format!(
+                    "cannot open snapshot '{}' without side-effects: {reason}",
+                    path.display()
+                )));
+            }
+        }
+        let conn = open_standalone_immutable_conn(path)?;
+        validate_v11_schema(&conn)?;
         register_regexp_function(&conn)?;
         Ok(Self { conn })
     }
@@ -369,19 +406,20 @@ enum SidecarState {
 }
 
 fn inspect_sidecars(path: &Path) -> DbResult<SidecarState> {
-    let mut wal = false;
-    let mut shm = false;
-    let mut journal = false;
-    for (ext, slot) in [("-wal", &mut wal), ("-shm", &mut shm), ("-journal", &mut journal)] {
-        let mut side = path.as_os_str().to_owned();
-        side.push(ext);
-        if Path::new(&side).try_exists()? {
-            *slot = true;
-        }
-    }
+    let wal_path = sidecar_path(path, "-wal");
+    let shm_path = sidecar_path(path, "-shm");
+    let journal_path = sidecar_path(path, "-journal");
+
+    let wal = wal_path.try_exists()?;
+    let shm = shm_path.try_exists()?;
+    let journal = journal_path.try_exists()?;
+
     match (wal, shm, journal) {
         (false, false, false) => Ok(SidecarState::Standalone),
-        (true, true, false) => Ok(SidecarState::ActiveWal),
+        (true, true, false) => match is_valid_active_wal_pair(&wal_path, &shm_path)? {
+            Ok(()) => Ok(SidecarState::ActiveWal),
+            Err(reason) => Ok(SidecarState::Unrecovered(reason)),
+        },
         (true, false, false) => Ok(SidecarState::Unrecovered(
             "orphaned '-wal' file exists without '-shm' (opening would require WAL recovery and create '-shm')".to_string(),
         )),
@@ -394,6 +432,67 @@ fn inspect_sidecars(path: &Path) -> DbResult<SidecarState> {
     }
 }
 
+fn sidecar_path(path: &Path, ext: &str) -> PathBuf {
+    let mut side = path.as_os_str().to_owned();
+    side.push(ext);
+    PathBuf::from(side)
+}
+
+/// Verify that an existing `-wal` + `-shm` pair actually represents an initialized active
+/// WAL session rather than empty/uninitialized/truncated files that would cause SQLite to
+/// run WAL-index recovery and mutate `-shm` (e.g. expanding 0 -> 32,768 bytes).
+fn is_valid_active_wal_pair(wal_path: &Path, shm_path: &Path) -> DbResult<Result<(), String>> {
+    let shm_len = fs::metadata(shm_path)?.len();
+    if shm_len < 32_768 {
+        return Ok(Err(format!(
+            "'-shm' file is uninitialized ({shm_len} bytes < 32768); opening would trigger WAL-index recovery and mutate '-shm'"
+        )));
+    }
+    let mut shm_hdr = [0u8; 96];
+    {
+        let mut f = fs::File::open(shm_path)?;
+        f.read_exact(&mut shm_hdr)?;
+    }
+    let copy1 = &shm_hdr[0..48];
+    let copy2 = &shm_hdr[48..96];
+    let version = u32::from_ne_bytes([copy1[0], copy1[1], copy1[2], copy1[3]]);
+    let is_init = copy1[12];
+    let mx_frame = u32::from_ne_bytes([copy1[16], copy1[17], copy1[18], copy1[19]]);
+    if copy1 != copy2 || version != 3_007_000 || is_init != 1 {
+        return Ok(Err(
+            "'-shm' WAL-index header is not initialized/consistent; opening would trigger WAL-index recovery and mutate '-shm'"
+                .to_string(),
+        ));
+    }
+
+    let wal_len = fs::metadata(wal_path)?.len();
+    if wal_len == 0 {
+        if mx_frame != 0 {
+            return Ok(Err(
+                "'-wal' is 0 bytes while '-shm' reports committed frames; refusing unrecovered WAL state"
+                    .to_string(),
+            ));
+        }
+        return Ok(Ok(()));
+    }
+    if wal_len < 32 {
+        return Ok(Err(format!(
+            "'-wal' file is truncated ({wal_len} bytes < 32); refusing unrecovered WAL state"
+        )));
+    }
+    let mut wal_magic = [0u8; 4];
+    {
+        let mut f = fs::File::open(wal_path)?;
+        f.read_exact(&mut wal_magic)?;
+    }
+    if wal_magic != [0x37, 0x7F, 0x06, 0x82] && wal_magic != [0x37, 0x7F, 0x06, 0x83] {
+        return Ok(Err(
+            "'-wal' file has invalid WAL header magic; refusing unrecovered WAL state".to_string(),
+        ));
+    }
+    Ok(Ok(()))
+}
+
 fn is_sqlite_wal_header(path: &Path) -> DbResult<bool> {
     let mut f = fs::File::open(path)?;
     let mut header = [0u8; 20];
@@ -401,49 +500,49 @@ fn is_sqlite_wal_header(path: &Path) -> DbResult<bool> {
     Ok(n >= 20 && &header[..16] == b"SQLite format 3\0" && (header[18] == 2 || header[19] == 2))
 }
 
+fn open_standalone_immutable_conn(path: &Path) -> DbResult<Connection> {
+    if let Some(path_str) = path.to_str() {
+        #[cfg(windows)]
+        let norm = path_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(path_str)
+            .replace('\\', "/");
+        #[cfg(not(windows))]
+        let norm = path_str.to_string();
+        let escaped = norm
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        let conn = Connection::open_with_flags(
+            format!("file:{escaped}?mode=ro&immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(conn)
+    } else if is_sqlite_wal_header(path)? {
+        Err(DbError::InvalidInput(format!(
+            "cannot inspect non-UTF-8 WAL database '{}' read-only without creating sidecars",
+            path.display()
+        )))
+    } else {
+        open_ro_query_only(path)
+    }
+}
+
 /// Open an existing SQLite file strictly read-only and validate it as Schema v11 without
-/// mutating input bytes or creating any `-wal`/`-shm`/`-journal` sidecar files.
+/// mutating input bytes or creating/expanding `-wal`/`-shm`/`-journal` sidecar files.
 ///
-/// - Standalone files (no sidecars) are opened with `immutable=1`, guaranteeing zero sidecars
-///   even for WAL-mode databases while the connection remains open.
-/// - Active WAL sessions (both `-wal` and `-shm` exist) are opened read-only with `query_only=ON`
-///   so committed WAL frames are never ignored and no new sidecars are created.
-/// - Unrecovered/partial sidecars (`-wal` without `-shm`, `-shm` without `-wal`, or `-journal`)
-///   are rejected BEFORE calling SQLite so no recovery sidecars are created.
+/// - Standalone files (no sidecars) are inspected with `immutable=1`, guaranteeing zero sidecars.
+/// - Active WAL sessions (initialized `-shm` >= 32 KiB with valid header + valid `-wal`) are
+///   inspected read-only with `query_only=ON` so committed WAL frames are never ignored.
+/// - Unrecovered/partial/uninitialized sidecars are rejected BEFORE calling SQLite.
 fn open_validated_read_only_conn(path: &Path) -> DbResult<Connection> {
     ensure_existing_regular_file(path)?;
 
     let ro_conn = match inspect_sidecars(path)? {
-        SidecarState::Standalone => {
-            if let Some(path_str) = path.to_str() {
-                #[cfg(windows)]
-                let norm = path_str
-                    .strip_prefix(r"\\?\")
-                    .unwrap_or(path_str)
-                    .replace('\\', "/");
-                #[cfg(not(windows))]
-                let norm = path_str.to_string();
-                let escaped = norm
-                    .replace('%', "%25")
-                    .replace('?', "%3F")
-                    .replace('#', "%23");
-                let conn = Connection::open_with_flags(
-                    format!("file:{escaped}?mode=ro&immutable=1"),
-                    OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | OpenFlags::SQLITE_OPEN_URI
-                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )?;
-                conn.execute_batch("PRAGMA query_only = ON;")?;
-                conn
-            } else if is_sqlite_wal_header(path)? {
-                return Err(DbError::InvalidInput(format!(
-                    "cannot inspect non-UTF-8 WAL database '{}' read-only without creating sidecars",
-                    path.display()
-                )));
-            } else {
-                open_ro_query_only(path)?
-            }
-        }
+        SidecarState::Standalone => open_standalone_immutable_conn(path)?,
         SidecarState::ActiveWal => open_ro_query_only(path)?,
         SidecarState::Unrecovered(reason) => {
             return Err(DbError::InvalidInput(format!(
@@ -890,23 +989,27 @@ mod tests {
 
     #[test]
     fn review_item1_open_read_only_and_orphaned_wal_create_no_sidecars() {
-        // Case A: Closed WAL-mode v11 DB opened via open_read_only() must NEVER create -wal/-shm
-        // either while the connection is live or after closing.
+        // Case A: Closed WAL-mode v11 DB inspected via validate_candidate() and
+        // open_snapshot_read_only() must NEVER create -wal/-shm either while open or after closing.
         let dir_a = tempdir().unwrap();
         let db_a = dir_a.path().join("closed-wal-v11.db");
         make_standalone_v11(&db_a);
         let entries_before_a = list_dir_names(dir_a.path());
         let bytes_before_a = fs::read(&db_a).unwrap();
 
+        V11Database::validate_candidate(&db_a).unwrap();
+        assert_eq!(list_dir_names(dir_a.path()), entries_before_a);
+        assert_eq!(fs::read(&db_a).unwrap(), bytes_before_a);
+
         {
-            let ro = V11Database::open_read_only(&db_a).unwrap();
-            assert_eq!(ro.schema_version().unwrap(), V11_SCHEMA_VERSION);
-            assert_eq!(ro.catalog_generation().unwrap(), 1);
-            // Crucial: check directory contents WHILE `ro` is open!
+            let snap_ro = V11Database::open_snapshot_read_only(&db_a).unwrap();
+            assert_eq!(snap_ro.schema_version().unwrap(), V11_SCHEMA_VERSION);
+            assert_eq!(snap_ro.catalog_generation().unwrap(), 1);
+            // Crucial: check directory contents WHILE `snap_ro` is open!
             assert_eq!(
                 list_dir_names(dir_a.path()),
                 entries_before_a,
-                "open_read_only must not create -wal/-shm while open"
+                "open_snapshot_read_only must not create -wal/-shm while open"
             );
             assert_eq!(fs::read(&db_a).unwrap(), bytes_before_a);
         }
@@ -1106,5 +1209,109 @@ mod tests {
             "unexpected error: {err2}"
         );
         assert_eq!(fs::read(&replaced).unwrap(), b"new-owner-data");
+    }
+
+    #[test]
+    fn rereview_a_open_read_only_sees_subsequent_commits_and_enforces_query_only() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("live-ro-v11.db");
+        make_standalone_v11(&db_path);
+
+        // 1. Open live read-only connection when no sidecars exist yet.
+        let ro = V11Database::open_read_only(&db_path).unwrap();
+        assert_eq!(ro.catalog_generation().unwrap(), 1);
+
+        // 2. Live read-only connection must refuse writes (dry-run / query_only purity).
+        assert!(
+            ro.conn()
+                .execute(
+                    "UPDATE catalog_meta SET value = '99' WHERE key = 'catalog_generation'",
+                    [],
+                )
+                .is_err()
+        );
+
+        // 3. Another RW connection commits catalog_generation 1 -> 2.
+        let rw = V11Database::open(&db_path).unwrap();
+        rw.conn()
+            .execute(
+                "UPDATE catalog_meta SET value = '2' WHERE key = 'catalog_generation'",
+                [],
+            )
+            .unwrap();
+
+        // 4. Existing `ro` connection (no held read tx) MUST observe the committed update.
+        assert_eq!(ro.catalog_generation().unwrap(), 2);
+        let ro2 = V11Database::open_read_only(&db_path).unwrap();
+        assert_eq!(ro2.catalog_generation().unwrap(), 2);
+
+        // 5. While active WAL sidecars exist, `open_snapshot_read_only` refuses (immutable is
+        //    reserved for closed standalone snapshots only).
+        assert!(matches!(
+            V11Database::open_snapshot_read_only(&db_path),
+            Err(DbError::InvalidInput(ref m)) if m.contains("immutable snapshot")
+        ));
+
+        drop(ro2);
+        drop(ro);
+        drop(rw);
+    }
+
+    #[test]
+    fn rereview_b_empty_or_uninitialized_wal_and_shm_rejected_without_mutating_shm() {
+        let dir = tempdir().unwrap();
+
+        for (label, corrupt_schema, shm_seed) in [
+            ("valid_zero_shm", false, Vec::<u8>::new()),
+            ("invalid_zero_shm", true, Vec::<u8>::new()),
+            ("valid_zeroed_32k_shm", false, vec![0u8; 32_768]),
+        ] {
+            let sub = dir.path().join(label);
+            fs::create_dir_all(&sub).unwrap();
+            let db_path = sub.join("catalog.db");
+            make_standalone_v11(&db_path);
+            if corrupt_schema {
+                mutate_v11_fixture(
+                    &db_path,
+                    "DELETE FROM catalog_meta WHERE key = 'schema_version';",
+                );
+            }
+
+            let wal_path = sub.join("catalog.db-wal");
+            let shm_path = sub.join("catalog.db-shm");
+            fs::write(&wal_path, b"").unwrap();
+            fs::write(&shm_path, &shm_seed).unwrap();
+
+            let entries_before = list_dir_names(&sub);
+            let db_before = fs::read(&db_path).unwrap();
+            let wal_before = fs::read(&wal_path).unwrap();
+            let shm_before = fs::read(&shm_path).unwrap();
+
+            assert!(matches!(
+                V11Database::validate_candidate(&db_path),
+                Err(DbError::InvalidInput(ref m)) if m.contains("'-shm'")
+            ));
+            assert!(matches!(
+                V11Database::open_read_only(&db_path),
+                Err(DbError::InvalidInput(ref m)) if m.contains("'-shm'")
+            ));
+            assert!(matches!(
+                V11Database::open(&db_path),
+                Err(DbError::InvalidInput(ref m)) if m.contains("'-shm'")
+            ));
+            assert!(matches!(
+                V11Database::open_snapshot_read_only(&db_path),
+                Err(DbError::InvalidInput(ref m)) if m.contains("'-shm'")
+            ));
+
+            assert_eq!(list_dir_names(&sub), entries_before);
+            assert_eq!(fs::read(&db_path).unwrap(), db_before);
+            assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+            assert_eq!(
+                fs::read(&shm_path).unwrap(),
+                shm_before,
+                "'-shm' was mutated (e.g. expanded 0 -> 32768) for case {label}"
+            );
+        }
     }
 }
