@@ -18,7 +18,7 @@ use wing_photovault_core::model::{
 };
 
 use crate::error::{DbError, DbResult};
-use crate::migrations::run_migrations;
+use crate::migrations::{run_migrations, validate_schema_for_v10};
 
 
 mod backup;
@@ -350,7 +350,14 @@ impl Database {
                 fs::create_dir_all(parent)?;
             }
         }
+        // Inspect any existing database strictly read-only BEFORE opening RW,
+        // changing connection PRAGMAs (e.g. journal_mode=WAL), or running DDL.
+        if path.try_exists()? {
+            preflight_existing_db_for_v10(path, true)?;
+        }
         let mut conn = Connection::open(path)?;
+        // Re-check before connection configuration in case the file appeared concurrently.
+        validate_schema_for_v10(&conn, true)?;
         configure_connection(&conn)?;
         register_regexp_function(&conn)?;
         run_migrations(&mut conn)?;
@@ -359,6 +366,11 @@ impl Database {
 
     /// Open an existing database strictly in read-only mode (guarantees zero writes for `--dry-run`).
     pub fn open_read_only(path: &Path) -> DbResult<Self> {
+        // Preflight standalone files with immutable=1 so closed WAL-mode v11/1003/unknown
+        // databases are rejected without creating -wal or -shm sidecar files.
+        if path.try_exists()? {
+            preflight_existing_db_for_v10(path, false)?;
+        }
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
@@ -366,6 +378,7 @@ impl Database {
             "PRAGMA query_only = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
+        validate_schema_for_v10(&conn, false)?;
         register_regexp_function(&conn)?;
         Ok(Self { conn })
     }
@@ -1621,6 +1634,67 @@ fn bump_catalog_generation_conn(conn: &Connection) -> DbResult<i64> {
         |r| r.get(0),
     )?;
     Ok(next)
+}
+
+/// Inspect an existing SQLite file in read-only mode before any connection configuration
+/// or migration runs. When no `-wal`/`-shm`/`-journal` sidecars exist, opens with
+/// `immutable=1` so even a closed WAL-mode DB is inspected without creating sidecars.
+fn preflight_existing_db_for_v10(path: &Path, allow_empty_new: bool) -> DbResult<()> {
+    let mut has_sidecar = false;
+    for ext in ["-wal", "-shm", "-journal"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(ext);
+        if Path::new(&side).try_exists()? {
+            has_sidecar = true;
+            break;
+        }
+    }
+
+    let ro_conn = if !has_sidecar {
+        if let Some(path_str) = path.to_str() {
+            #[cfg(windows)]
+            let norm = path_str
+                .strip_prefix(r"\\?\")
+                .unwrap_or(path_str)
+                .replace('\\', "/");
+            #[cfg(not(windows))]
+            let norm = path_str.to_string();
+            let escaped = norm
+                .replace('%', "%25")
+                .replace('?', "%3F")
+                .replace('#', "%23");
+            Connection::open_with_flags(
+                format!("file:{escaped}?mode=ro&immutable=1"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?
+        } else {
+            let conn = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA busy_timeout = 5000;",
+            )?;
+            conn
+        }
+    } else {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        conn
+    };
+
+    validate_schema_for_v10(&ro_conn, allow_empty_new)
 }
 
 fn configure_connection(conn: &Connection) -> DbResult<()> {

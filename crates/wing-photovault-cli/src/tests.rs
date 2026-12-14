@@ -6273,3 +6273,154 @@ volume_id = "EXPECTED-Q"
         .unwrap();
     assert!(q_root.join("hot_test/a.jpg").is_file());
 }
+
+#[test]
+fn d0_v10_preservation_and_unsupported_schema_rejection() {
+    use crate::commands::status::cmd_status;
+
+    let dir = tempdir().unwrap();
+    let hot_root = dir.path().join("hot");
+    std::fs::create_dir_all(&hot_root).unwrap();
+    let v10_db = dir.path().join("wing-photovault.db");
+    let snap_db = dir.path().join("backups").join("v10-snapshot.db");
+    let cfg_path = dir.path().join("wing-photovault.toml");
+
+    let write_cfg = |db_target: &Path| {
+        let db_toml = db_target.to_string_lossy().replace('\\', "\\\\");
+        let root_toml = hot_root.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[host]
+id = "d0-test-pc"
+name = "D0 Test PC"
+
+[general]
+db_path = "{db_toml}"
+
+[[storages]]
+id = "hot_test"
+root = "{root_toml}"
+media = "nvme"
+tier = "hot"
+"#
+            ),
+        )
+        .unwrap();
+    };
+
+    // 1. v10 dedicated copy: init -> backup snapshot -> status -> restore dry-run & apply
+    write_cfg(&v10_db);
+    cmd_init(&cfg_path, false, OutputFormat::Json).unwrap();
+    cmd_db_backup(
+        &cfg_path,
+        DbBackupOpts {
+            output: Some(&snap_db),
+            keep: 5,
+            mirror: false,
+            mirror_storage: None,
+            dry_run: false,
+        },
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(snap_db.is_file());
+    cmd_status(&cfg_path, true, OutputFormat::Json).unwrap();
+
+    // Restore dry-run then apply into a fresh copy target
+    let restored_db = dir.path().join("restored-v10.db");
+    write_cfg(&restored_db);
+    cmd_db_restore(
+        &cfg_path,
+        DbRestoreOpts {
+            backup_db: &snap_db,
+            to_db: None,
+            config_from: None,
+            dry_run: true,
+        },
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(!restored_db.exists());
+    cmd_db_restore(
+        &cfg_path,
+        DbRestoreOpts {
+            backup_db: &snap_db,
+            to_db: None,
+            config_from: None,
+            dry_run: false,
+        },
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert!(restored_db.is_file());
+    cmd_status(&cfg_path, true, OutputFormat::Json).unwrap();
+
+    // 2. Patch SQLite header user_version (offset 60..64 BE i32) on standalone snapshot copies
+    //    to simulate v11 (11), prototype (1003), and unknown (99) generations.
+    let base_bytes = std::fs::read(&snap_db).unwrap();
+    assert!(base_bytes.len() >= 100);
+
+    for (label, user_version, expected_substr) in [
+        ("v11", 11i32, "schema v11"),
+        ("proto1003", 1003i32, "user_version=1003"),
+        ("unknown99", 99i32, "user_version=99"),
+    ] {
+        let mut patched = base_bytes.clone();
+        patched[60..64].copy_from_slice(&user_version.to_be_bytes());
+        let bad_db = dir.path().join(format!("{label}.db"));
+        std::fs::write(&bad_db, &patched).unwrap();
+
+        write_cfg(&bad_db);
+
+        // Read-only CLI path (`db status`) must reject without mutating or creating sidecars.
+        let err_ro = cmd_status(&cfg_path, true, OutputFormat::Json).unwrap_err();
+        let msg_ro = format!("{err_ro:#}");
+        assert!(
+            msg_ro.contains("Unsupported database schema") && msg_ro.contains(expected_substr),
+            "unexpected status error for {label}: {msg_ro}"
+        );
+        assert_eq!(std::fs::read(&bad_db).unwrap(), patched);
+        for ext in ["-wal", "-shm", "-journal"] {
+            let mut side = bad_db.as_os_str().to_owned();
+            side.push(ext);
+            assert!(!Path::new(&side).exists(), "sidecar {ext} created for {label}");
+        }
+
+        // Read-write CLI path (`db init`) must reject without mutating or creating sidecars.
+        let err_rw = cmd_init(&cfg_path, false, OutputFormat::Json).unwrap_err();
+        let msg_rw = format!("{err_rw:#}");
+        assert!(
+            msg_rw.contains("Unsupported database schema") && msg_rw.contains(expected_substr),
+            "unexpected init error for {label}: {msg_rw}"
+        );
+        assert_eq!(std::fs::read(&bad_db).unwrap(), patched);
+        for ext in ["-wal", "-shm", "-journal"] {
+            let mut side = bad_db.as_os_str().to_owned();
+            side.push(ext);
+            assert!(!Path::new(&side).exists(), "sidecar {ext} created for {label}");
+        }
+
+        // `db restore` from an unsupported snapshot must also fail closed.
+        write_cfg(&restored_db);
+        let err_restore = cmd_db_restore(
+            &cfg_path,
+            DbRestoreOpts {
+                backup_db: &bad_db,
+                to_db: None,
+                config_from: None,
+                dry_run: true,
+            },
+            OutputFormat::Json,
+        )
+        .unwrap_err();
+        let msg_restore = format!("{err_restore:#}");
+        assert!(
+            msg_restore.contains("Unsupported database schema")
+                && msg_restore.contains(expected_substr),
+            "unexpected restore error for {label}: {msg_restore}"
+        );
+        assert_eq!(std::fs::read(&bad_db).unwrap(), patched);
+    }
+}

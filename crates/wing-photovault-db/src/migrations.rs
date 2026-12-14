@@ -1,7 +1,10 @@
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::error::DbResult;
+use crate::error::{DbError, DbResult};
+
+/// Maximum SQLite schema version supported by WING PhotoVault v10.
+pub const MAX_SUPPORTED_SCHEMA_VERSION: i64 = 10;
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "v1_initial_schema", V1_INITIAL_SCHEMA),
@@ -327,7 +330,168 @@ const V10_STORAGE_BACKUP_DOMAIN: &str = r#"
 ALTER TABLE storages ADD COLUMN backup_domain TEXT;
 "#;
 
+/// Validate that `conn` is either an empty new database (when `allow_empty_new` is true)
+/// or a valid WING PhotoVault v1..=v10 database.
+///
+/// Must be called BEFORE any connection-mutating PRAGMA (e.g. `journal_mode = WAL`) or DDL
+/// so that v11, prototype 1001..=1003, or unknown SQLite databases are rejected without
+/// modifying any bytes or creating sidecar files.
+pub(crate) fn validate_schema_for_v10(conn: &Connection, allow_empty_new: bool) -> DbResult<()> {
+    let user_version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    match user_version {
+        0 => {}
+        1001..=1003 => {
+            return Err(DbError::UnsupportedSchema(format!(
+                "prototype schema format (user_version={user_version}) is not supported by WING PhotoVault v10"
+            )));
+        }
+        11 => {
+            return Err(DbError::UnsupportedSchema(
+                "schema v11 (user_version=11) is not supported by WING PhotoVault v10; use the v11 binary with a separate v11 config/DB".to_string(),
+            ));
+        }
+        other => {
+            return Err(DbError::UnsupportedSchema(format!(
+                "unknown schema user_version={other} (WING PhotoVault v10 requires user_version=0 and schema_migrations version 1..={MAX_SUPPORTED_SCHEMA_VERSION})"
+            )));
+        }
+    }
+
+    let mut user_object_count = 0usize;
+    let mut has_schema_migrations = false;
+    let mut has_catalog_meta = false;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT type, name FROM sqlite_master
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let obj_type: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            user_object_count += 1;
+            if obj_type == "table" && name == "schema_migrations" {
+                has_schema_migrations = true;
+            }
+            if obj_type == "table" && name == "catalog_meta" {
+                has_catalog_meta = true;
+            }
+        }
+    }
+
+    if user_object_count == 0 {
+        if allow_empty_new {
+            return Ok(());
+        }
+        return Err(DbError::UnsupportedSchema(format!(
+            "database is empty or uninitialized (expected schema v1..={MAX_SUPPORTED_SCHEMA_VERSION})"
+        )));
+    }
+
+    if !has_schema_migrations {
+        return Err(DbError::UnsupportedSchema(
+            "existing database contains tables/views without v10 schema_migrations table (possible v11 or foreign SQLite database)".to_string(),
+        ));
+    }
+
+    {
+        let mut col_stmt = conn.prepare("PRAGMA table_info(schema_migrations)")?;
+        let mut has_version_col = false;
+        let mut col_rows = col_stmt.query([])?;
+        while let Some(row) = col_rows.next()? {
+            let col_name: String = row.get(1)?;
+            if col_name == "version" {
+                has_version_col = true;
+                break;
+            }
+        }
+        if !has_version_col {
+            return Err(DbError::UnsupportedSchema(
+                "schema_migrations table is missing expected 'version' column".to_string(),
+            ));
+        }
+    }
+
+    {
+        let mut ver_stmt = conn.prepare("SELECT typeof(version), version FROM schema_migrations")?;
+        let mut ver_rows = ver_stmt.query([])?;
+        let mut row_count = 0usize;
+        let mut min_v = i64::MAX;
+        let mut max_v = i64::MIN;
+        while let Some(row) = ver_rows.next()? {
+            row_count += 1;
+            let ty: String = row.get(0)?;
+            if ty != "integer" {
+                return Err(DbError::UnsupportedSchema(format!(
+                    "schema_migrations contains non-integer version value (type '{ty}')"
+                )));
+            }
+            let v: i64 = row.get(1)?;
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        if row_count == 0 {
+            return Err(DbError::UnsupportedSchema(
+                "schema_migrations table is empty; refusing to open unknown or incomplete database"
+                    .to_string(),
+            ));
+        }
+        if min_v < 1 {
+            return Err(DbError::UnsupportedSchema(format!(
+                "schema_migrations contains invalid version {min_v} (expected 1..={MAX_SUPPORTED_SCHEMA_VERSION})"
+            )));
+        }
+        if max_v > MAX_SUPPORTED_SCHEMA_VERSION {
+            return Err(DbError::UnsupportedSchema(format!(
+                "schema version {max_v} is newer than supported v{MAX_SUPPORTED_SCHEMA_VERSION}"
+            )));
+        }
+    }
+
+    if has_catalog_meta {
+        let mut has_key = false;
+        let mut has_value = false;
+        {
+            let mut col_stmt = conn.prepare("PRAGMA table_info(catalog_meta)")?;
+            let mut col_rows = col_stmt.query([])?;
+            while let Some(row) = col_rows.next()? {
+                let col_name: String = row.get(1)?;
+                if col_name == "key" {
+                    has_key = true;
+                } else if col_name == "value" {
+                    has_value = true;
+                }
+            }
+        }
+        if has_key && has_value {
+            let meta_ver: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM catalog_meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(val) = meta_ver {
+                let supported = val
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .is_some_and(|v| (1..=MAX_SUPPORTED_SCHEMA_VERSION).contains(&v));
+                if !supported {
+                    return Err(DbError::UnsupportedSchema(format!(
+                        "catalog_meta schema_version='{val}' is not supported by WING PhotoVault v10"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {
+    validate_schema_for_v10(conn, true)?;
+
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version     INTEGER PRIMARY KEY,
@@ -355,4 +519,355 @@ pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::Database;
+    use std::fs;
+    use std::path::Path;
+
+    fn has_any_sidecar(path: &Path) -> bool {
+        for ext in ["-wal", "-shm", "-journal"] {
+            let mut side = path.as_os_str().to_owned();
+            side.push(ext);
+            if Path::new(&side).exists() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn create_standalone_db(path: &Path, wal_mode: bool, setup_sql: &str) {
+        let conn = Connection::open(path).unwrap();
+        if wal_mode {
+            conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        } else {
+            conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+        }
+        conn.execute_batch(setup_sql).unwrap();
+        if wal_mode {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        drop(conn);
+        assert!(
+            !has_any_sidecar(path),
+            "test fixture should be a closed standalone file: {}",
+            path.display()
+        );
+    }
+
+    fn assert_rejected_and_immutable(path: &Path, expected_substr: &str) {
+        assert!(!has_any_sidecar(path));
+        let bytes_before = fs::read(path).unwrap();
+
+        match Database::open(path) {
+            Err(DbError::UnsupportedSchema(msg)) => {
+                assert!(
+                    msg.contains(expected_substr),
+                    "Database::open error '{msg}' did not contain '{expected_substr}'"
+                );
+            }
+            Ok(_) => panic!("Database::open unexpectedly succeeded for {}", path.display()),
+            Err(other) => panic!("Database::open returned unexpected error: {other}"),
+        }
+        assert!(
+            !has_any_sidecar(path),
+            "Database::open created sidecar file(s) for {}",
+            path.display()
+        );
+        assert_eq!(
+            fs::read(path).unwrap(),
+            bytes_before,
+            "Database::open mutated bytes of {}",
+            path.display()
+        );
+
+        match Database::open_read_only(path) {
+            Err(DbError::UnsupportedSchema(msg)) => {
+                assert!(
+                    msg.contains(expected_substr),
+                    "Database::open_read_only error '{msg}' did not contain '{expected_substr}'"
+                );
+            }
+            Ok(_) => panic!(
+                "Database::open_read_only unexpectedly succeeded for {}",
+                path.display()
+            ),
+            Err(other) => panic!("Database::open_read_only returned unexpected error: {other}"),
+        }
+        assert!(
+            !has_any_sidecar(path),
+            "Database::open_read_only created sidecar file(s) for {}",
+            path.display()
+        );
+        assert_eq!(
+            fs::read(path).unwrap(),
+            bytes_before,
+            "Database::open_read_only mutated bytes of {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn v10_new_reopen_and_upgrade_from_v9_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Brand-new DB initializes to v10 and reopens in RW and RO modes.
+        let new_path = dir.path().join("new_v10.db");
+        {
+            let db = Database::open(&new_path).unwrap();
+            assert_eq!(db.status().unwrap().schema_version, MAX_SUPPORTED_SCHEMA_VERSION);
+        }
+        {
+            let db = Database::open(&new_path).unwrap();
+            assert_eq!(db.status().unwrap().schema_version, MAX_SUPPORTED_SCHEMA_VERSION);
+        }
+        {
+            let db_ro = Database::open_read_only(&new_path).unwrap();
+            assert_eq!(
+                db_ro.status().unwrap().schema_version,
+                MAX_SUPPORTED_SCHEMA_VERSION
+            );
+        }
+
+        // 2. Existing v9 DB opens in RO without upgrading, and upgrades cleanly to v10 in RW.
+        let v9_path = dir.path().join("legacy_v9.db");
+        {
+            let mut conn = Connection::open(&v9_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            for &(version, name, sql) in MIGRATIONS.iter().filter(|(v, _, _)| *v <= 9) {
+                let tx = conn.transaction().unwrap();
+                tx.execute_batch(sql).unwrap();
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    params![version, name, Utc::now().to_rfc3339()],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+        }
+        {
+            let db_ro = Database::open_read_only(&v9_path).unwrap();
+            assert_eq!(db_ro.status().unwrap().schema_version, 9);
+        }
+        {
+            let db = Database::open(&v9_path).unwrap();
+            assert_eq!(db.status().unwrap().schema_version, MAX_SUPPORTED_SCHEMA_VERSION);
+        }
+
+        // 3. Empty 0-byte file: open_read_only rejects without mutating; open initializes v10.
+        let empty_path = dir.path().join("empty.db");
+        fs::write(&empty_path, b"").unwrap();
+        match Database::open_read_only(&empty_path) {
+            Err(DbError::UnsupportedSchema(_)) => {}
+            Ok(_) => panic!("expected UnsupportedSchema for empty RO db, got Ok"),
+            Err(other) => panic!("expected UnsupportedSchema for empty RO db, got {other}"),
+        }
+        assert!(fs::read(&empty_path).unwrap().is_empty());
+        assert!(!has_any_sidecar(&empty_path));
+
+        let db = Database::open(&empty_path).unwrap();
+        assert_eq!(db.status().unwrap().schema_version, MAX_SUPPORTED_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn rejects_v11_1003_and_unknown_generations_without_mutating_input() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for wal_mode in [false, true] {
+            let suffix = if wal_mode { "wal" } else { "del" };
+
+            // v11 via PRAGMA user_version = 11
+            let p_v11_uv = dir.path().join(format!("v11_uv_{suffix}.db"));
+            create_standalone_db(
+                &p_v11_uv,
+                wal_mode,
+                "CREATE TABLE storage_config(storage_key INTEGER PRIMARY KEY, id TEXT NOT NULL);
+                 PRAGMA user_version = 11;",
+            );
+            assert_rejected_and_immutable(&p_v11_uv, "schema v11");
+
+            // v11 via schema_migrations version = 11 (user_version = 0)
+            let p_v11_mig = dir.path().join(format!("v11_mig_{suffix}.db"));
+            create_standalone_db(
+                &p_v11_mig,
+                wal_mode,
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations VALUES (10, 'v10', '2026-12-01T00:00:00Z');
+                 INSERT INTO schema_migrations VALUES (11, 'v11_product', '2026-12-14T00:00:00Z');",
+            );
+            assert_rejected_and_immutable(&p_v11_mig, "newer than supported v10");
+
+            // Prototype 1003 (user_version = 1003 + source_version column in schema_migrations)
+            let p_1003 = dir.path().join(format!("proto_1003_{suffix}.db"));
+            create_standalone_db(
+                &p_1003,
+                wal_mode,
+                "CREATE TABLE schema_migrations(source_version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations VALUES (10, 'v10', '2026-12-01T00:00:00Z');
+                 CREATE TABLE storage_config(storage_key INTEGER PRIMARY KEY, id TEXT NOT NULL);
+                 PRAGMA user_version = 1003;",
+            );
+            assert_rejected_and_immutable(&p_1003, "user_version=1003");
+
+            // Non-empty DB without schema_migrations (possible v11 or foreign SQLite DB)
+            let p_foreign = dir.path().join(format!("foreign_{suffix}.db"));
+            create_standalone_db(
+                &p_foreign,
+                wal_mode,
+                "CREATE TABLE asset_contents(asset_id INTEGER, content_id INTEGER);",
+            );
+            assert_rejected_and_immutable(&p_foreign, "without v10 schema_migrations");
+        }
+
+        // Prototype 1001 / 1002
+        for proto in [1001, 1002] {
+            let p = dir.path().join(format!("proto_{proto}.db"));
+            create_standalone_db(
+                &p,
+                false,
+                &format!("CREATE TABLE t(x INTEGER); PRAGMA user_version = {proto};"),
+            );
+            assert_rejected_and_immutable(&p, &format!("user_version={proto}"));
+        }
+
+        // Unknown user_version (positive & negative)
+        for uv in [99, -1] {
+            let p = dir.path().join(format!("unknown_uv_{uv}.db"));
+            create_standalone_db(
+                &p,
+                false,
+                &format!("CREATE TABLE t(x INTEGER); PRAGMA user_version = {uv};"),
+            );
+            assert_rejected_and_immutable(&p, &format!("user_version={uv}"));
+        }
+
+        // catalog_meta schema_version = '11' even if user_version=0 & schema_migrations=10
+        let p_meta_v11 = dir.path().join("meta_v11.db");
+        create_standalone_db(
+            &p_meta_v11,
+            false,
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations VALUES (10, 'v10', '2026-12-01T00:00:00Z');
+             CREATE TABLE catalog_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO catalog_meta VALUES ('schema_version', '11', '2026-12-14T00:00:00Z');",
+        );
+        assert_rejected_and_immutable(&p_meta_v11, "catalog_meta schema_version='11'");
+
+        // schema_migrations missing 'version' column (with user_version = 0)
+        let p_no_col = dir.path().join("no_version_col.db");
+        create_standalone_db(
+            &p_no_col,
+            false,
+            "CREATE TABLE schema_migrations(source_version INTEGER PRIMARY KEY);",
+        );
+        assert_rejected_and_immutable(&p_no_col, "missing expected 'version' column");
+
+        // schema_migrations empty
+        let p_empty_mig = dir.path().join("empty_mig.db");
+        create_standalone_db(
+            &p_empty_mig,
+            false,
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);",
+        );
+        assert_rejected_and_immutable(&p_empty_mig, "schema_migrations table is empty");
+
+        // schema_migrations invalid version (0 and non-integer)
+        let p_zero_ver = dir.path().join("zero_ver.db");
+        create_standalone_db(
+            &p_zero_ver,
+            false,
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations VALUES (0, 'bad', '2026-12-14T00:00:00Z');",
+        );
+        assert_rejected_and_immutable(&p_zero_ver, "invalid version 0");
+
+        let p_text_ver = dir.path().join("text_ver.db");
+        create_standalone_db(
+            &p_text_ver,
+            false,
+            "CREATE TABLE schema_migrations(version TEXT, name TEXT, applied_at TEXT);
+             INSERT INTO schema_migrations VALUES ('11', 'v11', '2026-12-14T00:00:00Z');",
+        );
+        assert_rejected_and_immutable(&p_text_ver, "non-integer version");
+    }
+
+    #[test]
+    fn run_migrations_direct_rejects_without_creating_ddl() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE v11_marker(id INTEGER PRIMARY KEY);
+             PRAGMA user_version = 11;",
+        )
+        .unwrap();
+
+        match run_migrations(&mut conn) {
+            Err(DbError::UnsupportedSchema(msg)) => assert!(msg.contains("schema v11")),
+            other => panic!("expected UnsupportedSchema, got {other:?}"),
+        }
+
+        let has_schema_migrations: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !has_schema_migrations,
+            "run_migrations must not create schema_migrations on rejected DB"
+        );
+    }
+
+    #[test]
+    fn rejects_active_wal_v11_db_without_mutating_main_or_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("active_v11.db");
+
+        // Create a WAL DB with user_version=11 and keep a reader open so -wal/-shm remain on disk.
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE v11_only(id INTEGER PRIMARY KEY);
+                 PRAGMA user_version = 11;",
+            )
+            .unwrap();
+        let reader = Connection::open(&db_path).unwrap();
+        let tx = reader.unchecked_transaction().unwrap();
+        let _: i64 = tx
+            .query_row("SELECT COUNT(*) FROM v11_only", [], |r| r.get(0))
+            .unwrap();
+
+        let wal_path = dir.path().join("active_v11.db-wal");
+        assert!(wal_path.exists(), "WAL file should exist while reader holds tx");
+        let main_before = fs::read(&db_path).unwrap();
+        let wal_before = fs::read(&wal_path).unwrap();
+
+        assert!(matches!(
+            Database::open(&db_path),
+            Err(DbError::UnsupportedSchema(_))
+        ));
+        assert!(matches!(
+            Database::open_read_only(&db_path),
+            Err(DbError::UnsupportedSchema(_))
+        ));
+
+        assert_eq!(fs::read(&db_path).unwrap(), main_before);
+        assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+
+        drop(tx);
+        drop(reader);
+        drop(writer);
+    }
 }

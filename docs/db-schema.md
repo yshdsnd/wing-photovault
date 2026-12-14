@@ -5,7 +5,7 @@
 - Migration: `schema_migrations` テーブルによる前方マイグレーション
 - 禁止事項: SQLite WAL DB を NAS 上に置き複数ホストから直接開く運用は採用しない
 
-## 1. 書き込み可能な接続の PRAGMA 方針
+## 1. 書き込み可能な接続の PRAGMA 方針と世代判定ガード
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -18,6 +18,7 @@ PRAGMA temp_store = MEMORY;
 - `foreign_keys = ON` により参照整合性を常に強制する。
 - `journal_mode = WAL` により読み取り（検索・統計・将来の WING-UI）と書き込み（スキャン）の競合を抑える。
 - 耐障害性を損なう `synchronous = OFF` は採用しない。
+- **v10 世代判定ガード（D0 / Issue #60）**: `Database::open`・`Database::open_read_only`・`run_migrations` は、上記 PRAGMA 設定変更や DDL 実行の**前**に読み取り専用プレフライト検査（単独ファイル時は `immutable=1`）を行い、`PRAGMA user_version = 0` かつ `schema_migrations.version` が `1..=10` の整数であること（新規作成時のみ空 DB を許容）を検証する。v11 相当（`user_version = 11`、`schema_migrations` > 10、`catalog_meta.schema_version` > 10）、試作形式（`user_version = 1001..=1003`、`version` 列欠落）、未知世代・外部 DB は入力バイト不変かつ補助ファイル（`-wal`/`-shm`/`-journal`）未生成のまま `DbError::UnsupportedSchema` で拒否する。保全・分離・復帰手順の詳細は [docs/v10-preservation.md](v10-preservation.md) を参照。
 
 ## 2. 主要テーブルの関係（Schema v10 抜粋）
 

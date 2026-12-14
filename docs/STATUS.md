@@ -2,7 +2,7 @@
 
 - Last Updated: 2026-12-14
 - **Phase 5 大規模性能改善・リファクタリング** 進行中（Phase 1〜4.5 完了、Schema v10）
-- ワークスペーステスト（135件成功・2件ignored）および Mini UI テスト（10件成功）と clippy 成功。実画像コーパス1件・実DB比較1件は未実行。
+- ワークスペーステスト（140件成功・2件ignored）および Mini UI テスト（10件成功）と clippy 成功。実画像コーパス1件・実DB比較1件は未実行。
 
 > - これからの予定（Phase 5〜8）は **[docs/ROADMAP.md](ROADMAP.md)** を参照してください。
 > - ユーザー向け導入ガイドは **[docs/ARCHITECTURE_AND_GUIDE.md](ARCHITECTURE_AND_GUIDE.md)**、CLI 正準仕様は **[docs/CLI-v2-reference.md](CLI-v2-reference.md)**、AI 運用プレイブックは **[docs/AI_OPERATOR_GUIDE.md](AI_OPERATOR_GUIDE.md)** を参照してください。
@@ -19,7 +19,7 @@
 | A 現行DB性能改善 | 完了 | Schema v10で標準3集計を初回0.75秒に短縮 |
 | B DB再設計・移行試作 | B10-5まで検証済み | 出力829.01 MiB（元DB比28.52%減）。製品CLIはv10のまま。検証形式1003への自動移行は行わない |
 | C 既存コードの整理 | 完了（C1〜C8 + #27〜#29, #33） | C1〜C8および独立Issue 4件（#27〜#29, #33）をすべて完了。次はD工程（次期スキーマの製品実装）へ進む |
-| D 次期スキーマの製品実装 | 計画確定・実装未着手 | [親Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) と子16件を登録済み。次は [D0 #60](https://github.com/yshdsnd/wing-photovault/issues/60) でv10を保全する |
+| D 次期スキーマの製品実装 | D0 実装済み（v10 保全・誤接続防止） | [親Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) と子16件を登録済み。[D0 #60](https://github.com/yshdsnd/wing-photovault/issues/60) で v10 の世代判定ガード（接続設定・DDL 前の拒否と入力不変）と [保全・分離・復帰手順](v10-preservation.md) を整備。main マージ後に保全タグ作成と `develop/v11` 分岐へ進む |
 | E 統合試験・正式移行 | 未着手 | 実画像、実機、製品CLIの切替と復帰を確認して移行を判断する |
 
 [ROADMAP §5-4](ROADMAP.md#d-plan) に決定事項・依存関係・完了条件を記載した。製品本体はv11専用とし、独立した wingpv-migrate でv10を別ファイルに変換する計画。現行製品は引き続きv10。B系統の専用テストは21件成功（B10の9件を含む）。実DB比較は通常のテストから除外し、releaseで別途実行した。書き込み再開後の差分移行と次期スキーマへのMini UI対応は未検証。
@@ -171,7 +171,7 @@ A1でストレージの確認日時だけが変わった場合の再集計を削
 - 標準設定探索順（`--config` ＞ `WINGPV_CONFIG` ＞ `./wing-photovault.toml` ＞ OS 標準データ領域）、インストーラー（`scripts/install-windows.ps1` / `scripts/install-unix.sh`）
 
 ### テスト・品質保証基盤
-- **自動テスト**: ワークスペース 135 件成功・2 件 ignored（実画像コーパス E2E 1 件・実 DB 比較 1 件）。別途、Mini UI 10 件成功（実 `wingpv` バイナリによる引数解析・実行検証を含む）。
+- **自動テスト**: ワークスペース 140 件成功・2 件 ignored（実画像コーパス E2E 1 件・実 DB 比較 1 件）。別途、Mini UI 10 件成功（実 `wingpv` バイナリによる引数解析・実行検証を含む）。
 - **ブラインドテスト基盤**: ソース非公開・期待値非開示の ZIP キット一式（`scripts/blind-test-package.ps1` / `blind-test-init.ps1` / `blind-test-verify.ps1`、`docs/templates/BLIND_TEST_MISSION.md` / `test-env.psd1`、`docs/BLIND_TEST_ANSWER_KEY.md`）。別マシン実機（5 ストレージ＋SMB 2 台）で通常 M01〜M16 ＆敵対的 T01〜T20 を完走し、P0=0・発見した 19 件すべてを修正＆回帰テスト化済み（PR #8〜#12）。
 
 ---

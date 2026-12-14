@@ -10,6 +10,9 @@ pub enum DbError {
 
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+
+    #[error("Unsupported database schema: {0}")]
+    UnsupportedSchema(String),
 }
 
 pub type DbResult<T> = Result<T, DbError>;
