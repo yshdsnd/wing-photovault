@@ -1697,7 +1697,7 @@ fn preflight_existing_db_for_v10(path: &Path, allow_empty_new: bool) -> DbResult
     validate_schema_for_v10(&ro_conn, allow_empty_new)
 }
 
-fn configure_connection(conn: &Connection) -> DbResult<()> {
+pub(crate) fn configure_connection(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -1710,7 +1710,7 @@ fn configure_connection(conn: &Connection) -> DbResult<()> {
 
 /// Register SQLite `REGEXP` scalar function (`expr REGEXP pattern` -> `regexp(pattern, expr)`),
 /// compiling each constant regex once per statement via SQLite auxiliary data.
-fn register_regexp_function(conn: &Connection) -> DbResult<()> {
+pub(crate) fn register_regexp_function(conn: &Connection) -> DbResult<()> {
     use rusqlite::functions::FunctionFlags;
 
     conn.create_scalar_function(

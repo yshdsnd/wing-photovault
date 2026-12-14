@@ -3,6 +3,7 @@
 pub mod error;
 pub mod migrations;
 pub mod repo;
+pub mod v11;
 
 pub use error::{DbError, DbResult};
 pub use repo::{
