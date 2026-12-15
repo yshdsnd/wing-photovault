@@ -166,23 +166,44 @@ fn insert_entry_in_tx(
         resolve_prior_failed_for_dst(
             tx,
             now_ns,
+            input.op_type.as_str(),
             input.dst_storage_id.as_deref(),
             input.dst_rel_path.as_deref(),
+            input.expected_algo.as_deref(),
+            input.expected_hash.as_deref(),
+            input.actual_hash.as_deref(),
         )?;
     }
 
     Ok(id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_prior_failed_for_dst(
     tx: &Transaction<'_>,
     now_ns: i64,
+    op_type: &str,
     dst_storage_id: Option<&str>,
     dst_rel_path: Option<&str>,
+    expected_algo: Option<&str>,
+    expected_hash: Option<&str>,
+    actual_hash: Option<&str>,
 ) -> DbResult<()> {
-    let (Some(dst_st), Some(dst_rel)) = (dst_storage_id, dst_rel_path) else {
+    let (Some(dst_st), Some(dst_rel), Some(algo), Some(hash)) = (
+        dst_storage_id.filter(|s| !s.is_empty()),
+        dst_rel_path.filter(|s| !s.is_empty()),
+        expected_algo.filter(|s| !s.is_empty()),
+        expected_hash.filter(|s| !s.is_empty()),
+    ) else {
+        // Cannot verify same-content success without full destination + hash identity;
+        // leave prior failed rows untouched for explicit review.
         return Ok(());
     };
+    if let Some(actual) = actual_hash.filter(|s| !s.is_empty()) {
+        if actual != hash {
+            return Ok(());
+        }
+    }
     tx.execute(
         "UPDATE journal_history
          SET state = 'resolved',
@@ -192,9 +213,12 @@ fn resolve_prior_failed_for_dst(
              END,
              updated_at = ?1
          WHERE state = 'failed'
-           AND dst_storage_id = ?2
-           AND dst_rel_path = ?3",
-        params![now_ns, dst_st, dst_rel],
+           AND op_type = ?2
+           AND dst_storage_id = ?3
+           AND dst_rel_path = ?4
+           AND expected_algo = ?5
+           AND expected_hash = ?6",
+        params![now_ns, op_type, dst_st, dst_rel, algo, hash],
     )?;
     Ok(())
 }
@@ -267,14 +291,44 @@ impl V11Database {
     ) -> DbResult<()> {
         let now = now_utc_ns()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let current_row: Option<(String, Option<String>, Option<String>)> = tx
+        struct TransitionRow {
+            state: String,
+            op_type: String,
+            dst_storage_id: Option<String>,
+            dst_rel_path: Option<String>,
+            expected_algo: Option<String>,
+            expected_hash: Option<String>,
+            actual_hash: Option<String>,
+        }
+        let current_row: Option<TransitionRow> = tx
             .query_row(
-                "SELECT state, dst_storage_id, dst_rel_path FROM journal_history WHERE id = ?1",
+                "SELECT state, op_type, dst_storage_id, dst_rel_path,
+                        expected_algo, expected_hash, actual_hash
+                 FROM journal_history WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok(TransitionRow {
+                        state: r.get(0)?,
+                        op_type: r.get(1)?,
+                        dst_storage_id: r.get(2)?,
+                        dst_rel_path: r.get(3)?,
+                        expected_algo: r.get(4)?,
+                        expected_hash: r.get(5)?,
+                        actual_hash: r.get(6)?,
+                    })
+                },
             )
             .optional()?;
-        let Some((cur_state_str, dst_storage_id, dst_rel_path)) = current_row else {
+        let Some(TransitionRow {
+            state: cur_state_str,
+            op_type,
+            dst_storage_id,
+            dst_rel_path,
+            expected_algo,
+            expected_hash,
+            actual_hash: existing_actual_hash,
+        }) = current_row
+        else {
             return Err(DbError::InvalidInput(format!(
                 "unknown journal entry #{id}"
             )));
@@ -297,13 +351,44 @@ impl V11Database {
         )?;
 
         if next_state.is_terminal() {
-            tx.execute("DELETE FROM journal_pending WHERE id = ?1", params![id])?;
+            if !cur_state.is_terminal() {
+                // Transitioning from an open state MUST delete exactly 1 journal_pending row;
+                // 0 deleted rows indicates a missing pending reference -> abort & roll back.
+                let deleted =
+                    tx.execute("DELETE FROM journal_pending WHERE id = ?1", params![id])?;
+                if deleted != 1 {
+                    return Err(DbError::UnsupportedSchema(format!(
+                        "inconsistent journal state: open entry #{id} ('{}') was missing its journal_pending row on terminal transition to '{}'",
+                        cur_state.as_str(),
+                        next_state.as_str()
+                    )));
+                }
+            } else {
+                // Terminal-to-terminal review transition (e.g. failed -> resolved/ignored)
+                // expects no pending row.
+                let stray_pending: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM journal_pending WHERE id = ?1)",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                if stray_pending {
+                    return Err(DbError::UnsupportedSchema(format!(
+                        "inconsistent journal state: terminal entry #{id} ('{}') unexpectedly has a journal_pending row",
+                        cur_state.as_str()
+                    )));
+                }
+            }
             if next_state == JournalState::Committed {
+                let effective_actual = actual_hash.or(existing_actual_hash.as_deref());
                 resolve_prior_failed_for_dst(
                     &tx,
                     now,
+                    &op_type,
                     dst_storage_id.as_deref(),
                     dst_rel_path.as_deref(),
+                    expected_algo.as_deref(),
+                    expected_hash.as_deref(),
+                    effective_actual,
                 )?;
             }
         } else {
@@ -732,5 +817,185 @@ mod tests {
             .unwrap();
         assert_eq!(db.get_journal_entry(id_fail).unwrap().unwrap().state, "ignored");
         assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
+    }
+
+    #[test]
+    fn review_p1_resolve_prior_failed_requires_matching_op_type_algo_and_content_hash() {
+        let db = V11Database::create_in_memory().unwrap();
+        seed_host(&db, "pc-1");
+        let sk_hot = seed_storage(&db, "hot_1", "hot");
+        seed_storage(&db, "bak_1", "backup");
+        let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
+        let f1 = seed_file(&db, sk_hot, "p1hash", "2026/a.jpg", a1.id);
+
+        // Group A: failed backup of content 'deadbeef' to bak_1/2026/a.jpg.
+        let fail_a = db
+            .insert_journal_entry(&sample_input(
+                "grp-A",
+                JournalState::Failed,
+                Some("pc-1"),
+                Some(a1.id),
+                Some(f1),
+                Some("hot_1"),
+                Some("bak_1"),
+                Some("2026/a.jpg"),
+            ))
+            .unwrap();
+
+        // 1. Direct Committed insert with DIFFERENT content ('cafebabe') reusing the same path
+        //    MUST NOT resolve Group A's failed entry!
+        let mut diff_direct = sample_input(
+            "grp-B-direct",
+            JournalState::Committed,
+            Some("pc-1"),
+            Some(a1.id),
+            Some(f1),
+            Some("hot_1"),
+            Some("bak_1"),
+            Some("2026/a.jpg"),
+        );
+        diff_direct.expected_hash = Some("cafebabe".into());
+        diff_direct.actual_hash = Some("cafebabe".into());
+        db.insert_journal_entry(&diff_direct).unwrap();
+        assert_eq!(db.get_journal_entry(fail_a).unwrap().unwrap().state, "failed");
+        assert_eq!(db.list_failed_journal_ids_by_group("grp-A").unwrap(), vec![fail_a]);
+
+        // 2. State transition (Planned -> Committed) with DIFFERENT content reusing the same path
+        //    MUST ALSO NOT resolve Group A's failed entry!
+        let mut diff_open = diff_direct.clone();
+        diff_open.op_group_id = "grp-B-update".into();
+        diff_open.state = JournalState::Planned;
+        diff_open.actual_hash = None;
+        let open_diff_id = db.insert_journal_entry(&diff_open).unwrap();
+        db.update_journal_state(open_diff_id, JournalState::Committed, Some("cafebabe"), None)
+            .unwrap();
+        assert_eq!(db.get_journal_entry(fail_a).unwrap().unwrap().state, "failed");
+
+        // 3. Same content ('deadbeef') via state transition (Planned -> Committed) DOES resolve Group A!
+        let retry_open = sample_input(
+            "grp-A-retry-update",
+            JournalState::Planned,
+            Some("pc-1"),
+            Some(a1.id),
+            Some(f1),
+            Some("hot_1"),
+            Some("bak_1"),
+            Some("2026/a.jpg"),
+        );
+        let retry_id = db.insert_journal_entry(&retry_open).unwrap();
+        db.update_journal_state(retry_id, JournalState::Committed, Some("deadbeef"), None)
+            .unwrap();
+        assert_eq!(db.get_journal_entry(fail_a).unwrap().unwrap().state, "resolved");
+        assert!(db.list_failed_journal_ids_by_group("grp-A").unwrap().is_empty());
+
+        // 4. Direct Committed insert with same op_type + algo + hash also resolves a new failed entry,
+        //    while different op_type does NOT.
+        let fail_c = db
+            .insert_journal_entry(&sample_input(
+                "grp-C",
+                JournalState::Failed,
+                Some("pc-1"),
+                Some(a1.id),
+                Some(f1),
+                Some("hot_1"),
+                Some("bak_1"),
+                Some("2026/c.jpg"),
+            ))
+            .unwrap();
+        let mut wrong_op = sample_input(
+            "grp-C-wrong-op",
+            JournalState::Committed,
+            Some("pc-1"),
+            Some(a1.id),
+            Some(f1),
+            Some("hot_1"),
+            Some("bak_1"),
+            Some("2026/c.jpg"),
+        );
+        wrong_op.op_type = JournalOpType::Move;
+        db.insert_journal_entry(&wrong_op).unwrap();
+        assert_eq!(db.get_journal_entry(fail_c).unwrap().unwrap().state, "failed");
+
+        let right_direct = sample_input(
+            "grp-C-right-direct",
+            JournalState::Committed,
+            Some("pc-1"),
+            Some(a1.id),
+            Some(f1),
+            Some("hot_1"),
+            Some("bak_1"),
+            Some("2026/c.jpg"),
+        );
+        db.insert_journal_entry(&right_direct).unwrap();
+        assert_eq!(db.get_journal_entry(fail_c).unwrap().unwrap().state, "resolved");
+    }
+
+    #[test]
+    fn review_p2_terminal_transition_fails_closed_if_pending_row_missing_and_allows_failed_resolution() {
+        let db = V11Database::create_in_memory().unwrap();
+        seed_host(&db, "pc-1");
+        let sk_hot = seed_storage(&db, "hot_1", "hot");
+        seed_storage(&db, "bak_1", "backup");
+        let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
+        let f1 = seed_file(&db, sk_hot, "p2hash", "2026/p2.jpg", a1.id);
+
+        // 1. Insert open entry, then simulate corruption by deleting only the journal_pending row.
+        let id_open = db
+            .insert_journal_entry(&sample_input(
+                "grp-corrupt",
+                JournalState::Planned,
+                Some("pc-1"),
+                Some(a1.id),
+                Some(f1),
+                Some("hot_1"),
+                Some("bak_1"),
+                Some("2026/p2.jpg"),
+            ))
+            .unwrap();
+        db.conn()
+            .execute("DELETE FROM journal_pending WHERE id = ?1", params![id_open])
+            .unwrap();
+        assert!(!db.verify_journal_pending_consistency().unwrap().is_consistent());
+
+        // Terminal transition MUST fail closed and roll back journal_history so inconsistency remains visible!
+        let err = db
+            .update_journal_state(id_open, JournalState::Committed, Some("deadbeef"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing its journal_pending row"), "got: {err}");
+        assert_eq!(db.get_journal_entry(id_open).unwrap().unwrap().state, "planned");
+        assert!(!db.verify_journal_pending_consistency().unwrap().is_consistent());
+
+        // 2. Legitimate terminal review transitions (failed -> resolved / ignored) with no pending row MUST succeed.
+        let id_f1 = db
+            .insert_journal_entry(&sample_input(
+                "grp-f1",
+                JournalState::Failed,
+                Some("pc-1"),
+                Some(a1.id),
+                None,
+                Some("hot_1"),
+                Some("bak_1"),
+                Some("2026/f1.jpg"),
+            ))
+            .unwrap();
+        let id_f2 = db
+            .insert_journal_entry(&sample_input(
+                "grp-f2",
+                JournalState::Failed,
+                Some("pc-1"),
+                Some(a1.id),
+                None,
+                Some("hot_1"),
+                Some("bak_1"),
+                Some("2026/f2.jpg"),
+            ))
+            .unwrap();
+        db.update_journal_state(id_f1, JournalState::Resolved, None, Some("manually fixed"))
+            .unwrap();
+        db.update_journal_state(id_f2, JournalState::Ignored, None, Some("accepted"))
+            .unwrap();
+        assert_eq!(db.get_journal_entry(id_f1).unwrap().unwrap().state, "resolved");
+        assert_eq!(db.get_journal_entry(id_f2).unwrap().unwrap().state, "ignored");
     }
 }
