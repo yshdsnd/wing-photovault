@@ -14,6 +14,7 @@ use wing_photovault_core::config::StorageConfig;
 use wing_photovault_core::volume::{read_volume_id_marker, verify_volume_identity, VolumeCheck};
 
 use crate::error::{DbError, DbResult};
+use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::V11Database;
 
 /// Row from `storage_config`.
@@ -659,6 +660,7 @@ impl V11Database {
             tx.last_insert_rowid()
         };
 
+        bump_v11_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(storage_key)
     }
@@ -683,6 +685,7 @@ impl V11Database {
         )?;
         if next_retired != prev_retired {
             bump_storage_probe_epoch(&tx)?;
+            bump_v11_catalog_generation(&tx)?;
         }
         tx.commit()?;
         Ok(key)

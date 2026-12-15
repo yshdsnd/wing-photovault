@@ -24,6 +24,13 @@ use crate::v11::V11Database;
 const FIND_PROBE_ASSETS: i64 = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum FindSortMode {
+    Added,
+    Updated,
+    Captured,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum FindPlan<'a> {
     General,
     DatedPrefix,
@@ -263,13 +270,20 @@ impl V11Database {
             .as_deref()
             .map(parse_rfc3339_utc_input)
             .transpose()?;
+        let sort_mode = if filter.added_since.is_some() {
+            FindSortMode::Added
+        } else if filter.updated_since.is_some() {
+            FindSortMode::Updated
+        } else {
+            FindSortMode::Captured
+        };
 
         let dated_probe = plan == FindPlan::DatedPrefix;
         let projection = "f.id, f.asset_id, a.public_id, sc.id, f.rel_path, f.role,
                     COALESCE(c.format, f.ext), f.byte_size,
                     a.captured_at, a.camera_model, a.lens_model,
                     a.focal_length_mm, a.focal_length_35mm, a.f_number, a.shutter_speed_str, a.iso,
-                    a.duration_ms, a.fps, f.presence";
+                    a.duration_ms, a.fps, f.presence, f.created_at, f.updated_at";
         let effective_limit = filter.limit.filter(|&l| l > 0);
         let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
         let content_join = if filter.format.is_some() {
@@ -505,20 +519,40 @@ impl V11Database {
             bind_values.push(ts_ns.into());
         }
         if let Some(cursor) = &filter.cursor {
-            sql.push_str(
-                " AND (COALESCE(a.captured_at, '') < ? OR (COALESCE(a.captured_at, '') = ? AND f.id > ?))",
-            );
-            bind_values.push(cursor.captured_at.clone().into());
-            bind_values.push(cursor.captured_at.clone().into());
-            bind_values.push(cursor.file_id.into());
+            match sort_mode {
+                FindSortMode::Added => {
+                    let cur_ns = parse_rfc3339_utc_input(&cursor.captured_at)?;
+                    sql.push_str(
+                        " AND (f.created_at < ? OR (f.created_at = ? AND f.id < ?))",
+                    );
+                    bind_values.push(cur_ns.into());
+                    bind_values.push(cur_ns.into());
+                    bind_values.push(cursor.file_id.into());
+                }
+                FindSortMode::Updated => {
+                    let cur_ns = parse_rfc3339_utc_input(&cursor.captured_at)?;
+                    sql.push_str(
+                        " AND (f.updated_at < ? OR (f.updated_at = ? AND f.id < ?))",
+                    );
+                    bind_values.push(cur_ns.into());
+                    bind_values.push(cur_ns.into());
+                    bind_values.push(cursor.file_id.into());
+                }
+                FindSortMode::Captured => {
+                    sql.push_str(
+                        " AND (COALESCE(a.captured_at, '') < ? OR (COALESCE(a.captured_at, '') = ? AND f.id > ?))",
+                    );
+                    bind_values.push(cursor.captured_at.clone().into());
+                    bind_values.push(cursor.captured_at.clone().into());
+                    bind_values.push(cursor.file_id.into());
+                }
+            }
         }
 
-        let order_by = if filter.cursor.is_none() && filter.added_since.is_some() {
-            " ORDER BY f.created_at DESC, f.id DESC"
-        } else if filter.cursor.is_none() && filter.updated_since.is_some() {
-            " ORDER BY f.updated_at DESC, f.id DESC"
-        } else {
-            " ORDER BY COALESCE(a.captured_at, '') DESC, f.id ASC"
+        let order_by = match sort_mode {
+            FindSortMode::Added => " ORDER BY f.created_at DESC, f.id DESC",
+            FindSortMode::Updated => " ORDER BY f.updated_at DESC, f.id DESC",
+            FindSortMode::Captured => " ORDER BY COALESCE(a.captured_at, '') DESC, f.id ASC",
         };
         if dated_probe {
             sql.push_str(" ORDER BY a.captured_at DESC, f.id ASC");
@@ -541,48 +575,57 @@ impl V11Database {
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), |r| {
-            Ok(FindRow {
-                file_id: r.get(0)?,
-                asset_id: r.get(1)?,
-                asset_public_id: r.get(2)?,
-                storage_id: r.get(3)?,
-                rel_path: r.get(4)?,
-                full_path: None,
-                role: r.get(5)?,
-                presence: r.get(18)?,
-                format: r.get(6)?,
-                byte_size: r.get(7)?,
-                captured_at: r.get(8)?,
-                camera_model: r.get(9)?,
-                lens_model: r.get(10)?,
-                focal_length_mm: r.get(11)?,
-                focal_length_35mm: r.get(12)?,
-                f_number: r.get(13)?,
-                shutter_speed_str: r.get(14)?,
-                iso: r.get(15)?,
-                duration_ms: r.get(16)?,
-                fps: r.get(17)?,
-            })
+            Ok((
+                FindRow {
+                    file_id: r.get(0)?,
+                    asset_id: r.get(1)?,
+                    asset_public_id: r.get(2)?,
+                    storage_id: r.get(3)?,
+                    rel_path: r.get(4)?,
+                    full_path: None,
+                    role: r.get(5)?,
+                    presence: r.get(18)?,
+                    format: r.get(6)?,
+                    byte_size: r.get(7)?,
+                    captured_at: r.get(8)?,
+                    camera_model: r.get(9)?,
+                    lens_model: r.get(10)?,
+                    focal_length_mm: r.get(11)?,
+                    focal_length_35mm: r.get(12)?,
+                    f_number: r.get(13)?,
+                    shutter_speed_str: r.get(14)?,
+                    iso: r.get(15)?,
+                    duration_ms: r.get(16)?,
+                    fps: r.get(17)?,
+                },
+                r.get::<_, i64>(19)?,
+                r.get::<_, i64>(20)?,
+            ))
         })?;
 
-        let mut items = Vec::new();
+        let mut rows_with_ts = Vec::new();
         for row in rows {
-            items.push(row?);
+            rows_with_ts.push(row?);
         }
 
         let mut has_more = false;
         if let Some(limit) = effective_limit {
             let cap = limit as usize;
-            if items.len() > cap {
-                items.truncate(cap);
+            if rows_with_ts.len() > cap {
+                rows_with_ts.truncate(cap);
                 has_more = true;
             }
         }
 
         let next_cursor = if has_more {
-            items.last().map(|last| {
+            rows_with_ts.last().map(|(last, created_at_ns, updated_at_ns)| {
+                let cursor_ts = match sort_mode {
+                    FindSortMode::Added => format_utc_ns(*created_at_ns),
+                    FindSortMode::Updated => format_utc_ns(*updated_at_ns),
+                    FindSortMode::Captured => last.captured_at.clone().unwrap_or_default(),
+                };
                 FindCursor {
-                    captured_at: last.captured_at.clone().unwrap_or_default(),
+                    captured_at: cursor_ts,
                     file_id: last.file_id,
                 }
                 .encode()
@@ -590,6 +633,8 @@ impl V11Database {
         } else {
             None
         };
+
+        let items = rows_with_ts.into_iter().map(|(row, _, _)| row).collect();
 
         Ok(FindPage {
             items,
@@ -1903,5 +1948,152 @@ mod tests {
         let status_host_b = db.status(Some("host-b")).unwrap();
         assert_eq!(status_host_b.storages[0].status, "unobserved");
         assert_eq!(status_host_b.storages[0].root_path, "");
+    }
+
+    #[test]
+    fn review_p1_added_since_and_updated_since_keyset_pagination_matches_unbounded_with_equal_timestamps() {
+        let db = V11Database::create_in_memory().unwrap();
+        let sk = seed_storage(&db, "hot_1", "hot", 100, Some("pc-1"));
+
+        // 3 files with NULL captured_at and identical created_at/updated_at = 1000 ns,
+        // plus 2 more files with newer timestamps to test mixed + tied ordering.
+        for (i, (created_ns, updated_ns)) in [
+            (1000i64, 1000i64),
+            (1000, 1000),
+            (1000, 1000),
+            (2500, 1500),
+            (2500, 3000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let a = db.create_asset(&CreateAssetInput::default()).unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO contents (hash_algo, hash_hex, byte_size, media_kind, format, created_at)
+                     VALUES ('blake3', ?1, 100, 'image', 'jpg', 1000)",
+                    params![format!("ts{i:04}")],
+                )
+                .unwrap();
+            let cid = db.conn().last_insert_rowid();
+            db.assign_content_to_asset(cid, a.id).unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO files (
+                        storage_key, rel_path, file_name, file_stem, ext, byte_size, mtime_ns,
+                        content_id, asset_id, role, presence, created_at, updated_at
+                     ) VALUES (?1, ?2, 'f.jpg', 'f', '.jpg', 100, 1000, ?3, ?4, 'original', 'present', ?5, ?6)",
+                    params![sk, format!("2026/f{i}.jpg"), cid, a.id, created_ns, updated_ns],
+                )
+                .unwrap();
+        }
+
+        // Test BOTH added_since and updated_since with limit = 1: concatenated pages MUST equal unbounded find!
+        for filter_base in [
+            FindFilter {
+                added_since: Some("1970-01-01T00:00:00Z".into()),
+                ..Default::default()
+            },
+            FindFilter {
+                updated_since: Some("1970-01-01T00:00:00Z".into()),
+                ..Default::default()
+            },
+        ] {
+            let expected_ids: Vec<i64> = db
+                .find(&filter_base)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.file_id)
+                .collect();
+            assert_eq!(expected_ids.len(), 5);
+
+            let mut paged_ids = Vec::new();
+            let mut cursor: Option<FindCursor> = None;
+            loop {
+                let page = db
+                    .find_page(&FindFilter {
+                        limit: Some(1),
+                        cursor: cursor.clone(),
+                        ..filter_base.clone()
+                    })
+                    .unwrap();
+                paged_ids.extend(page.items.iter().map(|r| r.file_id));
+                if !page.has_more {
+                    assert!(page.next_cursor.is_none());
+                    break;
+                }
+                cursor = Some(FindCursor::decode(page.next_cursor.as_deref().unwrap()).unwrap());
+                assert!(paged_ids.len() <= 5, "pagination loop exceeded total rows");
+            }
+            assert_eq!(paged_ids, expected_ids);
+        }
+    }
+
+    #[test]
+    fn review_p2_storage_config_add_and_tier_change_invalidate_standard_summary_cache() {
+        use std::path::PathBuf;
+        use wing_photovault_core::config::StorageConfig;
+        use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier};
+
+        let db = V11Database::create_in_memory().unwrap();
+        let cfg_a = StorageConfig {
+            id: "hot_a".into(),
+            root: PathBuf::from("C:/Photos/A"),
+            media: MediaType::Ssd,
+            tier: StorageTier::Hot,
+            access_mode: AccessMode::Managed,
+            backup_mode: BackupMode::None,
+            volume_id: None,
+            failure_domain: Some("pc".into()),
+            backup_domain: None,
+            priority: Some(100),
+            min_free_gb: None,
+            io_workers: None,
+            exclude_paths: Vec::new(),
+            sealed: false,
+        };
+        let sk_a = db.upsert_storage_config(&cfg_a, false).unwrap();
+        let a = db.create_asset(&CreateAssetInput::default()).unwrap();
+        seed_content_and_file(&db, sk_a, "p2hash1", "2026/a.jpg", a.id, "jpg", 500);
+
+        // Warm all 3 standard summaries.
+        db.refresh_standard_summaries(None).unwrap();
+        assert_eq!(db.status(None).unwrap().storages.len(), 1);
+        assert_eq!(db.storage_coverage_matrix().unwrap().storages.len(), 1);
+        assert_eq!(db.stats(None).unwrap().by_storage.len(), 1);
+
+        // 1. Adding storage B via upsert_storage_config MUST invalidate summary_cache!
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.id = "hot_b".into();
+        cfg_b.root = PathBuf::from("C:/Photos/B");
+        db.upsert_storage_config(&cfg_b, false).unwrap();
+        assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_none());
+        assert_eq!(db.status(None).unwrap().storages.len(), 2);
+        assert_eq!(db.storage_coverage_matrix().unwrap().storages.len(), 2);
+        assert_eq!(db.stats(None).unwrap().by_storage.len(), 2);
+
+        // 2. Warm again, then change B's tier to Backup via upsert_storage_config:
+        //    all 3 summaries MUST invalidate and match fresh recomputation!
+        db.refresh_standard_summaries(None).unwrap();
+        cfg_b.tier = StorageTier::Backup;
+        cfg_b.backup_mode = BackupMode::Managed;
+        cfg_b.failure_domain = Some("nas".into());
+        db.upsert_storage_config(&cfg_b, false).unwrap();
+        assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_none());
+
+        let (st_now, cov_now, stats_now) = (
+            db.status(None).unwrap(),
+            db.storage_coverage_matrix().unwrap(),
+            db.stats(None).unwrap(),
+        );
+        let refreshed = db.refresh_standard_summaries(None).unwrap();
+        assert_eq!(
+            serde_json::to_value((&st_now, &cov_now, &stats_now)).unwrap(),
+            serde_json::to_value(&refreshed).unwrap()
+        );
+        assert!(cov_now
+            .storages
+            .iter()
+            .any(|s| s.storage_id == "hot_b" && s.is_backup));
     }
 }
