@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use exif::{In, Tag, Value};
 
 use crate::config::{ExifBackend, ExifConfig};
-use crate::model::ExtractedMetadata;
+use crate::model::{CaptureTimeOrigin, ExtractedMetadata};
 
 /// Canon CR3 metadata UUID inside `moov` box: 85c0b687-820f-11e0-8111-f4ce462b6a48
 const CANON_CR3_UUID: [u8; 16] = [
@@ -117,7 +117,11 @@ fn merge_metadata(
         primary.captured_at = fb.captured_at;
         primary.captured_subsec = fb.captured_subsec;
         primary.captured_offset_minutes = fb.captured_offset_minutes;
-    } else if primary.captured_at == fb.captured_at {
+        primary.capture_time_origin = fb.capture_time_origin;
+    } else if primary.captured_at == fb.captured_at
+        && primary.capture_time_origin.is_some()
+        && primary.capture_time_origin == fb.capture_time_origin
+    {
         let subsecs_compatible = primary.captured_subsec.is_none()
             || fb.captured_subsec.is_none()
             || primary.captured_subsec == fb.captured_subsec;
@@ -889,11 +893,13 @@ fn populate_from_cr3_cmt2(exif: &exif::Exif, meta: &mut ExtractedMetadata) {
         meta.captured_at = Some(dt);
         meta.captured_subsec = subsec_orig;
         meta.captured_offset_minutes = offset_orig;
+        meta.capture_time_origin = Some(CaptureTimeOrigin::Original);
     } else if meta.captured_at.is_none() {
         if let Some(dt) = dt_dig {
             meta.captured_at = Some(dt);
             meta.captured_subsec = subsec_dig;
             meta.captured_offset_minutes = offset_dig;
+            meta.capture_time_origin = Some(CaptureTimeOrigin::Digitized);
         }
     }
 }
@@ -916,16 +922,19 @@ fn populate_from_exif(exif: &exif::Exif, meta: &mut ExtractedMetadata) {
             meta.captured_subsec = get_ascii(exif, Tag::SubSecTimeOriginal);
             meta.captured_offset_minutes = get_ascii(exif, Tag::OffsetTimeOriginal)
                 .and_then(|s| parse_exif_offset_minutes_strict(&s));
+            meta.capture_time_origin = Some(CaptureTimeOrigin::Original);
         } else if let Some(dt) = get_ascii(exif, Tag::DateTimeDigitized) {
             meta.captured_at = Some(normalize_exif_datetime(&dt));
             meta.captured_subsec = get_ascii(exif, Tag::SubSecTimeDigitized);
             meta.captured_offset_minutes = get_ascii(exif, Tag::OffsetTimeDigitized)
                 .and_then(|s| parse_exif_offset_minutes_strict(&s));
+            meta.capture_time_origin = Some(CaptureTimeOrigin::Digitized);
         } else if let Some(dt) = get_ascii(exif, Tag::DateTime) {
             meta.captured_at = Some(normalize_exif_datetime(&dt));
             meta.captured_subsec = get_ascii(exif, Tag::SubSecTime);
             meta.captured_offset_minutes = get_ascii(exif, Tag::OffsetTime)
                 .and_then(|s| parse_exif_offset_minutes_strict(&s));
+            meta.capture_time_origin = Some(CaptureTimeOrigin::ModifyDate);
         }
     }
     if meta.camera_make.is_none() {
@@ -1200,12 +1209,13 @@ fn parse_exiftool_json(bytes: &[u8], extractor_name: &str) -> Option<ExtractedMe
         })
     };
 
-    let (captured_at, captured_subsec, captured_offset_minutes) =
+    let (captured_at, captured_subsec, captured_offset_minutes, capture_time_origin) =
         if let Some(dto) = get_str("DateTimeOriginal") {
             (
                 Some(normalize_exif_datetime(&dto)),
                 get_str("SubSecTimeOriginal"),
                 get_str("OffsetTimeOriginal").and_then(|s| parse_exif_offset_minutes_strict(&s)),
+                Some(CaptureTimeOrigin::Original),
             )
         } else if let Some(cd) = get_str("CreateDate") {
             // Never borrow OffsetTimeOriginal / SubSecTimeOriginal for fallback CreateDate.
@@ -1213,11 +1223,17 @@ fn parse_exiftool_json(bytes: &[u8], extractor_name: &str) -> Option<ExtractedMe
                 Some(normalize_exif_datetime(&cd)),
                 get_str("SubSecTimeDigitized"),
                 get_str("OffsetTimeDigitized").and_then(|s| parse_exif_offset_minutes_strict(&s)),
+                Some(CaptureTimeOrigin::Digitized),
             )
         } else if let Some(mcd) = get_str("MediaCreateDate") {
-            (Some(normalize_exif_datetime(&mcd)), None, None)
+            (
+                Some(normalize_exif_datetime(&mcd)),
+                None,
+                None,
+                Some(CaptureTimeOrigin::MediaCreate),
+            )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
     let (shutter_speed_s, shutter_speed_str) =
@@ -1236,6 +1252,7 @@ fn parse_exiftool_json(bytes: &[u8], extractor_name: &str) -> Option<ExtractedMe
         captured_at,
         captured_subsec,
         captured_offset_minutes,
+        capture_time_origin,
         camera_make: get_str("Make"),
         camera_model: get_str("Model"),
         camera_serial: get_str("SerialNumber").or_else(|| get_str("InternalSerialNumber")),
@@ -1798,14 +1815,16 @@ mod tests {
         assert_eq!(et_create.captured_at.as_deref(), Some("2026-06-01T23:59:59"));
         assert_eq!(et_create.captured_offset_minutes, None);
 
-        // 5. merge_metadata never attaches offset from a different timestamp
+        // 5. merge_metadata never attaches offset/subsec from a different timestamp or tag family
         let primary = ExtractedMetadata {
             captured_at: Some("2026-06-01T12:00:00".into()),
+            capture_time_origin: Some(CaptureTimeOrigin::Original),
             ..Default::default()
         };
         let fallback_diff = ExtractedMetadata {
             captured_at: Some("2026-06-01T12:00:01".into()),
             captured_offset_minutes: Some(540),
+            capture_time_origin: Some(CaptureTimeOrigin::Original),
             ..Default::default()
         };
         let merged_diff = merge_metadata(primary.clone(), Some(fallback_diff));
@@ -1814,9 +1833,43 @@ mod tests {
         let fallback_same = ExtractedMetadata {
             captured_at: Some("2026-06-01T12:00:00".into()),
             captured_offset_minutes: Some(540),
+            capture_time_origin: Some(CaptureTimeOrigin::Original),
             ..Default::default()
         };
         let merged_same = merge_metadata(primary, Some(fallback_same));
         assert_eq!(merged_same.captured_offset_minutes, Some(540));
+
+        // Review item 2: same second from DIFFERENT tag families MUST NOT cross-borrow subsec/offset!
+        // Direction A: primary = CreateDate (Digitized), fallback = DateTimeOriginal (Original)
+        let p_create = parse_exiftool_json(
+            br#"[{"CreateDate":"2026:01:01 12:00:00"}]"#,
+            "exiftool",
+        )
+        .unwrap();
+        let fb_orig = parse_exiftool_json(
+            br#"[{"DateTimeOriginal":"2026:01:01 12:00:00","SubSecTimeOriginal":"07","OffsetTimeOriginal":"+09:00"}]"#,
+            "exiftool",
+        )
+        .unwrap();
+        let merged_a = merge_metadata(p_create, Some(fb_orig));
+        assert_eq!(merged_a.captured_at.as_deref(), Some("2026-01-01T12:00:00"));
+        assert_eq!(merged_a.captured_subsec, None);
+        assert_eq!(merged_a.captured_offset_minutes, None);
+
+        // Direction B (reverse): primary = DateTimeOriginal (Original), fallback = CreateDate (Digitized)
+        let p_orig = parse_exiftool_json(
+            br#"[{"DateTimeOriginal":"2026:01:01 12:00:00"}]"#,
+            "exiftool",
+        )
+        .unwrap();
+        let fb_dig = parse_exiftool_json(
+            br#"[{"CreateDate":"2026:01:01 12:00:00","SubSecTimeDigitized":"09","OffsetTimeDigitized":"-05:00"}]"#,
+            "exiftool",
+        )
+        .unwrap();
+        let merged_b = merge_metadata(p_orig, Some(fb_dig));
+        assert_eq!(merged_b.captured_at.as_deref(), Some("2026-01-01T12:00:00"));
+        assert_eq!(merged_b.captured_subsec, None);
+        assert_eq!(merged_b.captured_offset_minutes, None);
     }
 }

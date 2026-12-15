@@ -1140,8 +1140,11 @@ impl V11Database {
                 params![asset_id, field.as_str()],
                 |r| r.get(0),
             )?;
-            let old_val = old_effective.get_field(field);
-            if !legacy_exists && old_val != *value {
+            if !legacy_exists {
+                // Always snapshot the pre-edit migrated value (even when the user sets the
+                // same value or explicit NULL) so a later re-extraction + clear_user_override
+                // still restores the protected legacy value until clear_legacy_protection.
+                let old_val = old_effective.get_field(field);
                 let legacy_json = old_val.validate_and_to_json(field, &row_label)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO metadata_overrides (asset_id, field, origin, value_json, updated_at)
@@ -1615,5 +1618,152 @@ mod tests {
                 }),
             )
             .is_err());
+    }
+
+    #[test]
+    fn review_item1_same_value_and_null_user_override_preserve_legacy_protection_until_explicit_clear() {
+        let db = V11Database::create_in_memory().unwrap();
+        let sk = seed_storage(&db, "hot_1");
+
+        // Migrated Asset: camera_model = Some("A"), lens_model = None, legacy_protected = 1, no legacy rows yet.
+        let a = db
+            .create_asset(&CreateAssetInput {
+                camera_model: Some("A".into()),
+                lens_model: None,
+                ..Default::default()
+            })
+            .unwrap();
+        let c1 = seed_content_only(&db, "leg1111", "raw", "cr3");
+        db.assign_content_to_asset(c1, a.id).unwrap();
+        seed_file_with_role(&db, sk, "IMG_L1.CR3", c1, Some(a.id), "original");
+        db.upsert_content_metadata(
+            c1,
+            &ExtractedMetadata {
+                extractor: "native-cr3".into(),
+                camera_model: Some("A".into()),
+                lens_model: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE assets SET legacy_protected = 1 WHERE id = ?1",
+                params![a.id],
+            )
+            .unwrap();
+
+        // 1. User sets SAME non-null value ("A") on camera_model AND SAME explicit NULL on lens_model.
+        db.set_user_override(
+            a.id,
+            MetadataField::CameraModel,
+            &MetadataValue::Text(Some("A".into())),
+        )
+        .unwrap();
+        db.set_user_override(a.id, MetadataField::LensModel, &MetadataValue::Text(None))
+            .unwrap();
+
+        // 2. Original EXIF is re-extracted with different values ("B" and "Lens B").
+        db.upsert_content_metadata(
+            c1,
+            &ExtractedMetadata {
+                extractor: "exiftool".into(),
+                camera_model: Some("B".into()),
+                lens_model: Some("Lens B".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 3. Clearing user overrides MUST fall back to protected legacy values ("A" and NULL), NOT "B"!
+        db.clear_user_override(a.id, MetadataField::CameraModel)
+            .unwrap();
+        db.clear_user_override(a.id, MetadataField::LensModel)
+            .unwrap();
+        let after_clear_user = db.resolve_asset_by_id(a.id).unwrap().unwrap().asset;
+        assert_eq!(after_clear_user.camera_model.as_deref(), Some("A"));
+        assert_eq!(after_clear_user.lens_model, None);
+        assert!(after_clear_user.legacy_protected);
+
+        // 4. Only after explicit clear_legacy_protection do values switch to "B" / "Lens B".
+        db.clear_legacy_protection(a.id).unwrap();
+        let after_clear_legacy = db.resolve_asset_by_id(a.id).unwrap().unwrap().asset;
+        assert!(!after_clear_legacy.legacy_protected);
+        assert_eq!(after_clear_legacy.camera_model.as_deref(), Some("B"));
+        assert_eq!(after_clear_legacy.lens_model.as_deref(), Some("Lens B"));
+    }
+
+    #[test]
+    fn review_item3_membership_changes_report_offset_conflicts_without_extra_recompute() {
+        let db = V11Database::create_in_memory().unwrap();
+        let sk = seed_storage(&db, "hot_1");
+        let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
+        let a2 = db.create_asset(&CreateAssetInput::default()).unwrap();
+
+        // Seed metadata on unassigned contents FIRST (offsets +540 and 0 on same second).
+        let c1 = seed_content_only(&db, "off1111", "raw", "cr3");
+        let c2 = seed_content_only(&db, "off2222", "image", "jpg");
+        let c3 = seed_content_only(&db, "off3333", "image", "jpg");
+        for (cid, off) in [(c1, 540), (c2, 0), (c3, -300)] {
+            assert!(db
+                .upsert_content_metadata(
+                    cid,
+                    &ExtractedMetadata {
+                        extractor: "native".into(),
+                        captured_at: Some("2026-06-01T12:00:00".into()),
+                        captured_offset_minutes: Some(off),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .is_none());
+        }
+
+        // 1. assign_content_to_asset: 1st has no conflict, 2nd reports conflict directly (no extra recompute!).
+        let r1 = db.assign_content_to_asset(c1, a1.id).unwrap();
+        assert!(r1.offset_conflicts.is_empty());
+        let r2 = db.assign_content_to_asset(c2, a1.id).unwrap();
+        assert_eq!(
+            r2.offset_conflicts,
+            vec![OffsetConflict {
+                asset_id: a1.id,
+                conflicting_offsets: vec![(c1, 540), (c2, 0)],
+            }]
+        );
+        let gen_after_r2 = r2.new_catalog_generation;
+        assert_eq!(db.catalog_generation().unwrap(), gen_after_r2);
+
+        // 2. bind_file_to_asset on an undetermined file of c3 -> a1 directly reports 3-way conflict!
+        let f3 = seed_file_with_role(&db, sk, "IMG_3.JPG", c3, None, "original");
+        let bind_conflict = db.bind_file_to_asset(f3, a1.id).unwrap();
+        assert_eq!(
+            bind_conflict,
+            Some(OffsetConflict {
+                asset_id: a1.id,
+                conflicting_offsets: vec![(c1, 540), (c2, 0), (c3, -300)],
+            })
+        );
+
+        // 3. unlink_content_all_copies(c3) still reports remaining 2-way conflict on a1!
+        let unlinked = db.unlink_content_all_copies(c3).unwrap();
+        assert_eq!(
+            unlinked.offset_conflicts,
+            vec![OffsetConflict {
+                asset_id: a1.id,
+                conflicting_offsets: vec![(c1, 540), (c2, 0)],
+            }]
+        );
+
+        // 4. Moving c2 -> a2 resolves a1's conflict; merging a1 -> a2 directly reports the conflict on a2!
+        let moved = db.assign_content_to_asset(c2, a2.id).unwrap();
+        assert!(moved.offset_conflicts.is_empty());
+        let merged = db.merge_assets(a1.id, a2.id).unwrap();
+        assert_eq!(
+            merged.offset_conflicts,
+            vec![OffsetConflict {
+                asset_id: a2.id,
+                conflicting_offsets: vec![(c1, 540), (c2, 0)],
+            }]
+        );
     }
 }

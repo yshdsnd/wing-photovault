@@ -291,6 +291,16 @@ pub fn sidecar_parent_stem(file_name: &str) -> Option<String> {
     Some(without_sidecar.to_string())
 }
 
+/// Provenance of `ExtractedMetadata::captured_at` so metadata merging never attaches
+/// subseconds or timezone offsets from a different EXIF timestamp tag family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureTimeOrigin {
+    Original,
+    Digitized,
+    ModifyDate,
+    MediaCreate,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExtractedMetadata {
     pub extractor: String,
@@ -298,6 +308,8 @@ pub struct ExtractedMetadata {
     pub captured_subsec: Option<String>,
     #[serde(default)]
     pub captured_offset_minutes: Option<i32>,
+    #[serde(skip)]
+    pub capture_time_origin: Option<CaptureTimeOrigin>,
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
     pub camera_serial: Option<String>,
