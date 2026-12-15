@@ -5,6 +5,7 @@
 
 pub mod assets;
 pub mod metadata;
+pub mod query;
 pub mod schema;
 pub mod storage;
 pub mod time;
