@@ -379,21 +379,61 @@ fn make_tmp_rel_path(dst_rel_path: &str, tmp_name: &str) -> String {
     }
 }
 
-/// Exclusively create `tmp_path` (`create_new(true)`) and stream-copy `src_path` into it.
+struct StreamCopyOutcome {
+    created: bool,
+    identity: Option<FileIdentity>,
+    result: DbResult<()>,
+}
+
+/// Exclusively create `tmp_path` (`create_new(true)`), capture its OS physical file identity
+/// BEFORE copying any payload, and stream-copy `src_path` into it.
 ///
-/// Returns `(created_identity, result)`: if file creation succeeded, `created_identity` captures
-/// the created file's OS identity even if a subsequent write/sync fails, so cleanup can verify
-/// ownership before removing it without ever deleting an unrelated file.
-fn stream_copy_to_tmp(src_path: &Path, tmp_path: &Path) -> (Option<FileIdentity>, DbResult<()>) {
+/// Strictly distinguishes file creation (`created`) from OS identity acquisition (`identity`):
+/// - If `create_new(true)` fails, `created == false` so an existing file at `tmp_path` is never
+///   treated as our temporary file.
+/// - If `create_new(true)` succeeds but OS identity cannot be obtained, aborts immediately BEFORE
+///   copying with `created == true, identity == None` so the caller preserves the unverified file
+///   and records `uncleaned_tmp` in `journal_history` without panicking.
+fn stream_copy_to_tmp(
+    src_path: &Path,
+    tmp_path: &Path,
+    force_identity_none: bool,
+) -> StreamCopyOutcome {
     let mut src_f = match File::open(src_path) {
         Ok(f) => f,
-        Err(e) => return (None, Err(e.into())),
+        Err(e) => {
+            return StreamCopyOutcome {
+                created: false,
+                identity: None,
+                result: Err(e.into()),
+            };
+        }
     };
     let mut tmp_f = match OpenOptions::new().write(true).create_new(true).open(tmp_path) {
         Ok(f) => f,
-        Err(e) => return (None, Err(e.into())),
+        Err(e) => {
+            return StreamCopyOutcome {
+                created: false,
+                identity: None,
+                result: Err(e.into()),
+            };
+        }
     };
-    let identity = FileIdentity::from_file(&tmp_f);
+    let identity = if force_identity_none {
+        None
+    } else {
+        FileIdentity::from_file(&tmp_f)
+    };
+    if identity.is_none() {
+        return StreamCopyOutcome {
+            created: true,
+            identity: None,
+            result: Err(DbError::InvalidInput(format!(
+                "refusing copy: failed to obtain OS file identity for created temporary file '{}'",
+                tmp_path.display()
+            ))),
+        };
+    }
 
     let res = (|| -> DbResult<()> {
         let mut buf = [0u8; 64 * 1024];
@@ -407,7 +447,11 @@ fn stream_copy_to_tmp(src_path: &Path, tmp_path: &Path) -> (Option<FileIdentity>
         tmp_f.sync_all()?;
         Ok(())
     })();
-    (identity, res)
+    StreamCopyOutcome {
+        created: true,
+        identity,
+        result: res,
+    }
 }
 
 /// Remove `path` ONLY if it is a non-symlink/non-reparse regular file matching `expected_id`.
@@ -619,6 +663,7 @@ struct TransferTestHooks<'a> {
     after_verify_before_publish: Option<DualPathHook<'a>>,
     after_verified_before_remove_src: Option<DualPathHook<'a>>,
     after_remove_src_before_db_commit: Option<DualPathHook<'a>>,
+    force_tmp_identity_none: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,15 +1084,16 @@ impl V11Database {
                 let tmp_name = format!(".wingpv-tmp-{}-{}", journal_id, Uuid::now_v7());
                 let tmp_rel_path = make_tmp_rel_path(req.dst_rel_path, &tmp_name);
                 let tmp_path = ensure_path_contained_in_root(&dst_root, &tmp_rel_path, false)?;
-                let (tmp_id, stream_res) = stream_copy_to_tmp(&src_path, &tmp_path);
-                if tmp_id.is_some() {
+                let copy_out =
+                    stream_copy_to_tmp(&src_path, &tmp_path, hooks.force_tmp_identity_none);
+                if copy_out.created {
                     active_tmp = Some(OwnedTmpFile {
                         path: tmp_path.clone(),
                         rel_path: tmp_rel_path.clone(),
-                        identity: tmp_id,
+                        identity: copy_out.identity,
                     });
                 }
-                stream_res?;
+                copy_out.result?;
 
                 self.update_journal_state(journal_id, JournalState::Copied, None, None)?;
 
@@ -1094,7 +1140,12 @@ impl V11Database {
                 ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
 
                 // Publish atomically WITHOUT ever overwriting an existing destination.
-                let tmp_for_pub = active_tmp.clone().expect("active_tmp set after stream_copy_to_tmp");
+                let Some(tmp_for_pub) = active_tmp.clone() else {
+                    return Err(DbError::InvalidInput(format!(
+                        "refusing to publish '{}': missing active owned temporary file record",
+                        dst_path.display()
+                    )));
+                };
                 match publish_tmp_exclusively(&tmp_for_pub, &dst_path)? {
                     PublishOutcome::Published => {
                         active_tmp = None;
@@ -2044,15 +2095,16 @@ impl V11Database {
                 let tmp_name = format!(".wingpv-tmp-{}-{}", journal_id, Uuid::now_v7());
                 let tmp_rel_path = make_tmp_rel_path(req.dst_rel_path, &tmp_name);
                 let tmp_path = ensure_path_contained_in_root(&dst_root, &tmp_rel_path, false)?;
-                let (tmp_id, stream_res) = stream_copy_to_tmp(&src_path, &tmp_path);
-                if tmp_id.is_some() {
+                let copy_out =
+                    stream_copy_to_tmp(&src_path, &tmp_path, hooks.force_tmp_identity_none);
+                if copy_out.created {
                     active_tmp = Some(OwnedTmpFile {
                         path: tmp_path.clone(),
                         rel_path: tmp_rel_path.clone(),
-                        identity: tmp_id,
+                        identity: copy_out.identity,
                     });
                 }
-                stream_res?;
+                copy_out.result?;
 
                 self.update_journal_state(journal_id, JournalState::Copied, None, None)?;
 
@@ -2098,7 +2150,12 @@ impl V11Database {
                 ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
 
                 // Publish atomically WITHOUT ever overwriting an existing destination.
-                let tmp_for_pub = active_tmp.clone().expect("active_tmp set after stream_copy_to_tmp");
+                let Some(tmp_for_pub) = active_tmp.clone() else {
+                    return Err(DbError::InvalidInput(format!(
+                        "refusing to publish '{}': missing active owned temporary file record",
+                        dst_path.display()
+                    )));
+                };
                 match publish_tmp_exclusively(&tmp_for_pub, &dst_path)? {
                     PublishOutcome::Published => {
                         active_tmp = None;
@@ -5323,5 +5380,139 @@ mod tests {
             .unwrap();
         assert_eq!(committed, 0);
         assert_eq!(db.count_pending_journal().unwrap(), 0);
+    }
+
+    #[test]
+    fn rereview5_p1_missing_tmp_file_identity_fails_cleanly_without_panic_in_backup_and_move() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+        let arch_root = dir.path().join("arch");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+
+        let payload = b"identity-none-test-payload";
+        let (fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/noid.jpg", payload);
+
+        // (a) Backup: forced None FileIdentity -> MUST return DbError without panic, abort BEFORE
+        //     copying payload, preserve the unverified 0-byte tmp file, record `uncleaned_tmp=`,
+        //     and leave journal `failed` with 0 pending rows!
+        let err_bak = db
+            .backup_file_inner(
+                &V11BackupFileRequest {
+                    op_group_id: "bak-no-id",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/noid.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    force_tmp_identity_none: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_bak.contains("OS file identity"), "got: {err_bak}");
+        assert_eq!(fs::read(hot_root.join("2026/noid.jpg")).unwrap(), payload);
+        assert!(!bak_root.join("2026/noid.jpg").exists());
+        let bak_tmps: Vec<_> = fs::read_dir(bak_root.join("2026"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".wingpv-tmp-"))
+            .collect();
+        assert_eq!(bak_tmps.len(), 1, "unverified tmp file MUST be preserved");
+        assert_eq!(
+            bak_tmps[0].metadata().unwrap().len(),
+            0,
+            "copy MUST abort before writing payload when identity is unavailable"
+        );
+        let bak_fail_id = db.list_failed_journal_ids_by_group("bak-no-id").unwrap()[0];
+        let bak_jrow = db.get_journal_entry(bak_fail_id).unwrap().unwrap();
+        assert_eq!(bak_jrow.state, "failed");
+        assert!(bak_jrow
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("uncleaned_tmp="));
+
+        // (b) Move: forced None FileIdentity -> same clean failure without panic, source preserved!
+        let err_mv = db
+            .move_file_inner(
+                &V11MoveFileRequest {
+                    op_group_id: "mv-no-id",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: "2026/noid.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    force_tmp_identity_none: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_mv.contains("OS file identity"), "got: {err_mv}");
+        assert_eq!(fs::read(hot_root.join("2026/noid.jpg")).unwrap(), payload);
+        assert!(!arch_root.join("2026/noid.jpg").exists());
+        let mv_tmps: Vec<_> = fs::read_dir(arch_root.join("2026"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".wingpv-tmp-"))
+            .collect();
+        assert_eq!(mv_tmps.len(), 1, "unverified tmp file MUST be preserved");
+        assert_eq!(mv_tmps[0].metadata().unwrap().len(), 0);
+        let mv_fail_id = db.list_failed_journal_ids_by_group("mv-no-id").unwrap()[0];
+        let mv_jrow = db.get_journal_entry(mv_fail_id).unwrap().unwrap();
+        assert_eq!(mv_jrow.state, "failed");
+        assert!(mv_jrow
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("uncleaned_tmp="));
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
+        assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
     }
 }
