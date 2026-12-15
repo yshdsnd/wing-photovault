@@ -514,7 +514,10 @@ struct CandidateRow {
     exif: ExifSnapshot,
 }
 
-fn validate_extracted_metadata(content_id: i64, meta: &ExtractedMetadata) -> DbResult<()> {
+pub(crate) fn validate_extracted_metadata(
+    content_id: i64,
+    meta: &ExtractedMetadata,
+) -> DbResult<()> {
     let row_label = format!("content#{content_id}");
     if meta.extractor.trim().is_empty() {
         return Err(DbError::InvalidInput(format!(

@@ -7,6 +7,7 @@ pub mod assets;
 pub mod journal;
 pub mod metadata;
 pub mod query;
+pub mod scan;
 pub mod schema;
 pub mod storage;
 pub mod time;
@@ -30,6 +31,7 @@ pub use metadata::{
     CaptureOverrideValue, MetadataField, MetadataOverrideRow, MetadataValue, OffsetConflict,
     RecomputeAssetReport,
 };
+pub use scan::{IngestFileOutcome, IngestFileRequest, UpsertBatchReport};
 pub use schema::{SCHEMA_V11_SQL, V11_MIGRATION_NAME, V11_SCHEMA_VERSION};
 pub use storage::{
     authorize_storage_operation, execute_fs_probe, IdentityMatchState, IdentityRequirement,
