@@ -3,6 +3,7 @@
 //! Kept isolated from the legacy v10 `Database` until D12 cutover so unported v10
 //! callers never receive a v11 connection and no runtime v10/v11 branching is added.
 
+pub mod assets;
 pub mod schema;
 pub mod storage;
 pub mod time;
@@ -17,6 +18,10 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::{DbError, DbResult};
 use crate::repo::{configure_connection, register_regexp_function};
 
+pub use assets::{
+    AssetRedirectRow, CreateAssetInput, MembershipChangeReport, MergeAssetReport, ResolvedAsset,
+    UnlinkContentReport, V11AssetRow,
+};
 pub use schema::{SCHEMA_V11_SQL, V11_MIGRATION_NAME, V11_SCHEMA_VERSION};
 pub use storage::{
     authorize_storage_operation, execute_fs_probe, IdentityMatchState, IdentityRequirement,
