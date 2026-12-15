@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{DbError, DbResult};
+use crate::v11::metadata::{recompute_asset_metadata_in_tx, OffsetConflict};
 use crate::v11::schema::read_and_validate_catalog_generation;
 use crate::v11::time::{
     now_utc_ns, validate_capture_subsec, validate_offset_minutes, TimeFieldLocation,
@@ -93,6 +94,7 @@ pub struct MembershipChangeReport {
     pub target_asset_id: i64,
     pub files_cascaded: u64,
     pub retained_cascaded: u64,
+    pub offset_conflicts: Vec<OffsetConflict>,
     pub new_catalog_generation: i64,
 }
 
@@ -103,6 +105,7 @@ pub struct UnlinkContentReport {
     pub previous_asset_id: Option<i64>,
     pub files_unlinked: u64,
     pub retained_unlinked: u64,
+    pub offset_conflicts: Vec<OffsetConflict>,
     pub new_catalog_generation: i64,
 }
 
@@ -115,6 +118,7 @@ pub struct MergeAssetReport {
     pub target_public_id: String,
     pub contents_moved: u64,
     pub redirects_repointed: u64,
+    pub offset_conflicts: Vec<OffsetConflict>,
     pub new_catalog_generation: i64,
 }
 
@@ -453,6 +457,7 @@ impl V11Database {
                 target_asset_id,
                 files_cascaded: 0,
                 retained_cascaded: 0,
+                offset_conflicts: Vec::new(),
                 new_catalog_generation: gen,
             });
         }
@@ -492,6 +497,18 @@ impl V11Database {
             }
         };
 
+        let mut offset_conflicts = Vec::new();
+        if let Some(old_asset_id) = current_asset {
+            let (_, _, conflict) = recompute_asset_metadata_in_tx(&tx, old_asset_id, true)?;
+            if let Some(c) = conflict {
+                offset_conflicts.push(c);
+            }
+        }
+        let (_, _, target_conflict) = recompute_asset_metadata_in_tx(&tx, target_asset_id, true)?;
+        if let Some(c) = target_conflict {
+            offset_conflicts.push(c);
+        }
+
         let new_gen = bump_v11_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(MembershipChangeReport {
@@ -500,6 +517,7 @@ impl V11Database {
             target_asset_id,
             files_cascaded,
             retained_cascaded,
+            offset_conflicts,
             new_catalog_generation: new_gen,
         })
     }
@@ -508,7 +526,11 @@ impl V11Database {
     ///
     /// Fails closed if the file's `content_id` already belongs to a DIFFERENT asset
     /// (enforcing the B1 0/1-parent invariant — never creates a 2-parent conflict).
-    pub fn bind_file_to_asset(&self, file_id: i64, target_asset_id: i64) -> DbResult<()> {
+    pub fn bind_file_to_asset(
+        &self,
+        file_id: i64,
+        target_asset_id: i64,
+    ) -> DbResult<Option<OffsetConflict>> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let row: Option<(Option<i64>, Option<i64>)> = tx
             .query_row(
@@ -528,7 +550,7 @@ impl V11Database {
         if let Some(cur_a) = existing_file_asset {
             if cur_a == target_asset_id {
                 tx.commit()?;
-                return Ok(());
+                return Ok(None);
             }
             return Err(DbError::InvalidInput(format!(
                 "file #{file_id} (content #{content_id}) is already bound to asset #{cur_a}; move the content atomically via assign_content_to_asset"
@@ -583,9 +605,10 @@ impl V11Database {
             "UPDATE files SET asset_id = ?1 WHERE id = ?2",
             params![target_asset_id, file_id],
         )?;
+        let (_, _, offset_conflict) = recompute_asset_metadata_in_tx(&tx, target_asset_id, true)?;
         bump_v11_catalog_generation(&tx)?;
         tx.commit()?;
-        Ok(())
+        Ok(offset_conflict)
     }
 
     /// Attempt to unlink a single file copy from its asset.
@@ -791,6 +814,14 @@ impl V11Database {
             params![source.id, source.public_id, target.id, snapshot_json],
         )?;
 
+        let mut offset_conflicts = Vec::new();
+        if contents_moved > 0 {
+            let (_, _, conflict) = recompute_asset_metadata_in_tx(&tx, target.id, true)?;
+            if let Some(c) = conflict {
+                offset_conflicts.push(c);
+            }
+        }
+
         let new_gen = bump_v11_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(MergeAssetReport {
@@ -800,6 +831,7 @@ impl V11Database {
             target_public_id: target.public_id,
             contents_moved,
             redirects_repointed,
+            offset_conflicts,
             new_catalog_generation: new_gen,
         })
     }
@@ -916,6 +948,7 @@ fn unlink_content_in_tx(tx: &Transaction<'_>, content_id: i64) -> DbResult<Unlin
             previous_asset_id: None,
             files_unlinked: 0,
             retained_unlinked: 0,
+            offset_conflicts: Vec::new(),
             new_catalog_generation: gen,
         });
     };
@@ -941,12 +974,16 @@ fn unlink_content_in_tx(tx: &Transaction<'_>, content_id: i64) -> DbResult<Unlin
         "DELETE FROM asset_contents WHERE asset_id = ?1 AND content_id = ?2",
         params![old_asset_id, content_id],
     )?;
+    // 4. Recompute representative and effective search columns for the affected Asset.
+    let (_, _, conflict) = recompute_asset_metadata_in_tx(tx, old_asset_id, true)?;
+    let offset_conflicts = conflict.into_iter().collect();
     let new_gen = bump_v11_catalog_generation(tx)?;
     Ok(UnlinkContentReport {
         content_id,
         previous_asset_id: Some(old_asset_id),
         files_unlinked,
         retained_unlinked,
+        offset_conflicts,
         new_catalog_generation: new_gen,
     })
 }
@@ -1059,12 +1096,8 @@ mod tests {
         let f2 = seed_file(&db, sk2, "2026/a.jpg", c1, Some(a1.id));
         let f_undetermined = seed_file(&db, sk1, "2026/unlinked.jpg", c1, None);
         seed_retained(&db, 1, sk1, ".trash/a.jpg", c1, Some(a1.id));
-        db.conn()
-            .execute(
-                "INSERT INTO chosen (asset_id, content_id) VALUES (?1, ?2)",
-                params![a1.id, c1],
-            )
-            .unwrap();
+        // D5 automatically populates `chosen` when c1 is assigned to a1.
+        assert_eq!(db.get_chosen_content(a1.id).unwrap(), Some(c1));
 
         // 1. Two-parent conflict rejected: cannot bind f_undetermined to a2 while c1 belongs to a1.
         assert!(db.bind_file_to_asset(f_undetermined, a2.id).is_err());
@@ -1376,13 +1409,8 @@ mod tests {
 
         db.assign_content_to_asset(c, a.id).unwrap();
         let f = seed_file(&db, sk, "2026/pending.jpg", c, Some(a.id));
-        // Seed chosen so we verify chosen stays intact on refusal (`seed_content` already inserts content_metadata).
-        db.conn()
-            .execute(
-                "INSERT INTO chosen (asset_id, content_id) VALUES (?1, ?2)",
-                params![a.id, c],
-            )
-            .unwrap();
+        // `assign_content_to_asset` automatically sets `chosen` to c; verify it stays intact on refusal.
+        assert_eq!(db.get_chosen_content(a.id).unwrap(), Some(c));
 
         // Register a planned move in journal_history + journal_pending (asset_id=A, file_id=F).
         db.conn()

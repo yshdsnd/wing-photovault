@@ -1085,6 +1085,8 @@ impl Database {
                 extractor: ext_name,
                 captured_at: r.get(14).unwrap_or(None),
                 captured_subsec: r.get(15).unwrap_or(None),
+                captured_offset_minutes: None,
+                capture_time_origin: None,
                 camera_make: r.get(16).unwrap_or(None),
                 camera_model: r.get(17).unwrap_or(None),
                 camera_serial: r.get(18).unwrap_or(None),

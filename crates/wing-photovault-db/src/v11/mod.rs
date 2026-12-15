@@ -4,6 +4,7 @@
 //! callers never receive a v11 connection and no runtime v10/v11 branching is added.
 
 pub mod assets;
+pub mod metadata;
 pub mod schema;
 pub mod storage;
 pub mod time;
@@ -21,6 +22,10 @@ use crate::repo::{configure_connection, register_regexp_function};
 pub use assets::{
     AssetRedirectRow, CreateAssetInput, MembershipChangeReport, MergeAssetReport, ResolvedAsset,
     UnlinkContentReport, V11AssetRow,
+};
+pub use metadata::{
+    CaptureOverrideValue, MetadataField, MetadataOverrideRow, MetadataValue, OffsetConflict,
+    RecomputeAssetReport,
 };
 pub use schema::{SCHEMA_V11_SQL, V11_MIGRATION_NAME, V11_SCHEMA_VERSION};
 pub use storage::{
