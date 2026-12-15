@@ -216,6 +216,53 @@ fn hash_file_blake3(path: &Path) -> DbResult<(u64, String)> {
     Ok((out.bytes_read, out.hash_hex))
 }
 
+/// Validates inside the caller's write transaction that `scan_run_id` exists, targets a concrete
+/// `storage_key`, is currently `'running'`, and has NOT been superseded by a newer scan on the
+/// same storage. Returns `(storage_key, started_at)`.
+fn validate_scan_run_for_write_in_tx(
+    tx: &rusqlite::Connection,
+    scan_run_id: i64,
+) -> DbResult<(i64, i64)> {
+    let run_row: Option<(Option<i64>, String, i64)> = tx
+        .query_row(
+            "SELECT storage_key, status, started_at FROM scan_runs WHERE id = ?1",
+            params![scan_run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((run_sk, run_status, run_started_at)) = run_row else {
+        return Err(DbError::InvalidInput(format!(
+            "refusing scan write: unknown scan_run_id #{scan_run_id}"
+        )));
+    };
+    let Some(sk) = run_sk else {
+        return Err(DbError::InvalidInput(format!(
+            "refusing scan write: scan_run_id #{scan_run_id} has no target storage_key"
+        )));
+    };
+    if run_status != "running" {
+        return Err(DbError::InvalidInput(format!(
+            "refusing scan write: scan_run_id #{scan_run_id} has non-active status '{run_status}' (expected 'running')"
+        )));
+    }
+    let newer_run: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM scan_runs
+             WHERE storage_key = ?1
+               AND (started_at > ?2 OR (started_at = ?2 AND id > ?3))
+             LIMIT 1",
+            params![sk, run_started_at, scan_run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(newer_id) = newer_run {
+        return Err(DbError::InvalidInput(format!(
+            "refusing scan write: scan_run_id #{scan_run_id} is superseded by newer scan_run_id #{newer_id} on storage_key {sk}"
+        )));
+    }
+    Ok((sk, run_started_at))
+}
+
 impl V11Database {
     // -----------------------------------------------------------------------
     // Duplicate / Content Pre-filtering (for parallel ingest & scan)
@@ -386,8 +433,12 @@ impl V11Database {
         }
         let now = now_utc_ns()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let (run_sk, _) = validate_scan_run_for_write_in_tx(&tx, scan_run_id)?;
         let mut restored = false;
         {
+            let mut check = tx.prepare_cached(
+                "SELECT storage_key, last_seen_scan_id FROM files WHERE id = ?1",
+            )?;
             let mut stmt = tx.prepare_cached(
                 "UPDATE files SET last_seen_scan_id = ?1, last_seen_at = ?2, updated_at = ?2
                  WHERE id = ?3 AND presence = 'present'",
@@ -397,6 +448,23 @@ impl V11Database {
                     last_seen_at = ?2, updated_at = ?2 WHERE id = ?3",
             )?;
             for &fid in file_ids {
+                if let Some((file_sk, prev_scan_id)) = check
+                    .query_row(params![fid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))
+                    .optional()?
+                {
+                    if file_sk != run_sk {
+                        return Err(DbError::InvalidInput(format!(
+                            "refusing touch_unchanged_files: file #{fid} belongs to storage_key {file_sk}, not scan_run #{scan_run_id} (storage_key {run_sk})"
+                        )));
+                    }
+                    if let Some(prev) = prev_scan_id {
+                        if prev > scan_run_id {
+                            return Err(DbError::InvalidInput(format!(
+                                "refusing touch_unchanged_files: file #{fid} was already observed by newer scan_run #{prev} (> #{scan_run_id})"
+                            )));
+                        }
+                    }
+                }
                 if stmt.execute(params![scan_run_id, now, fid])? == 0 {
                     restored |= restore.execute(params![scan_run_id, now, fid])? > 0;
                 }
@@ -439,6 +507,7 @@ impl V11Database {
 
         let now = now_utc_ns()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let (run_sk, _) = validate_scan_run_for_write_in_tx(&tx, scan_run_id)?;
 
         let mut added = 0u64;
         let mut updated = 0u64;
@@ -454,6 +523,12 @@ impl V11Database {
                 storage_key_cache.insert(item.storage_id.clone(), k);
                 k
             };
+            if sk != run_sk {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing upsert_scanned_batch: item storage '{}' (storage_key {sk}) does not match scan_run #{scan_run_id} (storage_key {run_sk})",
+                    item.storage_id
+                )));
+            }
 
             // 1. Upsert `contents` (fail closed on byte_size contradiction for same hash).
             let existing_content: Option<(i64, i64)> = tx
@@ -502,19 +577,45 @@ impl V11Database {
 
             // 3. Determine whether `(storage_key, rel_path)` already exists (replacement vs refresh)
             //    or is a newly discovered path (new asset vs additional copy of existing content).
-            let existing_file: Option<(i64, Option<i64>, Option<i64>)> = tx
+            struct ExistingFileRow {
+                id: i64,
+                content_id: Option<i64>,
+                asset_id: Option<i64>,
+                last_seen_scan_id: Option<i64>,
+            }
+            let existing_file: Option<ExistingFileRow> = tx
                 .query_row(
-                    "SELECT id, content_id, asset_id FROM files
+                    "SELECT id, content_id, asset_id, last_seen_scan_id FROM files
                      WHERE storage_key = ?1 AND rel_path = ?2",
                     params![sk, item.rel_path],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| {
+                        Ok(ExistingFileRow {
+                            id: r.get(0)?,
+                            content_id: r.get(1)?,
+                            asset_id: r.get(2)?,
+                            last_seen_scan_id: r.get(3)?,
+                        })
+                    },
                 )
                 .optional()?;
 
             let sidecar = is_sidecar_input(item);
 
             match existing_file {
-                Some((file_id, old_cid, old_aid)) => {
+                Some(ExistingFileRow {
+                    id: file_id,
+                    content_id: old_cid,
+                    asset_id: old_aid,
+                    last_seen_scan_id: prev_scan_id,
+                }) => {
+                    if let Some(prev) = prev_scan_id {
+                        if prev > scan_run_id {
+                            return Err(DbError::InvalidInput(format!(
+                                "refusing upsert_scanned_batch: file #{file_id} ('{}') was already observed by newer scan_run #{prev} (> #{scan_run_id})",
+                                item.rel_path
+                            )));
+                        }
+                    }
                     let is_replacement = old_cid != Some(content_id);
                     if is_replacement {
                         // Refuse replacing content on a file referenced by a pending journal op.
@@ -1430,6 +1531,8 @@ mod tests {
                     ..Default::default()
                 }),
             ),
+        ];
+        let bak_batch = vec![
             // Duplicate backup copy of the RAW on bak_1 (MUST reuse the same Asset, no duplicate Asset!)
             file_input(
                 "bak_1",
@@ -1447,9 +1550,12 @@ mod tests {
         ];
 
         let rep1 = db.upsert_scanned_batch(&batch, run1).unwrap();
-        assert_eq!(rep1.added, 5);
+        assert_eq!(rep1.added, 4);
         assert_eq!(rep1.updated, 0);
         assert_eq!(rep1.replaced, 0);
+        let run_bak1 = db.start_scan_run("bak_1", "full").unwrap();
+        let rep_bak1 = db.upsert_scanned_batch(&bak_batch, run_bak1).unwrap();
+        assert_eq!(rep_bak1.added, 1);
         assert_eq!(db.count_live_assets().unwrap(), 3); // RAW, JPG, Video (XMP unlinked)
 
         // Pair RAW + JPEG -> merges JPG Asset into RAW Asset with permanent redirect,
@@ -1472,8 +1578,12 @@ mod tests {
         let run2 = db.start_scan_run("hot_1", "incremental").unwrap();
         let rep2 = db.upsert_scanned_batch(&batch, run2).unwrap();
         assert_eq!(rep2.added, 0);
-        assert_eq!(rep2.updated, 5);
+        assert_eq!(rep2.updated, 4);
         assert_eq!(rep2.replaced, 0);
+        let run_bak2 = db.start_scan_run("bak_1", "incremental").unwrap();
+        let rep_bak2 = db.upsert_scanned_batch(&bak_batch, run_bak2).unwrap();
+        assert_eq!(rep_bak2.added, 0);
+        assert_eq!(rep_bak2.updated, 1);
         assert_eq!(db.pair_raw_jpeg_assets("hot_1").unwrap().pairs_merged, 0);
         assert_eq!(db.link_sidecar_files("hot_1").unwrap().linked, 0);
 
@@ -1813,7 +1923,6 @@ mod tests {
 
         let run_a = db.start_scan_run("hot_a", "full").unwrap();
         let run_b = db.start_scan_run("hot_b", "full").unwrap();
-        let run_a_ingest = db.start_scan_run("hot_a", "ingest").unwrap();
 
         db.upsert_scanned_batch(
             &[file_input(
@@ -1832,6 +1941,8 @@ mod tests {
             run_a,
         )
         .unwrap();
+
+        let run_a_ingest = db.start_scan_run("hot_a", "ingest").unwrap();
 
         // 1. Unknown scan_run_id -> refused!
         assert!(db.mark_unseen_as_missing("hot_a", "pc-1", 999_999).is_err());
@@ -2168,5 +2279,107 @@ mod tests {
             )
             .unwrap();
         assert_eq!(redirected, 0);
+    }
+
+    #[test]
+    fn rereview2_p1_stale_scan_touch_and_upsert_rejected_so_latest_scan_never_marks_present_as_missing()
+    {
+        let db = V11Database::create_in_memory().unwrap();
+        seed_host(&db, "pc-1");
+        let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
+        seed_online_probe(&db, sk_hot, "pc-1", "D:/Hot");
+
+        // 1. Register x.jpg in initial scan #1.
+        let run_init = db.start_scan_run("hot_1", "full").unwrap();
+        let x_item = file_input(
+            "hot_1",
+            "2026/x.jpg",
+            "x.jpg",
+            "x",
+            ".jpg",
+            MediaKind::Image,
+            "jpg",
+            FileRole::Original,
+            "hash_x_1111111111",
+            1000,
+            None,
+        );
+        db.upsert_scanned_batch(std::slice::from_ref(&x_item), run_init)
+            .unwrap();
+        let (file_id, orig_content_id, orig_asset_id): (i64, i64, i64) = db
+            .conn
+            .query_row(
+                "SELECT id, content_id, asset_id FROM files
+                 WHERE storage_key = ?1 AND rel_path = '2026/x.jpg'",
+                params![sk_hot],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+
+        // 2. Start full scan A (id 2) and then newer full scan B (id 3).
+        let run_a = db.start_scan_run("hot_1", "full").unwrap();
+        let run_b = db.start_scan_run("hot_1", "full").unwrap();
+        assert!(run_b > run_a);
+
+        // 3. Scan B touches x.jpg as unchanged -> last_seen_scan_id becomes run_b.
+        db.touch_unchanged_files(&[file_id], run_b).unwrap();
+
+        // 4a. Delayed touch_unchanged_files from stale scan A MUST be rejected!
+        let err_touch = db
+            .touch_unchanged_files(&[file_id], run_a)
+            .unwrap_err()
+            .to_string();
+        assert!(err_touch.contains("superseded"), "got: {err_touch}");
+
+        // 4b. Delayed upsert_scanned_batch from stale scan A (both same content and older/different
+        //     content) MUST be rejected completely without reverting last_seen_scan_id, content, or asset!
+        let err_upsert_same = db
+            .upsert_scanned_batch(std::slice::from_ref(&x_item), run_a)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_upsert_same.contains("superseded"),
+            "got: {err_upsert_same}"
+        );
+
+        let stale_other_item = file_input(
+            "hot_1",
+            "2026/x.jpg",
+            "x.jpg",
+            "x",
+            ".jpg",
+            MediaKind::Image,
+            "jpg",
+            FileRole::Original,
+            "stale_old_hash_999",
+            999,
+            None,
+        );
+        let err_upsert_diff = db
+            .upsert_scanned_batch(&[stale_other_item], run_a)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_upsert_diff.contains("superseded"),
+            "got: {err_upsert_diff}"
+        );
+
+        // Verify file row still reflects scan B and original content/asset untouched.
+        let (seen_id, cid_after, aid_after): (i64, i64, i64) = db
+            .conn
+            .query_row(
+                "SELECT last_seen_scan_id, content_id, asset_id FROM files WHERE id = ?1",
+                params![file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(seen_id, run_b);
+        assert_eq!(cid_after, orig_content_id);
+        assert_eq!(aid_after, orig_asset_id);
+
+        // 5. Latest scan B runs mark_unseen_as_missing -> MUST mark 0 files and keep x.jpg 'present'!
+        let marked = db.mark_unseen_as_missing("hot_1", "pc-1", run_b).unwrap();
+        assert_eq!(marked, 0);
+        assert_eq!(db.scan_file_count("hot_1").unwrap(), 1);
     }
 }
