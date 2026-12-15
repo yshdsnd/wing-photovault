@@ -4,6 +4,7 @@
 //! callers never receive a v11 connection and no runtime v10/v11 branching is added.
 
 pub mod assets;
+pub mod journal;
 pub mod metadata;
 pub mod query;
 pub mod schema;
@@ -24,6 +25,7 @@ pub use assets::{
     AssetRedirectRow, CreateAssetInput, MembershipChangeReport, MergeAssetReport, ResolvedAsset,
     UnlinkContentReport, V11AssetRow,
 };
+pub use journal::{JournalConsistencyReport, JournalPendingRow};
 pub use metadata::{
     CaptureOverrideValue, MetadataField, MetadataOverrideRow, MetadataValue, OffsetConflict,
     RecomputeAssetReport,

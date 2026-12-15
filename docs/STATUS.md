@@ -1,12 +1,12 @@
 # WING PhotoVault — 開発状況
 
-2026-12-15 更新 · **Phase 5、D6まで完了** · 運用版は v10、開発版は `develop/v11`
+2026-12-15 更新 · **Phase 5、D6・D10aまで完了** · 運用版は v10、開発版は `develop/v11`
 
 ## 次の作業
 
 1. **[D7 #69](https://github.com/yshdsnd/wing-photovault/issues/69)**　v11 のスキャン・取り込み・ペアリングを移行する。
 2. **[D11a #73](https://github.com/yshdsnd/wing-photovault/issues/73)**　並行着手可。独立した `wingpv-migrate` と変換・照合テストの基盤を作る。
-3. **[D10a #68](https://github.com/yshdsnd/wing-photovault/issues/68)**　並行着手可。`journal_history` と未完了用 `journal_pending` の分離と状態遷移を実装する。
+3. **[D8 #70](https://github.com/yshdsnd/wing-photovault/issues/70)**　D7 統合後、v11 のバックアップ・検証・移動・衝突解決を移行する。
 
 [親 Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [依存関係と完了条件](ROADMAP.md#d-plan) · [v11 設計契約](schema-v11.md) · [ADR 0012](adr/0012-v11-cutover.md)
 
@@ -17,7 +17,7 @@
 | A〜C | v10 性能改善、B10-5 までの移行試作、責務分割と個別改善が完了。試作形式 1003 は製品に接続しない。 |
 | D0〜D2 | v10 保全、v11 設計、明示初期化と世代判定が完了。未移植の製品経路には v11 接続を渡さない。 |
 | D3a・D3b | D3a（[PR #80](https://github.com/yshdsnd/wing-photovault/pull/80)）・D3b（[PR #82](https://github.com/yshdsnd/wing-photovault/pull/82)）統合済み。ホスト単位観測・時刻契約を実装。 |
-| D4〜D6 | D4（[PR #83](https://github.com/yshdsnd/wing-photovault/pull/83)）・D5（[PR #84](https://github.com/yshdsnd/wing-photovault/pull/84)）統合済み。D6（#67）で v11 検索 6 条件・カーソル・標準 3 集計・`summary_cache`（`i64` 直接書込・世代失効）・固定 100 件/評価更新を一時トリガーなしで実装。 |
+| D4〜D6・D10a | D4（[PR #83](https://github.com/yshdsnd/wing-photovault/pull/83)）・D5（[PR #84](https://github.com/yshdsnd/wing-photovault/pull/84)）・D6（[PR #85](https://github.com/yshdsnd/wing-photovault/pull/85)）統合済み。D10a（#68）で `journal_history` / `journal_pending` 分離・状態遷移・`journal_open` 部分索引との双方向整合検査を実装。 |
 | E | 統合試験・正式移行は未着手。本体は v11 専用とし、v10 は変換ツールで別ファイルに移す。自動移行は行わない。 |
 
 Phase 1〜4.5 の Core・Agent、SQLite、CLI 19 コマンド、Mini UI は実装済み。[全体仕様](WING-PhotoVault-spec.md) · [CLI](CLI-v2-reference.md) · [導入ガイド](ARCHITECTURE_AND_GUIDE.md) · [AI 運用](AI_OPERATOR_GUIDE.md)
@@ -25,7 +25,7 @@ Phase 1〜4.5 の Core・Agent、SQLite、CLI 19 コマンド、Mini UI は実�
 ## 検証状況と注意点
 
 - 応答性を重視し、時間のかかる処理では作業内容・進捗・残り時間の目安を表示する。
-- D6 時点でワークスペース 191 件成功・2 件 ignored、Mini UI 10 件成功、Clippy 成功。実画像 E2E と実 DB 比較は通常テスト対象外。
+- D10a 時点でワークスペース 195 件成功・2 件 ignored、Mini UI 10 件成功、Clippy 成功。実画像 E2E と実 DB 比較は通常テスト対象外。
 - B8 の検証元 8 ストレージは期待 ID 未登録。実機での識別・誤接続対策と製品の全読み書き経路は引き続き検証する。未接続を `missing` とみなさない。
 - v11 の Mini UI 対応、製品 CLI での切替・復帰、書き込み再開後の差分保全は未検証。再開後の自動復帰は禁止。
 
