@@ -5,7 +5,7 @@
 //! Design contract: `docs/schema-v11.md` §管理日時 / §D3b, `docs/benchmarks/b6-timestamps.md`,
 //! and `docs/benchmarks/b2-exif.md`.
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -104,6 +104,9 @@ impl CaptureTimestamp {
         let naive = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S").map_err(|e| {
             DbError::InvalidInput(format!("invalid captured_at '{raw}': {e}"))
         })?;
+        if naive.nanosecond() >= 1_000_000_000 {
+            return Ok(None);
+        }
 
         let subsec_ns = match self.captured_subsec.as_deref() {
             None => 0u32,
@@ -154,11 +157,34 @@ pub fn format_utc_ns(nanos: i64) -> String {
     DateTime::<Utc>::from_timestamp_nanos(nanos).to_rfc3339()
 }
 
+fn check_rfc3339_fractional_precision(raw: &str) -> Result<(), String> {
+    // Locate the time separator ('T', 't', or ' ') and inspect any fractional digits after '.'.
+    let Some(t_pos) = raw.find(['T', 't', ' ']) else {
+        return Ok(());
+    };
+    let time_and_tz = &raw[t_pos + 1..];
+    let Some(dot_pos) = time_and_tz.find('.') else {
+        return Ok(());
+    };
+    let after_dot = &time_and_tz[dot_pos + 1..];
+    let frac_len = after_dot
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if frac_len > MAX_SUBSEC_DIGITS {
+        return Err(format!(
+            "fractional seconds have {frac_len} digits, exceeding nanosecond precision (max {MAX_SUBSEC_DIGITS} digits)"
+        ));
+    }
+    Ok(())
+}
+
 /// Strictly parse a v10 management timestamp (`TEXT`) into signed 64-bit UTC nanoseconds (`i64`).
 ///
 /// Enforces the D1/B6/B10 lossless migration contract:
 /// - Must be a valid RFC 3339 UTC timestamp with `+00:00` offset (rejects non-UTC offsets,
 ///   missing offsets, whitespace, and local timezone inference).
+/// - Must not exceed nanosecond precision (<= 9 fractional digits) and must not use leap second `:60`.
 /// - Must fit within `i64` Unix nanoseconds (rejects out-of-range years such as `< 1677` or `> 2262`).
 /// - Must round-trip identically: `format_utc_ns(nanos) == raw` (rejects `Z`, trailing fractional
 ///   zeros, lowercase `t`, or any non-canonical representation that cannot be restored losslessly).
@@ -170,6 +196,9 @@ pub fn parse_strict_v10_management_timestamp(raw: &str, loc: &TimeFieldLocation)
     if raw.trim() != raw {
         return Err(loc.format_error("management timestamp", raw, "leading or trailing whitespace is not allowed"));
     }
+    if let Err(reason) = check_rfc3339_fractional_precision(raw) {
+        return Err(loc.format_error("management timestamp", raw, &reason));
+    }
 
     let parsed = DateTime::parse_from_rfc3339(raw).map_err(|e| {
         loc.format_error(
@@ -178,6 +207,14 @@ pub fn parse_strict_v10_management_timestamp(raw: &str, loc: &TimeFieldLocation)
             &format!("not a valid RFC 3339 timestamp with explicit offset ({e})"),
         )
     })?;
+
+    if parsed.nanosecond() >= 1_000_000_000 {
+        return Err(loc.format_error(
+            "management timestamp",
+            raw,
+            "leap second (:60) cannot be represented unambiguously in Unix nanoseconds",
+        ));
+    }
 
     if parsed.offset().local_minus_utc() != 0 {
         return Err(loc.format_error(
@@ -222,11 +259,19 @@ pub fn parse_optional_v10_management_timestamp(
 }
 
 /// Parse a user/CLI RFC 3339 timestamp (accepting `Z`, `+00:00`, or any explicit offset)
-/// into exact UTC `i64` nanoseconds. Rejects missing offsets and `i64` nanosecond overflow.
+/// into exact UTC `i64` nanoseconds.
+///
+/// Rejects missing offsets, fractional precision beyond 9 digits (no silent truncation),
+/// leap second `:60` (no silent rollover to the next minute/day), and `i64` nanosecond overflow.
 pub fn parse_rfc3339_utc_input(raw: &str) -> DbResult<i64> {
     if raw.is_empty() || raw.trim() != raw {
         return Err(DbError::InvalidInput(format!(
             "invalid RFC 3339 timestamp '{raw}': must be non-empty without surrounding whitespace"
+        )));
+    }
+    if let Err(reason) = check_rfc3339_fractional_precision(raw) {
+        return Err(DbError::InvalidInput(format!(
+            "invalid RFC 3339 timestamp '{raw}': {reason}"
         )));
     }
     let parsed = DateTime::parse_from_rfc3339(raw).map_err(|e| {
@@ -234,6 +279,11 @@ pub fn parse_rfc3339_utc_input(raw: &str) -> DbResult<i64> {
             "invalid RFC 3339 timestamp '{raw}' (explicit timezone offset required): {e}"
         ))
     })?;
+    if parsed.nanosecond() >= 1_000_000_000 {
+        return Err(DbError::InvalidInput(format!(
+            "invalid RFC 3339 timestamp '{raw}': leap second (:60) cannot be represented unambiguously in Unix nanoseconds"
+        )));
+    }
     parsed.with_timezone(&Utc).timestamp_nanos_opt().ok_or_else(|| {
         DbError::InvalidInput(format!(
             "RFC 3339 timestamp '{raw}' is outside signed 64-bit UTC nanosecond range"
@@ -241,18 +291,26 @@ pub fn parse_rfc3339_utc_input(raw: &str) -> DbResult<i64> {
     })
 }
 
-/// Return `true` iff `raw` is a valid 19-char camera-local ISO datetime (`YYYY-MM-DDTHH:MM:SS`)
-/// with a real calendar date (excludes zero-date `0000-00-00T00:00:00`, offsets, and malformed text).
+/// Return `true` iff `raw` is a strict 19-char camera-local ISO datetime (`YYYY-MM-DDTHH:MM:SS`)
+/// where every non-separator character is an ASCII digit, year is non-zero (`!= 0000`),
+/// seconds are `00..=59` (leap second `:60` is excluded from UTC conversion/calendar math while
+/// preserving original TEXT), and the calendar date/time is valid.
 pub fn is_valid_capture_timestamp(raw: &str) -> bool {
-    raw.len() == 19
-        && raw.is_ascii()
-        && !raw.starts_with("0000")
-        && raw.as_bytes()[4] == b'-'
-        && raw.as_bytes()[7] == b'-'
-        && raw.as_bytes()[10] == b'T'
-        && raw.as_bytes()[13] == b':'
-        && raw.as_bytes()[16] == b':'
-        && NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S").is_ok()
+    if raw.len() != 19 || !raw.is_ascii() || raw.starts_with("0000") {
+        return false;
+    }
+    let b = raw.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    const DIGIT_POSITIONS: [usize; 14] = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
+    if !DIGIT_POSITIONS.iter().all(|&i| b[i].is_ascii_digit()) {
+        return false;
+    }
+    match NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
+        Ok(dt) => dt.nanosecond() < 1_000_000_000,
+        Err(_) => false,
+    }
 }
 
 /// Validate `captured_subsec` (`Option<&str>`): preserves `None` and leading zeros (`"07"` != `"7"`),
@@ -767,6 +825,101 @@ mod tests {
                     )
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn review_item1_rfc3339_rejects_over_9_fractional_digits_while_accepting_9_digit_bounds() {
+        // 9-digit bounds succeed with exact nanosecond precision.
+        assert_eq!(
+            parse_rfc3339_utc_input("2262-04-11T23:47:16.854775807Z").unwrap(),
+            i64::MAX
+        );
+        assert_eq!(
+            parse_rfc3339_utc_input("1677-09-21T00:12:43.145224192Z").unwrap(),
+            i64::MIN
+        );
+        assert_eq!(
+            format_utc_ns(
+                parse_rfc3339_utc_input("2026-01-01T00:00:00.123456789+09:00").unwrap()
+            ),
+            "2025-12-31T15:00:00.123456789+00:00"
+        );
+
+        // 10+ fractional digits must be rejected (no silent truncation or upper-bound bypass).
+        for bad in [
+            "2026-01-01T00:00:00.0000000009Z",
+            "2262-04-11T23:47:16.8547758079Z",
+            "2026-01-01T00:00:00.1234567899+09:00",
+        ] {
+            let err = parse_rfc3339_utc_input(bad).unwrap_err();
+            assert!(
+                err.to_string().contains("exceeding nanosecond precision"),
+                "unexpected error for '{bad}': {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_item2_capture_timestamp_rejects_spaces_and_signed_years_while_preserving_raw_text() {
+        for bad in [
+            "2026- 1-01T00:00:00",
+            "2026-01-01T 1:02:03",
+            "-001-01-01T00:00:00",
+            "+026-01-01T00:00:00",
+        ] {
+            assert!(
+                !is_valid_capture_timestamp(bad),
+                "'{bad}' must not be accepted as a valid capture timestamp"
+            );
+            let ts = CaptureTimestamp {
+                captured_at: Some(bad.to_string()),
+                captured_subsec: None,
+                captured_offset_minutes: Some(0),
+            };
+            // Original TEXT is preserved, while classification and UTC conversion exclude it.
+            assert_eq!(ts.captured_at.as_deref(), Some(bad));
+            assert_eq!(ts.local_classification_date(), None);
+            assert_eq!(ts.to_utc_ns().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn review_item3_leap_second_60_rejected_for_rfc3339_and_not_rolled_over_in_capture_utc() {
+        let loc = TimeFieldLocation::new("files", "created_at", "123");
+
+        // CLI / RFC 3339 inputs with second :60 (including year boundary) must error.
+        for bad_rfc in [
+            "2016-12-31T23:59:60Z",
+            "2026-01-01T00:00:60Z",
+            "2016-12-31T23:59:60.500+00:00",
+        ] {
+            let err = parse_rfc3339_utc_input(bad_rfc).unwrap_err();
+            assert!(
+                err.to_string().contains("leap second"),
+                "unexpected error for '{bad_rfc}': {err}"
+            );
+        }
+        let err_v10 =
+            parse_strict_v10_management_timestamp("2016-12-31T23:59:60+00:00", &loc).unwrap_err();
+        assert!(
+            err_v10.to_string().contains("files.created_at")
+                && err_v10.to_string().contains("leap second"),
+            "unexpected v10 leap second error: {err_v10}"
+        );
+
+        // CaptureTimestamp with second :60 (including year boundary 2016-12-31T23:59:60)
+        // preserves original TEXT and returns Ok(None) instead of rolling over to next minute/year.
+        for leap_capture in ["2026-01-01T00:00:60", "2016-12-31T23:59:60"] {
+            assert!(!is_valid_capture_timestamp(leap_capture));
+            let ts = CaptureTimestamp {
+                captured_at: Some(leap_capture.to_string()),
+                captured_subsec: None,
+                captured_offset_minutes: Some(0),
+            };
+            assert_eq!(ts.captured_at.as_deref(), Some(leap_capture));
+            assert_eq!(ts.local_classification_date(), None);
+            assert_eq!(ts.to_utc_ns().unwrap(), None);
         }
     }
 }
