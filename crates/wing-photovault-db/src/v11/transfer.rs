@@ -28,8 +28,7 @@ use crate::repo::{JournalEntryInput, JournalOpType, JournalState};
 use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
 use crate::v11::storage::{
-    ensure_path_contained_in_root, is_symlink_or_reparse, validate_safe_rel_path,
-    IdentityRequirement, V11StoragePolicy,
+    ensure_path_contained_in_root, validate_safe_rel_path, IdentityRequirement, V11StoragePolicy,
 };
 use crate::v11::time::now_utc_ns;
 use crate::v11::{FileIdentity, V11Database};
@@ -394,10 +393,7 @@ fn stream_copy_to_tmp(src_path: &Path, tmp_path: &Path) -> (Option<FileIdentity>
         Ok(f) => f,
         Err(e) => return (None, Err(e.into())),
     };
-    let identity = tmp_f
-        .metadata()
-        .ok()
-        .and_then(|m| FileIdentity::from_metadata(&m));
+    let identity = FileIdentity::from_file(&tmp_f);
 
     let res = (|| -> DbResult<()> {
         let mut buf = [0u8; 64 * 1024];
@@ -424,15 +420,12 @@ fn remove_file_if_same_identity(
     let Some(exp) = expected_id else {
         return Ok(false);
     };
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+    let actual = match FileIdentity::from_regular_non_reparse_path(path) {
+        Ok(id) => id,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e),
     };
-    if is_symlink_or_reparse(&meta) {
-        return Ok(false);
-    }
-    if FileIdentity::from_metadata(&meta).as_ref() != Some(exp) {
+    if actual.as_ref() != Some(exp) {
         return Ok(false);
     }
     match fs::remove_file(path) {
@@ -458,43 +451,90 @@ enum PublishOutcome {
     AlreadyExists,
 }
 
+/// Helper to remove `tmp` after publishing or detecting `AlreadyExists`, failing closed (never
+/// silently ignoring removal failure or identity mismatch) so an uncleaned temp alias cannot
+/// linger alongside a committed destination.
+fn finalize_remove_owned_tmp(tmp: &OwnedTmpFile, expected_id: &FileIdentity) -> DbResult<()> {
+    match remove_file_if_same_identity(&tmp.path, Some(expected_id)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(DbError::InvalidInput(format!(
+            "refusing to commit: temporary file '{}' identity changed before cleanup (preserved; uncleaned_tmp='{}')",
+            tmp.path.display(),
+            tmp.rel_path
+        ))),
+        Err(e) => Err(DbError::InvalidInput(format!(
+            "refusing to commit: failed to remove temporary file '{}': {e} (uncleaned_tmp='{}')",
+            tmp.path.display(),
+            tmp.rel_path
+        ))),
+    }
+}
+
 /// Atomically publish `tmp` to `dst_path` WITHOUT EVER overwriting an existing destination.
 ///
-/// Prefers `fs::hard_link` (atomic & O(1) on NTFS/APFS/ext4/ZFS, fails with `AlreadyExists` if
-/// `dst_path` exists). Falls back to `OpenOptions::create_new(true)` (`O_CREAT | O_EXCL` /
-/// `CREATE_NEW`) only when `hard_link` is unsupported by the target filesystem.
-///
-/// On `Ok(_)`, removes `tmp` only after verifying its `FileIdentity`. On `Err(_)`, leaves `tmp`
-/// for the caller's mount-verified cleanup path.
+/// - Verifies BEFORE publishing that `tmp.path` still refers to the exact physical file identity
+///   created by this operation (`(dev, ino)` on Unix; `(volume_serial_number, file_index)` on
+///   Windows). If replaced or unidentifiable, refuses immediately while preserving the foreign file.
+/// - Prefers `fs::hard_link` (atomic & O(1) on NTFS/APFS/ext4/ZFS, fails with `AlreadyExists` if
+///   `dst_path` exists) and confirms after linking that `dst_path` has the exact owned identity.
+/// - Falls back to `OpenOptions::create_new(true)` only when `hard_link` is unsupported, opening
+///   and re-verifying the owned `tmp` handle before copying.
+/// - Never ignores failure or identity mismatch when removing the temporary name.
 fn publish_tmp_exclusively(tmp: &OwnedTmpFile, dst_path: &Path) -> DbResult<PublishOutcome> {
+    let Some(expected_id) = tmp.identity.as_ref() else {
+        return Err(DbError::InvalidInput(format!(
+            "refusing to publish temporary file '{}': missing recorded OS file identity",
+            tmp.path.display()
+        )));
+    };
+    let current_tmp_id = FileIdentity::from_regular_non_reparse_path(&tmp.path)?;
+    if current_tmp_id.as_ref() != Some(expected_id) {
+        return Err(DbError::InvalidInput(format!(
+            "refusing to publish temporary file '{}': physical file identity changed before publish (foreign file preserved)",
+            tmp.path.display()
+        )));
+    }
+
     match fs::hard_link(&tmp.path, dst_path) {
         Ok(()) => {
-            let _ = remove_file_if_same_identity(&tmp.path, tmp.identity.as_ref());
+            let published_dst_id = FileIdentity::from_regular_non_reparse_path(dst_path)?;
+            if published_dst_id.as_ref() != Some(expected_id) {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing to commit: published destination '{}' does not match owned temporary file identity",
+                    dst_path.display()
+                )));
+            }
+            finalize_remove_owned_tmp(tmp, expected_id)?;
             Ok(PublishOutcome::Published)
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            let _ = remove_file_if_same_identity(&tmp.path, tmp.identity.as_ref());
+            finalize_remove_owned_tmp(tmp, expected_id)?;
             Ok(PublishOutcome::AlreadyExists)
         }
         Err(_) => {
             // Fallback for filesystems without hard_link support (e.g., FAT32/exFAT/some SMB):
-            // create_new(true) guarantees OS-level refusal if dst_path appeared concurrently.
+            // open tmp and verify its handle identity first, then create_new(true) guarantees
+            // OS-level refusal if dst_path appeared concurrently.
+            let mut tmp_f = File::open(&tmp.path)?;
+            if FileIdentity::from_file(&tmp_f).as_ref() != Some(expected_id) {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing fallback publish of '{}': physical file identity changed before copy (foreign file preserved)",
+                    tmp.path.display()
+                )));
+            }
             let mut dst_f = match OpenOptions::new().write(true).create_new(true).open(dst_path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    let _ = remove_file_if_same_identity(&tmp.path, tmp.identity.as_ref());
+                    drop(tmp_f);
+                    finalize_remove_owned_tmp(tmp, expected_id)?;
                     return Ok(PublishOutcome::AlreadyExists);
                 }
                 Err(e) => {
                     return Err(e.into());
                 }
             };
-            let dst_identity = dst_f
-                .metadata()
-                .ok()
-                .and_then(|m| FileIdentity::from_metadata(&m));
+            let dst_identity = FileIdentity::from_file(&dst_f);
             let copy_res = (|| -> std::io::Result<()> {
-                let mut tmp_f = File::open(&tmp.path)?;
                 let mut buf = [0u8; 64 * 1024];
                 loop {
                     let n = tmp_f.read(&mut buf)?;
@@ -507,11 +547,12 @@ fn publish_tmp_exclusively(tmp: &OwnedTmpFile, dst_path: &Path) -> DbResult<Publ
                 Ok(())
             })();
             drop(dst_f);
+            drop(tmp_f);
             if let Err(e) = copy_res {
                 let _ = remove_file_if_same_identity(dst_path, dst_identity.as_ref());
                 return Err(e.into());
             }
-            let _ = remove_file_if_same_identity(&tmp.path, tmp.identity.as_ref());
+            finalize_remove_owned_tmp(tmp, expected_id)?;
             Ok(PublishOutcome::Published)
         }
     }
@@ -4972,5 +5013,315 @@ mod tests {
         }
         assert_eq!(db.count_pending_journal().unwrap(), 0);
         assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
+    }
+
+    #[test]
+    fn rereview4_p1_1_replaced_tmp_with_matching_creation_time_is_preserved_in_backup_and_move() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+        let arch_root = dir.path().join("arch");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+
+        let (fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/ctime.jpg", b"original-ctime-src");
+
+        let replace_with_same_ctime = |tmp_path: &Path, saved_tmp: &std::cell::RefCell<PathBuf>, tag: &str| {
+            *saved_tmp.borrow_mut() = tmp_path.to_path_buf();
+            let orig_created = fs::metadata(tmp_path).unwrap().created().ok();
+            let stashed = tmp_path.with_extension(format!("stashed-{tag}"));
+            fs::rename(tmp_path, &stashed).unwrap();
+
+            let f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(tmp_path)
+                .unwrap();
+            {
+                let mut f_ref = &f;
+                f_ref.write_all(b"foreign-different-content-same-ctime").unwrap();
+            }
+            #[cfg(windows)]
+            if let Some(created) = orig_created {
+                use std::os::windows::fs::FileTimesExt;
+                let times = fs::FileTimes::new().set_created(created);
+                f.set_times(times).unwrap();
+            }
+            #[cfg(not(windows))]
+            let _ = orig_created;
+            drop(f);
+            assert!(
+                !same_file::is_same_file(&stashed, tmp_path).unwrap(),
+                "replacement must be a distinct physical file"
+            );
+        };
+
+        // (a) Backup
+        let saved_bak_tmp = std::cell::RefCell::new(PathBuf::new());
+        let bak_hook = |tmp_path: &Path, _dst_root: &Path| {
+            replace_with_same_ctime(tmp_path, &saved_bak_tmp, "bak");
+        };
+        assert!(db
+            .backup_file_inner(
+                &V11BackupFileRequest {
+                    op_group_id: "bak-same-ctime",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/ctime.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_copied_before_verify: Some(&bak_hook),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        let bak_tmp_path = saved_bak_tmp.into_inner();
+        assert_eq!(
+            fs::read(&bak_tmp_path).unwrap(),
+            b"foreign-different-content-same-ctime",
+            "Backup MUST NOT delete a distinct foreign file even with identical creation_time"
+        );
+        assert_eq!(fs::read(hot_root.join("2026/ctime.jpg")).unwrap(), b"original-ctime-src");
+        assert_eq!(db.scan_file_count("bak_1").unwrap(), 0);
+        let bak_fail_id = db.list_failed_journal_ids_by_group("bak-same-ctime").unwrap()[0];
+        assert!(db
+            .get_journal_entry(bak_fail_id)
+            .unwrap()
+            .unwrap()
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("uncleaned_tmp="));
+
+        // (b) Move
+        let saved_mv_tmp = std::cell::RefCell::new(PathBuf::new());
+        let mv_hook = |tmp_path: &Path, _dst_root: &Path| {
+            replace_with_same_ctime(tmp_path, &saved_mv_tmp, "mv");
+        };
+        assert!(db
+            .move_file_inner(
+                &V11MoveFileRequest {
+                    op_group_id: "mv-same-ctime",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: "2026/ctime.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_copied_before_verify: Some(&mv_hook),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        let mv_tmp_path = saved_mv_tmp.into_inner();
+        assert_eq!(
+            fs::read(&mv_tmp_path).unwrap(),
+            b"foreign-different-content-same-ctime",
+            "Move MUST NOT delete a distinct foreign file even with identical creation_time"
+        );
+        assert_eq!(fs::read(hot_root.join("2026/ctime.jpg")).unwrap(), b"original-ctime-src");
+        let mv_fail_id = db.list_failed_journal_ids_by_group("mv-same-ctime").unwrap()[0];
+        assert!(db
+            .get_journal_entry(mv_fail_id)
+            .unwrap()
+            .unwrap()
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("uncleaned_tmp="));
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
+    }
+
+    #[test]
+    fn rereview4_p1_2_replaced_tmp_with_identical_content_before_publish_is_rejected_in_backup_and_move()
+    {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+        let arch_root = dir.path().join("arch");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+
+        let payload = b"identical-bytes-foreign-entity";
+        let (fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/pubswap.jpg", payload);
+
+        let replace_with_identical_foreign =
+            |tmp_path: &Path, saved_tmp: &std::cell::RefCell<PathBuf>, tag: &str| {
+                *saved_tmp.borrow_mut() = tmp_path.to_path_buf();
+                let stashed = tmp_path.with_extension(format!("stashed-{tag}"));
+                fs::rename(tmp_path, &stashed).unwrap();
+                fs::write(tmp_path, payload).unwrap();
+                assert!(!same_file::is_same_file(&stashed, tmp_path).unwrap());
+            };
+
+        // (a) Backup
+        let saved_bak_tmp = std::cell::RefCell::new(PathBuf::new());
+        let bak_hook = |tmp_path: &Path, _dst_path: &Path| {
+            replace_with_identical_foreign(tmp_path, &saved_bak_tmp, "bak");
+        };
+        let err_bak = db
+            .backup_file_inner(
+                &V11BackupFileRequest {
+                    op_group_id: "bak-pub-foreign",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/pubswap.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_verify_before_publish: Some(&bak_hook),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_bak.contains("identity changed"), "got: {err_bak}");
+
+        let bak_tmp_path = saved_bak_tmp.into_inner();
+        assert_eq!(fs::read(&bak_tmp_path).unwrap(), payload, "foreign file MUST be preserved");
+        assert!(!bak_root.join("2026/pubswap.jpg").exists(), "foreign file MUST NOT be hard-linked to dst");
+        assert_eq!(fs::read(hot_root.join("2026/pubswap.jpg")).unwrap(), payload);
+        assert_eq!(db.scan_file_count("bak_1").unwrap(), 0);
+        let bak_fail_id = db.list_failed_journal_ids_by_group("bak-pub-foreign").unwrap()[0];
+        assert!(db
+            .get_journal_entry(bak_fail_id)
+            .unwrap()
+            .unwrap()
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("uncleaned_tmp="));
+
+        // (b) Move
+        let saved_mv_tmp = std::cell::RefCell::new(PathBuf::new());
+        let mv_hook = |tmp_path: &Path, _dst_path: &Path| {
+            replace_with_identical_foreign(tmp_path, &saved_mv_tmp, "mv");
+        };
+        let err_mv = db
+            .move_file_inner(
+                &V11MoveFileRequest {
+                    op_group_id: "mv-pub-foreign",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: "2026/pubswap.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_verify_before_publish: Some(&mv_hook),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_mv.contains("identity changed"), "got: {err_mv}");
+
+        let mv_tmp_path = saved_mv_tmp.into_inner();
+        assert_eq!(fs::read(&mv_tmp_path).unwrap(), payload, "foreign file MUST be preserved");
+        assert!(!arch_root.join("2026/pubswap.jpg").exists(), "foreign file MUST NOT be hard-linked to dst");
+        assert_eq!(fs::read(hot_root.join("2026/pubswap.jpg")).unwrap(), payload, "source MUST be preserved");
+        let mv_fail_id = db.list_failed_journal_ids_by_group("mv-pub-foreign").unwrap()[0];
+        assert!(db
+            .get_journal_entry(mv_fail_id)
+            .unwrap()
+            .unwrap()
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("uncleaned_tmp="));
+        let committed: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM journal_history WHERE op_group_id IN ('bak-pub-foreign', 'mv-pub-foreign') AND state = 'committed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, 0);
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
     }
 }

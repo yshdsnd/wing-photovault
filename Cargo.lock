@@ -1328,6 +1328,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "uuid",
+ "winapi-util",
  "wing-photovault-core",
 ]
 

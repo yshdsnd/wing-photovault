@@ -13,7 +13,7 @@ pub mod storage;
 pub mod time;
 pub mod transfer;
 
-use std::fs::{self, Metadata, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -294,13 +294,19 @@ pub(crate) struct FileIdentity {
     #[cfg(unix)]
     ino: u64,
     #[cfg(windows)]
-    creation_time: u64,
+    volume_serial_number: u64,
+    #[cfg(windows)]
+    file_index: u64,
     #[cfg(not(any(unix, windows)))]
     created: Option<std::time::SystemTime>,
 }
 
 impl FileIdentity {
-    pub(crate) fn from_metadata(meta: &Metadata) -> Option<Self> {
+    /// Capture OS-level physical file identity from an already-open regular `File` handle
+    /// (`(dev, ino)` on Unix; `(volume_serial_number, file_index)` via
+    /// `GetFileInformationByHandle` on Windows). Never relies solely on creation timestamps.
+    pub(crate) fn from_file(file: &File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
         if !meta.is_file() {
             return None;
         }
@@ -314,9 +320,10 @@ impl FileIdentity {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::fs::MetadataExt;
+            let info = winapi_util::file::information(file).ok()?;
             Some(Self {
-                creation_time: meta.creation_time(),
+                volume_serial_number: info.volume_serial_number(),
+                file_index: info.file_index(),
             })
         }
         #[cfg(not(any(unix, windows)))]
@@ -324,6 +331,34 @@ impl FileIdentity {
             meta.created().ok().map(|created| Self {
                 created: Some(created),
             })
+        }
+    }
+
+    /// Inspect `path` without following symlinks or Windows reparse points, and return its
+    /// OS-level physical `FileIdentity` if it is a regular file.
+    pub(crate) fn from_regular_non_reparse_path(path: &Path) -> std::io::Result<Option<Self>> {
+        let meta = fs::symlink_metadata(path)?;
+        if storage::is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }))
+        }
+        #[cfg(windows)]
+        {
+            let file = File::open(path)?;
+            Ok(Self::from_file(&file))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(meta.created().ok().map(|created| Self {
+                created: Some(created),
+            }))
         }
     }
 }
@@ -346,10 +381,7 @@ fn create_exclusive_staging_file(target_path: &Path) -> DbResult<(PathBuf, Optio
         ));
         match OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(file) => {
-                let id = file
-                    .metadata()
-                    .ok()
-                    .and_then(|m| FileIdentity::from_metadata(&m));
+                let id = FileIdentity::from_file(&file);
                 return Ok((candidate, id));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -372,8 +404,8 @@ fn cleanup_owned_staging_file(
             staging_path.display()
         ));
     };
-    let meta = match fs::symlink_metadata(staging_path) {
-        Ok(m) => m,
+    let actual = match FileIdentity::from_regular_non_reparse_path(staging_path) {
+        Ok(id) => id,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
             return Err(format!(
@@ -382,7 +414,6 @@ fn cleanup_owned_staging_file(
             ));
         }
     };
-    let actual = FileIdentity::from_metadata(&meta);
     if actual.as_ref() != Some(expected) {
         return Err(format!(
             "staging file '{}' identity changed; refusing to delete and preserving file",
@@ -1310,7 +1341,10 @@ mod tests {
         #[cfg(unix)]
         let wrong_id = Some(FileIdentity { dev: 0, ino: 0 });
         #[cfg(windows)]
-        let wrong_id = Some(FileIdentity { creation_time: 0 });
+        let wrong_id = Some(FileIdentity {
+            volume_serial_number: 0,
+            file_index: 0,
+        });
         #[cfg(not(any(unix, windows)))]
         let wrong_id = Some(FileIdentity { created: None });
 
