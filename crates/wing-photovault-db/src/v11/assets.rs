@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{DbError, DbResult};
+use crate::v11::metadata::recompute_asset_metadata_in_tx;
 use crate::v11::schema::read_and_validate_catalog_generation;
 use crate::v11::time::{
     now_utc_ns, validate_capture_subsec, validate_offset_minutes, TimeFieldLocation,
@@ -492,6 +493,11 @@ impl V11Database {
             }
         };
 
+        if let Some(old_asset_id) = current_asset {
+            recompute_asset_metadata_in_tx(&tx, old_asset_id, true)?;
+        }
+        recompute_asset_metadata_in_tx(&tx, target_asset_id, true)?;
+
         let new_gen = bump_v11_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(MembershipChangeReport {
@@ -583,6 +589,7 @@ impl V11Database {
             "UPDATE files SET asset_id = ?1 WHERE id = ?2",
             params![target_asset_id, file_id],
         )?;
+        recompute_asset_metadata_in_tx(&tx, target_asset_id, true)?;
         bump_v11_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(())
@@ -791,6 +798,10 @@ impl V11Database {
             params![source.id, source.public_id, target.id, snapshot_json],
         )?;
 
+        if contents_moved > 0 {
+            recompute_asset_metadata_in_tx(&tx, target.id, true)?;
+        }
+
         let new_gen = bump_v11_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(MergeAssetReport {
@@ -941,6 +952,8 @@ fn unlink_content_in_tx(tx: &Transaction<'_>, content_id: i64) -> DbResult<Unlin
         "DELETE FROM asset_contents WHERE asset_id = ?1 AND content_id = ?2",
         params![old_asset_id, content_id],
     )?;
+    // 4. Recompute representative and effective search columns for the affected Asset.
+    recompute_asset_metadata_in_tx(tx, old_asset_id, true)?;
     let new_gen = bump_v11_catalog_generation(tx)?;
     Ok(UnlinkContentReport {
         content_id,
@@ -1059,12 +1072,8 @@ mod tests {
         let f2 = seed_file(&db, sk2, "2026/a.jpg", c1, Some(a1.id));
         let f_undetermined = seed_file(&db, sk1, "2026/unlinked.jpg", c1, None);
         seed_retained(&db, 1, sk1, ".trash/a.jpg", c1, Some(a1.id));
-        db.conn()
-            .execute(
-                "INSERT INTO chosen (asset_id, content_id) VALUES (?1, ?2)",
-                params![a1.id, c1],
-            )
-            .unwrap();
+        // D5 automatically populates `chosen` when c1 is assigned to a1.
+        assert_eq!(db.get_chosen_content(a1.id).unwrap(), Some(c1));
 
         // 1. Two-parent conflict rejected: cannot bind f_undetermined to a2 while c1 belongs to a1.
         assert!(db.bind_file_to_asset(f_undetermined, a2.id).is_err());
@@ -1376,13 +1385,8 @@ mod tests {
 
         db.assign_content_to_asset(c, a.id).unwrap();
         let f = seed_file(&db, sk, "2026/pending.jpg", c, Some(a.id));
-        // Seed chosen so we verify chosen stays intact on refusal (`seed_content` already inserts content_metadata).
-        db.conn()
-            .execute(
-                "INSERT INTO chosen (asset_id, content_id) VALUES (?1, ?2)",
-                params![a.id, c],
-            )
-            .unwrap();
+        // `assign_content_to_asset` automatically sets `chosen` to c; verify it stays intact on refusal.
+        assert_eq!(db.get_chosen_content(a.id).unwrap(), Some(c));
 
         // Register a planned move in journal_history + journal_pending (asset_id=A, file_id=F).
         db.conn()

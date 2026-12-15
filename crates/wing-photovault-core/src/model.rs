@@ -296,6 +296,8 @@ pub struct ExtractedMetadata {
     pub extractor: String,
     pub captured_at: Option<String>,
     pub captured_subsec: Option<String>,
+    #[serde(default)]
+    pub captured_offset_minutes: Option<i32>,
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
     pub camera_serial: Option<String>,
