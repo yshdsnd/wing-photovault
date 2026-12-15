@@ -1,12 +1,12 @@
 # WING PhotoVault — 開発状況
 
-2026-12-15 更新 · **Phase 5、D3aまで完了** · 運用版は v10、開発版は `develop/v11`
+2026-12-15 更新 · **Phase 5、D3bまで完了** · 運用版は v10、開発版は `develop/v11`
 
 ## 次の作業
 
-1. **[D3b #64](https://github.com/yshdsnd/wing-photovault/issues/64)**　管理日時を UTC ナノ秒に変換し、撮影日時・サブ秒は現地表記を維持する。時差不明と UTC を区別する。
-2. **[D11a #73](https://github.com/yshdsnd/wing-photovault/issues/73)**　D3b と並行着手可。独立した `wingpv-migrate` と変換・照合テストの基盤を作る。
-3. **[D4 #65](https://github.com/yshdsnd/wing-photovault/issues/65)**　D3b 統合後に、Content の所属制約と統合元の公開 ID 解決を実装する。
+1. **[D4 #65](https://github.com/yshdsnd/wing-photovault/issues/65)**　Content の所属一意性（`asset_contents`）と統合元の公開 ID 永続解決（`asset_redirects`）を実装する。
+2. **[D11a #73](https://github.com/yshdsnd/wing-photovault/issues/73)**　並行着手可。独立した `wingpv-migrate` と変換・照合テストの基盤を作る。
+3. **[D5 #66](https://github.com/yshdsnd/wing-photovault/issues/66)**　D4 統合後に、原本 EXIF・代表選択・ユーザー補正の分離を実装する。
 
 [親 Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [依存関係と完了条件](ROADMAP.md#d-plan) · [v11 設計契約](schema-v11.md) · [ADR 0012](adr/0012-v11-cutover.md)
 
@@ -16,7 +16,7 @@
 |---|---|
 | A〜C | v10 性能改善、B10-5 までの移行試作、責務分割と個別改善が完了。試作形式 1003 は製品に接続しない。 |
 | D0〜D2 | v10 保全、v11 設計、明示初期化と世代判定が完了。未移植の製品経路には v11 接続を渡さない。 |
-| D3a | [PR #80](https://github.com/yshdsnd/wing-photovault/pull/80) 統合済み。公開名と整数キーの対応、ホスト別観測、識別子登録・再登録、競合検出と操作別の権限判定を実装。 |
+| D3a・D3b | D3a（[PR #80](https://github.com/yshdsnd/wing-photovault/pull/80)）統合済み。D3b（#64）で管理日時 UTC ナノ秒往復変換・撮影日時現地表記・符号付き時差（不明 `None` と UTC `0` 区別）と対象報告付き検証を実装。 |
 | E | 統合試験・正式移行は未着手。本体は v11 専用とし、v10 は変換ツールで別ファイルに移す。自動移行は行わない。 |
 
 Phase 1〜4.5 の Core・Agent、SQLite、CLI 19 コマンド、Mini UI は実装済み。[全体仕様](WING-PhotoVault-spec.md) · [CLI](CLI-v2-reference.md) · [導入ガイド](ARCHITECTURE_AND_GUIDE.md) · [AI 運用](AI_OPERATOR_GUIDE.md)
@@ -24,7 +24,7 @@ Phase 1〜4.5 の Core・Agent、SQLite、CLI 19 コマンド、Mini UI は実�
 ## 検証状況と注意点
 
 - 応答性を重視し、時間のかかる処理では作業内容・進捗・残り時間の目安を表示する。
-- PR #80 時点でワークスペース 164 件成功・2 件 ignored、Mini UI 10 件成功、Clippy 成功。実画像 E2E と実 DB 比較は通常テスト対象外。
+- D3b 時点でワークスペース 170 件成功・2 件 ignored、Mini UI 10 件成功、Clippy 成功。実画像 E2E と実 DB 比較は通常テスト対象外。
 - B8 の検証元 8 ストレージは期待 ID 未登録。実機での識別・誤接続対策と製品の全読み書き経路は引き続き検証する。未接続を `missing` とみなさない。
 - v11 の Mini UI 対応、製品 CLI での切替・復帰、書き込み再開後の差分保全は未検証。再開後の自動復帰は禁止。
 

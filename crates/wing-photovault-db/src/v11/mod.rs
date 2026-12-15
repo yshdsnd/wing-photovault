@@ -5,6 +5,7 @@
 
 pub mod schema;
 pub mod storage;
+pub mod time;
 
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::Read;
@@ -21,6 +22,13 @@ pub use storage::{
     authorize_storage_operation, execute_fs_probe, IdentityMatchState, IdentityRequirement,
     LegacyLocationRow, MountAssessment, ProbeContext, ProbeObservation, ProbeRecordOutcome,
     ProbeState, StorageMountRow, V11StorageConfigRow, V11StoragePolicy,
+};
+pub use time::{
+    extract_matching_exif_offset, format_offset_minutes, format_utc_ns,
+    is_valid_capture_timestamp, now_utc_ns, parse_exif_offset_minutes,
+    parse_optional_v10_management_timestamp, parse_rfc3339_utc_input,
+    parse_strict_v10_management_timestamp, validate_capture_subsec, validate_offset_minutes,
+    CaptureTimestamp, TimeFieldLocation, OFFSET_MINUTES_MAX, OFFSET_MINUTES_MIN,
 };
 use schema::{read_and_validate_catalog_generation, validate_v11_schema};
 
