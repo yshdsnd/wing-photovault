@@ -716,15 +716,16 @@ impl V11Database {
             )));
         }
 
-        // Verify scan_run_id exists, belongs to this exact storage_key, and is a full/incremental scan.
-        let run_row: Option<(Option<i64>, String, String)> = tx
+        // Verify scan_run_id exists, belongs to this exact storage_key, is a full/incremental scan,
+        // and has not been superseded by a newer scan on the same storage.
+        let run_row: Option<(Option<i64>, String, String, i64)> = tx
             .query_row(
-                "SELECT storage_key, mode, status FROM scan_runs WHERE id = ?1",
+                "SELECT storage_key, mode, status, started_at FROM scan_runs WHERE id = ?1",
                 params![scan_run_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((run_sk, run_mode, run_status)) = run_row else {
+        let Some((run_sk, run_mode, run_status, run_started_at)) = run_row else {
             return Err(DbError::InvalidInput(format!(
                 "refusing mark_unseen_as_missing: unknown scan_run_id #{scan_run_id}"
             )));
@@ -745,6 +746,21 @@ impl V11Database {
                 "refusing mark_unseen_as_missing: scan_run_id #{scan_run_id} has non-eligible status '{run_status}'"
             )));
         }
+        let newer_run: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM scan_runs
+                 WHERE storage_key = ?1
+                   AND (started_at > ?2 OR (started_at = ?2 AND id > ?3))
+                 LIMIT 1",
+                params![sk, run_started_at, scan_run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(newer_id) = newer_run {
+            return Err(DbError::InvalidInput(format!(
+                "refusing mark_unseen_as_missing: scan_run_id #{scan_run_id} is superseded by newer scan_run_id #{newer_id} on storage '{storage_id}'"
+            )));
+        }
 
         let marked = tx.execute(
             "UPDATE files
@@ -752,7 +768,7 @@ impl V11Database {
              WHERE storage_key = ?2
                AND presence = 'present'
                AND role NOT IN ('deleted', 'trashed', 'quarantined')
-               AND (last_seen_scan_id IS NULL OR last_seen_scan_id <> ?3)",
+               AND (last_seen_scan_id IS NULL OR last_seen_scan_id < ?3)",
             params![now, sk, scan_run_id],
         )? as u64;
         if marked > 0 {
@@ -851,6 +867,20 @@ impl V11Database {
                 |r| r.get(0),
             )?;
             if jpg_already_has_raw {
+                report.ambiguous_skipped += 1;
+                continue;
+            }
+            // Never merge a new JPEG Asset into a RAW-side Asset that already owns a different JPEG content.
+            let raw_already_has_jpeg: bool = self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM asset_contents ac
+                    JOIN contents c ON c.id = ac.content_id
+                    WHERE ac.asset_id = ?1 AND lower(c.format) IN ('jpg', 'jpeg')
+                 )",
+                params![raw_aid],
+                |r| r.get(0),
+            )?;
+            if raw_already_has_jpeg {
                 report.ambiguous_skipped += 1;
                 continue;
             }
@@ -1900,5 +1930,243 @@ mod tests {
             .map(|a| a.public_id)
             .collect();
         assert_eq!(before_public_ids, after_public_ids);
+    }
+
+    #[test]
+    fn rereview_p1_1_mark_unseen_rejects_stale_scan_run_and_preserves_newer_scan_files() {
+        let db = V11Database::create_in_memory().unwrap();
+        seed_host(&db, "pc-1");
+        let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
+        seed_online_probe(&db, sk_hot, "pc-1", "D:/Hot");
+
+        // Start full scan A and register 2 files.
+        let run_a = db.start_scan_run("hot_1", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[
+                file_input(
+                    "hot_1",
+                    "2026/a1.jpg",
+                    "a1.jpg",
+                    "a1",
+                    ".jpg",
+                    MediaKind::Image,
+                    "jpg",
+                    FileRole::Original,
+                    "hash_a1_11111111",
+                    1000,
+                    None,
+                ),
+                file_input(
+                    "hot_1",
+                    "2026/a2.jpg",
+                    "a2.jpg",
+                    "a2",
+                    ".jpg",
+                    MediaKind::Image,
+                    "jpg",
+                    FileRole::Original,
+                    "hash_a2_22222222",
+                    1100,
+                    None,
+                ),
+            ],
+            run_a,
+        )
+        .unwrap();
+
+        // Start newer full scan B on the SAME storage and register 2 additional files.
+        let run_b = db.start_scan_run("hot_1", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[
+                file_input(
+                    "hot_1",
+                    "2026/b1.jpg",
+                    "b1.jpg",
+                    "b1",
+                    ".jpg",
+                    MediaKind::Image,
+                    "jpg",
+                    FileRole::Original,
+                    "hash_b1_33333333",
+                    1200,
+                    None,
+                ),
+                file_input(
+                    "hot_1",
+                    "2026/b2.jpg",
+                    "b2.jpg",
+                    "b2",
+                    ".jpg",
+                    MediaKind::Image,
+                    "jpg",
+                    FileRole::Original,
+                    "hash_b2_44444444",
+                    1300,
+                    None,
+                ),
+            ],
+            run_b,
+        )
+        .unwrap();
+
+        // Delayed missing-detection using stale scan_run A MUST be rejected Fail Closed!
+        let err = db
+            .mark_unseen_as_missing("hot_1", "pc-1", run_a)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("superseded"), "got: {err}");
+
+        // Files registered by scan B (and scan A) MUST remain 'present'!
+        assert_eq!(db.scan_file_count("hot_1").unwrap(), 4);
+        let b_present: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM files
+                 WHERE storage_key = ?1
+                   AND rel_path IN ('2026/b1.jpg', '2026/b2.jpg')
+                   AND presence = 'present'",
+                params![sk_hot],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(b_present, 2);
+    }
+
+    #[test]
+    fn rereview_p1_2_pair_raw_jpeg_skips_staged_second_jpeg_when_raw_asset_already_has_jpeg() {
+        let db = V11Database::create_in_memory().unwrap();
+        seed_host(&db, "pc-1");
+        let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
+        seed_online_probe(&db, sk_hot, "pc-1", "D:/Hot");
+
+        // Stage 1: register a/x.cr3 + a/x.jpg and pair them.
+        let run1 = db.start_scan_run("hot_1", "full").unwrap();
+        db.upsert_scanned_batch(
+            &[
+                file_input(
+                    "hot_1",
+                    "a/x.cr3",
+                    "x.cr3",
+                    "x",
+                    ".cr3",
+                    MediaKind::Raw,
+                    "cr3",
+                    FileRole::Original,
+                    "same_raw_11111111",
+                    5000,
+                    None,
+                ),
+                file_input(
+                    "hot_1",
+                    "a/x.jpg",
+                    "x.jpg",
+                    "x",
+                    ".jpg",
+                    MediaKind::Image,
+                    "jpg",
+                    FileRole::Original,
+                    "jpg_a_2222222222",
+                    1200,
+                    None,
+                ),
+            ],
+            run1,
+        )
+        .unwrap();
+        let p1 = db.pair_raw_jpeg_assets("hot_1").unwrap();
+        assert_eq!(p1.pairs_merged, 1);
+        assert_eq!(db.count_live_assets().unwrap(), 1);
+
+        // Stage 2: add b/x.cr3 (SAME RAW hash) + b/x.jpg (DIFFERENT JPEG hash).
+        let run2 = db.start_scan_run("hot_1", "incremental").unwrap();
+        db.upsert_scanned_batch(
+            &[
+                file_input(
+                    "hot_1",
+                    "b/x.cr3",
+                    "x.cr3",
+                    "x",
+                    ".cr3",
+                    MediaKind::Raw,
+                    "cr3",
+                    FileRole::Original,
+                    "same_raw_11111111",
+                    5000,
+                    None,
+                ),
+                file_input(
+                    "hot_1",
+                    "b/x.jpg",
+                    "x.jpg",
+                    "x",
+                    ".jpg",
+                    MediaKind::Image,
+                    "jpg",
+                    FileRole::Original,
+                    "jpg_b_3333333333",
+                    1300,
+                    None,
+                ),
+            ],
+            run2,
+        )
+        .unwrap();
+        assert_eq!(db.count_live_assets().unwrap(), 2);
+
+        let before_assets = db.list_live_assets().unwrap();
+        let before_public_ids: Vec<String> =
+            before_assets.iter().map(|a| a.public_id.clone()).collect();
+        let b_jpg_aid: i64 = db
+            .conn
+            .query_row(
+                "SELECT asset_id FROM files WHERE storage_key = ?1 AND rel_path = 'b/x.jpg'",
+                params![sk_hot],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let b_jpg_pub: String = db
+            .conn
+            .query_row(
+                "SELECT public_id FROM assets WHERE id = ?1",
+                params![b_jpg_aid],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // Run pair_raw_jpeg_assets TWICE: RAW Asset already owns a/x.jpg -> MUST skip b/x.jpg!
+        let p2 = db.pair_raw_jpeg_assets("hot_1").unwrap();
+        assert_eq!(p2.pairs_merged, 0);
+        assert_eq!(p2.ambiguous_skipped, 1);
+        let p3 = db.pair_raw_jpeg_assets("hot_1").unwrap();
+        assert_eq!(p3.pairs_merged, 0);
+        assert_eq!(p3.ambiguous_skipped, 1);
+
+        // Existing pair and b/x.jpg MUST keep independent Assets, public_ids, and no redirect for b/x.jpg!
+        assert_eq!(db.count_live_assets().unwrap(), 2);
+        let after_public_ids: Vec<String> = db
+            .list_live_assets()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.public_id)
+            .collect();
+        assert_eq!(before_public_ids, after_public_ids);
+        let b_jpg_aid_after: i64 = db
+            .conn
+            .query_row(
+                "SELECT asset_id FROM files WHERE storage_key = ?1 AND rel_path = 'b/x.jpg'",
+                params![sk_hot],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(b_jpg_aid_after, b_jpg_aid);
+        let redirected: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM asset_redirects WHERE public_id = ?1",
+                params![b_jpg_pub],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(redirected, 0);
     }
 }
