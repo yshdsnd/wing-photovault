@@ -12,8 +12,8 @@
 //! - `dry_run = true` enforces identical live authorization & free-space checks with ZERO DB or disk mutations.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
@@ -392,6 +392,133 @@ fn stream_copy_to_tmp(src_path: &Path, tmp_path: &Path) -> DbResult<()> {
     Ok(())
 }
 
+/// Returns `true` if `a` and `b` both exist and refer to the exact same underlying file
+/// (e.g., case-only path alias on Windows/macOS, hard link, or aliased storage mount).
+fn is_same_physical_file(a: &Path, b: &Path) -> DbResult<bool> {
+    if !a.try_exists()? || !b.try_exists()? {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ma = fs::metadata(a)?;
+        let mb = fs::metadata(b)?;
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return Ok(true);
+        }
+    }
+    let ca = fs::canonicalize(a)?;
+    let cb = fs::canonicalize(b)?;
+    Ok(ca == cb)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishOutcome {
+    Published,
+    AlreadyExists,
+}
+
+/// Atomically publish `tmp_path` to `dst_path` WITHOUT EVER overwriting an existing destination.
+///
+/// Prefers `fs::hard_link` (atomic & O(1) on NTFS/APFS/ext4/ZFS, fails with `AlreadyExists` if
+/// `dst_path` exists). Falls back to `OpenOptions::create_new(true)` (`O_CREAT | O_EXCL` /
+/// `CREATE_NEW`) only when `hard_link` is unsupported by the target filesystem.
+fn publish_tmp_exclusively(tmp_path: &Path, dst_path: &Path) -> DbResult<PublishOutcome> {
+    match fs::hard_link(tmp_path, dst_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp_path);
+            Ok(PublishOutcome::Published)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(tmp_path);
+            Ok(PublishOutcome::AlreadyExists)
+        }
+        Err(_) => {
+            // Fallback for filesystems without hard_link support (e.g., FAT32/exFAT/some SMB):
+            // create_new(true) guarantees OS-level refusal if dst_path appeared concurrently.
+            let mut dst_f = match OpenOptions::new().write(true).create_new(true).open(dst_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(tmp_path);
+                    return Ok(PublishOutcome::AlreadyExists);
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(e.into());
+                }
+            };
+            let copy_res = (|| -> std::io::Result<()> {
+                let mut tmp_f = File::open(tmp_path)?;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = tmp_f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst_f.write_all(&buf[..n])?;
+                }
+                dst_f.sync_all()?;
+                Ok(())
+            })();
+            let _ = fs::remove_file(tmp_path);
+            if let Err(e) = copy_res {
+                let _ = fs::remove_file(dst_path);
+                return Err(e.into());
+            }
+            Ok(PublishOutcome::Published)
+        }
+    }
+}
+
+/// Fail closed if the catalog already records a different `content_id` at `(dst_sk, dst_rel_path)`
+/// (even if its physical file was deleted on disk).
+fn check_dst_catalog_conflict(
+    conn: &rusqlite::Connection,
+    dst_sk: i64,
+    dst_storage_id: &str,
+    dst_rel_path: &str,
+    expected_content_id: i64,
+    exclude_file_id: Option<i64>,
+) -> DbResult<()> {
+    let existing: Option<(i64, Option<i64>, String)> = conn
+        .query_row(
+            "SELECT id, content_id, presence FROM files
+             WHERE storage_key = ?1 AND rel_path = ?2 AND (?3 IS NULL OR id != ?3)",
+            params![dst_sk, dst_rel_path, exclude_file_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((dst_fid, other_cid, presence)) = existing {
+        if other_cid != Some(expected_content_id) {
+            return Err(DbError::InvalidInput(format!(
+                "refusing operation: catalog destination '{dst_storage_id}:{dst_rel_path}' (file #{dst_fid}, presence '{presence}') already references differing content_id {other_cid:?} (expected {expected_content_id})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Record a DB-commit error message on a `verified` journal entry WITHOUT transitioning it out of
+/// `verified` or deleting its `journal_pending` reference, so recovery (`D10b`) and migration
+/// gates (`D11b`) continue tracking the incomplete operation after source removal.
+fn record_commit_error_preserving_verified_pending(
+    conn: &rusqlite::Connection,
+    journal_id: i64,
+    actual_hash: Option<&str>,
+    error_message: &str,
+) {
+    if let Ok(now) = now_utc_ns() {
+        let _ = conn.execute(
+            "UPDATE journal_history
+             SET actual_hash = COALESCE(?1, actual_hash),
+                 error_message = ?2,
+                 updated_at = ?3
+             WHERE id = ?4 AND state = 'verified'",
+            params![actual_hash, error_message, now, journal_id],
+        );
+    }
+}
+
 type DualPathHook<'a> = &'a dyn Fn(&Path, &Path);
 type VerifyFileHook<'a> = &'a dyn Fn(usize, &Path);
 
@@ -401,7 +528,9 @@ type VerifyFileHook<'a> = &'a dyn Fn(usize, &Path);
 struct TransferTestHooks<'a> {
     after_planned: Option<DualPathHook<'a>>,
     after_copied_before_verify: Option<DualPathHook<'a>>,
+    after_verify_before_publish: Option<DualPathHook<'a>>,
     after_verified_before_remove_src: Option<DualPathHook<'a>>,
+    after_remove_src_before_db_commit: Option<DualPathHook<'a>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -619,8 +748,23 @@ impl V11Database {
             )));
         }
 
-        // 3. Check destination existing path (never overwrite differing content).
+        // 3. Check catalog destination conflict and destination existing path (never overwrite differing content).
+        check_dst_catalog_conflict(
+            &self.conn,
+            dst_sk,
+            req.dst_storage_id,
+            req.dst_rel_path,
+            src.content_id,
+            None,
+        )?;
         let dst_path = dst_root.join(req.dst_rel_path);
+        if is_same_physical_file(&src_path, &dst_path)? {
+            return Err(DbError::InvalidInput(format!(
+                "refusing self-backup: source '{}' and destination '{}' refer to the same physical file",
+                src_path.display(),
+                dst_path.display()
+            )));
+        }
         let mut already_identical_on_disk = false;
         if dst_path.try_exists()? {
             let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
@@ -750,23 +894,27 @@ impl V11Database {
                     )));
                 }
 
-                // Publish without overwriting an independently appeared different file.
-                if dst_path.try_exists()? {
-                    let _ = fs::remove_file(&tmp_path);
-                    let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
-                    observed_actual_hash = Some(dst_hash.clone());
-                    if dst_size != src.byte_size || dst_hash != src.hash_hex {
-                        return Err(DbError::InvalidInput(format!(
-                            "refusing to overwrite concurrently appeared differing content at '{}' (expected {}:{}, got {}:{})",
-                            dst_path.display(),
-                            src.byte_size,
-                            src.hash_hex,
-                            dst_size,
-                            dst_hash
-                        )));
+                if let Some(hook) = hooks.after_verify_before_publish {
+                    hook(&tmp_path, &dst_path);
+                }
+
+                // Publish atomically WITHOUT ever overwriting an existing destination.
+                match publish_tmp_exclusively(&tmp_path, &dst_path)? {
+                    PublishOutcome::Published => {}
+                    PublishOutcome::AlreadyExists => {
+                        let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
+                        observed_actual_hash = Some(dst_hash.clone());
+                        if dst_size != src.byte_size || dst_hash != src.hash_hex {
+                            return Err(DbError::InvalidInput(format!(
+                                "refusing to overwrite concurrently appeared differing content at '{}' (expected {}:{}, got {}:{})",
+                                dst_path.display(),
+                                src.byte_size,
+                                src.hash_hex,
+                                dst_size,
+                                dst_hash
+                            )));
+                        }
                     }
-                } else {
-                    fs::rename(&tmp_path, &dst_path)?;
                 }
                 self.update_journal_state(
                     journal_id,
@@ -1225,10 +1373,12 @@ impl V11Database {
         validate_safe_rel_path(req.dst_rel_path)?;
         let src = load_source_file_meta(&self.conn, req.file_id)?;
 
-        if src.storage_id == req.dst_storage_id && src.rel_path == req.dst_rel_path {
+        if src.storage_id == req.dst_storage_id
+            && src.rel_path.eq_ignore_ascii_case(req.dst_rel_path)
+        {
             return Err(DbError::InvalidInput(format!(
-                "refusing self-move to identical location '{}:{}'",
-                src.storage_id, src.rel_path
+                "refusing self-move to identical/case-aliased location '{}:{}' -> '{}:{}'",
+                src.storage_id, src.rel_path, req.dst_storage_id, req.dst_rel_path
             )));
         }
 
@@ -1292,8 +1442,23 @@ impl V11Database {
             )));
         }
 
-        // 3. Check destination existing path (never overwrite differing content).
+        // 3. Check catalog destination conflict, same-physical-file aliasing, and existing path.
+        check_dst_catalog_conflict(
+            &self.conn,
+            dst_sk,
+            req.dst_storage_id,
+            req.dst_rel_path,
+            src.content_id,
+            Some(src.file_id),
+        )?;
         let dst_path = dst_root.join(req.dst_rel_path);
+        if is_same_physical_file(&src_path, &dst_path)? {
+            return Err(DbError::InvalidInput(format!(
+                "refusing self-move: source '{}' and destination '{}' refer to the same physical file",
+                src_path.display(),
+                dst_path.display()
+            )));
+        }
         let mut dst_already_identical = false;
         if dst_path.try_exists()? {
             let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
@@ -1423,22 +1588,27 @@ impl V11Database {
                     )));
                 }
 
-                if dst_path.try_exists()? {
-                    let _ = fs::remove_file(&tmp_path);
-                    let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
-                    observed_actual_hash = Some(dst_hash.clone());
-                    if dst_size != src.byte_size || dst_hash != src.hash_hex {
-                        return Err(DbError::InvalidInput(format!(
-                            "refusing to overwrite concurrently appeared differing content at '{}' (source preserved): expected {}:{}, got {}:{}",
-                            dst_path.display(),
-                            src.byte_size,
-                            src.hash_hex,
-                            dst_size,
-                            dst_hash
-                        )));
+                if let Some(hook) = hooks.after_verify_before_publish {
+                    hook(&tmp_path, &dst_path);
+                }
+
+                // Publish atomically WITHOUT ever overwriting an existing destination.
+                match publish_tmp_exclusively(&tmp_path, &dst_path)? {
+                    PublishOutcome::Published => {}
+                    PublishOutcome::AlreadyExists => {
+                        let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
+                        observed_actual_hash = Some(dst_hash.clone());
+                        if dst_size != src.byte_size || dst_hash != src.hash_hex {
+                            return Err(DbError::InvalidInput(format!(
+                                "refusing to overwrite concurrently appeared differing content at '{}' (source preserved): expected {}:{}, got {}:{}",
+                                dst_path.display(),
+                                src.byte_size,
+                                src.hash_hex,
+                                dst_size,
+                                dst_hash
+                            )));
+                        }
                     }
-                } else {
-                    fs::rename(&tmp_path, &dst_path)?;
                 }
             } else {
                 let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
@@ -1466,7 +1636,8 @@ impl V11Database {
                 hook(&src_root, &dst_root);
             }
 
-            // 7. Re-verify BOTH mounts and confirm source & destination integrity right before removing source!
+            // 7. Re-verify BOTH mounts, DB conflict, distinct physical files, and source/destination
+            //    integrity right before removing source!
             self.verify_live_for_operation(
                 req.dst_storage_id,
                 req.host_id,
@@ -1482,6 +1653,21 @@ impl V11Database {
                 req.identity_req,
                 false,
                 false,
+            )?;
+            if is_same_physical_file(&src_path, &dst_path)? {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing source removal: source '{}' and destination '{}' refer to the same physical file",
+                    src_path.display(),
+                    dst_path.display()
+                )));
+            }
+            check_dst_catalog_conflict(
+                &self.conn,
+                dst_sk,
+                req.dst_storage_id,
+                req.dst_rel_path,
+                src.content_id,
+                Some(src.file_id),
             )?;
             let (final_dst_size, final_dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
             observed_actual_hash = Some(final_dst_hash.clone());
@@ -1512,6 +1698,10 @@ impl V11Database {
                 Some(&err.to_string()),
             );
             return Err(err);
+        }
+
+        if let Some(hook) = hooks.after_remove_src_before_db_commit {
+            hook(&src_root, &dst_root);
         }
 
         // 8. Atomically update `files` (preserving `asset_id` / `content_id`) and commit journal.
@@ -1608,11 +1798,14 @@ impl V11Database {
                 byte_size: src.byte_size,
             }),
             Err(err) => {
-                let _ = self.update_journal_state(
+                // Source has ALREADY been removed after verified copy; MUST keep journal in
+                // `verified` state with its live `journal_pending` reference intact so D10b
+                // recovery and D11b migration gates continue tracking this incomplete move!
+                record_commit_error_preserving_verified_pending(
+                    &self.conn,
                     journal_id,
-                    JournalState::Failed,
                     observed_actual_hash.as_deref(),
-                    Some(&err.to_string()),
+                    &err.to_string(),
                 );
                 Err(err)
             }
@@ -2557,5 +2750,408 @@ mod tests {
         // File on hot_1 MUST remain 'present' and untouched!
         assert_eq!(db.scan_file_count("hot_1").unwrap(), 1);
         assert!(hot_root.join("2026/host.jpg").exists());
+    }
+
+    #[test]
+    fn review_p0_1_move_same_physical_file_case_only_alias_rejected_and_preserves_original() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        // Also mount a second storage ID aliased to the EXACT same physical directory to test
+        // cross-storage same-physical-file protection as well.
+        let alias_cfg = mk_storage(
+            "hot_alias",
+            hot_root.clone(),
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            Some("vol-hot-1"),
+        );
+        db.upsert_storage_config(&alias_cfg, false).unwrap();
+        db.upsert_storage_mount("hot_alias", "pc-1", &hot_root).unwrap();
+
+        let (fid, _, _) = seed_file_on_disk_and_db(
+            &db,
+            "hot_1",
+            &hot_root,
+            "2026/X.JPG",
+            b"only-copy-on-earth",
+        );
+
+        // 1. Same storage, case-only alias (`2026/X.JPG` -> `2026/x.jpg`) MUST be refused (dry_run & real)!
+        for dry in [true, false] {
+            let err = db
+                .move_file(&V11MoveFileRequest {
+                    op_group_id: "mv-case-alias",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "hot_1",
+                    dst_rel_path: "2026/x.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("self-move"), "got: {err}");
+        }
+
+        // 2. Different storage ID aliased to the SAME physical directory -> ALSO refused!
+        let err_alias = db
+            .move_file(&V11MoveFileRequest {
+                op_group_id: "mv-dir-alias",
+                host_id: "pc-1",
+                file_id: fid,
+                dst_storage_id: "hot_alias",
+                dst_rel_path: "2026/X.JPG",
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err_alias.contains("same physical file"), "got: {err_alias}");
+
+        // Original file MUST still exist on disk, and NO committed journal entry may exist!
+        assert_eq!(
+            fs::read(hot_root.join("2026/X.JPG")).unwrap(),
+            b"only-copy-on-earth"
+        );
+        let committed_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM journal_history WHERE state = 'committed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed_count, 0);
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
+    }
+
+    #[test]
+    fn review_p0_2_backup_and_move_never_overwrite_concurrent_file_appeared_before_publish() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+        let arch_root = dir.path().join("arch");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+
+        let (fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/pub.jpg", b"source-abc");
+
+        // Hook injects a differing file at `dst_path` AFTER tmp hash verification, RIGHT BEFORE publish!
+        let concurrent_appear = |_tmp_path: &Path, dst_path: &Path| {
+            fs::write(dst_path, b"concurrent-xyz-must-survive").unwrap();
+        };
+
+        // 1. Backup: concurrent arrival right before publish MUST NOT overwrite `concurrent-xyz-must-survive`!
+        let err_bak = db
+            .backup_file_inner(
+                &V11BackupFileRequest {
+                    op_group_id: "bak-pub-race",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/pub.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_verify_before_publish: Some(&concurrent_appear),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_bak.contains("differing content"), "got: {err_bak}");
+        assert_eq!(
+            fs::read(bak_root.join("2026/pub.jpg")).unwrap(),
+            b"concurrent-xyz-must-survive"
+        );
+        assert_eq!(fs::read(hot_root.join("2026/pub.jpg")).unwrap(), b"source-abc");
+        let (_, bak_xyz_hash) =
+            hash_file_with_algo(&bak_root.join("2026/pub.jpg"), HashAlgorithm::Blake3).unwrap();
+        let bak_failed = db.list_failed_journal_ids_by_group("bak-pub-race").unwrap();
+        assert_eq!(bak_failed.len(), 1);
+        assert_eq!(
+            db.get_journal_entry(bak_failed[0])
+                .unwrap()
+                .unwrap()
+                .actual_hash
+                .as_deref(),
+            Some(bak_xyz_hash.as_str())
+        );
+
+        // 2. Move: concurrent arrival right before publish MUST NOT overwrite dst NOR delete source!
+        let err_mv = db
+            .move_file_inner(
+                &V11MoveFileRequest {
+                    op_group_id: "mv-pub-race",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: "2026/pub.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_verify_before_publish: Some(&concurrent_appear),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_mv.contains("differing content"), "got: {err_mv}");
+        assert_eq!(
+            fs::read(arch_root.join("2026/pub.jpg")).unwrap(),
+            b"concurrent-xyz-must-survive"
+        );
+        assert_eq!(fs::read(hot_root.join("2026/pub.jpg")).unwrap(), b"source-abc");
+        let mv_failed = db.list_failed_journal_ids_by_group("mv-pub-race").unwrap();
+        assert_eq!(mv_failed.len(), 1);
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
+        assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
+    }
+
+    #[test]
+    fn review_p1_3a_move_and_backup_reject_known_dst_db_conflict_before_copy_or_source_removal() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let arch_root = dir.path().join("arch");
+        let bak_root = dir.path().join("bak");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+
+        let (src_fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/c.jpg", b"src-content-AAA");
+        // Seed differing content at arch_1 and bak_1 in DB, then delete the physical files on disk.
+        seed_file_on_disk_and_db(&db, "arch_1", &arch_root, "2026/c.jpg", b"dst-other-BBB");
+        fs::remove_file(arch_root.join("2026/c.jpg")).unwrap();
+        seed_file_on_disk_and_db(&db, "bak_1", &bak_root, "2026/c.jpg", b"dst-other-CCC");
+        fs::remove_file(bak_root.join("2026/c.jpg")).unwrap();
+
+        // Move MUST fail BEFORE copying or deleting source (in both dry_run and real)!
+        for dry in [true, false] {
+            let err = db
+                .move_file(&V11MoveFileRequest {
+                    op_group_id: "mv-db-conflict",
+                    host_id: "pc-1",
+                    file_id: src_fid,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: "2026/c.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("differing content_id"), "got: {err}");
+        }
+        assert_eq!(fs::read(hot_root.join("2026/c.jpg")).unwrap(), b"src-content-AAA");
+        assert!(!arch_root.join("2026/c.jpg").exists());
+
+        // Backup MUST also fail BEFORE copying!
+        for dry in [true, false] {
+            let err = db
+                .backup_file(&V11BackupFileRequest {
+                    op_group_id: "bak-db-conflict",
+                    host_id: "pc-1",
+                    file_id: src_fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/c.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("differing content_id"), "got: {err}");
+        }
+        assert!(!bak_root.join("2026/c.jpg").exists());
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
+    }
+
+    #[test]
+    fn review_p1_3b_move_preserves_verified_pending_journal_if_db_commit_fails_after_source_removal()
+    {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let arch_root = dir.path().join("arch");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        let sk_arch = seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+
+        let (src_fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/postrm.jpg", b"payload-777");
+
+        // Simulate a DB conflict appearing AFTER source removal, right before step 8 DB commit!
+        let inject_db_conflict_after_remove = |_src_root: &Path, _dst_root: &Path| {
+            db.conn
+                .execute(
+                    "INSERT INTO contents (hash_algo, hash_hex, byte_size, media_kind, format, created_at)
+                     VALUES ('blake3', 'other_concurrent_hash', 11, 'image', 'jpg', 1000)",
+                    [],
+                )
+                .unwrap();
+            let other_cid = db.conn.last_insert_rowid();
+            db.conn
+                .execute(
+                    "INSERT INTO files (
+                        storage_key, rel_path, file_name, file_stem, ext,
+                        byte_size, mtime_ns, content_id, role, presence, created_at, updated_at
+                     ) VALUES (?1, '2026/postrm.jpg', 'postrm.jpg', 'postrm', '.jpg', 11, 1000, ?2, 'original', 'present', 1000, 1000)",
+                    params![sk_arch, other_cid],
+                )
+                .unwrap();
+        };
+
+        let err = db
+            .move_file_inner(
+                &V11MoveFileRequest {
+                    op_group_id: "mv-postrm-fail",
+                    host_id: "pc-1",
+                    file_id: src_fid,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: "2026/postrm.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_remove_src_before_db_commit: Some(&inject_db_conflict_after_remove),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("differing content_id"), "got: {err}");
+
+        // Destination copy MUST be intact on disk, and journal MUST stay 'verified' with live
+        // `journal_pending` reference intact so D10b recover & D11b migration gate can track it!
+        assert_eq!(
+            fs::read(arch_root.join("2026/postrm.jpg")).unwrap(),
+            b"payload-777"
+        );
+        assert_eq!(db.count_pending_journal().unwrap(), 1);
+        let consistency = db.verify_journal_pending_consistency().unwrap();
+        assert!(consistency.is_consistent());
+        let pending_id = consistency.pending_ids[0];
+        let jrow = db.get_journal_entry(pending_id).unwrap().unwrap();
+        assert_eq!(jrow.state, "verified");
+        assert!(
+            jrow.error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("differing content_id"),
+            "error_message should record commit failure: {:?}",
+            jrow.error_message
+        );
     }
 }
