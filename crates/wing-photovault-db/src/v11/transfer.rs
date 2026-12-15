@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
@@ -26,9 +26,13 @@ use wing_photovault_core::platform::available_disk_bytes;
 use crate::error::{DbError, DbResult};
 use crate::repo::{JournalEntryInput, JournalOpType, JournalState};
 use crate::v11::assets::bump_v11_catalog_generation;
-use crate::v11::storage::{IdentityRequirement, V11StoragePolicy};
+use crate::v11::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
+use crate::v11::storage::{
+    ensure_path_contained_in_root, is_symlink_or_reparse, validate_safe_rel_path,
+    IdentityRequirement, V11StoragePolicy,
+};
 use crate::v11::time::now_utc_ns;
-use crate::v11::V11Database;
+use crate::v11::{FileIdentity, V11Database};
 
 // ---------------------------------------------------------------------------
 // Public Types
@@ -180,29 +184,6 @@ struct SourceFileMeta {
     asset_id: Option<i64>,
     hash_algo: HashAlgorithm,
     hash_hex: String,
-}
-
-fn validate_safe_rel_path(rel_path: &str) -> DbResult<()> {
-    if rel_path.is_empty()
-        || rel_path.len() > 4096
-        || rel_path.starts_with('/')
-        || rel_path.starts_with('\\')
-        || rel_path.contains('\0')
-        || rel_path.contains('\\')
-        || rel_path.contains(':')
-    {
-        return Err(DbError::InvalidInput(format!(
-            "unsafe destination rel_path '{rel_path}'"
-        )));
-    }
-    for comp in rel_path.split('/') {
-        if comp.is_empty() || comp == "." || comp == ".." {
-            return Err(DbError::InvalidInput(format!(
-                "unsafe path component in destination rel_path '{rel_path}'"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn split_rel_path_parts(rel_path: &str) -> (String, String, String) {
@@ -363,6 +344,7 @@ fn load_source_file_meta(conn: &rusqlite::Connection, file_id: i64) -> DbResult<
             "refusing operation on file #{file_id}: missing recorded content hash"
         )));
     };
+    validate_safe_rel_path(&rel_path)?;
     Ok(SourceFileMeta {
         file_id: id,
         storage_id,
@@ -377,19 +359,87 @@ fn load_source_file_meta(conn: &rusqlite::Connection, file_id: i64) -> DbResult<
     })
 }
 
-fn stream_copy_to_tmp(src_path: &Path, tmp_path: &Path) -> DbResult<()> {
-    let mut src_f = File::open(src_path)?;
-    let mut tmp_f = File::create(tmp_path)?;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = src_f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        tmp_f.write_all(&buf[..n])?;
+#[derive(Debug, Clone)]
+struct ExpectedMount {
+    storage_id: String,
+    root_path: PathBuf,
+    expected_volume_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct OwnedTmpFile {
+    path: PathBuf,
+    rel_path: String,
+    identity: Option<FileIdentity>,
+}
+
+fn make_tmp_rel_path(dst_rel_path: &str, tmp_name: &str) -> String {
+    match dst_rel_path.rfind('/') {
+        Some(idx) => format!("{}/{tmp_name}", &dst_rel_path[..idx]),
+        None => tmp_name.to_string(),
     }
-    tmp_f.sync_all()?;
-    Ok(())
+}
+
+/// Exclusively create `tmp_path` (`create_new(true)`) and stream-copy `src_path` into it.
+///
+/// Returns `(created_identity, result)`: if file creation succeeded, `created_identity` captures
+/// the created file's OS identity even if a subsequent write/sync fails, so cleanup can verify
+/// ownership before removing it without ever deleting an unrelated file.
+fn stream_copy_to_tmp(src_path: &Path, tmp_path: &Path) -> (Option<FileIdentity>, DbResult<()>) {
+    let mut src_f = match File::open(src_path) {
+        Ok(f) => f,
+        Err(e) => return (None, Err(e.into())),
+    };
+    let mut tmp_f = match OpenOptions::new().write(true).create_new(true).open(tmp_path) {
+        Ok(f) => f,
+        Err(e) => return (None, Err(e.into())),
+    };
+    let identity = tmp_f
+        .metadata()
+        .ok()
+        .and_then(|m| FileIdentity::from_metadata(&m));
+
+    let res = (|| -> DbResult<()> {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = src_f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            tmp_f.write_all(&buf[..n])?;
+        }
+        tmp_f.sync_all()?;
+        Ok(())
+    })();
+    (identity, res)
+}
+
+/// Remove `path` ONLY if it is a non-symlink/non-reparse regular file matching `expected_id`.
+/// Returns `Ok(true)` if removed or already gone, `Ok(false)` if identity could not be verified
+/// (file preserved), or `Err(e)` if removal itself failed.
+fn remove_file_if_same_identity(
+    path: &Path,
+    expected_id: Option<&FileIdentity>,
+) -> std::io::Result<bool> {
+    let Some(exp) = expected_id else {
+        return Ok(false);
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    if is_symlink_or_reparse(&meta) {
+        return Ok(false);
+    }
+    if FileIdentity::from_metadata(&meta).as_ref() != Some(exp) {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
 /// Returns `true` if `a` and `b` both exist and refer to the exact same underlying physical file
@@ -408,19 +458,22 @@ enum PublishOutcome {
     AlreadyExists,
 }
 
-/// Atomically publish `tmp_path` to `dst_path` WITHOUT EVER overwriting an existing destination.
+/// Atomically publish `tmp` to `dst_path` WITHOUT EVER overwriting an existing destination.
 ///
 /// Prefers `fs::hard_link` (atomic & O(1) on NTFS/APFS/ext4/ZFS, fails with `AlreadyExists` if
 /// `dst_path` exists). Falls back to `OpenOptions::create_new(true)` (`O_CREAT | O_EXCL` /
 /// `CREATE_NEW`) only when `hard_link` is unsupported by the target filesystem.
-fn publish_tmp_exclusively(tmp_path: &Path, dst_path: &Path) -> DbResult<PublishOutcome> {
-    match fs::hard_link(tmp_path, dst_path) {
+///
+/// On `Ok(_)`, removes `tmp` only after verifying its `FileIdentity`. On `Err(_)`, leaves `tmp`
+/// for the caller's mount-verified cleanup path.
+fn publish_tmp_exclusively(tmp: &OwnedTmpFile, dst_path: &Path) -> DbResult<PublishOutcome> {
+    match fs::hard_link(&tmp.path, dst_path) {
         Ok(()) => {
-            let _ = fs::remove_file(tmp_path);
+            let _ = remove_file_if_same_identity(&tmp.path, tmp.identity.as_ref());
             Ok(PublishOutcome::Published)
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(tmp_path);
+            let _ = remove_file_if_same_identity(&tmp.path, tmp.identity.as_ref());
             Ok(PublishOutcome::AlreadyExists)
         }
         Err(_) => {
@@ -429,16 +482,19 @@ fn publish_tmp_exclusively(tmp_path: &Path, dst_path: &Path) -> DbResult<Publish
             let mut dst_f = match OpenOptions::new().write(true).create_new(true).open(dst_path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    let _ = fs::remove_file(tmp_path);
+                    let _ = remove_file_if_same_identity(&tmp.path, tmp.identity.as_ref());
                     return Ok(PublishOutcome::AlreadyExists);
                 }
                 Err(e) => {
-                    let _ = fs::remove_file(tmp_path);
                     return Err(e.into());
                 }
             };
+            let dst_identity = dst_f
+                .metadata()
+                .ok()
+                .and_then(|m| FileIdentity::from_metadata(&m));
             let copy_res = (|| -> std::io::Result<()> {
-                let mut tmp_f = File::open(tmp_path)?;
+                let mut tmp_f = File::open(&tmp.path)?;
                 let mut buf = [0u8; 64 * 1024];
                 loop {
                     let n = tmp_f.read(&mut buf)?;
@@ -450,11 +506,12 @@ fn publish_tmp_exclusively(tmp_path: &Path, dst_path: &Path) -> DbResult<Publish
                 dst_f.sync_all()?;
                 Ok(())
             })();
-            let _ = fs::remove_file(tmp_path);
+            drop(dst_f);
             if let Err(e) = copy_res {
-                let _ = fs::remove_file(dst_path);
+                let _ = remove_file_if_same_identity(dst_path, dst_identity.as_ref());
                 return Err(e.into());
             }
+            let _ = remove_file_if_same_identity(&tmp.path, tmp.identity.as_ref());
             Ok(PublishOutcome::Published)
         }
     }
@@ -530,40 +587,90 @@ struct TransferTestHooks<'a> {
 impl V11Database {
     /// Re-verify live host mount & volume identity mid-operation and confirm neither the mounted
     /// `root_path` nor the expected `volume_id` changed since operation start.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// Propagates `dry_run` so dry-run operations (e.g. `verify --dry-run`) NEVER write to
+    /// `mount_probe` or any other table.
     fn reverify_expected_mount_live(
         &self,
-        storage_id: &str,
+        expected: &ExpectedMount,
         host_id: &str,
         policy: V11StoragePolicy,
         identity_req: IdentityRequirement,
         sealed: bool,
-        expected_root: &Path,
-        expected_volume_id: Option<&str>,
+        dry_run: bool,
     ) -> DbResult<()> {
         let assess = self.verify_live_for_operation(
-            storage_id,
+            &expected.storage_id,
             host_id,
             policy,
             identity_req,
             sealed,
-            false,
+            dry_run,
         )?;
-        if assess.root_path.as_deref() != Some(expected_root) {
+        if assess.root_path.as_deref() != Some(expected.root_path.as_path()) {
             return Err(DbError::InvalidInput(format!(
-                "refusing operation: storage '{storage_id}' mount root changed mid-operation on host '{host_id}' (expected '{}', got {:?})",
-                expected_root.display(),
+                "refusing operation: storage '{}' mount root changed mid-operation on host '{host_id}' (expected '{}', got {:?})",
+                expected.storage_id,
+                expected.root_path.display(),
                 assess.root_path
             )));
         }
-        if assess.storage.volume_id.as_deref() != expected_volume_id {
+        if assess.storage.volume_id.as_deref() != expected.expected_volume_id.as_deref() {
             return Err(DbError::InvalidInput(format!(
-                "refusing operation: storage '{storage_id}' expected volume_id changed mid-operation (expected {:?}, got {:?})",
-                expected_volume_id,
+                "refusing operation: storage '{}' expected volume_id changed mid-operation (expected {:?}, got {:?})",
+                expected.storage_id,
+                expected.expected_volume_id,
                 assess.storage.volume_id
             )));
         }
         Ok(())
+    }
+
+    /// Safely remove an owned temporary file ONLY after re-verifying that the destination mount
+    /// still matches `dst_expected`, the path stays contained within the approved root without
+    /// symlinks/reparse points, and the file still has the exact `FileIdentity` we created.
+    ///
+    /// Never deletes an unverified file (e.g., on a swapped volume). Returns `Some(note)` with
+    /// the temp relative path whenever cleanup could not remove the file so the caller can record
+    /// it in `journal_history.error_message` for later recovery.
+    fn safe_cleanup_owned_tmp(
+        &self,
+        dst_expected: &ExpectedMount,
+        host_id: &str,
+        policy: V11StoragePolicy,
+        identity_req: IdentityRequirement,
+        sealed: bool,
+        tmp: &OwnedTmpFile,
+    ) -> Option<String> {
+        if self
+            .reverify_expected_mount_live(dst_expected, host_id, policy, identity_req, sealed, false)
+            .is_err()
+        {
+            return Some(format!(
+                "uncleaned_tmp='{}' (mount/volume changed; preserved to avoid deleting unrelated file)",
+                tmp.rel_path
+            ));
+        }
+        match ensure_path_contained_in_root(&dst_expected.root_path, &tmp.rel_path, false) {
+            Ok(_) => {}
+            Err(_) => {
+                return Some(format!(
+                    "uncleaned_tmp='{}' (path containment unverified; preserved)",
+                    tmp.rel_path
+                ));
+            }
+        }
+        match remove_file_if_same_identity(&tmp.path, tmp.identity.as_ref()) {
+            Ok(true) => None,
+            Ok(false) => Some(format!(
+                "uncleaned_tmp='{}' (file identity unverified; preserved)",
+                tmp.rel_path
+            )),
+            Err(e) => Some(format!(
+                "uncleaned_tmp='{}' (remove failed: {e})",
+                tmp.rel_path
+            )),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -759,16 +866,19 @@ impl V11Database {
             ))
         })?;
         let dst_sk = dst_assess.storage.storage_key;
-        let dst_expected_vid = dst_assess.storage.volume_id.clone();
+        let src_expected = ExpectedMount {
+            storage_id: src.storage_id.clone(),
+            root_path: src_root.clone(),
+            expected_volume_id: src_assess.storage.volume_id.clone(),
+        };
+        let dst_expected = ExpectedMount {
+            storage_id: req.dst_storage_id.to_string(),
+            root_path: dst_root.clone(),
+            expected_volume_id: dst_assess.storage.volume_id.clone(),
+        };
 
-        // 2. Verify source file exists and matches cataloged size + hash.
-        let src_path = src_root.join(&src.rel_path);
-        if !src_path.try_exists()? {
-            return Err(DbError::InvalidInput(format!(
-                "source file missing on disk: '{}'",
-                src_path.display()
-            )));
-        }
+        // 2. Verify source file is contained in approved root (no symlinks/junctions) and matches catalog.
+        let src_path = ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
         let (actual_src_size, actual_src_hash) = hash_file_with_algo(&src_path, src.hash_algo)?;
         if actual_src_size != src.byte_size || actual_src_hash != src.hash_hex {
             return Err(DbError::InvalidInput(format!(
@@ -777,7 +887,7 @@ impl V11Database {
             )));
         }
 
-        // 3. Check catalog destination conflict and destination existing path (never overwrite differing content).
+        // 3. Check catalog destination conflict, path containment, and destination existing path.
         check_dst_catalog_conflict(
             &self.conn,
             dst_sk,
@@ -786,7 +896,7 @@ impl V11Database {
             src.content_id,
             None,
         )?;
-        let dst_path = dst_root.join(req.dst_rel_path);
+        let dst_path = ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
         if is_same_physical_file(&src_path, &dst_path)? {
             return Err(DbError::InvalidInput(format!(
                 "refusing self-backup: source '{}' and destination '{}' refer to the same physical file",
@@ -856,37 +966,47 @@ impl V11Database {
             hook(&src_root, &dst_root);
         }
 
-        // 6. Re-verify live mounts right before copying, copy -> flush -> verify -> publish.
+        // 6. Re-verify live mounts & path containment right before mkdir/copy -> flush -> verify -> publish.
         let mut observed_actual_hash: Option<String> = None;
+        let mut active_tmp: Option<OwnedTmpFile> = None;
         let copy_res = (|| -> DbResult<()> {
-            self.verify_live_for_operation(
-                &src.storage_id,
+            self.reverify_expected_mount_live(
+                &src_expected,
                 req.host_id,
                 V11StoragePolicy::ReadSource,
                 req.identity_req,
                 false,
                 false,
             )?;
-            self.verify_live_for_operation(
-                req.dst_storage_id,
+            self.reverify_expected_mount_live(
+                &dst_expected,
                 req.host_id,
                 V11StoragePolicy::BackupWrite,
                 req.identity_req,
                 req.dst_sealed,
                 false,
             )?;
+            ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
+            ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
 
             if let Some(parent) = dst_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
 
             if !dst_path.try_exists()? {
                 let tmp_name = format!(".wingpv-tmp-{}-{}", journal_id, Uuid::now_v7());
-                let tmp_path = dst_path.parent().unwrap_or(&dst_root).join(tmp_name);
-                if let Err(copy_err) = stream_copy_to_tmp(&src_path, &tmp_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(copy_err);
+                let tmp_rel_path = make_tmp_rel_path(req.dst_rel_path, &tmp_name);
+                let tmp_path = ensure_path_contained_in_root(&dst_root, &tmp_rel_path, false)?;
+                let (tmp_id, stream_res) = stream_copy_to_tmp(&src_path, &tmp_path);
+                if tmp_id.is_some() {
+                    active_tmp = Some(OwnedTmpFile {
+                        path: tmp_path.clone(),
+                        rel_path: tmp_rel_path.clone(),
+                        identity: tmp_id,
+                    });
                 }
+                stream_res?;
 
                 self.update_journal_state(journal_id, JournalState::Copied, None, None)?;
 
@@ -894,29 +1014,20 @@ impl V11Database {
                     hook(&tmp_path, &dst_root);
                 }
 
-                // Re-verify destination mount is still online & identity-matched before verify/publish.
-                if let Err(live_err) = self.verify_live_for_operation(
-                    req.dst_storage_id,
+                // Re-verify destination mount & volume identity before verifying tmp file.
+                self.reverify_expected_mount_live(
+                    &dst_expected,
                     req.host_id,
                     V11StoragePolicy::BackupWrite,
                     req.identity_req,
                     req.dst_sealed,
                     false,
-                ) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(live_err);
-                }
+                )?;
+                ensure_path_contained_in_root(&dst_root, &tmp_rel_path, true)?;
 
-                let (ver_size, ver_hash) = match hash_file_with_algo(&tmp_path, src.hash_algo) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(e);
-                    }
-                };
+                let (ver_size, ver_hash) = hash_file_with_algo(&tmp_path, src.hash_algo)?;
                 observed_actual_hash = Some(ver_hash.clone());
                 if ver_size != src.byte_size || ver_hash != src.hash_hex {
-                    let _ = fs::remove_file(&tmp_path);
                     return Err(DbError::InvalidInput(format!(
                         "backup verification hash mismatch: expected {}:{}, got {}:{}",
                         src.byte_size, src.hash_hex, ver_size, ver_hash
@@ -929,23 +1040,26 @@ impl V11Database {
 
                 // Re-verify destination mount & volume identity RIGHT BEFORE publish so a volume
                 // swap after tmp hashing can NEVER publish onto or accept files from another disk!
-                if let Err(live_err) = self.reverify_expected_mount_live(
-                    req.dst_storage_id,
+                self.reverify_expected_mount_live(
+                    &dst_expected,
                     req.host_id,
                     V11StoragePolicy::BackupWrite,
                     req.identity_req,
                     req.dst_sealed,
-                    &dst_root,
-                    dst_expected_vid.as_deref(),
-                ) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(live_err);
-                }
+                    false,
+                )?;
+                ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
+                ensure_path_contained_in_root(&dst_root, &tmp_rel_path, true)?;
+                ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
 
                 // Publish atomically WITHOUT ever overwriting an existing destination.
-                match publish_tmp_exclusively(&tmp_path, &dst_path)? {
-                    PublishOutcome::Published => {}
+                let tmp_for_pub = active_tmp.clone().expect("active_tmp set after stream_copy_to_tmp");
+                match publish_tmp_exclusively(&tmp_for_pub, &dst_path)? {
+                    PublishOutcome::Published => {
+                        active_tmp = None;
+                    }
                     PublishOutcome::AlreadyExists => {
+                        active_tmp = None;
                         if is_same_physical_file(&src_path, &dst_path)? {
                             return Err(DbError::InvalidInput(format!(
                                 "refusing backup: concurrently appeared destination '{}' is the same physical file as source '{}'",
@@ -971,6 +1085,7 @@ impl V11Database {
                 // Always verify the final published destination file on disk (guards against
                 // post-verify mutation before publish and non-hardlink fallback copy corruption)
                 // and confirm it is an independent physical copy (never a hard link to source).
+                ensure_path_contained_in_root(&dst_root, req.dst_rel_path, true)?;
                 if is_same_physical_file(&src_path, &dst_path)? {
                     return Err(DbError::InvalidInput(format!(
                         "refusing backup: published destination '{}' is the same physical file as source '{}'",
@@ -993,13 +1108,12 @@ impl V11Database {
                 }
                 // Re-verify destination mount & volume identity RIGHT BEFORE transitioning to Verified.
                 self.reverify_expected_mount_live(
-                    req.dst_storage_id,
+                    &dst_expected,
                     req.host_id,
                     V11StoragePolicy::BackupWrite,
                     req.identity_req,
                     req.dst_sealed,
-                    &dst_root,
-                    dst_expected_vid.as_deref(),
+                    false,
                 )?;
                 self.update_journal_state(
                     journal_id,
@@ -1009,7 +1123,8 @@ impl V11Database {
                 )?;
             } else {
                 // Destination exists (or appeared concurrently after pre-check): MUST confirm it is
-                // an independent physical file AND re-measure its actual content!
+                // contained in root, is an independent physical file, AND re-measure its content!
+                ensure_path_contained_in_root(&dst_root, req.dst_rel_path, true)?;
                 if is_same_physical_file(&src_path, &dst_path)? {
                     return Err(DbError::InvalidInput(format!(
                         "refusing backup: destination '{}' is the same physical file as source '{}'",
@@ -1031,13 +1146,12 @@ impl V11Database {
                 }
                 // Re-verify destination mount & volume identity RIGHT BEFORE transitioning to Verified.
                 self.reverify_expected_mount_live(
-                    req.dst_storage_id,
+                    &dst_expected,
                     req.host_id,
                     V11StoragePolicy::BackupWrite,
                     req.identity_req,
                     req.dst_sealed,
-                    &dst_root,
-                    dst_expected_vid.as_deref(),
+                    false,
                 )?;
                 self.update_journal_state(
                     journal_id,
@@ -1050,20 +1164,35 @@ impl V11Database {
         })();
 
         if let Err(err) = copy_res {
+            let mut err_msg = err.to_string();
+            if let Some(ref tmp) = active_tmp {
+                if let Some(cleanup_note) = self.safe_cleanup_owned_tmp(
+                    &dst_expected,
+                    req.host_id,
+                    V11StoragePolicy::BackupWrite,
+                    req.identity_req,
+                    req.dst_sealed,
+                    tmp,
+                ) {
+                    err_msg = format!("{err_msg}; {cleanup_note}");
+                }
+            }
             let _ = self.update_journal_state(
                 journal_id,
                 JournalState::Failed,
                 observed_actual_hash.as_deref(),
-                Some(&err.to_string()),
+                Some(&err_msg),
             );
             return Err(err);
         }
 
-        // 7. Register backup copy in `files` and commit journal atomically.
+        // 7. Register backup copy in `files` and commit journal atomically using D10a transition rules.
         let now = now_utc_ns()?;
         let (file_name, file_stem, ext) = split_rel_path_parts(req.dst_rel_path);
         let commit_res = (|| -> DbResult<i64> {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            ensure_journal_verified_pending_in_tx(&tx, journal_id, Some(src.file_id))?;
+
             let existing_dst: Option<(i64, Option<i64>)> = tx
                 .query_row(
                     "SELECT id, content_id FROM files WHERE storage_key = ?1 AND rel_path = ?2",
@@ -1132,17 +1261,13 @@ impl V11Database {
                 }
             };
 
-            tx.execute(
-                "UPDATE journal_history
-                 SET state = 'committed',
-                     actual_hash = COALESCE(?1, actual_hash),
-                     updated_at = ?2
-                 WHERE id = ?3",
-                params![observed_actual_hash.as_deref(), now, journal_id],
-            )?;
-            tx.execute(
-                "DELETE FROM journal_pending WHERE id = ?1",
-                params![journal_id],
+            transition_journal_state_in_tx(
+                &tx,
+                journal_id,
+                JournalState::Committed,
+                observed_actual_hash.as_deref(),
+                None,
+                now,
             )?;
             bump_v11_catalog_generation(&tx)?;
             tx.commit()?;
@@ -1266,6 +1391,56 @@ impl V11Database {
         req: &V11VerifyStorageRequest<'_>,
         before_file_hook: Option<VerifyFileHook<'_>>,
     ) -> DbResult<V11VerifyReport> {
+        #[derive(Debug, Clone)]
+        struct VerifyCandidateSnapshot {
+            file_id: i64,
+            storage_key: i64,
+            rel_path: String,
+            content_id: i64,
+            byte_size: u64,
+            mtime_ns: i64,
+            updated_at: i64,
+            hash_algo: HashAlgorithm,
+            expected_hash: String,
+        }
+
+        enum VerifyItemOutcome {
+            Ok(VerifyCandidateSnapshot),
+            Missing(VerifyCandidateSnapshot, V11VerifyAnomaly),
+            Corrupted(VerifyCandidateSnapshot, V11VerifyAnomaly),
+        }
+
+        fn is_candidate_unchanged(
+            conn: &rusqlite::Connection,
+            item: &VerifyCandidateSnapshot,
+        ) -> DbResult<bool> {
+            let ok: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM files
+                    WHERE id = ?1
+                      AND storage_key = ?2
+                      AND rel_path = ?3
+                      AND content_id = ?4
+                      AND byte_size = ?5
+                      AND mtime_ns = ?6
+                      AND updated_at = ?7
+                      AND presence = 'present'
+                      AND role NOT IN ('deleted', 'trashed', 'quarantined')
+                 )",
+                params![
+                    item.file_id,
+                    item.storage_key,
+                    item.rel_path,
+                    item.content_id,
+                    item.byte_size as i64,
+                    item.mtime_ns,
+                    item.updated_at,
+                ],
+                |r| r.get(0),
+            )?;
+            Ok(ok)
+        }
+
         // 1. Live host-scoped authorization BEFORE reading or mutating anything.
         let assess = self.verify_live_for_operation(
             req.storage_id,
@@ -1281,35 +1456,84 @@ impl V11Database {
                 req.storage_id, req.host_id
             ))
         })?;
-
-        let candidates = self.select_v11_verify_candidates(
-            req.storage_id,
-            req.path_prefix,
-            req.older_than_ns,
-            req.limit,
-        )?;
-
-        let mut report = V11VerifyReport {
-            dry_run: req.dry_run,
-            checked: 0,
-            verified_ok: 0,
-            missing: 0,
-            corrupted: 0,
-            anomalies: Vec::new(),
+        let sk = assess.storage.storage_key;
+        let expected_mount = ExpectedMount {
+            storage_id: req.storage_id.to_string(),
+            root_path: root.clone(),
+            expected_volume_id: assess.storage.volume_id.clone(),
         };
-        let mut ok_ids: Vec<i64> = Vec::new();
-        let mut missing_ids: Vec<i64> = Vec::new();
-        let mut corrupted_ids: Vec<i64> = Vec::new();
+
+        // Capture full candidate snapshot including `storage_key`, `content_id`, `byte_size`,
+        // `mtime_ns`, and `updated_at` so concurrent moves or rescan replacements are detected.
+        let mut sql = String::from(
+            "SELECT f.id, f.storage_key, f.rel_path, f.content_id,
+                    f.byte_size, f.mtime_ns, f.updated_at, c.hash_algo, c.hash_hex
+             FROM files f
+             JOIN contents c ON c.id = f.content_id
+             WHERE f.storage_key = ?
+               AND f.presence = 'present'
+               AND f.content_id IS NOT NULL
+               AND f.role NOT IN ('deleted', 'trashed', 'quarantined')",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = vec![sk.into()];
+        if let Some(raw_prefix) = req.path_prefix {
+            let norm = raw_prefix.replace('\\', "/");
+            let trimmed = norm.trim_matches('/');
+            if !trimmed.is_empty() {
+                let like_dir = escape_like_prefix_dir(trimmed);
+                sql.push_str(
+                    " AND (LOWER(f.rel_path) = LOWER(?) OR LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\')",
+                );
+                binds.push(trimmed.to_string().into());
+                binds.push(like_dir.into());
+            }
+        }
+        if let Some(cutoff) = req.older_than_ns {
+            sql.push_str(" AND (f.last_verified_at IS NULL OR f.last_verified_at < ?)");
+            binds.push(cutoff.into());
+        }
+        sql.push_str(
+            " ORDER BY CASE WHEN f.last_verified_at IS NULL THEN 0 ELSE 1 END,
+                       f.last_verified_at ASC, f.id ASC",
+        );
+        if let Some(lim) = req.limit {
+            if lim > 0 {
+                sql.push_str(" LIMIT ?");
+                binds.push((lim as i64).into());
+            }
+        }
+        let mut candidates = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+                Ok(VerifyCandidateSnapshot {
+                    file_id: r.get(0)?,
+                    storage_key: r.get(1)?,
+                    rel_path: r.get(2)?,
+                    content_id: r.get(3)?,
+                    byte_size: r.get::<_, i64>(4)?.max(0) as u64,
+                    mtime_ns: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    hash_algo: parse_hash_algo(&r.get::<_, String>(7)?),
+                    expected_hash: r.get(8)?,
+                })
+            })?;
+            for row in rows {
+                candidates.push(row?);
+            }
+        }
+
+        let mut outcomes: Vec<VerifyItemOutcome> = Vec::with_capacity(candidates.len());
 
         for (idx, item) in candidates.iter().enumerate() {
             if let Some(hook) = before_file_hook {
                 hook(idx, &root);
             }
 
-            // Re-verify live mount right before checking each file so mid-run disconnects /
-            // volume swaps NEVER produce false `missing` or `corrupted` marks!
-            self.verify_live_for_operation(
-                req.storage_id,
+            // Re-verify live mount & expected root/volume right before checking each file so
+            // mid-run disconnects, root changes, or volume swaps NEVER produce false anomalies!
+            self.reverify_expected_mount_live(
+                &expected_mount,
                 req.host_id,
                 V11StoragePolicy::ReadSource,
                 req.identity_req,
@@ -1317,13 +1541,18 @@ impl V11Database {
                 req.dry_run,
             )?;
 
-            let full_path = root.join(&item.rel_path);
+            // Discard stale candidate immediately if it already moved or was replaced in catalog.
+            if !is_candidate_unchanged(&self.conn, item)? {
+                continue;
+            }
+
+            // Validate DB-sourced rel_path and ensure no symlink/reparse escape outside approved root.
+            let full_path = ensure_path_contained_in_root(&root, &item.rel_path, false)?;
             let exists = match full_path.try_exists() {
                 Ok(v) => v,
                 Err(io_err) => {
-                    // Re-check mount health: if disconnected, return Fail-Closed disconnect error.
-                    self.verify_live_for_operation(
-                        req.storage_id,
+                    self.reverify_expected_mount_live(
+                        &expected_mount,
                         req.host_id,
                         V11StoragePolicy::ReadSource,
                         req.identity_req,
@@ -1335,37 +1564,35 @@ impl V11Database {
             };
 
             if !exists {
-                // Double-check storage is STILL online & identity-matched before classifying `missing`.
-                self.verify_live_for_operation(
-                    req.storage_id,
+                // Double-check storage root & volume are STILL unchanged before classifying `missing`.
+                self.reverify_expected_mount_live(
+                    &expected_mount,
                     req.host_id,
                     V11StoragePolicy::ReadSource,
                     req.identity_req,
                     false,
                     req.dry_run,
                 )?;
-                report.checked += 1;
-                report.missing += 1;
-                missing_ids.push(item.file_id);
-                report.anomalies.push(V11VerifyAnomaly {
-                    file_id: item.file_id,
-                    rel_path: item.rel_path.clone(),
-                    kind: "missing".to_string(),
-                    expected_hash: item.expected_hash.clone(),
-                    actual_hash: None,
-                    expected_size: item.byte_size,
-                    actual_size: None,
-                });
+                outcomes.push(VerifyItemOutcome::Missing(
+                    item.clone(),
+                    V11VerifyAnomaly {
+                        file_id: item.file_id,
+                        rel_path: item.rel_path.clone(),
+                        kind: "missing".to_string(),
+                        expected_hash: item.expected_hash.clone(),
+                        actual_hash: None,
+                        expected_size: item.byte_size,
+                        actual_size: None,
+                    },
+                ));
                 continue;
             }
 
             let (actual_size, actual_hash) = match hash_file_with_algo(&full_path, item.hash_algo) {
                 Ok(v) => v,
                 Err(hash_err) => {
-                    // Re-check mount health so an I/O failure from a mid-run disconnect aborts
-                    // cleanly instead of falsely marking `corrupted`.
-                    self.verify_live_for_operation(
-                        req.storage_id,
+                    self.reverify_expected_mount_live(
+                        &expected_mount,
                         req.host_id,
                         V11StoragePolicy::ReadSource,
                         req.identity_req,
@@ -1376,74 +1603,190 @@ impl V11Database {
                 }
             };
 
-            report.checked += 1;
             if actual_size == item.byte_size && actual_hash == item.expected_hash {
-                report.verified_ok += 1;
-                ok_ids.push(item.file_id);
+                outcomes.push(VerifyItemOutcome::Ok(item.clone()));
             } else {
-                // Re-check storage identity before classifying `corrupted` (e.g., drive swapped mid-read).
-                self.verify_live_for_operation(
-                    req.storage_id,
+                // Re-check storage root & volume before classifying `corrupted` (e.g., drive swapped mid-read).
+                self.reverify_expected_mount_live(
+                    &expected_mount,
                     req.host_id,
                     V11StoragePolicy::ReadSource,
                     req.identity_req,
                     false,
                     req.dry_run,
                 )?;
-                report.corrupted += 1;
-                corrupted_ids.push(item.file_id);
-                report.anomalies.push(V11VerifyAnomaly {
-                    file_id: item.file_id,
-                    rel_path: item.rel_path.clone(),
-                    kind: "corrupted".to_string(),
-                    expected_hash: item.expected_hash.clone(),
-                    actual_hash: Some(actual_hash),
-                    expected_size: item.byte_size,
-                    actual_size: Some(actual_size),
-                });
+                outcomes.push(VerifyItemOutcome::Corrupted(
+                    item.clone(),
+                    V11VerifyAnomaly {
+                        file_id: item.file_id,
+                        rel_path: item.rel_path.clone(),
+                        kind: "corrupted".to_string(),
+                        expected_hash: item.expected_hash.clone(),
+                        actual_hash: Some(actual_hash),
+                        expected_size: item.byte_size,
+                        actual_size: Some(actual_size),
+                    },
+                ));
             }
         }
 
-        if !req.dry_run
-            && (!ok_ids.is_empty()
-                || (req.mark_anomalies && (!missing_ids.is_empty() || !corrupted_ids.is_empty())))
-        {
-            let now = now_utc_ns()?;
-            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-            if !ok_ids.is_empty() {
-                let mut stmt = tx.prepare_cached(
-                    "UPDATE files
-                     SET last_verified_at = ?1, last_seen_at = ?1, updated_at = ?1
-                     WHERE id = ?2 AND presence = 'present'",
-                )?;
-                for fid in &ok_ids {
-                    stmt.execute(params![now, fid])?;
-                }
-            }
-            let mut mutated_presence = false;
-            if req.mark_anomalies {
-                if !missing_ids.is_empty() {
-                    let mut stmt = tx.prepare_cached(
-                        "UPDATE files SET presence = 'missing', updated_at = ?1 WHERE id = ?2",
-                    )?;
-                    for fid in &missing_ids {
-                        mutated_presence |= stmt.execute(params![now, fid])? > 0;
-                    }
-                }
-                if !corrupted_ids.is_empty() {
-                    let mut stmt = tx.prepare_cached(
-                        "UPDATE files SET presence = 'corrupted', updated_at = ?1 WHERE id = ?2",
-                    )?;
-                    for fid in &corrupted_ids {
-                        mutated_presence |= stmt.execute(params![now, fid])? > 0;
-                    }
-                }
-            }
-            if mutated_presence {
-                bump_v11_catalog_generation(&tx)?;
-            }
-            tx.commit()?;
+        let mut report = V11VerifyReport {
+            dry_run: req.dry_run,
+            checked: 0,
+            verified_ok: 0,
+            missing: 0,
+            corrupted: 0,
+            anomalies: Vec::new(),
+        };
+
+        if outcomes.is_empty() {
+            return Ok(report);
         }
+
+        if req.dry_run {
+            // Read-only staleness check: discard outcomes whose catalog row changed mid-run.
+            for outcome in outcomes {
+                match outcome {
+                    VerifyItemOutcome::Ok(item) => {
+                        if is_candidate_unchanged(&self.conn, &item)? {
+                            report.checked += 1;
+                            report.verified_ok += 1;
+                        }
+                    }
+                    VerifyItemOutcome::Missing(item, anomaly) => {
+                        if is_candidate_unchanged(&self.conn, &item)? {
+                            report.checked += 1;
+                            report.missing += 1;
+                            report.anomalies.push(anomaly);
+                        }
+                    }
+                    VerifyItemOutcome::Corrupted(item, anomaly) => {
+                        if is_candidate_unchanged(&self.conn, &item)? {
+                            report.checked += 1;
+                            report.corrupted += 1;
+                            report.anomalies.push(anomaly);
+                        }
+                    }
+                }
+            }
+            return Ok(report);
+        }
+
+        let now = now_utc_ns()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut mutated_presence = false;
+        {
+            let mut ok_stmt = tx.prepare_cached(
+                "UPDATE files
+                 SET last_verified_at = ?1, last_seen_at = ?1, updated_at = ?1
+                 WHERE id = ?2
+                   AND storage_key = ?3
+                   AND rel_path = ?4
+                   AND content_id = ?5
+                   AND byte_size = ?6
+                   AND mtime_ns = ?7
+                   AND updated_at = ?8
+                   AND presence = 'present'
+                   AND role NOT IN ('deleted', 'trashed', 'quarantined')",
+            )?;
+            let mut missing_stmt = tx.prepare_cached(
+                "UPDATE files
+                 SET presence = 'missing', updated_at = ?1
+                 WHERE id = ?2
+                   AND storage_key = ?3
+                   AND rel_path = ?4
+                   AND content_id = ?5
+                   AND byte_size = ?6
+                   AND mtime_ns = ?7
+                   AND updated_at = ?8
+                   AND presence = 'present'
+                   AND role NOT IN ('deleted', 'trashed', 'quarantined')",
+            )?;
+            let mut corrupted_stmt = tx.prepare_cached(
+                "UPDATE files
+                 SET presence = 'corrupted', updated_at = ?1
+                 WHERE id = ?2
+                   AND storage_key = ?3
+                   AND rel_path = ?4
+                   AND content_id = ?5
+                   AND byte_size = ?6
+                   AND mtime_ns = ?7
+                   AND updated_at = ?8
+                   AND presence = 'present'
+                   AND role NOT IN ('deleted', 'trashed', 'quarantined')",
+            )?;
+
+            for outcome in outcomes {
+                match outcome {
+                    VerifyItemOutcome::Ok(item) => {
+                        let affected = ok_stmt.execute(params![
+                            now,
+                            item.file_id,
+                            item.storage_key,
+                            item.rel_path,
+                            item.content_id,
+                            item.byte_size as i64,
+                            item.mtime_ns,
+                            item.updated_at,
+                        ])?;
+                        if affected == 1 {
+                            report.checked += 1;
+                            report.verified_ok += 1;
+                        }
+                    }
+                    VerifyItemOutcome::Missing(item, anomaly) => {
+                        let accepted = if req.mark_anomalies {
+                            let affected = missing_stmt.execute(params![
+                                now,
+                                item.file_id,
+                                item.storage_key,
+                                item.rel_path,
+                                item.content_id,
+                                item.byte_size as i64,
+                                item.mtime_ns,
+                                item.updated_at,
+                            ])?;
+                            mutated_presence |= affected == 1;
+                            affected == 1
+                        } else {
+                            is_candidate_unchanged(&tx, &item)?
+                        };
+                        if accepted {
+                            report.checked += 1;
+                            report.missing += 1;
+                            report.anomalies.push(anomaly);
+                        }
+                    }
+                    VerifyItemOutcome::Corrupted(item, anomaly) => {
+                        let accepted = if req.mark_anomalies {
+                            let affected = corrupted_stmt.execute(params![
+                                now,
+                                item.file_id,
+                                item.storage_key,
+                                item.rel_path,
+                                item.content_id,
+                                item.byte_size as i64,
+                                item.mtime_ns,
+                                item.updated_at,
+                            ])?;
+                            mutated_presence |= affected == 1;
+                            affected == 1
+                        } else {
+                            is_candidate_unchanged(&tx, &item)?
+                        };
+                        if accepted {
+                            report.checked += 1;
+                            report.corrupted += 1;
+                            report.anomalies.push(anomaly);
+                        }
+                    }
+                }
+            }
+        }
+        if mutated_presence {
+            bump_v11_catalog_generation(&tx)?;
+        }
+        tx.commit()?;
 
         Ok(report)
     }
@@ -1528,16 +1871,19 @@ impl V11Database {
             ))
         })?;
         let dst_sk = dst_assess.storage.storage_key;
-        let dst_expected_vid = dst_assess.storage.volume_id.clone();
+        let src_expected = ExpectedMount {
+            storage_id: src.storage_id.clone(),
+            root_path: src_root.clone(),
+            expected_volume_id: src_assess.storage.volume_id.clone(),
+        };
+        let dst_expected = ExpectedMount {
+            storage_id: req.dst_storage_id.to_string(),
+            root_path: dst_root.clone(),
+            expected_volume_id: dst_assess.storage.volume_id.clone(),
+        };
 
-        // 2. Verify source file exists and matches cataloged size + hash (reject external edit).
-        let src_path = src_root.join(&src.rel_path);
-        if !src_path.try_exists()? {
-            return Err(DbError::InvalidInput(format!(
-                "source file missing on disk: '{}'",
-                src_path.display()
-            )));
-        }
+        // 2. Verify source file is contained in approved root (no symlinks/junctions) and matches catalog.
+        let src_path = ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
         let (actual_src_size, actual_src_hash) = hash_file_with_algo(&src_path, src.hash_algo)?;
         if actual_src_size != src.byte_size || actual_src_hash != src.hash_hex {
             return Err(DbError::InvalidInput(format!(
@@ -1546,7 +1892,7 @@ impl V11Database {
             )));
         }
 
-        // 3. Check catalog destination conflict, same-physical-file aliasing, and existing path.
+        // 3. Check catalog destination conflict, path containment, same-physical-file aliasing, and existing path.
         check_dst_catalog_conflict(
             &self.conn,
             dst_sk,
@@ -1555,7 +1901,7 @@ impl V11Database {
             src.content_id,
             Some(src.file_id),
         )?;
-        let dst_path = dst_root.join(req.dst_rel_path);
+        let dst_path = ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
         if is_same_physical_file(&src_path, &dst_path)? {
             return Err(DbError::InvalidInput(format!(
                 "refusing self-move: source '{}' and destination '{}' refer to the same physical file",
@@ -1625,37 +1971,47 @@ impl V11Database {
             hook(&src_root, &dst_root);
         }
 
-        // 6. Re-verify live mounts right before copying, copy -> flush -> verify -> publish.
+        // 6. Re-verify live mounts & path containment right before mkdir/copy -> flush -> verify -> publish.
         let mut observed_actual_hash: Option<String> = None;
+        let mut active_tmp: Option<OwnedTmpFile> = None;
         let copy_and_verify_res = (|| -> DbResult<()> {
-            self.verify_live_for_operation(
-                &src.storage_id,
+            self.reverify_expected_mount_live(
+                &src_expected,
                 req.host_id,
                 V11StoragePolicy::TierMove,
                 req.identity_req,
                 false,
                 false,
             )?;
-            self.verify_live_for_operation(
-                req.dst_storage_id,
+            self.reverify_expected_mount_live(
+                &dst_expected,
                 req.host_id,
                 V11StoragePolicy::TierMove,
                 req.identity_req,
                 false,
                 false,
             )?;
+            ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
+            ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
 
             if let Some(parent) = dst_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
 
             if !dst_path.try_exists()? {
                 let tmp_name = format!(".wingpv-tmp-{}-{}", journal_id, Uuid::now_v7());
-                let tmp_path = dst_path.parent().unwrap_or(&dst_root).join(tmp_name);
-                if let Err(copy_err) = stream_copy_to_tmp(&src_path, &tmp_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(copy_err);
+                let tmp_rel_path = make_tmp_rel_path(req.dst_rel_path, &tmp_name);
+                let tmp_path = ensure_path_contained_in_root(&dst_root, &tmp_rel_path, false)?;
+                let (tmp_id, stream_res) = stream_copy_to_tmp(&src_path, &tmp_path);
+                if tmp_id.is_some() {
+                    active_tmp = Some(OwnedTmpFile {
+                        path: tmp_path.clone(),
+                        rel_path: tmp_rel_path.clone(),
+                        identity: tmp_id,
+                    });
                 }
+                stream_res?;
 
                 self.update_journal_state(journal_id, JournalState::Copied, None, None)?;
 
@@ -1663,29 +2019,20 @@ impl V11Database {
                     hook(&tmp_path, &dst_root);
                 }
 
-                // Re-verify destination mount before verifying/publishing.
-                if let Err(live_err) = self.verify_live_for_operation(
-                    req.dst_storage_id,
+                // Re-verify destination mount & volume identity before verifying tmp file.
+                self.reverify_expected_mount_live(
+                    &dst_expected,
                     req.host_id,
                     V11StoragePolicy::TierMove,
                     req.identity_req,
                     false,
                     false,
-                ) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(live_err);
-                }
+                )?;
+                ensure_path_contained_in_root(&dst_root, &tmp_rel_path, true)?;
 
-                let (ver_size, ver_hash) = match hash_file_with_algo(&tmp_path, src.hash_algo) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(e);
-                    }
-                };
+                let (ver_size, ver_hash) = hash_file_with_algo(&tmp_path, src.hash_algo)?;
                 observed_actual_hash = Some(ver_hash.clone());
                 if ver_size != src.byte_size || ver_hash != src.hash_hex {
-                    let _ = fs::remove_file(&tmp_path);
                     return Err(DbError::InvalidInput(format!(
                         "move verification hash mismatch (source preserved): expected {}:{}, got {}:{}",
                         src.byte_size, src.hash_hex, ver_size, ver_hash
@@ -1697,23 +2044,26 @@ impl V11Database {
                 }
 
                 // Re-verify destination mount & volume identity RIGHT BEFORE publish!
-                if let Err(live_err) = self.reverify_expected_mount_live(
-                    req.dst_storage_id,
+                self.reverify_expected_mount_live(
+                    &dst_expected,
                     req.host_id,
                     V11StoragePolicy::TierMove,
                     req.identity_req,
                     false,
-                    &dst_root,
-                    dst_expected_vid.as_deref(),
-                ) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(live_err);
-                }
+                    false,
+                )?;
+                ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
+                ensure_path_contained_in_root(&dst_root, &tmp_rel_path, true)?;
+                ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
 
                 // Publish atomically WITHOUT ever overwriting an existing destination.
-                match publish_tmp_exclusively(&tmp_path, &dst_path)? {
-                    PublishOutcome::Published => {}
+                let tmp_for_pub = active_tmp.clone().expect("active_tmp set after stream_copy_to_tmp");
+                match publish_tmp_exclusively(&tmp_for_pub, &dst_path)? {
+                    PublishOutcome::Published => {
+                        active_tmp = None;
+                    }
                     PublishOutcome::AlreadyExists => {
+                        active_tmp = None;
                         if is_same_physical_file(&src_path, &dst_path)? {
                             return Err(DbError::InvalidInput(format!(
                                 "refusing move: concurrently appeared destination '{}' is the same physical file as source '{}'",
@@ -1735,6 +2085,7 @@ impl V11Database {
                         }
                     }
                 }
+                ensure_path_contained_in_root(&dst_root, req.dst_rel_path, true)?;
                 if is_same_physical_file(&src_path, &dst_path)? {
                     return Err(DbError::InvalidInput(format!(
                         "refusing move: published destination '{}' is the same physical file as source '{}'",
@@ -1752,6 +2103,7 @@ impl V11Database {
                     )));
                 }
             } else {
+                ensure_path_contained_in_root(&dst_root, req.dst_rel_path, true)?;
                 if is_same_physical_file(&src_path, &dst_path)? {
                     return Err(DbError::InvalidInput(format!(
                         "refusing move: destination '{}' is the same physical file as source '{}'",
@@ -1775,13 +2127,12 @@ impl V11Database {
 
             // Re-verify destination mount & volume identity RIGHT BEFORE transitioning to Verified!
             self.reverify_expected_mount_live(
-                req.dst_storage_id,
+                &dst_expected,
                 req.host_id,
                 V11StoragePolicy::TierMove,
                 req.identity_req,
                 false,
-                &dst_root,
-                dst_expected_vid.as_deref(),
+                false,
             )?;
 
             self.update_journal_state(
@@ -1795,24 +2146,27 @@ impl V11Database {
                 hook(&src_root, &dst_root);
             }
 
-            // 7. Re-verify BOTH mounts, DB conflict, distinct physical files, and source/destination
-            //    integrity right before removing source!
-            self.verify_live_for_operation(
-                req.dst_storage_id,
+            // 7. Re-verify BOTH expected mounts/roots/volumes, path containment, distinct physical
+            //    files, and source/destination integrity right before acquiring the commit lock
+            //    and removing source!
+            self.reverify_expected_mount_live(
+                &dst_expected,
                 req.host_id,
                 V11StoragePolicy::TierMove,
                 req.identity_req,
                 false,
                 false,
             )?;
-            self.verify_live_for_operation(
-                &src.storage_id,
+            self.reverify_expected_mount_live(
+                &src_expected,
                 req.host_id,
                 V11StoragePolicy::TierMove,
                 req.identity_req,
                 false,
                 false,
             )?;
+            ensure_path_contained_in_root(&dst_root, req.dst_rel_path, true)?;
+            ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
             if is_same_physical_file(&src_path, &dst_path)? {
                 return Err(DbError::InvalidInput(format!(
                     "refusing source removal: source '{}' and destination '{}' refer to the same physical file",
@@ -1820,14 +2174,6 @@ impl V11Database {
                     dst_path.display()
                 )));
             }
-            check_dst_catalog_conflict(
-                &self.conn,
-                dst_sk,
-                req.dst_storage_id,
-                req.dst_rel_path,
-                src.content_id,
-                Some(src.file_id),
-            )?;
             let (final_dst_size, final_dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
             observed_actual_hash = Some(final_dst_hash.clone());
             if final_dst_size != src.byte_size || final_dst_hash != src.hash_hex {
@@ -1843,45 +2189,70 @@ impl V11Database {
                     src.byte_size, src.hash_hex, final_src_size, final_src_hash
                 )));
             }
-
-            // Destination is written, flushed, verified, and journaled (`Verified`) — now safe to remove source.
-            fs::remove_file(&src_path)?;
             Ok(())
         })();
 
         if let Err(err) = copy_and_verify_res {
+            let mut err_msg = err.to_string();
+            if let Some(ref tmp) = active_tmp {
+                if let Some(cleanup_note) = self.safe_cleanup_owned_tmp(
+                    &dst_expected,
+                    req.host_id,
+                    V11StoragePolicy::TierMove,
+                    req.identity_req,
+                    false,
+                    tmp,
+                ) {
+                    err_msg = format!("{err_msg}; {cleanup_note}");
+                }
+            }
             let _ = self.update_journal_state(
                 journal_id,
                 JournalState::Failed,
                 observed_actual_hash.as_deref(),
-                Some(&err.to_string()),
+                Some(&err_msg),
             );
             return Err(err);
         }
 
-        if let Some(hook) = hooks.after_remove_src_before_db_commit {
-            hook(&src_root, &dst_root);
-        }
-
-        // 8. Atomically update `files` (preserving `asset_id` / `content_id`) and commit journal.
+        // 8. Under a single IMMEDIATE write transaction (preventing any concurrent terminal
+        //    transition or catalog conflict from intervening), confirm journal ownership
+        //    (`verified` + `journal_pending`), remove source, transition journal via D10a rules
+        //    (including same-content auto-resolve), and update `files` atomically.
         let now = now_utc_ns()?;
         let (file_name, file_stem, ext) = split_rel_path_parts(req.dst_rel_path);
+        let mut src_removed = false;
         let commit_res = (|| -> DbResult<i64> {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-
-            // Remove journal_pending first in the same tx so if we delete the old `files` row
-            // (when destination already had a catalog row for the same content), FK is satisfied.
-            tx.execute(
-                "UPDATE journal_history
-                 SET state = 'committed',
-                     actual_hash = COALESCE(?1, actual_hash),
-                     updated_at = ?2
-                 WHERE id = ?3",
-                params![observed_actual_hash.as_deref(), now, journal_id],
+            ensure_journal_verified_pending_in_tx(&tx, journal_id, Some(src.file_id))?;
+            check_dst_catalog_conflict(
+                &tx,
+                dst_sk,
+                req.dst_storage_id,
+                req.dst_rel_path,
+                src.content_id,
+                Some(src.file_id),
             )?;
-            tx.execute(
-                "DELETE FROM journal_pending WHERE id = ?1",
-                params![journal_id],
+
+            // Destination is written, flushed, verified, and journaled (`Verified`) and we hold
+            // the write lock with verified pending ownership — now safe to remove source.
+            fs::remove_file(&src_path)?;
+            src_removed = true;
+
+            if let Some(hook) = hooks.after_remove_src_before_db_commit {
+                hook(&src_root, &dst_root);
+            }
+
+            // Transition journal to Committed & remove journal_pending FIRST in the same tx so
+            // if we delete the old `files` row (when destination already had a catalog row for
+            // the same content), FK is satisfied while enforcing full D10a rules + auto-resolve.
+            transition_journal_state_in_tx(
+                &tx,
+                journal_id,
+                JournalState::Committed,
+                observed_actual_hash.as_deref(),
+                None,
+                now,
             )?;
 
             let existing_dst: Option<(i64, Option<i64>)> = tx
@@ -1957,15 +2328,26 @@ impl V11Database {
                 byte_size: src.byte_size,
             }),
             Err(err) => {
-                // Source has ALREADY been removed after verified copy; MUST keep journal in
-                // `verified` state with its live `journal_pending` reference intact so D10b
-                // recovery and D11b migration gates continue tracking this incomplete move!
-                record_commit_error_preserving_verified_pending(
-                    &self.conn,
-                    journal_id,
-                    observed_actual_hash.as_deref(),
-                    &err.to_string(),
-                );
+                if src_removed {
+                    // Source has ALREADY been removed after verified copy; MUST keep journal in
+                    // `verified` state with its live `journal_pending` reference intact so D10b
+                    // recovery and D11b migration gates continue tracking this incomplete move!
+                    record_commit_error_preserving_verified_pending(
+                        &self.conn,
+                        journal_id,
+                        observed_actual_hash.as_deref(),
+                        &err.to_string(),
+                    );
+                } else {
+                    // Failed BEFORE removing source (e.g., concurrent terminal transition or DB
+                    // conflict): attempt Failed transition (no-op if already terminal).
+                    let _ = self.update_journal_state(
+                        journal_id,
+                        JournalState::Failed,
+                        observed_actual_hash.as_deref(),
+                        Some(&err.to_string()),
+                    );
+                }
                 Err(err)
             }
         }
@@ -3602,6 +3984,992 @@ mod tests {
                 .len(),
             1
         );
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
+        assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
+    }
+
+    #[test]
+    fn rereview3_p0_1_rejects_outside_root_rel_path_and_ntfs_junction_in_scan_backup_verify_move() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let arch_root = dir.path().join("arch");
+        let bak_root = dir.path().join("bak");
+        let outside_dir = dir.path().join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = dir.path().join("outside.jpg");
+        fs::write(&outside_file, b"outside-precious-data").unwrap();
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        let sk_hot = seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+
+        // (a) upsert_scanned_batch MUST reject `../outside.jpg` at registration time.
+        let (out_sz, out_hash) = hash_file_with_algo(&outside_file, HashAlgorithm::Blake3).unwrap();
+        let run_id = db.start_scan_run("hot_1", "full").unwrap();
+        let err_scan = db
+            .upsert_scanned_batch(
+                &[UpsertFileInput {
+                    storage_id: "hot_1".into(),
+                    rel_path: "../outside.jpg".into(),
+                    file_name: "outside.jpg".into(),
+                    file_stem: "outside".into(),
+                    ext: ".jpg".into(),
+                    byte_size: out_sz,
+                    mtime_ns: 1_000,
+                    ctime_ns: None,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: out_hash.clone(),
+                    partial_hash: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpg".into(),
+                    role: FileRole::Original,
+                    metadata: None,
+                }],
+                run_id,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_scan.contains("unsafe"), "got: {err_scan}");
+
+        // (b) Even if a synthetic DB already contains `../outside.jpg`, Backup, Verify, and Move
+        //     MUST all fail closed and leave `outside.jpg` completely untouched!
+        db.conn
+            .execute(
+                "INSERT INTO contents (hash_algo, hash_hex, byte_size, media_kind, format, created_at)
+                 VALUES ('blake3', ?1, ?2, 'image', 'jpg', 1000)",
+                params![out_hash, out_sz as i64],
+            )
+            .unwrap();
+        let out_cid = db.conn.last_insert_rowid();
+        db.conn
+            .execute(
+                "INSERT INTO files (
+                    storage_key, rel_path, file_name, file_stem, ext,
+                    byte_size, mtime_ns, content_id, role, presence, created_at, updated_at
+                 ) VALUES (?1, '../outside.jpg', 'outside.jpg', 'outside', '.jpg', ?2, 1000, ?3, 'original', 'present', 1000, 1000)",
+                params![sk_hot, out_sz as i64, out_cid],
+            )
+            .unwrap();
+        let bad_fid = db.conn.last_insert_rowid();
+
+        assert!(db
+            .move_file(&V11MoveFileRequest {
+                op_group_id: "mv-outside",
+                host_id: "pc-1",
+                file_id: bad_fid,
+                dst_storage_id: "arch_1",
+                dst_rel_path: "2026/escaped.jpg",
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        assert!(db
+            .backup_file(&V11BackupFileRequest {
+                op_group_id: "bak-outside",
+                host_id: "pc-1",
+                file_id: bad_fid,
+                dst_storage_id: "bak_1",
+                dst_rel_path: "2026/escaped.jpg",
+                dst_sealed: false,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        assert!(db
+            .verify_storage_files(&V11VerifyStorageRequest {
+                host_id: "pc-1",
+                storage_id: "hot_1",
+                path_prefix: None,
+                older_than_ns: None,
+                limit: None,
+                mark_anomalies: true,
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        assert_eq!(fs::read(&outside_file).unwrap(), b"outside-precious-data");
+        let bad_presence: String = db
+            .conn
+            .query_row(
+                "SELECT presence FROM files WHERE id = ?1",
+                params![bad_fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bad_presence, "present");
+
+        // Remove the synthetic bad row before testing junction/symlink escape on normal paths.
+        db.conn
+            .execute("DELETE FROM files WHERE id = ?1", params![bad_fid])
+            .unwrap();
+
+        // (c) Create a directory junction (Windows) or symlink (Unix) `arch_root/2026` -> `outside_dir`.
+        let junction_path = arch_root.join("2026");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    junction_path.to_str().unwrap(),
+                    outside_dir.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, &junction_path).unwrap();
+        }
+
+        let (good_fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/x.jpg", b"inside-original");
+
+        // Move into `2026/x.jpg` AND nested `2026/sub/x.jpg` (before mkdir!) MUST be rejected!
+        for target_rel in ["2026/x.jpg", "2026/sub/x.jpg"] {
+            let err_mv = db
+                .move_file(&V11MoveFileRequest {
+                    op_group_id: "mv-junction",
+                    host_id: "pc-1",
+                    file_id: good_fid,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: target_rel,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_mv.contains("symlink") || err_mv.contains("reparse") || err_mv.contains("outside"),
+                "got: {err_mv}"
+            );
+        }
+        // Source MUST be untouched, outside_dir MUST have no created files/dirs, and 0 committed!
+        assert_eq!(fs::read(hot_root.join("2026/x.jpg")).unwrap(), b"inside-original");
+        assert!(!outside_dir.join("x.jpg").exists());
+        assert!(!outside_dir.join("sub").exists());
+        let committed: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM journal_history WHERE state = 'committed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, 0);
+    }
+
+    #[test]
+    fn rereview3_p1_2_mount_root_change_mid_operation_aborts_without_touching_old_path_or_marking_missing()
+    {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let hot_moved = dir.path().join("hot_moved");
+        let bak_root = dir.path().join("bak");
+        let bak_moved = dir.path().join("bak_moved");
+        let arch_root = dir.path().join("arch");
+        let arch_moved = dir.path().join("arch_moved");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+
+        let (fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/v.jpg", b"verify-root-change");
+
+        // (a) Verify: rename hot_root -> hot_moved and update mount in before_file_hook.
+        //     Both dry_run=true (0 DB writes) and dry_run=false MUST abort without marking missing!
+        let hot_root_for_v = hot_root.clone();
+        let hot_moved_for_v = hot_moved.clone();
+        let moved_once = Cell::new(false);
+        let relocate_hot_hook = |idx: usize, _root: &Path| {
+            if idx == 0 && !moved_once.get() {
+                moved_once.set(true);
+                fs::rename(&hot_root_for_v, &hot_moved_for_v).unwrap();
+                db.upsert_storage_mount("hot_1", "pc-1", &hot_moved_for_v)
+                    .unwrap();
+            }
+        };
+
+        let changes_before = db.conn.total_changes();
+        let err_v_dry = db
+            .verify_storage_files_inner(
+                &V11VerifyStorageRequest {
+                    host_id: "pc-1",
+                    storage_id: "hot_1",
+                    path_prefix: None,
+                    older_than_ns: None,
+                    limit: None,
+                    mark_anomalies: true,
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: true,
+                },
+                Some(&relocate_hot_hook),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_v_dry.contains("mount root changed"), "got: {err_v_dry}");
+        // Only the test hook's own upsert_storage_mount should have written; restore for real verify.
+        let _ = changes_before;
+        fs::rename(&hot_moved, &hot_root).unwrap();
+        db.upsert_storage_mount("hot_1", "pc-1", &hot_root).unwrap();
+        moved_once.set(false);
+
+        let err_v_real = db
+            .verify_storage_files_inner(
+                &V11VerifyStorageRequest {
+                    host_id: "pc-1",
+                    storage_id: "hot_1",
+                    path_prefix: None,
+                    older_than_ns: None,
+                    limit: None,
+                    mark_anomalies: true,
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                Some(&relocate_hot_hook),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_v_real.contains("mount root changed"), "got: {err_v_real}");
+        let presence: String = db
+            .conn
+            .query_row("SELECT presence FROM files WHERE id = ?1", params![fid], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(presence, "present", "file MUST NOT be marked missing");
+
+        // Restore hot_root for Backup/Move tests.
+        fs::rename(&hot_moved, &hot_root).unwrap();
+        db.upsert_storage_mount("hot_1", "pc-1", &hot_root).unwrap();
+
+        // (b) Backup after_planned: relocate bak_root -> bak_moved. Old root MUST NOT get `2026` dir!
+        let bak_root_c = bak_root.clone();
+        let bak_moved_c = bak_moved.clone();
+        let relocate_bak_hook = |_src: &Path, _dst: &Path| {
+            fs::rename(&bak_root_c, &bak_moved_c).unwrap();
+            db.upsert_storage_mount("bak_1", "pc-1", &bak_moved_c)
+                .unwrap();
+        };
+        let err_bak = db
+            .backup_file_inner(
+                &V11BackupFileRequest {
+                    op_group_id: "bak-root-change",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/v.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_planned: Some(&relocate_bak_hook),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_bak.contains("mount root changed"), "got: {err_bak}");
+        assert!(
+            !bak_root.exists(),
+            "old bak_root MUST NOT be recreated on mount root change"
+        );
+
+        // (c) Move after_verified_before_remove_src: relocate arch marker to arch_moved (without file).
+        //     Move MUST abort, preserve source, and NEVER commit!
+        let arch_moved_c = arch_moved.clone();
+        let relocate_arch_before_rm = |_src: &Path, _dst: &Path| {
+            fs::create_dir_all(&arch_moved_c).unwrap();
+            write_volume_id_marker(&arch_moved_c, "vol-arch-1").unwrap();
+            db.upsert_storage_mount("arch_1", "pc-1", &arch_moved_c)
+                .unwrap();
+        };
+        let err_mv = db
+            .move_file_inner(
+                &V11MoveFileRequest {
+                    op_group_id: "mv-root-change-before-rm",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: "2026/v.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_verified_before_remove_src: Some(&relocate_arch_before_rm),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_mv.contains("mount root changed"), "got: {err_mv}");
+        assert_eq!(
+            fs::read(hot_root.join("2026/v.jpg")).unwrap(),
+            b"verify-root-change",
+            "source MUST be preserved"
+        );
+        let committed: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM journal_history WHERE op_group_id = 'mv-root-change-before-rm' AND state = 'committed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, 0);
+    }
+
+    #[test]
+    fn rereview3_p1_3_verify_discards_stale_results_after_concurrent_move_or_rescan_replacement() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let arch_root = dir.path().join("arch");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+
+        let (fid_move, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/a_move.jpg", b"move-payload");
+        let (fid_repl, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/b_repl.jpg", b"old-payload");
+
+        let hot_root_c = hot_root.clone();
+        let concurrent_hook = |idx: usize, _root: &Path| {
+            if idx == 0 {
+                // Concurrently complete a Move preserving fid_move to arch_1.
+                db.move_file(&V11MoveFileRequest {
+                    op_group_id: "conc-mv",
+                    host_id: "pc-1",
+                    file_id: fid_move,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: "2026/a_move.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                })
+                .unwrap();
+            } else if idx == 1 {
+                // Concurrently replace b_repl.jpg with new healthy content and rescan-register it.
+                let p = hot_root_c.join("2026/b_repl.jpg");
+                fs::write(&p, b"new-healthy-payload-2026").unwrap();
+                let (new_sz, new_hash) = hash_file_with_algo(&p, HashAlgorithm::Blake3).unwrap();
+                let run_id = db.start_scan_run("hot_1", "incremental").unwrap();
+                db.upsert_scanned_batch(
+                    &[UpsertFileInput {
+                        storage_id: "hot_1".into(),
+                        rel_path: "2026/b_repl.jpg".into(),
+                        file_name: "b_repl.jpg".into(),
+                        file_stem: "b_repl".into(),
+                        ext: ".jpg".into(),
+                        byte_size: new_sz,
+                        mtime_ns: 2_000_000,
+                        ctime_ns: None,
+                        hash_algo: HashAlgorithm::Blake3,
+                        hash_hex: new_hash,
+                        partial_hash: None,
+                        media_kind: MediaKind::Image,
+                        format: "jpg".into(),
+                        role: FileRole::Original,
+                        metadata: None,
+                    }],
+                    run_id,
+                )
+                .unwrap();
+            }
+        };
+
+        let report = db
+            .verify_storage_files_inner(
+                &V11VerifyStorageRequest {
+                    host_id: "pc-1",
+                    storage_id: "hot_1",
+                    path_prefix: None,
+                    older_than_ns: None,
+                    limit: None,
+                    mark_anomalies: true,
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                Some(&concurrent_hook),
+            )
+            .unwrap();
+
+        // Both stale outcomes MUST be discarded and excluded from anomaly counts!
+        assert_eq!(report.missing, 0);
+        assert_eq!(report.corrupted, 0);
+        assert!(report.anomalies.is_empty());
+
+        let pres_move: String = db
+            .conn
+            .query_row(
+                "SELECT presence FROM files WHERE id = ?1",
+                params![fid_move],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let pres_repl: String = db
+            .conn
+            .query_row(
+                "SELECT presence FROM files WHERE id = ?1",
+                params![fid_repl],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pres_move, "present", "moved file MUST stay present");
+        assert_eq!(pres_repl, "present", "replaced file MUST stay present");
+    }
+
+    #[test]
+    fn rereview3_p1_4_commit_enforces_d10a_transitions_pending_ownership_and_same_content_auto_resolve()
+    {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let arch_root = dir.path().join("arch");
+        let bak_root = dir.path().join("bak");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+
+        let (fid1, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/d10a.jpg", b"d10a-payload-1");
+
+        // (a) Move: transition the active journal entry to `failed` in after_verified_before_remove_src.
+        //     Move MUST NOT delete source and MUST NOT overwrite `failed` with `committed`!
+        let fail_concurrently = |_src: &Path, _dst: &Path| {
+            let pending = db.verify_journal_pending_consistency().unwrap().pending_ids;
+            assert_eq!(pending.len(), 1);
+            db.update_journal_state(
+                pending[0],
+                JournalState::Failed,
+                None,
+                Some("concurrently failed by recovery"),
+            )
+            .unwrap();
+        };
+        let err_mv = db
+            .move_file_inner(
+                &V11MoveFileRequest {
+                    op_group_id: "mv-conc-fail",
+                    host_id: "pc-1",
+                    file_id: fid1,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: "2026/d10a.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_verified_before_remove_src: Some(&fail_concurrently),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_mv.contains("expected 'verified'"), "got: {err_mv}");
+        assert_eq!(
+            fs::read(hot_root.join("2026/d10a.jpg")).unwrap(),
+            b"d10a-payload-1",
+            "source MUST NOT be deleted when journal was transitioned to failed"
+        );
+        let failed_ids_a = db.list_failed_journal_ids_by_group("mv-conc-fail").unwrap();
+        assert_eq!(failed_ids_a.len(), 1);
+        assert_eq!(
+            db.get_journal_entry(failed_ids_a[0]).unwrap().unwrap().state,
+            "failed"
+        );
+
+        // (b) Same-content retry of Move succeeds -> old failed row MUST auto-resolve to 'resolved',
+        //     while a DIFFERENT-content failed row for the same dst stays 'failed'!
+        let diff_failed_id = db
+            .insert_journal_entry(&JournalEntryInput {
+                op_group_id: "mv-diff-content".into(),
+                op_type: JournalOpType::Move,
+                state: JournalState::Failed,
+                host_id: Some("pc-1".into()),
+                asset_id: None,
+                file_id: None,
+                src_storage_id: Some("hot_1".into()),
+                src_rel_path: Some("2026/other.jpg".into()),
+                dst_storage_id: Some("arch_1".into()),
+                dst_rel_path: Some("2026/d10a.jpg".into()),
+                expected_algo: Some("blake3".into()),
+                expected_hash: Some("0000_different_expected_hash".into()),
+                actual_hash: None,
+                byte_size: Some(99),
+                error_message: Some("prior differing content failure".into()),
+            })
+            .unwrap();
+
+        db.move_file(&V11MoveFileRequest {
+            op_group_id: "mv-retry-ok",
+            host_id: "pc-1",
+            file_id: fid1,
+            dst_storage_id: "arch_1",
+            dst_rel_path: "2026/d10a.jpg",
+            min_free_bytes: 0,
+            available_bytes_override: Some(1_000_000),
+            identity_req: IdentityRequirement::RequireVerified,
+            dry_run: false,
+        })
+        .unwrap();
+
+        assert_eq!(
+            db.get_journal_entry(failed_ids_a[0]).unwrap().unwrap().state,
+            "resolved",
+            "same-content prior failed Move MUST auto-resolve"
+        );
+        assert_eq!(
+            db.get_journal_entry(diff_failed_id).unwrap().unwrap().state,
+            "failed",
+            "differing-content prior failed Move MUST stay failed"
+        );
+
+        // (c) Backup: fail on tmp verification AND fail on DB insert trigger -> retry succeeds ->
+        //     both same-content prior failed Backup rows auto-resolve!
+        let (fid2, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/bak_retry.jpg", b"bak-retry-data");
+        let corrupt_tmp = |tmp_path: &Path, _dst_root: &Path| {
+            fs::write(tmp_path, b"corrupted-data").unwrap();
+        };
+        assert!(db
+            .backup_file_inner(
+                &V11BackupFileRequest {
+                    op_group_id: "bak-fail-1",
+                    host_id: "pc-1",
+                    file_id: fid2,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/bak_retry.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_copied_before_verify: Some(&corrupt_tmp),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        let bak_fail_1 = db.list_failed_journal_ids_by_group("bak-fail-1").unwrap()[0];
+
+        // Trigger a DB registration failure during Backup commit, then drop trigger and retry.
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_bak_insert BEFORE INSERT ON files
+                 WHEN NEW.role = 'backup' BEGIN
+                     SELECT RAISE(ABORT, 'injected backup db insert failure');
+                 END;",
+            )
+            .unwrap();
+        assert!(db
+            .backup_file(&V11BackupFileRequest {
+                op_group_id: "bak-fail-2",
+                host_id: "pc-1",
+                file_id: fid2,
+                dst_storage_id: "bak_1",
+                dst_rel_path: "2026/bak_retry.jpg",
+                dst_sealed: false,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        db.conn
+            .execute_batch("DROP TRIGGER fail_bak_insert;")
+            .unwrap();
+        let bak_fail_2 = db.list_failed_journal_ids_by_group("bak-fail-2").unwrap()[0];
+
+        db.backup_file(&V11BackupFileRequest {
+            op_group_id: "bak-retry-ok",
+            host_id: "pc-1",
+            file_id: fid2,
+            dst_storage_id: "bak_1",
+            dst_rel_path: "2026/bak_retry.jpg",
+            dst_sealed: false,
+            min_free_bytes: 0,
+            available_bytes_override: Some(1_000_000),
+            identity_req: IdentityRequirement::RequireVerified,
+            dry_run: false,
+        })
+        .unwrap();
+
+        assert_eq!(
+            db.get_journal_entry(bak_fail_1).unwrap().unwrap().state,
+            "resolved"
+        );
+        assert_eq!(
+            db.get_journal_entry(bak_fail_2).unwrap().unwrap().state,
+            "resolved"
+        );
+    }
+
+    #[test]
+    fn rereview3_p1_5_volume_swap_never_deletes_same_named_file_on_swapped_volume() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+        let bak_stashed = dir.path().join("bak_stashed");
+        let arch_root = dir.path().join("arch");
+        let arch_stashed = dir.path().join("arch_stashed");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+
+        let (fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/swap.jpg", b"swap-src-bytes");
+
+        // (a) Backup: swap bak_root to a different volume with an innocent file at the SAME tmp_path!
+        let saved_bak_tmp = std::cell::RefCell::new(PathBuf::new());
+        let bak_root_c = bak_root.clone();
+        let bak_stashed_c = bak_stashed.clone();
+        let swap_bak_hook = |tmp_path: &Path, _dst_path: &Path| {
+            *saved_bak_tmp.borrow_mut() = tmp_path.to_path_buf();
+            fs::rename(&bak_root_c, &bak_stashed_c).unwrap();
+            fs::create_dir_all(tmp_path.parent().unwrap()).unwrap();
+            write_volume_id_marker(&bak_root_c, "vol-other-bak").unwrap();
+            fs::write(tmp_path, b"innocent-file-on-swapped-bak").unwrap();
+        };
+
+        assert!(db
+            .backup_file_inner(
+                &V11BackupFileRequest {
+                    op_group_id: "bak-swap-preserve-tmp",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/swap.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_verify_before_publish: Some(&swap_bak_hook),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        let bak_tmp_path = saved_bak_tmp.into_inner();
+        assert_eq!(
+            fs::read(&bak_tmp_path).unwrap(),
+            b"innocent-file-on-swapped-bak",
+            "Backup MUST NEVER delete same-named file on swapped volume"
+        );
+        let bak_fail_id = db
+            .list_failed_journal_ids_by_group("bak-swap-preserve-tmp")
+            .unwrap()[0];
+        let bak_jrow = db.get_journal_entry(bak_fail_id).unwrap().unwrap();
+        assert!(
+            bak_jrow
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("uncleaned_tmp="),
+            "unverified tmp name MUST be recorded in error_message: {:?}",
+            bak_jrow.error_message
+        );
+
+        // (b) Move: swap arch_root to a different volume with an innocent file at the SAME tmp_path!
+        let saved_mv_tmp = std::cell::RefCell::new(PathBuf::new());
+        let arch_root_c = arch_root.clone();
+        let arch_stashed_c = arch_stashed.clone();
+        let swap_arch_hook = |tmp_path: &Path, _dst_path: &Path| {
+            *saved_mv_tmp.borrow_mut() = tmp_path.to_path_buf();
+            fs::rename(&arch_root_c, &arch_stashed_c).unwrap();
+            fs::create_dir_all(tmp_path.parent().unwrap()).unwrap();
+            write_volume_id_marker(&arch_root_c, "vol-other-arch").unwrap();
+            fs::write(tmp_path, b"innocent-file-on-swapped-arch").unwrap();
+        };
+
+        assert!(db
+            .move_file_inner(
+                &V11MoveFileRequest {
+                    op_group_id: "mv-swap-preserve-tmp",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "arch_1",
+                    dst_rel_path: "2026/swap.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_verify_before_publish: Some(&swap_arch_hook),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        let mv_tmp_path = saved_mv_tmp.into_inner();
+        assert_eq!(
+            fs::read(&mv_tmp_path).unwrap(),
+            b"innocent-file-on-swapped-arch",
+            "Move MUST NEVER delete same-named file on swapped volume"
+        );
+        assert_eq!(
+            fs::read(hot_root.join("2026/swap.jpg")).unwrap(),
+            b"swap-src-bytes"
+        );
+    }
+
+    #[test]
+    fn rereview3_p2_6_copied_transition_failure_cleans_owned_tmp_in_backup_and_move() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+        let arch_root = dir.path().join("arch");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "arch_1",
+            &arch_root,
+            StorageTier::Archive,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-arch-1",
+        );
+
+        let (fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/copfail.jpg", b"copied-fail-data");
+
+        // Abort ONLY transitions to `copied` via SQLite trigger.
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_copied_transition BEFORE UPDATE ON journal_history
+                 WHEN NEW.state = 'copied' BEGIN
+                     SELECT RAISE(ABORT, 'injected copied state failure');
+                 END;",
+            )
+            .unwrap();
+
+        assert!(db
+            .backup_file(&V11BackupFileRequest {
+                op_group_id: "bak-copied-fail",
+                host_id: "pc-1",
+                file_id: fid,
+                dst_storage_id: "bak_1",
+                dst_rel_path: "2026/copfail.jpg",
+                dst_sealed: false,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+
+        assert!(db
+            .move_file(&V11MoveFileRequest {
+                op_group_id: "mv-copied-fail",
+                host_id: "pc-1",
+                file_id: fid,
+                dst_storage_id: "arch_1",
+                dst_rel_path: "2026/copfail.jpg",
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+
+        // Source MUST be intact, ZERO `.wingpv-tmp-*` files may remain in either destination,
+        // and journal_pending MUST be 0 with consistent failed history!
+        assert_eq!(
+            fs::read(hot_root.join("2026/copfail.jpg")).unwrap(),
+            b"copied-fail-data"
+        );
+        for d in [bak_root.join("2026"), arch_root.join("2026")] {
+            if d.exists() {
+                let leftover: Vec<_> = fs::read_dir(&d)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with(".wingpv-tmp-"))
+                    .collect();
+                assert!(leftover.is_empty(), "leftover tmp files in {}: {leftover:?}", d.display());
+            }
+        }
         assert_eq!(db.count_pending_journal().unwrap(), 0);
         assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
     }

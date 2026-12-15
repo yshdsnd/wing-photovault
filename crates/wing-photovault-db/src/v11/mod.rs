@@ -288,7 +288,7 @@ fn has_any_sidecar(path: &Path) -> DbResult<bool> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -300,7 +300,7 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn from_metadata(meta: &Metadata) -> Option<Self> {
+    pub(crate) fn from_metadata(meta: &Metadata) -> Option<Self> {
         if !meta.is_file() {
             return None;
         }
