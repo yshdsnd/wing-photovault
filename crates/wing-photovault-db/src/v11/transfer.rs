@@ -392,24 +392,14 @@ fn stream_copy_to_tmp(src_path: &Path, tmp_path: &Path) -> DbResult<()> {
     Ok(())
 }
 
-/// Returns `true` if `a` and `b` both exist and refer to the exact same underlying file
-/// (e.g., case-only path alias on Windows/macOS, hard link, or aliased storage mount).
+/// Returns `true` if `a` and `b` both exist and refer to the exact same underlying physical file
+/// (including NTFS hard links, case-only aliases, junctions, symlinks, and Unix `(dev, ino)`
+/// hard links) using OS file identity comparison (`same_file::is_same_file`).
 fn is_same_physical_file(a: &Path, b: &Path) -> DbResult<bool> {
     if !a.try_exists()? || !b.try_exists()? {
         return Ok(false);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let ma = fs::metadata(a)?;
-        let mb = fs::metadata(b)?;
-        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
-            return Ok(true);
-        }
-    }
-    let ca = fs::canonicalize(a)?;
-    let cb = fs::canonicalize(b)?;
-    Ok(ca == cb)
+    Ok(same_file::is_same_file(a, b)?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -902,6 +892,13 @@ impl V11Database {
                 match publish_tmp_exclusively(&tmp_path, &dst_path)? {
                     PublishOutcome::Published => {}
                     PublishOutcome::AlreadyExists => {
+                        if is_same_physical_file(&src_path, &dst_path)? {
+                            return Err(DbError::InvalidInput(format!(
+                                "refusing backup: concurrently appeared destination '{}' is the same physical file as source '{}'",
+                                dst_path.display(),
+                                src_path.display()
+                            )));
+                        }
                         let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
                         observed_actual_hash = Some(dst_hash.clone());
                         if dst_size != src.byte_size || dst_hash != src.hash_hex {
@@ -916,6 +913,30 @@ impl V11Database {
                         }
                     }
                 }
+
+                // Always verify the final published destination file on disk (guards against
+                // post-verify mutation before publish and non-hardlink fallback copy corruption)
+                // and confirm it is an independent physical copy (never a hard link to source).
+                if is_same_physical_file(&src_path, &dst_path)? {
+                    return Err(DbError::InvalidInput(format!(
+                        "refusing backup: published destination '{}' is the same physical file as source '{}'",
+                        dst_path.display(),
+                        src_path.display()
+                    )));
+                }
+                let (final_dst_size, final_dst_hash) =
+                    hash_file_with_algo(&dst_path, src.hash_algo)?;
+                observed_actual_hash = Some(final_dst_hash.clone());
+                if final_dst_size != src.byte_size || final_dst_hash != src.hash_hex {
+                    return Err(DbError::InvalidInput(format!(
+                        "backup final destination verification hash mismatch at '{}': expected {}:{}, got {}:{}",
+                        dst_path.display(),
+                        src.byte_size,
+                        src.hash_hex,
+                        final_dst_size,
+                        final_dst_hash
+                    )));
+                }
                 self.update_journal_state(
                     journal_id,
                     JournalState::Verified,
@@ -923,7 +944,15 @@ impl V11Database {
                     None,
                 )?;
             } else {
-                // Destination exists (or appeared concurrently after pre-check): MUST re-measure!
+                // Destination exists (or appeared concurrently after pre-check): MUST confirm it is
+                // an independent physical file AND re-measure its actual content!
+                if is_same_physical_file(&src_path, &dst_path)? {
+                    return Err(DbError::InvalidInput(format!(
+                        "refusing backup: destination '{}' is the same physical file as source '{}'",
+                        dst_path.display(),
+                        src_path.display()
+                    )));
+                }
                 let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
                 observed_actual_hash = Some(dst_hash.clone());
                 if dst_size != src.byte_size || dst_hash != src.hash_hex {
@@ -1596,6 +1625,13 @@ impl V11Database {
                 match publish_tmp_exclusively(&tmp_path, &dst_path)? {
                     PublishOutcome::Published => {}
                     PublishOutcome::AlreadyExists => {
+                        if is_same_physical_file(&src_path, &dst_path)? {
+                            return Err(DbError::InvalidInput(format!(
+                                "refusing move: concurrently appeared destination '{}' is the same physical file as source '{}'",
+                                dst_path.display(),
+                                src_path.display()
+                            )));
+                        }
                         let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
                         observed_actual_hash = Some(dst_hash.clone());
                         if dst_size != src.byte_size || dst_hash != src.hash_hex {
@@ -1610,7 +1646,30 @@ impl V11Database {
                         }
                     }
                 }
+                if is_same_physical_file(&src_path, &dst_path)? {
+                    return Err(DbError::InvalidInput(format!(
+                        "refusing move: published destination '{}' is the same physical file as source '{}'",
+                        dst_path.display(),
+                        src_path.display()
+                    )));
+                }
+                let (pub_dst_size, pub_dst_hash) =
+                    hash_file_with_algo(&dst_path, src.hash_algo)?;
+                observed_actual_hash = Some(pub_dst_hash.clone());
+                if pub_dst_size != src.byte_size || pub_dst_hash != src.hash_hex {
+                    return Err(DbError::InvalidInput(format!(
+                        "move published destination verification hash mismatch (source preserved): expected {}:{}, got {}:{}",
+                        src.byte_size, src.hash_hex, pub_dst_size, pub_dst_hash
+                    )));
+                }
             } else {
+                if is_same_physical_file(&src_path, &dst_path)? {
+                    return Err(DbError::InvalidInput(format!(
+                        "refusing move: destination '{}' is the same physical file as source '{}'",
+                        dst_path.display(),
+                        src_path.display()
+                    )));
+                }
                 let (dst_size, dst_hash) = hash_file_with_algo(&dst_path, src.hash_algo)?;
                 observed_actual_hash = Some(dst_hash.clone());
                 if dst_size != src.byte_size || dst_hash != src.hash_hex {
@@ -3153,5 +3212,199 @@ mod tests {
             "error_message should record commit failure: {:?}",
             jrow.error_message
         );
+    }
+
+    #[test]
+    fn rereview_p1_1_backup_rejects_hardlink_to_source_while_accepting_independent_identical_copy()
+    {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+
+        let (fid, _, hash) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/hl.jpg", b"original-hl-data");
+        let src_path = hot_root.join("2026/hl.jpg");
+        let dst_path = bak_root.join("2026/hl.jpg");
+        fs::create_dir_all(dst_path.parent().unwrap()).unwrap();
+
+        // 1. Pre-existing hard link to source at destination -> MUST be rejected (dry_run & real)!
+        fs::hard_link(&src_path, &dst_path).unwrap();
+        for dry in [true, false] {
+            let err = db
+                .backup_file(&V11BackupFileRequest {
+                    op_group_id: "bak-hl-pre",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/hl.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("same physical file"), "got: {err}");
+        }
+        assert_eq!(db.scan_file_count("bak_1").unwrap(), 0);
+        fs::remove_file(&dst_path).unwrap();
+
+        // 2. Concurrent hard link appearing right after Planned -> MUST be rejected & journal failed!
+        let src_for_hook = src_path.clone();
+        let hl_race_hook = move |_src_root: &Path, dst_root: &Path| {
+            let p = dst_root.join("2026/hl.jpg");
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::hard_link(&src_for_hook, &p).unwrap();
+        };
+        let err_race = db
+            .backup_file_inner(
+                &V11BackupFileRequest {
+                    op_group_id: "bak-hl-race",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/hl.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_planned: Some(&hl_race_hook),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_race.contains("same physical file"), "got: {err_race}");
+        assert_eq!(db.scan_file_count("bak_1").unwrap(), 0);
+        assert_eq!(db.list_failed_journal_ids_by_group("bak-hl-race").unwrap().len(), 1);
+        fs::remove_file(&dst_path).unwrap();
+
+        // 3. Independent file with identical content -> MUST succeed and remain independent of source!
+        fs::write(&dst_path, b"original-hl-data").unwrap();
+        let ok = db
+            .backup_file(&V11BackupFileRequest {
+                op_group_id: "bak-independent-same",
+                host_id: "pc-1",
+                file_id: fid,
+                dst_storage_id: "bak_1",
+                dst_rel_path: "2026/hl.jpg",
+                dst_sealed: false,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(ok.already_present_identical);
+        assert_eq!(ok.hash_hex, hash);
+        assert_eq!(db.scan_file_count("bak_1").unwrap(), 1);
+        // Overwriting source MUST NOT alter the independent backup file!
+        fs::write(&src_path, b"mutated-src-only").unwrap();
+        assert_eq!(fs::read(&dst_path).unwrap(), b"original-hl-data");
+    }
+
+    #[test]
+    fn rereview_p1_2_backup_verifies_published_dst_and_fails_with_actual_hash_if_tmp_mutated_before_publish()
+    {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+
+        let (fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/ver.jpg", b"original");
+
+        // Mutate the verified temp file to same-length different bytes RIGHT BEFORE publish!
+        let mutate_tmp_hook = |tmp_path: &Path, _dst_path: &Path| {
+            fs::write(tmp_path, b"modified").unwrap();
+        };
+
+        let err = db
+            .backup_file_inner(
+                &V11BackupFileRequest {
+                    op_group_id: "bak-postpub-verify",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/ver.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_verify_before_publish: Some(&mutate_tmp_hook),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hash mismatch"), "got: {err}");
+
+        // Source MUST be intact, backup catalog MUST have 0 files, and journal MUST be `failed`
+        // with `actual_hash` equal to the measured hash of "modified"!
+        assert_eq!(fs::read(hot_root.join("2026/ver.jpg")).unwrap(), b"original");
+        assert_eq!(db.scan_file_count("bak_1").unwrap(), 0);
+        let (_, modified_hash) =
+            hash_file_with_algo(&bak_root.join("2026/ver.jpg"), HashAlgorithm::Blake3).unwrap();
+        let failed = db
+            .list_failed_journal_ids_by_group("bak-postpub-verify")
+            .unwrap();
+        assert_eq!(failed.len(), 1);
+        let jrow = db.get_journal_entry(failed[0]).unwrap().unwrap();
+        assert_eq!(jrow.state, "failed");
+        assert_eq!(jrow.actual_hash.as_deref(), Some(modified_hash.as_str()));
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
+        assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
     }
 }

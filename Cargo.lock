@@ -1322,6 +1322,7 @@ dependencies = [
  "chrono",
  "regex",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
