@@ -528,6 +528,44 @@ struct TransferTestHooks<'a> {
 // ---------------------------------------------------------------------------
 
 impl V11Database {
+    /// Re-verify live host mount & volume identity mid-operation and confirm neither the mounted
+    /// `root_path` nor the expected `volume_id` changed since operation start.
+    #[allow(clippy::too_many_arguments)]
+    fn reverify_expected_mount_live(
+        &self,
+        storage_id: &str,
+        host_id: &str,
+        policy: V11StoragePolicy,
+        identity_req: IdentityRequirement,
+        sealed: bool,
+        expected_root: &Path,
+        expected_volume_id: Option<&str>,
+    ) -> DbResult<()> {
+        let assess = self.verify_live_for_operation(
+            storage_id,
+            host_id,
+            policy,
+            identity_req,
+            sealed,
+            false,
+        )?;
+        if assess.root_path.as_deref() != Some(expected_root) {
+            return Err(DbError::InvalidInput(format!(
+                "refusing operation: storage '{storage_id}' mount root changed mid-operation on host '{host_id}' (expected '{}', got {:?})",
+                expected_root.display(),
+                assess.root_path
+            )));
+        }
+        if assess.storage.volume_id.as_deref() != expected_volume_id {
+            return Err(DbError::InvalidInput(format!(
+                "refusing operation: storage '{storage_id}' expected volume_id changed mid-operation (expected {:?}, got {:?})",
+                expected_volume_id,
+                assess.storage.volume_id
+            )));
+        }
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // 1. Backup Candidates & Host-Verified Safe Backup
     // -----------------------------------------------------------------------
@@ -721,6 +759,7 @@ impl V11Database {
             ))
         })?;
         let dst_sk = dst_assess.storage.storage_key;
+        let dst_expected_vid = dst_assess.storage.volume_id.clone();
 
         // 2. Verify source file exists and matches cataloged size + hash.
         let src_path = src_root.join(&src.rel_path);
@@ -888,6 +927,21 @@ impl V11Database {
                     hook(&tmp_path, &dst_path);
                 }
 
+                // Re-verify destination mount & volume identity RIGHT BEFORE publish so a volume
+                // swap after tmp hashing can NEVER publish onto or accept files from another disk!
+                if let Err(live_err) = self.reverify_expected_mount_live(
+                    req.dst_storage_id,
+                    req.host_id,
+                    V11StoragePolicy::BackupWrite,
+                    req.identity_req,
+                    req.dst_sealed,
+                    &dst_root,
+                    dst_expected_vid.as_deref(),
+                ) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(live_err);
+                }
+
                 // Publish atomically WITHOUT ever overwriting an existing destination.
                 match publish_tmp_exclusively(&tmp_path, &dst_path)? {
                     PublishOutcome::Published => {}
@@ -937,6 +991,16 @@ impl V11Database {
                         final_dst_hash
                     )));
                 }
+                // Re-verify destination mount & volume identity RIGHT BEFORE transitioning to Verified.
+                self.reverify_expected_mount_live(
+                    req.dst_storage_id,
+                    req.host_id,
+                    V11StoragePolicy::BackupWrite,
+                    req.identity_req,
+                    req.dst_sealed,
+                    &dst_root,
+                    dst_expected_vid.as_deref(),
+                )?;
                 self.update_journal_state(
                     journal_id,
                     JournalState::Verified,
@@ -965,6 +1029,16 @@ impl V11Database {
                         dst_hash
                     )));
                 }
+                // Re-verify destination mount & volume identity RIGHT BEFORE transitioning to Verified.
+                self.reverify_expected_mount_live(
+                    req.dst_storage_id,
+                    req.host_id,
+                    V11StoragePolicy::BackupWrite,
+                    req.identity_req,
+                    req.dst_sealed,
+                    &dst_root,
+                    dst_expected_vid.as_deref(),
+                )?;
                 self.update_journal_state(
                     journal_id,
                     JournalState::Verified,
@@ -1454,6 +1528,7 @@ impl V11Database {
             ))
         })?;
         let dst_sk = dst_assess.storage.storage_key;
+        let dst_expected_vid = dst_assess.storage.volume_id.clone();
 
         // 2. Verify source file exists and matches cataloged size + hash (reject external edit).
         let src_path = src_root.join(&src.rel_path);
@@ -1621,6 +1696,20 @@ impl V11Database {
                     hook(&tmp_path, &dst_path);
                 }
 
+                // Re-verify destination mount & volume identity RIGHT BEFORE publish!
+                if let Err(live_err) = self.reverify_expected_mount_live(
+                    req.dst_storage_id,
+                    req.host_id,
+                    V11StoragePolicy::TierMove,
+                    req.identity_req,
+                    false,
+                    &dst_root,
+                    dst_expected_vid.as_deref(),
+                ) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(live_err);
+                }
+
                 // Publish atomically WITHOUT ever overwriting an existing destination.
                 match publish_tmp_exclusively(&tmp_path, &dst_path)? {
                     PublishOutcome::Published => {}
@@ -1683,6 +1772,17 @@ impl V11Database {
                     )));
                 }
             }
+
+            // Re-verify destination mount & volume identity RIGHT BEFORE transitioning to Verified!
+            self.reverify_expected_mount_live(
+                req.dst_storage_id,
+                req.host_id,
+                V11StoragePolicy::TierMove,
+                req.identity_req,
+                false,
+                &dst_root,
+                dst_expected_vid.as_deref(),
+            )?;
 
             self.update_journal_state(
                 journal_id,
@@ -3404,6 +3504,104 @@ mod tests {
         let jrow = db.get_journal_entry(failed[0]).unwrap().unwrap();
         assert_eq!(jrow.state, "failed");
         assert_eq!(jrow.actual_hash.as_deref(), Some(modified_hash.as_str()));
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
+        assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
+    }
+
+    #[test]
+    fn rereview2_p1_backup_rejects_volume_swap_before_publish_even_with_identical_content() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let bak_root = dir.path().join("bak");
+        let bak_stashed = dir.path().join("bak_original_vol_stashed");
+
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage_with_marker(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+
+        let (fid, _, _) =
+            seed_file_on_disk_and_db(&db, "hot_1", &hot_root, "2026/x.jpg", b"identical-payload");
+
+        // Right before publish, swap bak_root out to bak_stashed and place a DIFFERENT volume
+        // (`vol-other-2`) at the exact same mount path containing an identical `2026/x.jpg`!
+        let bak_root_for_hook = bak_root.clone();
+        let bak_stashed_for_hook = bak_stashed.clone();
+        let swap_volume_hook = move |_tmp_path: &Path, dst_path: &Path| {
+            fs::rename(&bak_root_for_hook, &bak_stashed_for_hook).unwrap();
+            fs::create_dir_all(dst_path.parent().unwrap()).unwrap();
+            write_volume_id_marker(&bak_root_for_hook, "vol-other-2").unwrap();
+            fs::write(dst_path, b"identical-payload").unwrap();
+        };
+
+        let err = db
+            .backup_file_inner(
+                &V11BackupFileRequest {
+                    op_group_id: "bak-vol-swap",
+                    host_id: "pc-1",
+                    file_id: fid,
+                    dst_storage_id: "bak_1",
+                    dst_rel_path: "2026/x.jpg",
+                    dst_sealed: false,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &TransferTestHooks {
+                    after_verify_before_publish: Some(&swap_volume_hook),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.to_lowercase().contains("mismatch"), "got: {err}");
+
+        // Source and swapped-volume files MUST both remain intact; bak_1 MUST have 0 present files;
+        // journal MUST be 'failed' (NOT 'committed') with 0 pending references!
+        assert_eq!(
+            fs::read(hot_root.join("2026/x.jpg")).unwrap(),
+            b"identical-payload"
+        );
+        assert_eq!(
+            fs::read(bak_root.join("2026/x.jpg")).unwrap(),
+            b"identical-payload"
+        );
+        assert!(!bak_stashed.join("2026/x.jpg").exists());
+        assert_eq!(db.scan_file_count("bak_1").unwrap(), 0);
+        let committed: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM journal_history WHERE op_group_id = 'bak-vol-swap' AND state = 'committed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, 0);
+        assert_eq!(
+            db.list_failed_journal_ids_by_group("bak-vol-swap")
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(db.count_pending_journal().unwrap(), 0);
         assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
     }
