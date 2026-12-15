@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use crate::error::{DbError, DbResult};
 use crate::v11::schema::read_and_validate_catalog_generation;
-use crate::v11::time::now_utc_ns;
+use crate::v11::time::{
+    now_utc_ns, validate_capture_subsec, validate_offset_minutes, TimeFieldLocation,
+};
 use crate::v11::V11Database;
 
 /// Full row from v11 `assets` (also serialized losslessly into `asset_redirects.snapshot_json`).
@@ -206,7 +208,13 @@ fn row_to_redirect(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRedirectRow> 
 }
 
 impl V11Database {
-    /// Create a new live Asset with a required non-empty `public_id` (UUIDv7 by default).
+    /// Create a new live Asset on the normal product write path with a required non-empty
+    /// `public_id` (UUIDv7 by default).
+    ///
+    /// Enforces D3b validation on `captured_subsec` (rejects empty string, non-digits, >9 digits;
+    /// preserves leading zeros) and `captured_offset_minutes` (`-1439..=1439`) before inserting.
+    /// Legacy/migration paths that must preserve unvalidated raw v10 text are separate from this
+    /// normal creation API.
     ///
     /// SQLite's `protect_alias` trigger automatically rejects reusing any `public_id` or `id`
     /// reserved in `asset_redirects`.
@@ -221,6 +229,21 @@ impl V11Database {
                 pid.clone()
             }
             None => Uuid::now_v7().to_string(),
+        };
+        let validated_subsec = validate_capture_subsec(
+            input.captured_subsec.as_deref(),
+            &TimeFieldLocation::new("assets", "captured_subsec", &public_id),
+        )?;
+        let validated_offset = match input.captured_offset_minutes {
+            Some(off) => Some(validate_offset_minutes(
+                off,
+                Some(&TimeFieldLocation::new(
+                    "assets",
+                    "captured_offset_minutes",
+                    &public_id,
+                )),
+            )?),
+            None => None,
         };
         let pick_status = input
             .pick_status
@@ -239,8 +262,8 @@ impl V11Database {
             params![
                 public_id,
                 input.captured_at,
-                input.captured_subsec,
-                input.captured_offset_minutes,
+                validated_subsec,
+                validated_offset,
                 input.camera_make,
                 input.camera_model,
                 input.lens_model,
@@ -443,6 +466,7 @@ impl V11Database {
                 (0u64, 0u64)
             }
             Some(old_asset_id) => {
+                ensure_no_pending_journal_for_content(&tx, content_id, old_asset_id)?;
                 let files_cnt: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM files WHERE content_id = ?1 AND asset_id = ?2",
                     params![content_id, old_asset_id],
@@ -508,6 +532,17 @@ impl V11Database {
             }
             return Err(DbError::InvalidInput(format!(
                 "file #{file_id} (content #{content_id}) is already bound to asset #{cur_a}; move the content atomically via assign_content_to_asset"
+            )));
+        }
+
+        let pending_file_refs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM journal_pending WHERE file_id = ?1",
+            params![file_id],
+            |r| r.get(0),
+        )?;
+        if pending_file_refs > 0 {
+            return Err(DbError::InvalidInput(format!(
+                "refusing to bind file #{file_id}: {pending_file_refs} pending journal operation(s) still reference it"
             )));
         }
 
@@ -701,20 +736,25 @@ impl V11Database {
             }
         }
 
-        // 3. Refuse if any pending journal operation references source.
+        // 3. Refuse if any pending journal operation references source directly (asset_id)
+        //    OR references any confirmed file copy belonging to source (file_id only).
         let pending_refs: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM journal_pending WHERE asset_id = ?1",
+            "SELECT COUNT(*) FROM journal_pending jp
+             WHERE jp.asset_id = ?1
+                OR jp.file_id IN (SELECT id FROM files WHERE asset_id = ?1)",
             params![source.id],
             |r| r.get(0),
         )?;
         if pending_refs > 0 {
             return Err(DbError::InvalidInput(format!(
-                "refusing merge of asset #{}: {} pending journal operation(s) still reference it",
+                "refusing merge of asset #{}: {} pending journal operation(s) still reference it or its files",
                 source.id, pending_refs
             )));
         }
 
-        // 4. Lossless named-column JSON snapshot of source before deletion.
+        // 4. Lossless named-column JSON snapshot of source before deletion
+        //    (reject non-finite REAL values that serde_json would silently turn into JSON null).
+        validate_finite_real_fields(&source)?;
         let snapshot_json = serde_json::to_string(&source).map_err(|e| {
             DbError::InvalidInput(format!("failed to serialize source asset snapshot: {e}"))
         })?;
@@ -775,6 +815,52 @@ fn load_asset_overrides(
     Ok(map)
 }
 
+fn ensure_no_pending_journal_for_content(
+    tx: &Transaction<'_>,
+    content_id: i64,
+    asset_id: i64,
+) -> DbResult<()> {
+    let pending_refs: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM journal_pending jp
+         WHERE (jp.file_id IS NOT NULL AND jp.file_id IN (
+                   SELECT id FROM files WHERE content_id = ?1 AND asset_id = ?2
+               ))
+            OR (jp.file_id IS NULL AND jp.asset_id = ?2)",
+        params![content_id, asset_id],
+        |r| r.get(0),
+    )?;
+    if pending_refs > 0 {
+        return Err(DbError::InvalidInput(format!(
+            "refusing membership change for content #{content_id} (asset #{asset_id}): {pending_refs} pending journal operation(s) still reference its confirmed file(s) or asset"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_finite_real_fields(asset: &V11AssetRow) -> DbResult<()> {
+    let real_fields: [(&str, Option<f64>); 8] = [
+        ("focal_length_mm", asset.focal_length_mm),
+        ("focal_length_35mm", asset.focal_length_35mm),
+        ("f_number", asset.f_number),
+        ("shutter_speed_s", asset.shutter_speed_s),
+        ("exposure_bias", asset.exposure_bias),
+        ("gps_lat", asset.gps_lat),
+        ("gps_lon", asset.gps_lon),
+        ("fps", asset.fps),
+    ];
+    for (col, val) in real_fields {
+        if let Some(v) = val {
+            if !v.is_finite() {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing lossy snapshot for asset #{}: non-finite REAL value ({v}) in assets.{col} cannot be represented losslessly in snapshot_json",
+                    asset.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unlink_content_in_tx(tx: &Transaction<'_>, content_id: i64) -> DbResult<UnlinkContentReport> {
     let content_exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM contents WHERE id = ?1)",
@@ -803,6 +889,8 @@ fn unlink_content_in_tx(tx: &Transaction<'_>, content_id: i64) -> DbResult<Unlin
             new_catalog_generation: gen,
         });
     };
+
+    ensure_no_pending_journal_for_content(tx, content_id, old_asset_id)?;
 
     // 1. Clear `chosen` first.
     tx.execute(
@@ -1246,5 +1334,217 @@ mod tests {
                 .unwrap();
             assert_eq!(aid, Some(a1.id), "file #{fid} was not rolled back");
         }
+    }
+
+    #[test]
+    fn review_item1_pending_journal_blocks_move_unlink_and_file_only_merge_until_completed() {
+        let db = V11Database::create_in_memory().unwrap();
+        let sk = seed_storage(&db, "hot_1");
+        let a = db.create_asset(&CreateAssetInput::default()).unwrap();
+        let b = db.create_asset(&CreateAssetInput::default()).unwrap();
+        let c = seed_content(&db, "pend1111");
+
+        db.assign_content_to_asset(c, a.id).unwrap();
+        let f = seed_file(&db, sk, "2026/pending.jpg", c, Some(a.id));
+        // Seed chosen so we verify chosen stays intact on refusal (`seed_content` already inserts content_metadata).
+        db.conn()
+            .execute(
+                "INSERT INTO chosen (asset_id, content_id) VALUES (?1, ?2)",
+                params![a.id, c],
+            )
+            .unwrap();
+
+        // Register a planned move in journal_history + journal_pending (asset_id=A, file_id=F).
+        db.conn()
+            .execute(
+                "INSERT INTO journal_history (op_group_id, op_type, state, asset_id, file_id, created_at, updated_at)
+                 VALUES ('g-move', 'move', 'planned', ?1, ?2, 1000, 1000)",
+                params![a.id, f],
+            )
+            .unwrap();
+        let jid1 = db.conn().last_insert_rowid();
+        db.conn()
+            .execute(
+                "INSERT INTO journal_pending (id, asset_id, file_id) VALUES (?1, ?2, ?3)",
+                params![jid1, a.id, f],
+            )
+            .unwrap();
+
+        let gen_before = db.catalog_generation().unwrap();
+
+        // Both move and unlink MUST be refused while pending journal references F.
+        assert!(db
+            .assign_content_to_asset(c, b.id)
+            .unwrap_err()
+            .to_string()
+            .contains("pending journal"));
+        assert!(db
+            .unlink_content_all_copies(c)
+            .unwrap_err()
+            .to_string()
+            .contains("pending journal"));
+        assert!(db
+            .unlink_single_file_copy(f)
+            .unwrap_err()
+            .to_string()
+            .contains("pending journal"));
+
+        // Membership, file asset_id, chosen, and catalog_generation must all be unchanged.
+        assert_eq!(db.get_content_asset(c).unwrap(), Some(a.id));
+        let f_asset: Option<i64> = db
+            .conn()
+            .query_row("SELECT asset_id FROM files WHERE id = ?1", [f], |r| r.get(0))
+            .unwrap();
+        assert_eq!(f_asset, Some(a.id));
+        let chosen_c: Option<i64> = db
+            .conn()
+            .query_row("SELECT content_id FROM chosen WHERE asset_id = ?1", [a.id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap();
+        assert_eq!(chosen_c, Some(c));
+        assert_eq!(db.catalog_generation().unwrap(), gen_before);
+
+        // Replace with a file_id-ONLY pending row (asset_id IS NULL): merge_assets MUST also refuse.
+        db.conn()
+            .execute(
+                "UPDATE journal_pending SET asset_id = NULL WHERE id = ?1",
+                params![jid1],
+            )
+            .unwrap();
+        assert!(db
+            .merge_assets(a.id, b.id)
+            .unwrap_err()
+            .to_string()
+            .contains("pending journal"));
+        assert_eq!(db.count_live_assets().unwrap(), 2);
+        assert_eq!(db.get_content_asset(c).unwrap(), Some(a.id));
+        assert_eq!(db.catalog_generation().unwrap(), gen_before);
+
+        // Complete the pending operation (terminal transition removes journal_pending row).
+        db.conn()
+            .execute("DELETE FROM journal_pending WHERE id = ?1", params![jid1])
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE journal_history SET state = 'committed', updated_at = 2000 WHERE id = ?1",
+                params![jid1],
+            )
+            .unwrap();
+
+        // Retrying move, unlink, and merge now succeeds cleanly!
+        let moved = db.assign_content_to_asset(c, b.id).unwrap();
+        assert_eq!(moved.files_cascaded, 1);
+        assert_eq!(db.get_content_asset(c).unwrap(), Some(b.id));
+
+        let unlinked = db.unlink_content_all_copies(c).unwrap();
+        assert_eq!(unlinked.files_unlinked, 1);
+        assert_eq!(db.get_content_asset(c).unwrap(), None);
+
+        let merged = db.merge_assets(a.id, b.id).unwrap();
+        assert_eq!(merged.target_asset_id, b.id);
+        assert_eq!(db.count_live_assets().unwrap(), 1);
+    }
+
+    #[test]
+    fn review_item2_create_asset_enforces_d3b_subsec_and_offset_validation() {
+        let db = V11Database::create_in_memory().unwrap();
+        let gen_before = db.catalog_generation().unwrap();
+
+        // Empty string, non-digits, whitespace, and >=10 digits MUST be rejected before INSERT.
+        for bad_subsec in ["", "12a", " 07", "07 ", "1234567890"] {
+            let err = db
+                .create_asset(&CreateAssetInput {
+                    captured_at: Some("2026-06-01T12:00:00".into()),
+                    captured_subsec: Some(bad_subsec.into()),
+                    ..Default::default()
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("captured_subsec"),
+                "expected captured_subsec error for '{bad_subsec}', got: {err}"
+            );
+        }
+
+        // Out-of-range offset MUST also be rejected before INSERT.
+        let err = db
+            .create_asset(&CreateAssetInput {
+                captured_offset_minutes: Some(1440),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("captured_offset_minutes"), "got: {err}");
+
+        // Live asset count and catalog_generation must be unchanged after all rejections.
+        assert_eq!(db.count_live_assets().unwrap(), 0);
+        assert_eq!(db.catalog_generation().unwrap(), gen_before);
+
+        // Valid leading-zero subsec and explicit UTC 0 offset MUST be preserved verbatim.
+        let ok_asset = db
+            .create_asset(&CreateAssetInput {
+                captured_at: Some("2026-06-01T12:00:00".into()),
+                captured_subsec: Some("007".into()),
+                captured_offset_minutes: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ok_asset.captured_subsec.as_deref(), Some("007"));
+        assert_eq!(ok_asset.captured_offset_minutes, Some(0));
+        assert_eq!(db.count_live_assets().unwrap(), 1);
+        assert_eq!(db.catalog_generation().unwrap(), gen_before + 1);
+    }
+
+    #[test]
+    fn review_item3_merge_rejects_non_finite_real_values_before_snapshot() {
+        let db = V11Database::create_in_memory().unwrap();
+        let sk = seed_storage(&db, "hot_1");
+        let src = db.create_asset(&CreateAssetInput::default()).unwrap();
+        let dst = db.create_asset(&CreateAssetInput::default()).unwrap();
+        let c = seed_content(&db, "inf99999");
+        db.assign_content_to_asset(c, src.id).unwrap();
+        let f = seed_file(&db, sk, "2026/inf.jpg", c, Some(src.id));
+
+        // Inject non-finite f64::INFINITY into assets.gps_lat (simulating corrupt/abnormal REAL).
+        db.conn()
+            .execute(
+                "UPDATE assets SET gps_lat = ?1 WHERE id = ?2",
+                params![f64::INFINITY, src.id],
+            )
+            .unwrap();
+
+        let gen_before = db.catalog_generation().unwrap();
+        let err = db.merge_assets(src.id, dst.id).unwrap_err().to_string();
+        assert!(
+            err.contains("gps_lat") && err.contains(&format!("#{}", src.id)),
+            "error must report column name and asset id, got: {err}"
+        );
+
+        // Also test NEG_INFINITY on another REAL column (focal_length_mm).
+        db.conn()
+            .execute(
+                "UPDATE assets SET gps_lat = NULL, focal_length_mm = ?1 WHERE id = ?2",
+                params![f64::NEG_INFINITY, src.id],
+            )
+            .unwrap();
+        let err2 = db.merge_assets(src.id, dst.id).unwrap_err().to_string();
+        assert!(
+            err2.contains("focal_length_mm") && err2.contains(&format!("#{}", src.id)),
+            "error must report column name and asset id, got: {err2}"
+        );
+
+        // Source row, membership, file asset_id, redirects, and catalog_generation must be unchanged.
+        assert_eq!(db.count_live_assets().unwrap(), 2);
+        assert!(db.resolve_asset_by_id(src.id).unwrap().unwrap().via_redirect.is_none());
+        assert_eq!(db.get_content_asset(c).unwrap(), Some(src.id));
+        let f_asset: Option<i64> = db
+            .conn()
+            .query_row("SELECT asset_id FROM files WHERE id = ?1", [f], |r| r.get(0))
+            .unwrap();
+        assert_eq!(f_asset, Some(src.id));
+        assert!(db.list_redirects_for_asset(dst.id).unwrap().is_empty());
+        assert_eq!(db.catalog_generation().unwrap(), gen_before);
     }
 }
