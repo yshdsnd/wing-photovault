@@ -677,6 +677,11 @@ impl V11Database {
             )));
         };
 
+        // 0. Refuse non-0/1 integer flag values on either source or target before conflict checks
+        //    or snapshot_json serialization (schema-v11.sql allows arbitrary INTEGER in is_favorite / hot_pinned).
+        validate_boolean_flag_columns(&tx, source.id)?;
+        validate_boolean_flag_columns(&tx, target.id)?;
+
         // 1. Refuse user curation conflicts (never silently discard source ratings/picks/flags).
         if source.rating != 0 && source.rating != target.rating {
             return Err(DbError::InvalidInput(format!(
@@ -833,6 +838,31 @@ fn ensure_no_pending_journal_for_content(
         return Err(DbError::InvalidInput(format!(
             "refusing membership change for content #{content_id} (asset #{asset_id}): {pending_refs} pending journal operation(s) still reference its confirmed file(s) or asset"
         )));
+    }
+    Ok(())
+}
+
+fn validate_boolean_flag_columns(tx: &Transaction<'_>, asset_id: i64) -> DbResult<()> {
+    let row: Option<(i64, i64, i64)> = tx
+        .query_row(
+            "SELECT legacy_protected, is_favorite, hot_pinned FROM assets WHERE id = ?1",
+            params![asset_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((legacy_protected, is_favorite, hot_pinned)) = row else {
+        return Ok(());
+    };
+    for (col, val) in [
+        ("legacy_protected", legacy_protected),
+        ("is_favorite", is_favorite),
+        ("hot_pinned", hot_pinned),
+    ] {
+        if val != 0 && val != 1 {
+            return Err(DbError::InvalidInput(format!(
+                "refusing merge for asset #{asset_id}: non-boolean integer value ({val}) in assets.{col} (expected 0 or 1)"
+            )));
+        }
     }
     Ok(())
 }
@@ -1538,6 +1568,116 @@ mod tests {
         // Source row, membership, file asset_id, redirects, and catalog_generation must be unchanged.
         assert_eq!(db.count_live_assets().unwrap(), 2);
         assert!(db.resolve_asset_by_id(src.id).unwrap().unwrap().via_redirect.is_none());
+        assert_eq!(db.get_content_asset(c).unwrap(), Some(src.id));
+        let f_asset: Option<i64> = db
+            .conn()
+            .query_row("SELECT asset_id FROM files WHERE id = ?1", [f], |r| r.get(0))
+            .unwrap();
+        assert_eq!(f_asset, Some(src.id));
+        assert!(db.list_redirects_for_asset(dst.id).unwrap().is_empty());
+        assert_eq!(db.catalog_generation().unwrap(), gen_before);
+    }
+
+    #[test]
+    fn rereview_merge_rejects_non_boolean_flag_values_on_source_or_target() {
+        let db = V11Database::create_in_memory().unwrap();
+        let sk = seed_storage(&db, "hot_1");
+        let src = db
+            .create_asset(&CreateAssetInput {
+                is_favorite: true,
+                hot_pinned: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let dst = db
+            .create_asset(&CreateAssetInput {
+                is_favorite: true,
+                hot_pinned: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let c = seed_content(&db, "flag7777");
+        db.assign_content_to_asset(c, src.id).unwrap();
+        let f = seed_file(&db, sk, "2026/flag.jpg", c, Some(src.id));
+
+        let gen_before = db.catalog_generation().unwrap();
+
+        // 1. Source is_favorite = 2 alone
+        db.conn()
+            .execute(
+                "UPDATE assets SET is_favorite = 2, hot_pinned = 1 WHERE id = ?1",
+                params![src.id],
+            )
+            .unwrap();
+        let err1 = db.merge_assets(src.id, dst.id).unwrap_err().to_string();
+        assert!(
+            err1.contains(&format!("#{}", src.id))
+                && err1.contains("is_favorite")
+                && err1.contains("2"),
+            "unexpected error: {err1}"
+        );
+
+        // 2. Source hot_pinned = -1 alone
+        db.conn()
+            .execute(
+                "UPDATE assets SET is_favorite = 1, hot_pinned = -1 WHERE id = ?1",
+                params![src.id],
+            )
+            .unwrap();
+        let err2 = db.merge_assets(src.id, dst.id).unwrap_err().to_string();
+        assert!(
+            err2.contains(&format!("#{}", src.id))
+                && err2.contains("hot_pinned")
+                && err2.contains("-1"),
+            "unexpected error: {err2}"
+        );
+
+        // Restore source to valid 0/1, then corrupt target individually.
+        db.conn()
+            .execute(
+                "UPDATE assets SET is_favorite = 1, hot_pinned = 1 WHERE id = ?1",
+                params![src.id],
+            )
+            .unwrap();
+
+        // 3. Target is_favorite = 2 alone
+        db.conn()
+            .execute(
+                "UPDATE assets SET is_favorite = 2, hot_pinned = 1 WHERE id = ?1",
+                params![dst.id],
+            )
+            .unwrap();
+        let err3 = db.merge_assets(src.id, dst.id).unwrap_err().to_string();
+        assert!(
+            err3.contains(&format!("#{}", dst.id))
+                && err3.contains("is_favorite")
+                && err3.contains("2"),
+            "unexpected error: {err3}"
+        );
+
+        // 4. Target hot_pinned = -1 alone
+        db.conn()
+            .execute(
+                "UPDATE assets SET is_favorite = 1, hot_pinned = -1 WHERE id = ?1",
+                params![dst.id],
+            )
+            .unwrap();
+        let err4 = db.merge_assets(src.id, dst.id).unwrap_err().to_string();
+        assert!(
+            err4.contains(&format!("#{}", dst.id))
+                && err4.contains("hot_pinned")
+                && err4.contains("-1"),
+            "unexpected error: {err4}"
+        );
+
+        // Verify source row, membership, file asset_id, redirects, and catalog_generation are unchanged.
+        assert_eq!(db.count_live_assets().unwrap(), 2);
+        assert!(db
+            .resolve_asset_by_id(src.id)
+            .unwrap()
+            .unwrap()
+            .via_redirect
+            .is_none());
         assert_eq!(db.get_content_asset(c).unwrap(), Some(src.id));
         let f_asset: Option<i64> = db
             .conn()
