@@ -248,6 +248,193 @@ fn row_to_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
     })
 }
 
+/// Verify inside an active write transaction that journal entry `id` is still in `'verified'`
+/// state and still owns its live `journal_pending` row (matching `expected_file_id` when given).
+pub(crate) fn ensure_journal_verified_pending_in_tx(
+    tx: &Transaction<'_>,
+    id: i64,
+    expected_file_id: Option<i64>,
+) -> DbResult<()> {
+    let state_opt: Option<String> = tx
+        .query_row(
+            "SELECT state FROM journal_history WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(state_str) = state_opt else {
+        return Err(DbError::InvalidInput(format!(
+            "refusing journal commit/removal: unknown journal entry #{id}"
+        )));
+    };
+    if state_str != JournalState::Verified.as_str() {
+        return Err(DbError::InvalidInput(format!(
+            "refusing journal commit/removal: entry #{id} is in state '{state_str}', expected 'verified'"
+        )));
+    }
+    let pending_row: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT file_id FROM journal_pending WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(pending_file_id) = pending_row else {
+        return Err(DbError::InvalidInput(format!(
+            "refusing journal commit/removal: entry #{id} no longer owns a journal_pending row"
+        )));
+    };
+    if let Some(exp_fid) = expected_file_id {
+        if pending_file_id != Some(exp_fid) {
+            return Err(DbError::InvalidInput(format!(
+                "refusing journal commit/removal: entry #{id} journal_pending.file_id is {pending_file_id:?}, expected Some({exp_fid})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Apply a D10a state transition to `journal_history` and `journal_pending` inside an existing
+/// write transaction, enforcing monotonic transitions, exact affected-row counts, pending
+/// reference invariants, and same-content auto-resolution of prior `failed` rows on `Committed`.
+pub(crate) fn transition_journal_state_in_tx(
+    tx: &Transaction<'_>,
+    id: i64,
+    next_state: JournalState,
+    actual_hash: Option<&str>,
+    error_message: Option<&str>,
+    now_ns: i64,
+) -> DbResult<()> {
+    struct TransitionRow {
+        state: String,
+        op_type: String,
+        dst_storage_id: Option<String>,
+        dst_rel_path: Option<String>,
+        expected_algo: Option<String>,
+        expected_hash: Option<String>,
+        actual_hash: Option<String>,
+    }
+    let current_row: Option<TransitionRow> = tx
+        .query_row(
+            "SELECT state, op_type, dst_storage_id, dst_rel_path,
+                    expected_algo, expected_hash, actual_hash
+             FROM journal_history WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(TransitionRow {
+                    state: r.get(0)?,
+                    op_type: r.get(1)?,
+                    dst_storage_id: r.get(2)?,
+                    dst_rel_path: r.get(3)?,
+                    expected_algo: r.get(4)?,
+                    expected_hash: r.get(5)?,
+                    actual_hash: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(TransitionRow {
+        state: cur_state_str,
+        op_type,
+        dst_storage_id,
+        dst_rel_path,
+        expected_algo,
+        expected_hash,
+        actual_hash: existing_actual_hash,
+    }) = current_row
+    else {
+        return Err(DbError::InvalidInput(format!(
+            "unknown journal entry #{id}"
+        )));
+    };
+    let cur_state = JournalState::parse_str(&cur_state_str).ok_or_else(|| {
+        DbError::UnsupportedSchema(format!(
+            "unrecognized journal_history.state '{cur_state_str}' on entry #{id}"
+        ))
+    })?;
+    validate_state_transition(id, cur_state, next_state)?;
+
+    let updated = tx.execute(
+        "UPDATE journal_history
+         SET state = ?1,
+             actual_hash = COALESCE(?2, actual_hash),
+             error_message = COALESCE(?3, error_message),
+             updated_at = ?4
+         WHERE id = ?5 AND state = ?6",
+        params![
+            next_state.as_str(),
+            actual_hash,
+            error_message,
+            now_ns,
+            id,
+            cur_state.as_str()
+        ],
+    )?;
+    if updated != 1 {
+        return Err(DbError::UnsupportedSchema(format!(
+            "inconsistent journal update: expected 1 row updated for entry #{id} ('{}' -> '{}'), got {updated}",
+            cur_state.as_str(),
+            next_state.as_str()
+        )));
+    }
+
+    if next_state.is_terminal() {
+        if !cur_state.is_terminal() {
+            // Transitioning from an open state MUST delete exactly 1 journal_pending row;
+            // 0 deleted rows indicates a missing pending reference -> abort & roll back.
+            let deleted =
+                tx.execute("DELETE FROM journal_pending WHERE id = ?1", params![id])?;
+            if deleted != 1 {
+                return Err(DbError::UnsupportedSchema(format!(
+                    "inconsistent journal state: open entry #{id} ('{}') was missing its journal_pending row on terminal transition to '{}'",
+                    cur_state.as_str(),
+                    next_state.as_str()
+                )));
+            }
+        } else {
+            // Terminal-to-terminal review transition (e.g. failed -> resolved/ignored)
+            // expects no pending row.
+            let stray_pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal_pending WHERE id = ?1)",
+                params![id],
+                |r| r.get(0),
+            )?;
+            if stray_pending {
+                return Err(DbError::UnsupportedSchema(format!(
+                    "inconsistent journal state: terminal entry #{id} ('{}') unexpectedly has a journal_pending row",
+                    cur_state.as_str()
+                )));
+            }
+        }
+        if next_state == JournalState::Committed {
+            let effective_actual = actual_hash.or(existing_actual_hash.as_deref());
+            resolve_prior_failed_for_dst(
+                tx,
+                now_ns,
+                &op_type,
+                dst_storage_id.as_deref(),
+                dst_rel_path.as_deref(),
+                expected_algo.as_deref(),
+                expected_hash.as_deref(),
+                effective_actual,
+            )?;
+        }
+    } else {
+        let pending_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal_pending WHERE id = ?1)",
+            params![id],
+            |r| r.get(0),
+        )?;
+        if !pending_exists {
+            return Err(DbError::UnsupportedSchema(format!(
+                "inconsistent journal state: open entry #{id} is missing its journal_pending row"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 impl V11Database {
     /// Insert a new journal entry into `journal_history` and, if its initial state is open
     /// (`planned`, `copied`, `verified`), atomically insert the matching live FK row into
@@ -291,119 +478,7 @@ impl V11Database {
     ) -> DbResult<()> {
         let now = now_utc_ns()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        struct TransitionRow {
-            state: String,
-            op_type: String,
-            dst_storage_id: Option<String>,
-            dst_rel_path: Option<String>,
-            expected_algo: Option<String>,
-            expected_hash: Option<String>,
-            actual_hash: Option<String>,
-        }
-        let current_row: Option<TransitionRow> = tx
-            .query_row(
-                "SELECT state, op_type, dst_storage_id, dst_rel_path,
-                        expected_algo, expected_hash, actual_hash
-                 FROM journal_history WHERE id = ?1",
-                params![id],
-                |r| {
-                    Ok(TransitionRow {
-                        state: r.get(0)?,
-                        op_type: r.get(1)?,
-                        dst_storage_id: r.get(2)?,
-                        dst_rel_path: r.get(3)?,
-                        expected_algo: r.get(4)?,
-                        expected_hash: r.get(5)?,
-                        actual_hash: r.get(6)?,
-                    })
-                },
-            )
-            .optional()?;
-        let Some(TransitionRow {
-            state: cur_state_str,
-            op_type,
-            dst_storage_id,
-            dst_rel_path,
-            expected_algo,
-            expected_hash,
-            actual_hash: existing_actual_hash,
-        }) = current_row
-        else {
-            return Err(DbError::InvalidInput(format!(
-                "unknown journal entry #{id}"
-            )));
-        };
-        let cur_state = JournalState::parse_str(&cur_state_str).ok_or_else(|| {
-            DbError::UnsupportedSchema(format!(
-                "unrecognized journal_history.state '{cur_state_str}' on entry #{id}"
-            ))
-        })?;
-        validate_state_transition(id, cur_state, next_state)?;
-
-        tx.execute(
-            "UPDATE journal_history
-             SET state = ?1,
-                 actual_hash = COALESCE(?2, actual_hash),
-                 error_message = COALESCE(?3, error_message),
-                 updated_at = ?4
-             WHERE id = ?5",
-            params![next_state.as_str(), actual_hash, error_message, now, id],
-        )?;
-
-        if next_state.is_terminal() {
-            if !cur_state.is_terminal() {
-                // Transitioning from an open state MUST delete exactly 1 journal_pending row;
-                // 0 deleted rows indicates a missing pending reference -> abort & roll back.
-                let deleted =
-                    tx.execute("DELETE FROM journal_pending WHERE id = ?1", params![id])?;
-                if deleted != 1 {
-                    return Err(DbError::UnsupportedSchema(format!(
-                        "inconsistent journal state: open entry #{id} ('{}') was missing its journal_pending row on terminal transition to '{}'",
-                        cur_state.as_str(),
-                        next_state.as_str()
-                    )));
-                }
-            } else {
-                // Terminal-to-terminal review transition (e.g. failed -> resolved/ignored)
-                // expects no pending row.
-                let stray_pending: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM journal_pending WHERE id = ?1)",
-                    params![id],
-                    |r| r.get(0),
-                )?;
-                if stray_pending {
-                    return Err(DbError::UnsupportedSchema(format!(
-                        "inconsistent journal state: terminal entry #{id} ('{}') unexpectedly has a journal_pending row",
-                        cur_state.as_str()
-                    )));
-                }
-            }
-            if next_state == JournalState::Committed {
-                let effective_actual = actual_hash.or(existing_actual_hash.as_deref());
-                resolve_prior_failed_for_dst(
-                    &tx,
-                    now,
-                    &op_type,
-                    dst_storage_id.as_deref(),
-                    dst_rel_path.as_deref(),
-                    expected_algo.as_deref(),
-                    expected_hash.as_deref(),
-                    effective_actual,
-                )?;
-            }
-        } else {
-            let pending_exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM journal_pending WHERE id = ?1)",
-                params![id],
-                |r| r.get(0),
-            )?;
-            if !pending_exists {
-                return Err(DbError::UnsupportedSchema(format!(
-                    "inconsistent journal state: open entry #{id} is missing its journal_pending row"
-                )));
-            }
-        }
-
+        transition_journal_state_in_tx(&tx, id, next_state, actual_hash, error_message, now)?;
         tx.commit()?;
         Ok(())
     }

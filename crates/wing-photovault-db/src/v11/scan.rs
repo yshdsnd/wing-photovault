@@ -23,7 +23,7 @@ use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::metadata::{
     recompute_asset_metadata_in_tx, validate_extracted_metadata, OffsetConflict,
 };
-use crate::v11::storage::{IdentityRequirement, V11StoragePolicy};
+use crate::v11::storage::{validate_safe_rel_path, IdentityRequirement, V11StoragePolicy};
 use crate::v11::time::now_utc_ns;
 use crate::v11::V11Database;
 
@@ -185,29 +185,6 @@ fn create_new_asset_for_content_in_tx(
         params![asset_id, content_id],
     )?;
     Ok(asset_id)
-}
-
-fn validate_safe_rel_path(rel_path: &str) -> DbResult<()> {
-    if rel_path.is_empty()
-        || rel_path.len() > 4096
-        || rel_path.starts_with('/')
-        || rel_path.starts_with('\\')
-        || rel_path.contains('\0')
-        || rel_path.contains('\\')
-        || rel_path.contains(':')
-    {
-        return Err(DbError::InvalidInput(format!(
-            "unsafe destination rel_path '{rel_path}'"
-        )));
-    }
-    for comp in rel_path.split('/') {
-        if comp.is_empty() || comp == "." || comp == ".." {
-            return Err(DbError::InvalidInput(format!(
-                "unsafe path component in destination rel_path '{rel_path}'"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn hash_file_blake3(path: &Path) -> DbResult<(u64, String)> {
@@ -516,6 +493,7 @@ impl V11Database {
         let mut storage_key_cache: HashMap<String, i64> = HashMap::new();
 
         for item in items {
+            validate_safe_rel_path(&item.rel_path)?;
             let sk = if let Some(&k) = storage_key_cache.get(&item.storage_id) {
                 k
             } else {
