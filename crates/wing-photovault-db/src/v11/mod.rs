@@ -11,6 +11,7 @@ pub mod scan;
 pub mod schema;
 pub mod storage;
 pub mod time;
+pub mod transfer;
 
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::Read;
@@ -44,6 +45,11 @@ pub use time::{
     parse_optional_v10_management_timestamp, parse_rfc3339_utc_input,
     parse_strict_v10_management_timestamp, validate_capture_subsec, validate_offset_minutes,
     CaptureTimestamp, TimeFieldLocation, OFFSET_MINUTES_MAX, OFFSET_MINUTES_MIN,
+};
+pub use transfer::{
+    V11BackupCandidateRow, V11BackupFileOutcome, V11BackupFileRequest, V11MoveFileOutcome,
+    V11MoveFileRequest, V11VerifyAnomaly, V11VerifyCandidateRow, V11VerifyReport,
+    V11VerifyStorageRequest,
 };
 use schema::{read_and_validate_catalog_generation, validate_v11_schema};
 
