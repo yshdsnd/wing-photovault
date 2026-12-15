@@ -23,6 +23,7 @@ use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::metadata::{
     recompute_asset_metadata_in_tx, validate_extracted_metadata, OffsetConflict,
 };
+use crate::v11::storage::{IdentityRequirement, V11StoragePolicy};
 use crate::v11::time::now_utc_ns;
 use crate::v11::V11Database;
 
@@ -37,18 +38,23 @@ pub struct UpsertBatchReport {
 }
 
 /// Request for safely ingesting a source file into a managed v11 destination storage.
+///
+/// The actual write root is ALWAYS resolved from the live-probed `storage_mounts` row for
+/// `(dst_storage_id, host_id)` via D3a's `verify_live_for_operation`. If `expected_dst_root`
+/// is provided, it must canonicalize to the exact same mount root (Fail Closed).
 #[derive(Debug, Clone)]
 pub struct IngestFileRequest<'a> {
     pub op_group_id: &'a str,
     pub host_id: &'a str,
     pub dst_storage_id: &'a str,
-    pub dst_root: &'a Path,
+    pub expected_dst_root: Option<&'a Path>,
     pub dst_rel_path: &'a str,
     pub src_path: &'a Path,
     pub scan_run_id: i64,
     pub media_kind: MediaKind,
     pub format: &'a str,
     pub metadata: Option<wing_photovault_core::model::ExtractedMetadata>,
+    pub identity_req: IdentityRequirement,
     pub dry_run: bool,
 }
 
@@ -710,6 +716,36 @@ impl V11Database {
             )));
         }
 
+        // Verify scan_run_id exists, belongs to this exact storage_key, and is a full/incremental scan.
+        let run_row: Option<(Option<i64>, String, String)> = tx
+            .query_row(
+                "SELECT storage_key, mode, status FROM scan_runs WHERE id = ?1",
+                params![scan_run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((run_sk, run_mode, run_status)) = run_row else {
+            return Err(DbError::InvalidInput(format!(
+                "refusing mark_unseen_as_missing: unknown scan_run_id #{scan_run_id}"
+            )));
+        };
+        if run_sk != Some(sk) {
+            return Err(DbError::InvalidInput(format!(
+                "refusing mark_unseen_as_missing: scan_run_id #{scan_run_id} belongs to storage_key {:?}, not '{}' (storage_key {sk})",
+                run_sk, storage_id
+            )));
+        }
+        if !matches!(run_mode.as_str(), "full" | "incremental") {
+            return Err(DbError::InvalidInput(format!(
+                "refusing mark_unseen_as_missing: scan_run_id #{scan_run_id} mode '{run_mode}' is not eligible for missing detection (expected 'full' or 'incremental')"
+            )));
+        }
+        if !matches!(run_status.as_str(), "running" | "completed") {
+            return Err(DbError::InvalidInput(format!(
+                "refusing mark_unseen_as_missing: scan_run_id #{scan_run_id} has non-eligible status '{run_status}'"
+            )));
+        }
+
         let marked = tx.execute(
             "UPDATE files
              SET presence = 'missing', updated_at = ?1
@@ -769,7 +805,10 @@ impl V11Database {
         drop(rows);
         drop(stmt);
 
+        // Aggregate all per-directory 1:1 candidate edges globally by Asset ID before merging so a
+        // shared JPEG Asset copied across multiple directories never transitively merges distinct RAWs.
         let mut report = PairReport::default();
+        let mut candidate_edges: BTreeSet<(i64, i64)> = BTreeSet::new();
         for (_key, (raw_ids, jpg_ids)) in groups {
             if raw_ids.is_empty() || jpg_ids.is_empty() {
                 continue;
@@ -781,6 +820,38 @@ impl V11Database {
             let raw_aid = *raw_ids.iter().next().unwrap();
             let jpg_aid = *jpg_ids.iter().next().unwrap();
             if raw_aid == jpg_aid {
+                continue;
+            }
+            candidate_edges.insert((raw_aid, jpg_aid));
+        }
+
+        let mut raw_to_jpgs: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+        let mut jpg_to_raws: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+        for &(raw_aid, jpg_aid) in &candidate_edges {
+            raw_to_jpgs.entry(raw_aid).or_default().insert(jpg_aid);
+            jpg_to_raws.entry(jpg_aid).or_default().insert(raw_aid);
+        }
+
+        for (raw_aid, jpg_aid) in candidate_edges {
+            // Skip any Asset participating in >1 candidate pairing across directories.
+            if raw_to_jpgs.get(&raw_aid).is_none_or(|s| s.len() != 1)
+                || jpg_to_raws.get(&jpg_aid).is_none_or(|s| s.len() != 1)
+            {
+                report.ambiguous_skipped += 1;
+                continue;
+            }
+            // Never merge a JPEG-side Asset that already owns a RAW content into another RAW Asset.
+            let jpg_already_has_raw: bool = self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM asset_contents ac
+                    JOIN contents c ON c.id = ac.content_id
+                    WHERE ac.asset_id = ?1 AND c.media_kind = 'raw'
+                 )",
+                params![jpg_aid],
+                |r| r.get(0),
+            )?;
+            if jpg_already_has_raw {
+                report.ambiguous_skipped += 1;
                 continue;
             }
             match self.merge_assets(jpg_aid, raw_aid) {
@@ -892,17 +963,79 @@ impl V11Database {
     // Safe Ingest Copy with Journal + Flush + Hash Verification
     // -----------------------------------------------------------------------
 
-    /// Safely copy `req.src_path` into `req.dst_root / req.dst_rel_path` and register it in v11.
+    /// Safely copy `req.src_path` into the live-verified mount root of `req.dst_storage_id`
+    /// on `req.host_id` at `req.dst_rel_path` and register it in v11.
     ///
     /// Safety invariants enforced:
-    /// - `dry_run = true`: computes hash only; performs ZERO filesystem or DB writes.
+    /// - Uses D3a `verify_live_for_operation` (`V11StoragePolicy::ManagedWrite`) BEFORE creating
+    ///   any directory or touching disk — in BOTH real and `dry_run` modes.
+    /// - Resolves the destination root strictly from the verified host mount; rejects any
+    ///   mismatched `expected_dst_root`, offline/unmounted/misconnected storage, or `read_only` /
+    ///   `external` / `backup` / `retired` target.
+    /// - `dry_run = true`: performs ZERO filesystem or DB writes while running the exact same
+    ///   authorization and conflict checks.
     /// - Skips already-present duplicate content hash without creating duplicate copies/Assets.
-    /// - Refuses to overwrite an existing destination file with DIFFERENT content (Fail Closed).
+    /// - Refuses to overwrite an existing destination file with DIFFERENT content (including when
+    ///   a file appears concurrently after the pre-check: re-hashes the destination and fails
+    ///   closed with `JournalState::Failed` if it does not match).
     /// - Records `journal_history` + `journal_pending` (`planned` -> `copied` -> `verified` -> `committed`).
     /// - Writes to a temporary sibling file, flushes (`sync_all`), verifies byte size + BLAKE3 hash,
-    ///   publishes into place, registers in DB, and commits journal. Never deletes `src_path`.
+    ///   publishes via non-overwriting `hard_link`, registers in DB, and commits journal.
+    ///   Never deletes `src_path`.
     pub fn ingest_file_to_storage(&self, req: &IngestFileRequest<'_>) -> DbResult<IngestFileOutcome> {
+        self.ingest_file_to_storage_inner(req, None::<fn(&Path)>)
+    }
+
+    fn ingest_file_to_storage_inner<F>(
+        &self,
+        req: &IngestFileRequest<'_>,
+        after_planned_hook: Option<F>,
+    ) -> DbResult<IngestFileOutcome>
+    where
+        F: FnOnce(&Path),
+    {
         validate_safe_rel_path(req.dst_rel_path)?;
+
+        // 1. Live-probe and authorize destination storage on `req.host_id` FIRST (also in dry-run,
+        //    with zero DB/FS writes) before creating any directory or touching disk.
+        let assessment = self.verify_live_for_operation(
+            req.dst_storage_id,
+            req.host_id,
+            V11StoragePolicy::ManagedWrite,
+            req.identity_req,
+            false,
+            req.dry_run,
+        )?;
+        let verified_root = assessment.root_path.ok_or_else(|| {
+            DbError::InvalidInput(format!(
+                "storage '{}' has no verified mount root on host '{}'",
+                req.dst_storage_id, req.host_id
+            ))
+        })?;
+        if let Some(expected) = req.expected_dst_root {
+            let canon_expected = fs::canonicalize(expected).map_err(|e| {
+                DbError::InvalidInput(format!(
+                    "expected destination root '{}' is not accessible: {e}",
+                    expected.display()
+                ))
+            })?;
+            let canon_verified = fs::canonicalize(&verified_root).map_err(|e| {
+                DbError::InvalidInput(format!(
+                    "verified mount root '{}' is not accessible: {e}",
+                    verified_root.display()
+                ))
+            })?;
+            if canon_expected != canon_verified {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing ingest: expected_dst_root '{}' does not match verified mount root '{}' for storage '{}' on host '{}'",
+                    expected.display(),
+                    verified_root.display(),
+                    req.dst_storage_id,
+                    req.host_id
+                )));
+            }
+        }
+
         let (src_size, src_hash) = hash_file_blake3(req.src_path)?;
 
         // Check duplicate content already present in catalog.
@@ -916,7 +1049,7 @@ impl V11Database {
             });
         }
 
-        let dst_path = req.dst_root.join(req.dst_rel_path);
+        let dst_path = verified_root.join(req.dst_rel_path);
         if dst_path.try_exists()? {
             let (dst_size, dst_hash) = hash_file_blake3(&dst_path)?;
             if dst_size != src_size || dst_hash != src_hash {
@@ -941,26 +1074,7 @@ impl V11Database {
             });
         }
 
-        // Verify destination storage exists and is not read_only/external/retired before touching disk.
-        let (access_mode, backup_mode, retired): (String, String, i64) = self
-            .conn
-            .query_row(
-                "SELECT access_mode, backup_mode, retired FROM storage_config WHERE id = ?1",
-                params![req.dst_storage_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                DbError::InvalidInput(format!("unknown storage '{}'", req.dst_storage_id))
-            })?;
-        if retired != 0 || access_mode == "read_only" || backup_mode == "external" {
-            return Err(DbError::InvalidInput(format!(
-                "refusing ingest into protected/retired storage '{}' (access_mode='{}', backup_mode='{}', retired={})",
-                req.dst_storage_id, access_mode, backup_mode, retired
-            )));
-        }
-
-        // 1. Journal Planned (creates journal_history + journal_pending).
+        // 2. Journal Planned (creates journal_history + journal_pending).
         let journal_id = self.insert_journal_entry(&JournalEntryInput {
             op_group_id: req.op_group_id.to_string(),
             op_type: JournalOpType::Ingest,
@@ -979,7 +1093,12 @@ impl V11Database {
             error_message: None,
         })?;
 
-        // 2. Copy to temp file, flush, verify size + hash, publish to dst_path.
+        if let Some(hook) = after_planned_hook {
+            hook(&dst_path);
+        }
+
+        // 3. Copy to temp file, flush, verify size + hash, publish to dst_path.
+        let mut observed_actual_hash: Option<String> = None;
         let copy_res = (|| -> DbResult<()> {
             if let Some(parent) = dst_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -992,7 +1111,7 @@ impl V11Database {
                 );
                 let tmp_path = dst_path
                     .parent()
-                    .unwrap_or(req.dst_root)
+                    .unwrap_or(&verified_root)
                     .join(tmp_name);
 
                 let mut src_f = File::open(req.src_path)?;
@@ -1011,6 +1130,7 @@ impl V11Database {
                 self.update_journal_state(journal_id, JournalState::Copied, None, None)?;
 
                 let (ver_size, ver_hash) = hash_file_blake3(&tmp_path)?;
+                observed_actual_hash = Some(ver_hash.clone());
                 if ver_size != src_size || ver_hash != src_hash {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(DbError::InvalidInput(format!(
@@ -1035,15 +1155,29 @@ impl V11Database {
                 }
                 let _ = fs::remove_file(&tmp_path);
             } else {
+                // Destination appeared concurrently or already existed: MUST re-measure actual size
+                // and BLAKE3 hash on disk and fail closed if it differs from src!
+                let (dst_size, dst_hash) = hash_file_blake3(&dst_path)?;
+                observed_actual_hash = Some(dst_hash.clone());
+                if dst_size != src_size || dst_hash != src_hash {
+                    return Err(DbError::InvalidInput(format!(
+                        "destination '{}' appeared with differing content (expected {}:{}, actual {}:{})",
+                        dst_path.display(),
+                        src_size,
+                        src_hash,
+                        dst_size,
+                        dst_hash
+                    )));
+                }
                 self.update_journal_state(
                     journal_id,
                     JournalState::Verified,
-                    Some(&src_hash),
+                    Some(&dst_hash),
                     None,
                 )?;
             }
 
-            // 3. Register in v11 catalog.
+            // 4. Register in v11 catalog.
             let file_name = Path::new(req.dst_rel_path)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1078,7 +1212,12 @@ impl V11Database {
                 metadata: req.metadata.clone(),
             };
             self.upsert_scanned_batch(&[input], req.scan_run_id)?;
-            self.update_journal_state(journal_id, JournalState::Committed, Some(&src_hash), None)?;
+            self.update_journal_state(
+                journal_id,
+                JournalState::Committed,
+                observed_actual_hash.as_deref(),
+                None,
+            )?;
             Ok(())
         })();
 
@@ -1086,7 +1225,7 @@ impl V11Database {
             let _ = self.update_journal_state(
                 journal_id,
                 JournalState::Failed,
-                None,
+                observed_actual_hash.as_deref(),
                 Some(&err.to_string()),
             );
             return Err(err);
@@ -1346,16 +1485,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src_dir = dir.path().join("sd_card");
         let dst_dir = dir.path().join("hot_vault");
+        let ro_dir = dir.path().join("ro_vault");
         fs::create_dir_all(&src_dir).unwrap();
         fs::create_dir_all(&dst_dir).unwrap();
+        fs::create_dir_all(&ro_dir).unwrap();
 
         let src_file = src_dir.join("IMG_100.JPG");
         fs::write(&src_file, b"original-photo-bytes-100").unwrap();
 
         let db = V11Database::create_in_memory().unwrap();
         seed_host(&db, "pc-1");
-        seed_storage(&db, "hot_1", "hot", "managed");
-        seed_storage(&db, "ro_1", "backup", "read_only");
+        let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
+        let sk_ro = seed_storage(&db, "ro_1", "backup", "read_only");
+        seed_online_probe(&db, sk_hot, "pc-1", dst_dir.to_str().unwrap());
+        seed_online_probe(&db, sk_ro, "pc-1", ro_dir.to_str().unwrap());
         let run_id = db.start_scan_run("hot_1", "ingest").unwrap();
 
         // 1. dry_run performs ZERO filesystem writes and ZERO DB writes!
@@ -1365,13 +1508,14 @@ mod tests {
                 op_group_id: "ing-dry",
                 host_id: "pc-1",
                 dst_storage_id: "hot_1",
-                dst_root: &dst_dir,
+                expected_dst_root: Some(&dst_dir),
                 dst_rel_path: "2026/IMG_100.JPG",
                 src_path: &src_file,
                 scan_run_id: run_id,
                 media_kind: MediaKind::Image,
                 format: "jpg",
                 metadata: None,
+                identity_req: IdentityRequirement::AllowUnregistered,
                 dry_run: true,
             })
             .unwrap();
@@ -1387,13 +1531,14 @@ mod tests {
                 op_group_id: "ing-1",
                 host_id: "pc-1",
                 dst_storage_id: "hot_1",
-                dst_root: &dst_dir,
+                expected_dst_root: Some(&dst_dir),
                 dst_rel_path: "2026/IMG_100.JPG",
                 src_path: &src_file,
                 scan_run_id: run_id,
                 media_kind: MediaKind::Image,
                 format: "jpg",
                 metadata: None,
+                identity_req: IdentityRequirement::AllowUnregistered,
                 dry_run: false,
             })
             .unwrap();
@@ -1410,13 +1555,14 @@ mod tests {
                 op_group_id: "ing-dup",
                 host_id: "pc-1",
                 dst_storage_id: "hot_1",
-                dst_root: &dst_dir,
+                expected_dst_root: None,
                 dst_rel_path: "2026/IMG_100_copy.JPG",
                 src_path: &src_file,
                 scan_run_id: run_id,
                 media_kind: MediaKind::Image,
                 format: "jpg",
                 metadata: None,
+                identity_req: IdentityRequirement::AllowUnregistered,
                 dry_run: false,
             })
             .unwrap();
@@ -1432,13 +1578,14 @@ mod tests {
                 op_group_id: "ing-conflict",
                 host_id: "pc-1",
                 dst_storage_id: "hot_1",
-                dst_root: &dst_dir,
+                expected_dst_root: None,
                 dst_rel_path: "2026/IMG_100.JPG",
                 src_path: &src_other,
                 scan_run_id: run_id,
                 media_kind: MediaKind::Image,
                 format: "jpg",
                 metadata: None,
+                identity_req: IdentityRequirement::AllowUnregistered,
                 dry_run: false,
             })
             .is_err());
@@ -1448,22 +1595,26 @@ mod tests {
         );
         assert!(src_other.exists());
 
-        // 5. Read-only storage MUST be refused Fail Closed!
-        assert!(db
-            .ingest_file_to_storage(&IngestFileRequest {
-                op_group_id: "ing-ro",
-                host_id: "pc-1",
-                dst_storage_id: "ro_1",
-                dst_root: &dst_dir,
-                dst_rel_path: "2026/IMG_OTHER.JPG",
-                src_path: &src_other,
-                scan_run_id: run_id,
-                media_kind: MediaKind::Image,
-                format: "jpg",
-                metadata: None,
-                dry_run: false,
-            })
-            .is_err());
+        // 5. Read-only storage MUST be refused Fail Closed (in BOTH dry_run and real mode)!
+        for dry_flag in [true, false] {
+            assert!(db
+                .ingest_file_to_storage(&IngestFileRequest {
+                    op_group_id: "ing-ro",
+                    host_id: "pc-1",
+                    dst_storage_id: "ro_1",
+                    expected_dst_root: Some(&ro_dir),
+                    dst_rel_path: "2026/IMG_OTHER.JPG",
+                    src_path: &src_other,
+                    scan_run_id: run_id,
+                    media_kind: MediaKind::Image,
+                    format: "jpg",
+                    metadata: None,
+                    identity_req: IdentityRequirement::AllowUnregistered,
+                    dry_run: dry_flag,
+                })
+                .is_err());
+        }
+        assert!(!ro_dir.join("2026").exists());
 
         // 6. Mid-flight DB failure preserves original source AND records 'failed' journal for recovery!
         db.conn()
@@ -1477,13 +1628,14 @@ mod tests {
                 op_group_id: "ing-fail",
                 host_id: "pc-1",
                 dst_storage_id: "hot_1",
-                dst_root: &dst_dir,
+                expected_dst_root: None,
                 dst_rel_path: "2026/IMG_FAIL.JPG",
                 src_path: &src_other,
                 scan_run_id: run_id,
                 media_kind: MediaKind::Image,
                 format: "jpg",
                 metadata: None,
+                identity_req: IdentityRequirement::AllowUnregistered,
                 dry_run: false,
             })
             .is_err());
@@ -1491,5 +1643,262 @@ mod tests {
         assert_eq!(db.list_failed_journal_ids_by_group("ing-fail").unwrap().len(), 1);
         assert_eq!(db.count_pending_journal().unwrap(), 0);
         assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
+    }
+
+    #[test]
+    fn review_p1_1_ingest_enforces_live_host_mount_root_and_authorizes_dry_run_before_mkdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("sd");
+        let registered_dir = dir.path().join("registered");
+        let other_dir = dir.path().join("other");
+        let offline_dir = dir.path().join("offline_missing");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&registered_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        let src_file = src_dir.join("x.jpg");
+        fs::write(&src_file, b"photo-x").unwrap();
+
+        let db = V11Database::create_in_memory().unwrap();
+        seed_host(&db, "pc-1");
+        let sk_hot = seed_storage(&db, "hot", "hot", "managed");
+        let sk_off = seed_storage(&db, "off_hot", "hot", "managed");
+        seed_online_probe(&db, sk_hot, "pc-1", registered_dir.to_str().unwrap());
+        seed_online_probe(&db, sk_off, "pc-1", offline_dir.to_str().unwrap());
+        let run_id = db.start_scan_run("hot", "ingest").unwrap();
+
+        // 1. Mismatched expected_dst_root ('other' != 'registered') MUST be refused in BOTH dry_run and real!
+        for dry_flag in [true, false] {
+            let err = db
+                .ingest_file_to_storage(&IngestFileRequest {
+                    op_group_id: "ing-wrong-root",
+                    host_id: "pc-1",
+                    dst_storage_id: "hot",
+                    expected_dst_root: Some(&other_dir),
+                    dst_rel_path: "2026/x.jpg",
+                    src_path: &src_file,
+                    scan_run_id: run_id,
+                    media_kind: MediaKind::Image,
+                    format: "jpg",
+                    metadata: None,
+                    identity_req: IdentityRequirement::AllowUnregistered,
+                    dry_run: dry_flag,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("does not match verified mount root"), "got: {err}");
+        }
+        assert!(!other_dir.join("2026").exists());
+        assert!(!registered_dir.join("2026").exists());
+        assert_eq!(db.count_live_assets().unwrap(), 0);
+
+        // 2. Offline storage (mount root does not exist on disk) MUST be refused in BOTH dry_run and real
+        //    BEFORE creating any directory!
+        for dry_flag in [true, false] {
+            assert!(db
+                .ingest_file_to_storage(&IngestFileRequest {
+                    op_group_id: "ing-offline",
+                    host_id: "pc-1",
+                    dst_storage_id: "off_hot",
+                    expected_dst_root: None,
+                    dst_rel_path: "2026/x.jpg",
+                    src_path: &src_file,
+                    scan_run_id: run_id,
+                    media_kind: MediaKind::Image,
+                    format: "jpg",
+                    metadata: None,
+                    identity_req: IdentityRequirement::AllowUnregistered,
+                    dry_run: dry_flag,
+                })
+                .is_err());
+        }
+        assert!(!offline_dir.exists());
+    }
+
+    #[test]
+    fn review_p1_2_ingest_concurrent_different_destination_fails_closed_with_actual_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("sd");
+        let dst_dir = dir.path().join("hot_vault");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("abc.jpg");
+        fs::write(&src_file, b"abc").unwrap();
+
+        let db = V11Database::create_in_memory().unwrap();
+        seed_host(&db, "pc-1");
+        let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
+        seed_online_probe(&db, sk_hot, "pc-1", dst_dir.to_str().unwrap());
+        let run_id = db.start_scan_run("hot_1", "ingest").unwrap();
+
+        // Simulate another process writing DIFFERENT content ("xyz") to dst_path RIGHT AFTER
+        // pre-check & Planned journal, before copy_res checks dst_path.try_exists().
+        let req = IngestFileRequest {
+            op_group_id: "ing-race",
+            host_id: "pc-1",
+            dst_storage_id: "hot_1",
+            expected_dst_root: Some(&dst_dir),
+            dst_rel_path: "2026/race.jpg",
+            src_path: &src_file,
+            scan_run_id: run_id,
+            media_kind: MediaKind::Image,
+            format: "jpg",
+            metadata: None,
+            identity_req: IdentityRequirement::AllowUnregistered,
+            dry_run: false,
+        };
+        let err = db
+            .ingest_file_to_storage_inner(
+                &req,
+                Some(|dst_path: &Path| {
+                    fs::create_dir_all(dst_path.parent().unwrap()).unwrap();
+                    fs::write(dst_path, b"xyz").unwrap();
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("differing content"), "got: {err}");
+
+        // Disk file MUST remain "xyz" untouched, DB MUST have 0 files/assets,
+        // and journal MUST be 'failed' with actual_hash == hash("xyz")!
+        assert_eq!(fs::read(dst_dir.join("2026/race.jpg")).unwrap(), b"xyz");
+        assert_eq!(db.count_live_assets().unwrap(), 0);
+        let (_, xyz_hash) = hash_file_blake3(&dst_dir.join("2026/race.jpg")).unwrap();
+        let failed_ids = db.list_failed_journal_ids_by_group("ing-race").unwrap();
+        assert_eq!(failed_ids.len(), 1);
+        let jrow = db.get_journal_entry(failed_ids[0]).unwrap().unwrap();
+        assert_eq!(jrow.state, "failed");
+        assert_eq!(jrow.actual_hash.as_deref(), Some(xyz_hash.as_str()));
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
+    }
+
+    #[test]
+    fn review_p1_3_mark_unseen_rejects_unknown_other_storage_and_ineligible_scan_run_ids() {
+        let db = V11Database::create_in_memory().unwrap();
+        seed_host(&db, "pc-1");
+        let sk_a = seed_storage(&db, "hot_a", "hot", "managed");
+        let sk_b = seed_storage(&db, "hot_b", "hot", "managed");
+        seed_online_probe(&db, sk_a, "pc-1", "D:/HotA");
+        seed_online_probe(&db, sk_b, "pc-1", "D:/HotB");
+
+        let run_a = db.start_scan_run("hot_a", "full").unwrap();
+        let run_b = db.start_scan_run("hot_b", "full").unwrap();
+        let run_a_ingest = db.start_scan_run("hot_a", "ingest").unwrap();
+
+        db.upsert_scanned_batch(
+            &[file_input(
+                "hot_a",
+                "2026/a.jpg",
+                "a.jpg",
+                "a",
+                ".jpg",
+                MediaKind::Image,
+                "jpg",
+                FileRole::Original,
+                "hash_a_1111111111",
+                1000,
+                None,
+            )],
+            run_a,
+        )
+        .unwrap();
+
+        // 1. Unknown scan_run_id -> refused!
+        assert!(db.mark_unseen_as_missing("hot_a", "pc-1", 999_999).is_err());
+        // 2. Scan run belonging to ANOTHER storage (hot_b) -> refused!
+        assert!(db.mark_unseen_as_missing("hot_a", "pc-1", run_b).is_err());
+        // 3. Ineligible mode ('ingest') on hot_a -> refused!
+        assert!(db.mark_unseen_as_missing("hot_a", "pc-1", run_a_ingest).is_err());
+
+        // Present file on hot_a MUST remain 'present'!
+        assert_eq!(db.scan_file_count("hot_a").unwrap(), 1);
+    }
+
+    #[test]
+    fn review_p1_4_pair_raw_jpeg_never_transitively_merges_distinct_raws_via_shared_jpeg_across_reruns() {
+        let db = V11Database::create_in_memory().unwrap();
+        seed_host(&db, "pc-1");
+        let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
+        seed_online_probe(&db, sk_hot, "pc-1", "D:/Hot");
+        let run1 = db.start_scan_run("hot_1", "full").unwrap();
+
+        // Two distinct RAWs in a/ and b/ sharing the EXACT SAME JPEG content hash!
+        let batch = vec![
+            file_input(
+                "hot_1",
+                "a/x.cr3",
+                "x.cr3",
+                "x",
+                ".cr3",
+                MediaKind::Raw,
+                "cr3",
+                FileRole::Original,
+                "raw_a_1111111111",
+                5000,
+                None,
+            ),
+            file_input(
+                "hot_1",
+                "b/x.cr3",
+                "x.cr3",
+                "x",
+                ".cr3",
+                MediaKind::Raw,
+                "cr3",
+                FileRole::Original,
+                "raw_b_2222222222",
+                5100,
+                None,
+            ),
+            file_input(
+                "hot_1",
+                "a/x.jpg",
+                "x.jpg",
+                "x",
+                ".jpg",
+                MediaKind::Image,
+                "jpg",
+                FileRole::Original,
+                "shared_jpg_33333",
+                1200,
+                None,
+            ),
+            file_input(
+                "hot_1",
+                "b/x.jpg",
+                "x.jpg",
+                "x",
+                ".jpg",
+                MediaKind::Image,
+                "jpg",
+                FileRole::Original,
+                "shared_jpg_33333",
+                1200,
+                None,
+            ),
+        ];
+        db.upsert_scanned_batch(&batch, run1).unwrap();
+        assert_eq!(db.count_live_assets().unwrap(), 3); // raw_a, raw_b, shared_jpg
+
+        let before_assets = db.list_live_assets().unwrap();
+        let before_public_ids: Vec<String> = before_assets.iter().map(|a| a.public_id.clone()).collect();
+
+        // Run pair_raw_jpeg_assets TWICE: shared JPEG has 2 distinct RAW partners -> MUST skip on BOTH runs!
+        let p1 = db.pair_raw_jpeg_assets("hot_1").unwrap();
+        assert_eq!(p1.pairs_merged, 0);
+        assert!(p1.ambiguous_skipped >= 2);
+        let p2 = db.pair_raw_jpeg_assets("hot_1").unwrap();
+        assert_eq!(p2.pairs_merged, 0);
+        assert!(p2.ambiguous_skipped >= 2);
+
+        // Both RAWs and shared JPEG keep their exact original Asset IDs and public_ids!
+        assert_eq!(db.count_live_assets().unwrap(), 3);
+        let after_public_ids: Vec<String> = db
+            .list_live_assets()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.public_id)
+            .collect();
+        assert_eq!(before_public_ids, after_public_ids);
     }
 }
