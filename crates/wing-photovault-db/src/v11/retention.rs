@@ -520,6 +520,61 @@ fn ensure_no_pending_journal_for_path(
     Ok(())
 }
 
+/// Shared reservation guard: refuse using `(storage_key, rel_path)` for any normal catalog
+/// operation (`scan`, `ingest`, `backup`, `move`) while an active `retained` entry (even
+/// unobserved or physically missing) reserves that path on the same storage (case-insensitively).
+pub(crate) fn ensure_path_not_reserved_by_retained(
+    conn: &rusqlite::Connection,
+    storage_key: i64,
+    storage_id: &str,
+    rel_path: &str,
+) -> DbResult<()> {
+    let dup_retained: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT event_id, held_path FROM retained
+             WHERE storage_key = ?1 AND LOWER(held_path) = LOWER(?2)
+             LIMIT 1",
+            params![storage_key, rel_path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((ev_id, existing_held)) = dup_retained {
+        return Err(DbError::InvalidInput(format!(
+            "refusing operation: path '{storage_id}:{rel_path}' is reserved by active retained event #{ev_id} ('{existing_held}')"
+        )));
+    }
+    Ok(())
+}
+
+/// Guard against already-double-registered catalogs: refuse physically removing a retained file
+/// (`restore`, `quarantine_to_trash`, `permanently_delete`) if a live `files` row currently
+/// references the exact same `(storage_key, held_path)` (case-insensitively), so we never
+/// silently delete a live cataloged file and leave a phantom `present` row behind.
+fn ensure_held_path_not_shadowed_by_live_file(
+    conn: &rusqlite::Connection,
+    storage_key: i64,
+    storage_id: &str,
+    held_path: &str,
+) -> DbResult<()> {
+    let live_shadow: Option<(i64, String, String, String)> = conn
+        .query_row(
+            "SELECT id, rel_path, presence, role FROM files
+             WHERE storage_key = ?1
+               AND LOWER(rel_path) = LOWER(?2)
+               AND (presence = 'present' OR role NOT IN ('deleted', 'trashed', 'quarantined'))
+             LIMIT 1",
+            params![storage_key, held_path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    if let Some((fid, rel, presence, role)) = live_shadow {
+        return Err(DbError::InvalidInput(format!(
+            "refusing to remove held path '{storage_id}:{held_path}': path is concurrently referenced by live catalog file #{fid} ('{rel}', presence='{presence}', role='{role}')"
+        )));
+    }
+    Ok(())
+}
+
 /// Check that `(storage_key, rel_path)` is NOT reserved by any active `retained` entry or any
 /// `files` row (case-insensitively). Used for retention destinations (`put_to_retention` and
 /// `move_quarantine_to_trash`) both before copy and inside the commit transaction.
@@ -529,20 +584,7 @@ fn ensure_retention_dest_unreserved(
     storage_id: &str,
     held_rel_path: &str,
 ) -> DbResult<()> {
-    let dup_retained: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT event_id, held_path FROM retained
-             WHERE storage_key = ?1 AND LOWER(held_path) = LOWER(?2)
-             LIMIT 1",
-            params![storage_key, held_rel_path],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((ev_id, existing_held)) = dup_retained {
-        return Err(DbError::InvalidInput(format!(
-            "refusing retention: path '{storage_id}:{held_rel_path}' collides with active retained event #{ev_id} ('{existing_held}')"
-        )));
-    }
+    ensure_path_not_reserved_by_retained(conn, storage_key, storage_id, held_rel_path)?;
     let dup_file: Option<(i64, String, String)> = conn
         .query_row(
             "SELECT id, rel_path, presence FROM files
@@ -2024,6 +2066,12 @@ impl V11Database {
             )));
         }
         ensure_no_pending_journal_for_path(&self.conn, &active.storage_id, &active.held_path, None)?;
+        ensure_held_path_not_shadowed_by_live_file(
+            &self.conn,
+            active.storage_key,
+            &active.storage_id,
+            &active.held_path,
+        )?;
         ensure_no_pending_journal_for_path(
             &self.conn,
             &active.storage_id,
@@ -2292,6 +2340,12 @@ impl V11Database {
                 &active.storage_id,
                 req.new_trash_held_rel_path,
             )?;
+            ensure_held_path_not_shadowed_by_live_file(
+                &tx,
+                active.storage_key,
+                &active.storage_id,
+                &active.held_path,
+            )?;
 
             fs::remove_file(&old_held_path)?;
             old_removed = true;
@@ -2433,6 +2487,12 @@ impl V11Database {
             active.bytes,
         )?;
         ensure_no_pending_journal_for_path(&self.conn, &active.storage_id, &active.held_path, None)?;
+        ensure_held_path_not_shadowed_by_live_file(
+            &self.conn,
+            active.storage_key,
+            &active.storage_id,
+            &active.held_path,
+        )?;
 
         let (entity_status, _) = self.probe_retained_entity_live(
             &active,
@@ -2626,6 +2686,12 @@ impl V11Database {
                 &active.storage_id,
                 &active.held_path,
                 Some(journal_id),
+            )?;
+            ensure_held_path_not_shadowed_by_live_file(
+                &tx,
+                active.storage_key,
+                &active.storage_id,
+                &active.held_path,
             )?;
             if let Some(ref copy) = verified_backup_copy {
                 let copy_ok: bool = tx.query_row(
@@ -2909,6 +2975,12 @@ impl V11Database {
         // Always validate both DB-sourced and user-supplied destination rel_paths + containment!
         validate_safe_rel_path(&dst_rel_path)?;
         ensure_no_pending_journal_for_path(&self.conn, &active.storage_id, &active.held_path, None)?;
+        ensure_held_path_not_shadowed_by_live_file(
+            &self.conn,
+            active.storage_key,
+            &active.storage_id,
+            &active.held_path,
+        )?;
         ensure_no_pending_journal_for_path(&self.conn, &dst_storage_id, &dst_rel_path, None)?;
         let dst_assess = self.verify_live_for_operation(
             &dst_storage_id,
@@ -3284,6 +3356,12 @@ impl V11Database {
                     req.event_id
                 )));
             }
+            ensure_held_path_not_shadowed_by_live_file(
+                &tx,
+                active.storage_key,
+                &active.storage_id,
+                &active.held_path,
+            )?;
 
             // Re-check BOTH `retained` reservations and `files` catalog inside the IMMEDIATE lock!
             let reserved_ret: Option<(i64, String)> = tx
@@ -3997,7 +4075,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err_dup.contains("collides with active retained") || err_dup.contains("already exists"),
+            err_dup.contains("reserved by active retained")
+                || err_dup.contains("collides with active retained")
+                || err_dup.contains("already exists"),
             "got: {err_dup}"
         );
 
@@ -4878,10 +4958,33 @@ mod tests {
         }
         assert_eq!(fs::read(hot_root.join(".trash/a.jpg")).unwrap(), payload);
 
-        // (c) Hard link to held entity A (or rescanned held entity itself) -> NOT an independent copy!
+        // (c) Hard link to held entity A registered as a normal file -> NOT an independent copy!
         fs::remove_file(warm_root.join("2026/b.jpg")).unwrap();
-        let (_, _, _, _) =
-            seed_file(&db, "hot_1", &hot_root, ".trash/a.jpg", payload, None);
+        let hl_path = hot_root.join("2026/a_hardlink.jpg");
+        fs::hard_link(hot_root.join(".trash/a.jpg"), &hl_path).unwrap();
+        let (hl_sz, hl_hash) = hash_file_with_algo(&hl_path, HashAlgorithm::Blake3).unwrap();
+        let run_hl = db.start_scan_run("hot_1", "incremental").unwrap();
+        db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "hot_1".into(),
+                rel_path: "2026/a_hardlink.jpg".into(),
+                file_name: "a_hardlink.jpg".into(),
+                file_stem: "a_hardlink".into(),
+                ext: ".jpg".into(),
+                byte_size: hl_sz,
+                mtime_ns: 1_700_000_000_000_000_000,
+                ctime_ns: None,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: hl_hash,
+                partial_hash: None,
+                media_kind: MediaKind::Image,
+                format: "jpg".into(),
+                role: FileRole::Original,
+                metadata: None,
+            }],
+            run_hl,
+        )
+        .unwrap();
         for dry in [true, false] {
             assert!(db
                 .permanently_delete_retained(&DeleteRetainedRequest {
@@ -4895,6 +4998,7 @@ mod tests {
                 .is_err());
         }
         assert_eq!(fs::read(hot_root.join(".trash/a.jpg")).unwrap(), payload);
+        fs::remove_file(&hl_path).unwrap();
 
         // (d) B is healthy on warm_1, but warm_1 is offline -> MUST refuse (Fail Closed)!
         fs::write(warm_root.join("2026/b.jpg"), payload).unwrap();
@@ -5646,5 +5750,262 @@ mod tests {
         let p4 = db.verify_journal_pending_consistency().unwrap().pending_ids;
         assert_eq!(p4.len(), 1);
         assert_eq!(db.get_journal_entry(p4[0]).unwrap().unwrap().state, "verified");
+    }
+
+    #[test]
+    fn rereview_p1_scan_move_backup_ingest_reject_retained_paths_and_shadowed_held_files_protected()
+    {
+        use crate::v11::{V11BackupFileRequest, V11MoveFileRequest};
+
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let warm_root = dir.path().join("warm");
+        let bak_root = dir.path().join("bak");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        let sk_hot = seed_storage(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage(
+            &db,
+            "pc-1",
+            "warm_1",
+            &warm_root,
+            StorageTier::Warm,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-warm-1",
+        );
+        seed_storage(
+            &db,
+            "pc-1",
+            "bak_1",
+            &bak_root,
+            StorageTier::Backup,
+            AccessMode::Managed,
+            BackupMode::Managed,
+            "vol-bak-1",
+        );
+
+        let payload = b"retained-reserved-payload";
+        let (fid_a, cid_a, _, hash_a) =
+            seed_file(&db, "hot_1", &hot_root, "2026/a.jpg", payload, None);
+        let (fid_other, _, _, _) =
+            seed_file(&db, "warm_1", &warm_root, "2026/other.jpg", payload, None);
+
+        let ev_a = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put-a",
+                host_id: "pc-1",
+                file_id: fid_a,
+                kind: RetentionKind::Quarantine,
+                held_rel_path: "held/a.jpg",
+                reason: "dup",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+
+        // 1. Scan (`upsert_scanned_batch`) MUST reject registering reserved `held/a.jpg`!
+        let run_scan = db.start_scan_run("hot_1", "incremental").unwrap();
+        let err_scan = db
+            .upsert_scanned_batch(
+                &[UpsertFileInput {
+                    storage_id: "hot_1".into(),
+                    rel_path: "held/a.jpg".into(),
+                    file_name: "a.jpg".into(),
+                    file_stem: "a".into(),
+                    ext: ".jpg".into(),
+                    byte_size: payload.len() as u64,
+                    mtime_ns: 1_700_000_000_000_000_000,
+                    ctime_ns: None,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: hash_a.clone(),
+                    partial_hash: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpg".into(),
+                    role: FileRole::Original,
+                    metadata: None,
+                }],
+                run_scan,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_scan.contains("reserved by active retained"), "got: {err_scan}");
+
+        // 2. Move of same-content `other.jpg` into reserved `held/a.jpg` (physical held file present)
+        //    MUST be rejected (dry_run & real), preserving `other.jpg`!
+        for dry in [true, false] {
+            let err_mv = db
+                .move_file(&V11MoveFileRequest {
+                    op_group_id: "mv-into-held-present",
+                    host_id: "pc-1",
+                    file_id: fid_other,
+                    dst_storage_id: "hot_1",
+                    dst_rel_path: "held/a.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(err_mv.contains("reserved by active retained"), "got: {err_mv}");
+        }
+        assert_eq!(fs::read(warm_root.join("2026/other.jpg")).unwrap(), payload);
+
+        // 3. Move of same-content `other.jpg` into reserved `held/a.jpg` when physical held file is
+        //    missing MUST ALSO be rejected, preserving `other.jpg`!
+        let stashed_held = dir.path().join("stashed_held_a.jpg");
+        fs::rename(hot_root.join("held/a.jpg"), &stashed_held).unwrap();
+        let err_mv_missing = db
+            .move_file(&V11MoveFileRequest {
+                op_group_id: "mv-into-held-missing",
+                host_id: "pc-1",
+                file_id: fid_other,
+                dst_storage_id: "hot_1",
+                dst_rel_path: "held/a.jpg",
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_mv_missing.contains("reserved by active retained"),
+            "got: {err_mv_missing}"
+        );
+        assert_eq!(fs::read(warm_root.join("2026/other.jpg")).unwrap(), payload);
+        fs::rename(&stashed_held, hot_root.join("held/a.jpg")).unwrap();
+
+        // 4. Backup into a path reserved by `retained` on backup storage MUST be rejected too!
+        let sk_bak = resolve_storage_key(&db.conn, "bak_1").unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO retention_history (
+                    kind, legacy_id, source_file, source_asset, source_content,
+                    storage, original_path, original_role, held_path,
+                    hash_algo, hash_hex, bytes, reason, last_copy,
+                    entered, expires, restored, deleted, outcome
+                 ) VALUES ('trash', 99, NULL, NULL, ?1, 'bak_1', '2026/x.jpg', 'original', 'held/bak_res.jpg',
+                           'blake3', ?2, ?3, 'test', 0, 1000, NULL, NULL, NULL, NULL)",
+                params![cid_a, hash_a, payload.len() as i64],
+            )
+            .unwrap();
+        let bak_ev = db.conn.last_insert_rowid();
+        db.conn
+            .execute(
+                "INSERT INTO retained (event_id, storage_key, held_path, asset_id, content_id, restore_role, observation)
+                 VALUES (?1, ?2, 'held/bak_res.jpg', NULL, ?3, 'original', 'unknown')",
+                params![bak_ev, sk_bak, cid_a],
+            )
+            .unwrap();
+        let err_bak = db
+            .backup_file(&V11BackupFileRequest {
+                op_group_id: "bak-into-held",
+                host_id: "pc-1",
+                file_id: fid_other,
+                dst_storage_id: "bak_1",
+                dst_rel_path: "held/bak_res.jpg",
+                dst_sealed: false,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err_bak.contains("reserved by active retained"), "got: {err_bak}");
+
+        // 5. If a catalog ALREADY has a double-registered live `files` row at `held/a.jpg`,
+        //    restore, quarantine_to_trash, and permanent delete MUST refuse to silently delete it!
+        db.conn
+            .execute(
+                "INSERT INTO files (
+                    storage_key, rel_path, file_name, file_stem, ext,
+                    byte_size, mtime_ns, content_id, role, presence, created_at, updated_at
+                 ) VALUES (?1, 'held/a.jpg', 'a.jpg', 'a', '.jpg', ?2, 1000, ?3, 'original', 'present', 1000, 1000)",
+                params![sk_hot, payload.len() as i64, cid_a],
+            )
+            .unwrap();
+        let shadow_fid = db.conn.last_insert_rowid();
+
+        assert!(db
+            .restore_retained(&RestoreRetainedRequest {
+                op_group_id: "rest-shadowed",
+                host_id: "pc-1",
+                event_id: ev_a,
+                conflict_choice: RestoreConflictChoice::RequireExplicitChoice,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        assert!(db
+            .move_quarantine_to_trash(&QuarantineToTrashRequest {
+                op_group_id: "q2t-shadowed",
+                host_id: "pc-1",
+                quarantine_event_id: ev_a,
+                new_trash_held_rel_path: ".trash/a_new.jpg",
+                reason: "shadowed",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        assert!(db
+            .permanently_delete_retained(&DeleteRetainedRequest {
+                op_group_id: "del-shadowed",
+                host_id: "pc-1",
+                event_id: ev_a,
+                allow_last_copy: true,
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        assert_eq!(fs::read(hot_root.join("held/a.jpg")).unwrap(), payload);
+
+        // Remove the synthetic shadowed row; restoring ev_a succeeds cleanly with NO phantom present row at held/a.jpg!
+        db.conn
+            .execute("DELETE FROM files WHERE id = ?1", params![shadow_fid])
+            .unwrap();
+        let ok = db
+            .restore_retained(&RestoreRetainedRequest {
+                op_group_id: "rest-clean-after",
+                host_id: "pc-1",
+                event_id: ev_a,
+                conflict_choice: RestoreConflictChoice::RequireExplicitChoice,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(matches!(ok, RestoreRetainedOutcome::Restored { dry_run: false, .. }));
+        let phantom_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE storage_key = ?1 AND rel_path = 'held/a.jpg' AND presence = 'present'",
+                params![sk_hot],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phantom_count, 0, "NO phantom present row may remain at held/a.jpg");
     }
 }

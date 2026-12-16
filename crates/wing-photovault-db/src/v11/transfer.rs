@@ -27,6 +27,7 @@ use crate::error::{DbError, DbResult};
 use crate::repo::{JournalEntryInput, JournalOpType, JournalState};
 use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
+use crate::v11::retention::ensure_path_not_reserved_by_retained;
 use crate::v11::storage::{
     ensure_path_contained_in_root, validate_safe_rel_path, IdentityRequirement, V11StoragePolicy,
 };
@@ -612,6 +613,7 @@ fn check_dst_catalog_conflict(
     expected_content_id: i64,
     exclude_file_id: Option<i64>,
 ) -> DbResult<()> {
+    ensure_path_not_reserved_by_retained(conn, dst_sk, dst_storage_id, dst_rel_path)?;
     let existing: Option<(i64, Option<i64>, String)> = conn
         .query_row(
             "SELECT id, content_id, presence FROM files
@@ -1284,6 +1286,7 @@ impl V11Database {
         let commit_res = (|| -> DbResult<i64> {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             ensure_journal_verified_pending_in_tx(&tx, journal_id, Some(src.file_id))?;
+            ensure_path_not_reserved_by_retained(&tx, dst_sk, req.dst_storage_id, req.dst_rel_path)?;
 
             let existing_dst: Option<(i64, Option<i64>)> = tx
                 .query_row(
@@ -2323,6 +2326,7 @@ impl V11Database {
         let commit_res = (|| -> DbResult<i64> {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             ensure_journal_verified_pending_in_tx(&tx, journal_id, Some(src.file_id))?;
+            ensure_path_not_reserved_by_retained(&tx, dst_sk, req.dst_storage_id, req.dst_rel_path)?;
             check_dst_catalog_conflict(
                 &tx,
                 dst_sk,
