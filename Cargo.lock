@@ -1333,6 +1333,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "wing-photovault-migrate"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "chrono",
+ "clap",
+ "rusqlite",
+ "same-file",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "winapi-util",
+ "wing-photovault-core",
+ "wing-photovault-db",
+]
+
+[[package]]
 name = "winnow"
 version = "0.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"

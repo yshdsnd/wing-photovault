@@ -1,12 +1,12 @@
 # WING PhotoVault — 開発状況
 
-2026-12-15 更新 · **Phase 5、D8・D10aまで完了** · 運用版は v10、開発版は `develop/v11`
+2026-12-16 更新 · **Phase 5、D8・D10a・D11aまで完了** · 運用版は v10、開発版は `develop/v11`
 
 ## 次の作業
 
 1. **[D9 #71](https://github.com/yshdsnd/wing-photovault/issues/71)**　退避実体と履歴（`retention_history`）を分離し、安全な復元を実装する。
-2. **[D11a #73](https://github.com/yshdsnd/wing-photovault/issues/73)**　並行着手可。独立した `wingpv-migrate` と変換・照合テストの基盤を作る。
-3. **[D10b #72](https://github.com/yshdsnd/wing-photovault/issues/72)**　D9 完了後、recover と各操作の中断復旧を統合する。
+2. **[D10b #72](https://github.com/yshdsnd/wing-photovault/issues/72)**　D9 完了後、recover と各操作の中断復旧を統合する。
+3. **[D11b #74](https://github.com/yshdsnd/wing-photovault/issues/74)**　D9・D10b 完了後、v10→v11 全件照合・切替・復帰を仕上げる。
 
 [親 Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [依存関係と完了条件](ROADMAP.md#d-plan) · [v11 設計契約](schema-v11.md) · [ADR 0012](adr/0012-v11-cutover.md)
 
@@ -17,7 +17,7 @@
 | A〜C | v10 性能改善、B10-5 までの移行試作、責務分割と個別改善が完了。試作形式 1003 は製品に接続しない。 |
 | D0〜D2 | v10 保全、v11 設計、明示初期化と世代判定が完了。未移植の製品経路には v11 接続を渡さない。 |
 | D3a・D3b | D3a（[PR #80](https://github.com/yshdsnd/wing-photovault/pull/80)）・D3b（[PR #82](https://github.com/yshdsnd/wing-photovault/pull/82)）統合済み。ホスト単位観測・時刻契約を実装。 |
-| D4〜D8・D10a | D4〜D7（[PR #87](https://github.com/yshdsnd/wing-photovault/pull/87)）・D10a（[PR #86](https://github.com/yshdsnd/wing-photovault/pull/86)）統合済み。D8（#70）で v11 の `backup`・`verify`・`move` をホスト別ライブ接続判定（D3a）とジャーナル（D10a）に統一（実行直前再確認・容量不足 Fail Closed・途中切断/誤接続/検証失敗時の原本保全・dry-run 無変更）。 |
+| D4〜D8・D10a・D11a | D4〜D7（[PR #87](https://github.com/yshdsnd/wing-photovault/pull/87)）・D8（[PR #88](https://github.com/yshdsnd/wing-photovault/pull/88)）・D10a（[PR #86](https://github.com/yshdsnd/wing-photovault/pull/86)）統合済み。D11a（#73）で独立クレート `wing-photovault-migrate`（`wingpv-migrate` CLI・WAL 整合スナップショット・排他出力・D2〜D8/D10a 変換照合・D9 未統合 Fail-Closed ゲート・[棚卸し表](d11a-migration-matrix.md)）を実装。 |
 | E | 統合試験・正式移行は未着手。本体は v11 専用とし、v10 は変換ツールで別ファイルに移す。自動移行は行わない。 |
 
 Phase 1〜4.5 の Core・Agent、SQLite、CLI 19 コマンド、Mini UI は実装済み。[全体仕様](WING-PhotoVault-spec.md) · [CLI](CLI-v2-reference.md) · [導入ガイド](ARCHITECTURE_AND_GUIDE.md) · [AI 運用](AI_OPERATOR_GUIDE.md)

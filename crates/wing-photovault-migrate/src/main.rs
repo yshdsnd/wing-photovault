@@ -1,0 +1,148 @@
+#![forbid(unsafe_code)]
+
+//! `wingpv-migrate` — Standalone one-way Schema v10 -> v11 migration CLI.
+//!
+//! Structured output (`--format json`) is written exclusively to `stdout`.
+//! All progress and diagnostic messages are emitted exclusively to `stderr`.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, ValueEnum};
+use serde::Serialize;
+use wing_photovault_migrate::{
+    migrate_v10_to_v11, MigrationHooks, MigrationOptions, MigrationStage, ProgressEvent,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "wingpv-migrate",
+    version,
+    about = "Standalone one-way WING PhotoVault Schema v10 -> v11 migration tool"
+)]
+struct Cli {
+    /// Path to the closed or consistent-copy v10 SQLite catalog (never modified).
+    src: PathBuf,
+
+    /// Path for the brand-new Schema v11 output catalog (must not already exist).
+    dst: PathBuf,
+
+    /// Validate, convert, and verify in private staging without publishing the output file.
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+
+    /// Additional minimum free space reserve (in bytes) required on the output volume.
+    #[arg(long, default_value_t = 0)]
+    min_free_bytes: u64,
+
+    /// Output format for the final report (stdout).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
+    /// Suppress progress output on stderr.
+    #[arg(long)]
+    no_progress: bool,
+}
+
+#[derive(Serialize)]
+struct JsonErrorOutput {
+    ok: bool,
+    failed_stage: MigrationStage,
+    error: String,
+    output_published: bool,
+    switch_eligible: bool,
+    progress_log: Vec<ProgressEvent>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    let mut options = MigrationOptions::new(cli.src, cli.dst);
+    options.dry_run = cli.dry_run;
+    options.min_free_bytes = cli.min_free_bytes;
+
+    let mut hooks = MigrationHooks::default();
+    if !cli.no_progress {
+        hooks.progress = Some(Box::new(|ev: ProgressEvent| {
+            let suffix = match (ev.rows_processed, ev.rows_total) {
+                (Some(done), Some(total)) => format!(" [{done}/{total}]"),
+                _ => String::new(),
+            };
+            eprintln!(
+                "[{}/{}] {}: {}{}",
+                ev.step_index,
+                ev.total_steps,
+                ev.stage.as_str(),
+                ev.message,
+                suffix
+            );
+        }));
+    }
+
+    match migrate_v10_to_v11(&options, &mut hooks) {
+        Ok(report) => {
+            match cli.format {
+                OutputFormat::Json => {
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(json) => println!("{json}"),
+                        Err(e) => {
+                            eprintln!("error: failed to serialize JSON report: {e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                OutputFormat::Text => {
+                    println!("wingpv-migrate: OK (dry_run={})", report.dry_run);
+                    println!("  source: {}", report.src_path.display());
+                    println!("  output: {} (published={})", report.dst_path.display(), report.output_published);
+                    if let (Some(bytes), Some(hash)) = (&report.output_bytes, &report.output_blake3) {
+                        println!("  output_bytes: {bytes}");
+                        println!("  output_blake3: {hash}");
+                    }
+                    println!("  wal_frames_applied: {}", report.wal_frames_applied);
+                    println!("  switch_eligible: {} ({})", report.switch_eligible, report.switch_eligibility_reason);
+                    for d in &report.domains {
+                        println!(
+                            "  domain {}: rows={}, verified={}, status={:?}",
+                            d.id, d.rows_converted, d.verified, d.status
+                        );
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            match cli.format {
+                OutputFormat::Json => {
+                    let err_text = err.kind.to_string();
+                    let payload = JsonErrorOutput {
+                        ok: false,
+                        failed_stage: err.stage,
+                        error: err_text.clone(),
+                        output_published: false,
+                        switch_eligible: false,
+                        progress_log: err.progress_log,
+                    };
+                    if let Ok(json) = serde_json::to_string_pretty(&payload) {
+                        println!("{json}");
+                    } else {
+                        eprintln!("error: {err_text}");
+                    }
+                }
+                OutputFormat::Text => {
+                    eprintln!("wingpv-migrate: FAILED at stage '{}'", err.stage.as_str());
+                    eprintln!("  reason: {}", err.kind);
+                    eprintln!("  output_published: false");
+                    eprintln!("  switch_eligible: false");
+                }
+            }
+            ExitCode::from(1)
+        }
+    }
+}
