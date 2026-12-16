@@ -296,9 +296,28 @@ struct V10ColSig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct V10IndexColSig {
+    seqno: i64,
+    cid: i64,
+    name: Option<String>,
+    desc: i64,
+    coll: String,
+    key: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct V10IndexSig {
+    table: String,
+    unique: i64,
+    origin: String,
+    partial: i64,
+    columns: Vec<V10IndexColSig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct V10SchemaSig {
     tables: BTreeMap<String, Vec<V10ColSig>>,
-    indexes: BTreeMap<String, Vec<Option<String>>>,
+    indexes: BTreeMap<String, V10IndexSig>,
     views: Vec<String>,
     triggers: Vec<String>,
 }
@@ -339,8 +358,9 @@ fn snapshot_v10_schema(conn: &Connection) -> Result<V10SchemaSig, rusqlite::Erro
     }
 
     let mut tables = BTreeMap::new();
-    for t in table_names {
-        let q = quote_ident(&t);
+    let mut index_meta: BTreeMap<String, (String, i64, String, i64)> = BTreeMap::new();
+    for t in &table_names {
+        let q = quote_ident(t);
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({q})"))?;
         let mut rows = stmt.query([])?;
         let mut cols = Vec::new();
@@ -352,19 +372,48 @@ fn snapshot_v10_schema(conn: &Connection) -> Result<V10SchemaSig, rusqlite::Erro
                 pk: r.get(5)?,
             });
         }
-        tables.insert(t, cols);
+        tables.insert(t.clone(), cols);
+
+        let mut il_stmt = conn.prepare(&format!("PRAGMA index_list({q})"))?;
+        let mut il_rows = il_stmt.query([])?;
+        while let Some(r) = il_rows.next()? {
+            let idx_name: String = r.get(1)?;
+            let unique: i64 = r.get(2)?;
+            let origin: String = r.get(3)?;
+            let partial: i64 = r.get(4)?;
+            index_meta.insert(idx_name, (t.clone(), unique, origin, partial));
+        }
     }
 
     let mut indexes = BTreeMap::new();
     for idx in index_names {
         let q = quote_ident(&idx);
-        let mut stmt = conn.prepare(&format!("PRAGMA index_info({q})"))?;
+        let mut stmt = conn.prepare(&format!("PRAGMA index_xinfo({q})"))?;
         let mut rows = stmt.query([])?;
         let mut cols = Vec::new();
         while let Some(r) = rows.next()? {
-            cols.push(r.get(2)?);
+            cols.push(V10IndexColSig {
+                seqno: r.get(0)?,
+                cid: r.get(1)?,
+                name: r.get(2)?,
+                desc: r.get(3)?,
+                coll: r.get(4)?,
+                key: r.get(5)?,
+            });
         }
-        indexes.insert(idx, cols);
+        let (table, unique, origin, partial) = index_meta
+            .remove(&idx)
+            .unwrap_or_else(|| (String::new(), -1, String::new(), -1));
+        indexes.insert(
+            idx,
+            V10IndexSig {
+                table,
+                unique,
+                origin,
+                partial,
+                columns: cols,
+            },
+        );
     }
 
     views.sort();
@@ -528,7 +577,7 @@ pub fn validate_v10_source(conn: &Connection) -> MigrationResult<()> {
             ));
         }
     }
-    for (idx_name, exp_cols) in &expected.indexes {
+    for (idx_name, exp_sig) in &expected.indexes {
         match actual.indexes.get(idx_name) {
             None => {
                 return Err(MigrationError::new(
@@ -538,11 +587,11 @@ pub fn validate_v10_source(conn: &Connection) -> MigrationResult<()> {
                     )),
                 ));
             }
-            Some(act_cols) if act_cols != exp_cols => {
+            Some(act_sig) if act_sig != exp_sig => {
                 return Err(MigrationError::new(
                     stage,
                     MigrationErrorKind::UnsupportedSourceSchema(format!(
-                        "index '{idx_name}' columns do not match canonical v10 schema"
+                        "index '{idx_name}' definition (table/unique/partial/order/collation) does not match canonical v10 schema"
                     )),
                 ));
             }

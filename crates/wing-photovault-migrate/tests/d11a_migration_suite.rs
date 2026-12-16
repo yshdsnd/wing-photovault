@@ -526,6 +526,7 @@ fn protects_same_entity_aliases_existing_empty_file_existing_output_and_sidecars
     )
     .unwrap_err();
     assert!(matches!(err.kind.as_ref(), MigrationErrorKind::OutputConflict(_)));
+    fs::remove_file(&alias).unwrap();
     assert_eq!(fp_before, fingerprint_source(&src, MigrationStage::PreflightPaths).unwrap());
 
     // 3. Existing 0-byte empty file
@@ -853,4 +854,145 @@ fn cli_json_output_and_clean_stdout_stderr_separation() {
     assert_eq!(err_json["failed_stage"], "preflight_paths");
     assert_eq!(err_json["output_published"], false);
     assert_eq!(err_json["switch_eligible"], false);
+}
+
+#[test]
+fn review_p1_rejects_hardlink_and_symlink_input_aliases_to_prevent_wal_bypass() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_db = build_boundary_fixture(dir.path(), "real_v10.db");
+
+    // 1. Multi-hardlink alias pointing to real_db: rejected so sidecar location is never ambiguous.
+    let hardlink_alias = dir.path().join("alias_hardlink.db");
+    fs::hard_link(&real_db, &hardlink_alias).unwrap();
+
+    let dst1 = dir.path().join("out_from_hardlink.db");
+    let err1 = migrate_v10_to_v11(
+        &MigrationOptions::new(&hardlink_alias, &dst1),
+        &mut MigrationHooks::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err1.stage, MigrationStage::PreflightPaths);
+    assert!(matches!(
+        err1.kind.as_ref(),
+        MigrationErrorKind::InconsistentSnapshot(_)
+    ));
+    assert!(!dst1.exists());
+
+    // Even passing real_db while nlink > 1 is rejected fail-closed.
+    let dst2 = dir.path().join("out_from_real_nlink2.db");
+    let err2 = migrate_v10_to_v11(
+        &MigrationOptions::new(&real_db, &dst2),
+        &mut MigrationHooks::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err2.stage, MigrationStage::PreflightPaths);
+    assert!(matches!(
+        err2.kind.as_ref(),
+        MigrationErrorKind::InconsistentSnapshot(_)
+    ));
+    assert!(!dst2.exists());
+
+    fs::remove_file(&hardlink_alias).unwrap();
+
+    // 2. Symlink alias pointing to real_db (when OS permits creating symlinks): rejected fail-closed.
+    let symlink_alias = dir.path().join("alias_symlink.db");
+    #[cfg(unix)]
+    let symlink_res = std::os::unix::fs::symlink(&real_db, &symlink_alias);
+    #[cfg(windows)]
+    let symlink_res = std::os::windows::fs::symlink_file(&real_db, &symlink_alias);
+    if symlink_res.is_ok() {
+        let dst3 = dir.path().join("out_from_symlink.db");
+        let err3 = migrate_v10_to_v11(
+            &MigrationOptions::new(&symlink_alias, &dst3),
+            &mut MigrationHooks::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err3.stage, MigrationStage::PreflightPaths);
+        assert!(matches!(
+            err3.kind.as_ref(),
+            MigrationErrorKind::InconsistentSnapshot(_)
+        ));
+        assert!(!dst3.exists());
+    }
+}
+
+#[test]
+fn review_p2_rejects_non_integer_sqlite_sequence_instead_of_truncating() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Non-integer TEXT '500' in sqlite_sequence for assets must fail closed, never truncate to max(id)=103.
+    let src1 = build_boundary_fixture(dir.path(), "text_seq_assets.db");
+    Connection::open(&src1)
+        .unwrap()
+        .execute("UPDATE sqlite_sequence SET seq = '500' WHERE name = 'assets'", [])
+        .unwrap();
+    let dst1 = dir.path().join("out_text_seq_assets.db");
+    let err1 = migrate_v10_to_v11(
+        &MigrationOptions::new(&src1, &dst1),
+        &mut MigrationHooks::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err1.stage, MigrationStage::ConvertDomains);
+    match err1.kind.as_ref() {
+        MigrationErrorKind::ConversionFailure { location, .. } => {
+            assert_eq!(location.table, "sqlite_sequence");
+            assert_eq!(location.column, "seq");
+            assert_eq!(location.row_id, "assets");
+        }
+        other => panic!("expected ConversionFailure for TEXT sqlite_sequence, got {other:?}"),
+    }
+    assert!(!dst1.exists());
+
+    // 2. Non-integer TEXT '1' in sqlite_sequence for trash_records must fail closed in D9 gate.
+    let src2 = build_boundary_fixture(dir.path(), "text_seq_trash.db");
+    Connection::open(&src2)
+        .unwrap()
+        .execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('trash_records', '1')",
+            [],
+        )
+        .unwrap();
+    let dst2 = dir.path().join("out_text_seq_trash.db");
+    let err2 = migrate_v10_to_v11(
+        &MigrationOptions::new(&src2, &dst2),
+        &mut MigrationHooks::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err2.stage, MigrationStage::ConvertDomains);
+    match err2.kind.as_ref() {
+        MigrationErrorKind::ConversionFailure { location, .. } => {
+            assert_eq!(location.table, "sqlite_sequence");
+            assert_eq!(location.column, "seq");
+            assert_eq!(location.row_id, "trash_records");
+        }
+        other => panic!("expected ConversionFailure for TEXT trash_records seq, got {other:?}"),
+    }
+    assert!(!dst2.exists());
+}
+
+#[test]
+fn review_p2_rejects_non_unique_replacement_of_unique_v10_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = build_boundary_fixture(dir.path(), "non_unique_pub_idx.db");
+    {
+        let c = Connection::open(&src).unwrap();
+        c.execute_batch(
+            "DROP INDEX idx_assets_public_id;
+             CREATE INDEX idx_assets_public_id ON assets(public_id);",
+        )
+        .unwrap();
+    }
+
+    let dst = dir.path().join("out_non_unique.db");
+    let err = migrate_v10_to_v11(
+        &MigrationOptions::new(&src, &dst),
+        &mut MigrationHooks::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.stage, MigrationStage::ValidateSource);
+    assert!(matches!(
+        err.kind.as_ref(),
+        MigrationErrorKind::UnsupportedSourceSchema(msg) if msg.contains("idx_assets_public_id")
+    ));
+    assert!(!dst.exists());
 }

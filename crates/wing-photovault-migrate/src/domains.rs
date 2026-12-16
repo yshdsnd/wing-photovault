@@ -130,6 +130,46 @@ fn parse_opt_ts(
     })
 }
 
+fn read_sqlite_sequence_opt(
+    conn: &Connection,
+    table_name: &str,
+    stage: MigrationStage,
+) -> MigrationResult<Option<i64>> {
+    let has_seq_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sqlite_sequence')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sqlite(stage))?;
+    if !has_seq_table {
+        return Ok(None);
+    }
+
+    let row: Option<(String, rusqlite::types::Value)> = conn
+        .query_row(
+            "SELECT typeof(seq), seq FROM sqlite_sequence WHERE name = ?1",
+            params![table_name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_sqlite(stage))?;
+
+    match row {
+        None => Ok(None),
+        Some((ty, rusqlite::types::Value::Integer(n))) if ty == "integer" => Ok(Some(n)),
+        Some((ty, _)) => Err(MigrationError::new(
+            stage,
+            MigrationErrorKind::ConversionFailure {
+                location: RowLocation::new("sqlite_sequence", "seq", table_name),
+                reason: format!(
+                    "invalid sqlite_sequence.seq storage type '{ty}' (expected integer)"
+                ),
+            },
+        )),
+    }
+}
+
 fn verify_err(domain: &str, reason: impl Into<String>) -> MigrationError {
     MigrationError::new(
         MigrationStage::VerifyTarget,
@@ -173,14 +213,10 @@ impl MigrationDomain for D9RetentionGateDomain {
             .query_row("SELECT COUNT(*) FROM quarantine_records", [], |r| r.get(0))
             .map_err(map_sqlite(stage))?;
 
-        let has_retention_seq: i64 = ctx
-            .src
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_sequence WHERE name IN ('trash_records', 'quarantine_records') AND seq > 0",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let trash_seq = read_sqlite_sequence_opt(ctx.src, "trash_records", stage)?.unwrap_or(0);
+        let quarantine_seq =
+            read_sqlite_sequence_opt(ctx.src, "quarantine_records", stage)?.unwrap_or(0);
+        let has_retention_seq = i64::from(trash_seq > 0) + i64::from(quarantine_seq > 0);
 
         if trash_count > 0 || quarantine_count > 0 || has_retention_seq > 0 {
             return Err(MigrationError::new(
@@ -1867,15 +1903,7 @@ impl MigrationDomain for D2SequenceDomain {
         let mut updated = 0u64;
 
         for (src_table, dst_table) in SEQUENCE_MAPPING {
-            let src_seq: Option<i64> = ctx
-                .src
-                .query_row(
-                    "SELECT seq FROM sqlite_sequence WHERE name = ?1",
-                    params![src_table],
-                    |r| r.get(0),
-                )
-                .optional()
-                .unwrap_or(None);
+            let src_seq = read_sqlite_sequence_opt(ctx.src, src_table, stage)?;
             let dst_max: i64 = ctx
                 .dst
                 .query_row(
@@ -1923,16 +1951,7 @@ impl MigrationDomain for D2SequenceDomain {
     fn verify(&self, ctx: &VerifyContext<'_>) -> MigrationResult<Vec<String>> {
         let stage = MigrationStage::VerifyTarget;
         for (src_table, dst_table) in SEQUENCE_MAPPING {
-            let src_seq: i64 = ctx
-                .src
-                .query_row(
-                    "SELECT seq FROM sqlite_sequence WHERE name = ?1",
-                    params![src_table],
-                    |r| r.get(0),
-                )
-                .optional()
-                .unwrap_or(None)
-                .unwrap_or(0);
+            let src_seq = read_sqlite_sequence_opt(ctx.src, src_table, stage)?.unwrap_or(0);
             let dst_max: i64 = ctx
                 .dst
                 .query_row(

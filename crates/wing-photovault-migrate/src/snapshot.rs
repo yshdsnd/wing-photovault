@@ -12,6 +12,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 
 use crate::error::{MigrationError, MigrationErrorKind, MigrationResult, MigrationStage};
+use crate::output::is_symlink_or_reparse;
 
 /// Sidecar suffixes recognized by SQLite.
 pub const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -47,47 +48,94 @@ pub fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn digest_optional_file(path: &Path) -> io::Result<FileDigest> {
-    match fs::metadata(path) {
-        Ok(meta) => {
-            if !meta.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("path '{}' exists but is not a regular file", path.display()),
-                ));
-            }
-            let mut file = File::open(path)?;
-            let mut hasher = blake3::Hasher::new();
-            let mut buf = [0u8; 64 * 1024];
-            let mut total = 0u64;
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                total = total.saturating_add(n as u64);
-            }
-            Ok(FileDigest {
-                exists: true,
-                byte_size: Some(total),
-                blake3_hex: Some(hasher.finalize().to_hex().to_string()),
-            })
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(FileDigest {
-            exists: false,
-            byte_size: None,
-            blake3_hex: None,
-        }),
-        Err(e) => Err(e),
+fn file_hardlink_count(file: &File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
     }
+    #[cfg(windows)]
+    {
+        let info = winapi_util::file::information(file)?;
+        Ok(info.number_of_links())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(1)
+    }
+}
+
+fn digest_optional_direct_file(path: &Path, stage: MigrationStage) -> MigrationResult<FileDigest> {
+    let map_io = |e: io::Error| MigrationError::new(stage, MigrationErrorKind::Io(e));
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(FileDigest {
+                exists: false,
+                byte_size: None,
+                blake3_hex: None,
+            });
+        }
+        Err(e) => return Err(map_io(e)),
+    };
+
+    if is_symlink_or_reparse(&meta) {
+        return Err(MigrationError::new(
+            stage,
+            MigrationErrorKind::InconsistentSnapshot(format!(
+                "refusing symlink or reparse point '{}' as migration input/sidecar (aliases can hide uncheckpointed WAL files; pass the direct physical catalog path)",
+                path.display()
+            )),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(MigrationError::new(
+            stage,
+            MigrationErrorKind::InvalidPath(format!(
+                "path '{}' exists but is not a regular file",
+                path.display()
+            )),
+        ));
+    }
+
+    let mut file = File::open(path).map_err(map_io)?;
+    let nlink = file_hardlink_count(&file).map_err(map_io)?;
+    if nlink > 1 {
+        return Err(MigrationError::new(
+            stage,
+            MigrationErrorKind::InconsistentSnapshot(format!(
+                "refusing multi-hardlink file '{}' (nlink={nlink}): canonical SQLite sidecar (-wal/-shm/-journal) location cannot be uniquely determined",
+                path.display()
+            )),
+        ));
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(map_io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok(FileDigest {
+        exists: true,
+        byte_size: Some(total),
+        blake3_hex: Some(hasher.finalize().to_hex().to_string()),
+    })
 }
 
 /// Capture an immutable BLAKE3 fingerprint of `src_path` and its `-wal`/`-shm`/`-journal` paths
 /// using pure read-only file I/O (never opens SQLite on `src_path`).
+///
+/// Rejects symlinks, Windows reparse points, and multi-hardlink files (`nlink > 1`) so an alias
+/// can never silently bypass an uncheckpointed `-wal` sitting next to the real database path.
 pub fn fingerprint_source(src_path: &Path, stage: MigrationStage) -> MigrationResult<SourceFingerprint> {
-    let map_io = |e: io::Error| MigrationError::new(stage, MigrationErrorKind::Io(e));
-    let main_db = digest_optional_file(src_path).map_err(map_io)?;
+    let main_db = digest_optional_direct_file(src_path, stage)?;
     if !main_db.exists {
         return Err(MigrationError::new(
             stage,
@@ -97,9 +145,9 @@ pub fn fingerprint_source(src_path: &Path, stage: MigrationStage) -> MigrationRe
             )),
         ));
     }
-    let wal = digest_optional_file(&sidecar_path(src_path, "-wal")).map_err(map_io)?;
-    let shm = digest_optional_file(&sidecar_path(src_path, "-shm")).map_err(map_io)?;
-    let journal = digest_optional_file(&sidecar_path(src_path, "-journal")).map_err(map_io)?;
+    let wal = digest_optional_direct_file(&sidecar_path(src_path, "-wal"), stage)?;
+    let shm = digest_optional_direct_file(&sidecar_path(src_path, "-shm"), stage)?;
+    let journal = digest_optional_direct_file(&sidecar_path(src_path, "-journal"), stage)?;
     Ok(SourceFingerprint {
         main_db,
         wal,

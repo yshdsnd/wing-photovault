@@ -113,9 +113,7 @@ fn run_hook(stage: MigrationStage, hooks: &mut MigrationHooks) -> MigrationResul
     Ok(())
 }
 
-fn hash_file_blake3(path: &PathBuf, stage: MigrationStage) -> MigrationResult<(u64, String)> {
-    let mut f =
-        File::open(path).map_err(|e| MigrationError::new(stage, MigrationErrorKind::Io(e)))?;
+fn hash_open_file_blake3(f: &mut File, stage: MigrationStage) -> MigrationResult<(u64, String)> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
@@ -175,8 +173,8 @@ fn migrate_inner(
         None,
     );
 
-    let preflight_fp = fingerprint_source(&options.src_path, stage)?;
     let out_parent = validate_output_path_unused(&options.src_path, &options.dst_path, stage)?;
+    let preflight_fp = fingerprint_source(&options.src_path, stage)?;
     let _available = check_free_space(
         &out_parent,
         preflight_fp.total_source_bytes(),
@@ -471,14 +469,20 @@ fn migrate_inner(
         None,
     );
 
-    let staging_id = {
-        let f = fs::OpenOptions::new()
+    // Sync, capture physical identity, and hash the staging file BEFORE publishing so
+    // `publish_exclusive` (`fs::hard_link`) is the final fallible operation and cannot
+    // misreport `output_published: false` or hash a concurrently swapped output path.
+    let (staging_id, out_bytes, out_blake3) = {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .open(&staging_db_path)
             .map_err(|e| MigrationError::new(stage, MigrationErrorKind::Io(e)))?;
         f.sync_all()
             .map_err(|e| MigrationError::new(stage, MigrationErrorKind::Io(e)))?;
-        FileIdentity::from_file(&f)
+        let id = FileIdentity::from_file(&f);
+        let (bytes, hash) = hash_open_file_blake3(&mut f, stage)?;
+        (id, bytes, hash)
     };
 
     // Re-check source right before publishing.
@@ -490,8 +494,6 @@ fn migrate_inner(
         &options.dst_path,
         stage,
     )?;
-
-    let (out_bytes, out_blake3) = hash_file_blake3(&options.dst_path, stage)?;
 
     // Staging TempDir is dropped here, removing only our private staging files.
     drop(staging_dir);
