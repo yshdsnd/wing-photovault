@@ -1,12 +1,12 @@
 # WING PhotoVault — 開発状況
 
-2026-12-16 更新 · **Phase 5、D9・D10aまで完了** · 運用版は v10、開発版は `develop/v11`
+2026-12-17 更新 · **Phase 5、D9・D10a・D11aまで完了** · 運用版は v10、開発版は `develop/v11`
 
 ## 次の作業
 
 1. **[D10b #72](https://github.com/yshdsnd/wing-photovault/issues/72)**　recover と D7〜D9 各操作の中断復旧を統合する。
-2. **[D11a #73](https://github.com/yshdsnd/wing-photovault/issues/73)**　並行着手可。独立した `wingpv-migrate` と変換・照合テストの基盤を作る。
-3. **[D11b #74](https://github.com/yshdsnd/wing-photovault/issues/74)**　D10b・D11a 完了後、v10→v11 変換・照合・移行ゲートを仕上げる。
+2. **[D11b #74](https://github.com/yshdsnd/wing-photovault/issues/74)**　D10b 完了後、D9 退避変換を含む v10→v11 全件照合・切替・復帰を仕上げる。
+3. **[D12 #75](https://github.com/yshdsnd/wing-photovault/issues/75)**　D11b 完了後、CLI・Mini UI・Agent の v11 統合と旧経路の除去を確認する。
 
 [親 Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [依存関係と完了条件](ROADMAP.md#d-plan) · [v11 設計契約](schema-v11.md) · [ADR 0012](adr/0012-v11-cutover.md)
 
@@ -17,7 +17,7 @@
 | A〜C | v10 性能改善、B10-5 までの移行試作、責務分割と個別改善が完了。試作形式 1003 は製品に接続しない。 |
 | D0〜D2 | v10 保全、v11 設計、明示初期化と世代判定が完了。未移植の製品経路には v11 接続を渡さない。 |
 | D3a・D3b | D3a（[PR #80](https://github.com/yshdsnd/wing-photovault/pull/80)）・D3b（[PR #82](https://github.com/yshdsnd/wing-photovault/pull/82)）統合済み。ホスト単位観測・時刻契約を実装。 |
-| D4〜D9・D10a | D4〜D7（[PR #87](https://github.com/yshdsnd/wing-photovault/pull/87)）・D8（[PR #88](https://github.com/yshdsnd/wing-photovault/pull/88)）・D10a（[PR #86](https://github.com/yshdsnd/wing-photovault/pull/86)）統合済み。D9（#71）で `retention_history` / `retained` 分離（種別別 `retention_seq`・初期観測 `unknown`・隔離→ゴミ箱遷移・ライブ実体照合・衝突時の明示選択復元・最後のコピー保護・D10a ジャーナル連携）を実装。 |
+| D4〜D9・D10a・D11a | D4〜D7（[PR #87](https://github.com/yshdsnd/wing-photovault/pull/87)）・D8（[PR #88](https://github.com/yshdsnd/wing-photovault/pull/88)）・D9（[PR #89](https://github.com/yshdsnd/wing-photovault/pull/89)）・D10a（[PR #86](https://github.com/yshdsnd/wing-photovault/pull/86)）統合済み。D11a（#73）で独立クレート `wing-photovault-migrate`（`wingpv-migrate` CLI・WAL 整合スナップショット・排他出力・D2〜D8/D10a 変換照合・D9 Fail-Closed ゲート・[棚卸し表](d11a-migration-matrix.md)）を実装。 |
 | E | 統合試験・正式移行は未着手。本体は v11 専用とし、v10 は変換ツールで別ファイルに移す。自動移行は行わない。 |
 
 Phase 1〜4.5 の Core・Agent、SQLite、CLI 19 コマンド、Mini UI は実装済み。[全体仕様](WING-PhotoVault-spec.md) · [CLI](CLI-v2-reference.md) · [導入ガイド](ARCHITECTURE_AND_GUIDE.md) · [AI 運用](AI_OPERATOR_GUIDE.md)
@@ -25,7 +25,7 @@ Phase 1〜4.5 の Core・Agent、SQLite、CLI 19 コマンド、Mini UI は実�
 ## 検証状況と注意点
 
 - 応答性を重視し、時間のかかる処理では作業内容・進捗・残り時間の目安を表示する。
-- D9 時点でワークスペース 231 件成功・2 件 ignored、Clippy 成功。実画像 E2E と実 DB 比較は通常テスト対象外。
+- D9・D11a 時点でワークスペース 250 件成功・2 件 ignored、Clippy 成功。実画像 E2E と実 DB 比較は通常テスト対象外。
 - B8 の検証元 8 ストレージは期待 ID 未登録。実機での識別・誤接続対策と製品の全読み書き経路は引き続き検証する。未接続を `missing` とみなさない。
 - v11 の Mini UI 対応、製品 CLI での切替・復帰、書き込み再開後の差分保全は未検証。再開後の自動復帰は禁止。
 
