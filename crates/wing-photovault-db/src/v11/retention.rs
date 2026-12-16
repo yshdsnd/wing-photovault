@@ -489,66 +489,88 @@ fn record_d9_commit_error_preserving_verified_pending(
     record_commit_error_preserving_verified_pending(conn, journal_id, actual_hash, &combined);
 }
 
+/// Unicode-aware case-insensitive relative path comparison for case-insensitive filesystems
+/// (Windows NTFS, macOS APFS, exFAT, SMB). SQLite's built-in `LOWER()` only folds ASCII `A-Z`,
+/// so non-ASCII pairs like `É` / `é` MUST be compared in Rust via `to_lowercase()`.
+pub(crate) fn rel_paths_case_eq(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
+}
+
 /// Refuse starting a new mutating retention operation if any open `journal_pending` entry
-/// already targets the same `(storage_id, rel_path)` (case-insensitively) as source or dest.
+/// already targets the same `(storage_id, rel_path)` (Unicode case-insensitively) as source or dest.
 fn ensure_no_pending_journal_for_path(
     conn: &rusqlite::Connection,
     storage_id: &str,
     rel_path: &str,
     exclude_journal_id: Option<i64>,
 ) -> DbResult<()> {
-    let conflicting: Option<(i64, String, String)> = conn
-        .query_row(
-            "SELECT h.id, h.op_type, h.state
-             FROM journal_pending p
-             JOIN journal_history h ON h.id = p.id
-             WHERE (?1 IS NULL OR h.id != ?1)
-               AND (
-                   (h.src_storage_id = ?2 AND LOWER(h.src_rel_path) = LOWER(?3))
-                   OR (h.dst_storage_id = ?2 AND LOWER(h.dst_rel_path) = LOWER(?3))
-               )
-             LIMIT 1",
-            params![exclude_journal_id, storage_id, rel_path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    if let Some((jid, op_type, state)) = conflicting {
-        return Err(DbError::InvalidInput(format!(
-            "refusing operation on '{storage_id}:{rel_path}': incomplete journal entry #{jid} ('{op_type}', state='{state}') is still pending; run recovery before retrying"
-        )));
+    let mut stmt = conn.prepare(
+        "SELECT h.id, h.op_type, h.state,
+                h.src_storage_id, h.src_rel_path,
+                h.dst_storage_id, h.dst_rel_path
+         FROM journal_pending p
+         JOIN journal_history h ON h.id = p.id
+         WHERE (?1 IS NULL OR h.id != ?1)",
+    )?;
+    let rows = stmt.query_map(params![exclude_journal_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    for row in rows {
+        let (jid, op_type, state, src_st, src_rel, dst_st, dst_rel) = row?;
+        let src_hit = src_st.as_deref() == Some(storage_id)
+            && src_rel
+                .as_deref()
+                .is_some_and(|p| rel_paths_case_eq(p, rel_path));
+        let dst_hit = dst_st.as_deref() == Some(storage_id)
+            && dst_rel
+                .as_deref()
+                .is_some_and(|p| rel_paths_case_eq(p, rel_path));
+        if src_hit || dst_hit {
+            return Err(DbError::InvalidInput(format!(
+                "refusing operation on '{storage_id}:{rel_path}': incomplete journal entry #{jid} ('{op_type}', state='{state}') is still pending; run recovery before retrying"
+            )));
+        }
     }
     Ok(())
 }
 
 /// Shared reservation guard: refuse using `(storage_key, rel_path)` for any normal catalog
 /// operation (`scan`, `ingest`, `backup`, `move`) while an active `retained` entry (even
-/// unobserved or physically missing) reserves that path on the same storage (case-insensitively).
+/// unobserved or physically missing) reserves that path on the same storage (Unicode case-insensitively).
 pub(crate) fn ensure_path_not_reserved_by_retained(
     conn: &rusqlite::Connection,
     storage_key: i64,
     storage_id: &str,
     rel_path: &str,
 ) -> DbResult<()> {
-    let dup_retained: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT event_id, held_path FROM retained
-             WHERE storage_key = ?1 AND LOWER(held_path) = LOWER(?2)
-             LIMIT 1",
-            params![storage_key, rel_path],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((ev_id, existing_held)) = dup_retained {
-        return Err(DbError::InvalidInput(format!(
-            "refusing operation: path '{storage_id}:{rel_path}' is reserved by active retained event #{ev_id} ('{existing_held}')"
-        )));
+    let mut stmt = conn.prepare(
+        "SELECT event_id, held_path FROM retained WHERE storage_key = ?1",
+    )?;
+    let rows = stmt.query_map(params![storage_key], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (ev_id, existing_held) = row?;
+        if rel_paths_case_eq(&existing_held, rel_path) {
+            return Err(DbError::InvalidInput(format!(
+                "refusing operation: path '{storage_id}:{rel_path}' is reserved by active retained event #{ev_id} ('{existing_held}')"
+            )));
+        }
     }
     Ok(())
 }
 
 /// Guard against already-double-registered catalogs: refuse physically removing a retained file
 /// (`restore`, `quarantine_to_trash`, `permanently_delete`) if a live `files` row currently
-/// references the exact same `(storage_key, held_path)` (case-insensitively), so we never
+/// references the exact same `(storage_key, held_path)` (Unicode case-insensitively), so we never
 /// silently delete a live cataloged file and leave a phantom `present` row behind.
 fn ensure_held_path_not_shadowed_by_live_file(
     conn: &rusqlite::Connection,
@@ -556,27 +578,32 @@ fn ensure_held_path_not_shadowed_by_live_file(
     storage_id: &str,
     held_path: &str,
 ) -> DbResult<()> {
-    let live_shadow: Option<(i64, String, String, String)> = conn
-        .query_row(
-            "SELECT id, rel_path, presence, role FROM files
-             WHERE storage_key = ?1
-               AND LOWER(rel_path) = LOWER(?2)
-               AND (presence = 'present' OR role NOT IN ('deleted', 'trashed', 'quarantined'))
-             LIMIT 1",
-            params![storage_key, held_path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    if let Some((fid, rel, presence, role)) = live_shadow {
-        return Err(DbError::InvalidInput(format!(
-            "refusing to remove held path '{storage_id}:{held_path}': path is concurrently referenced by live catalog file #{fid} ('{rel}', presence='{presence}', role='{role}')"
-        )));
+    let mut stmt = conn.prepare(
+        "SELECT id, rel_path, presence, role FROM files
+         WHERE storage_key = ?1
+           AND (presence = 'present' OR role NOT IN ('deleted', 'trashed', 'quarantined'))",
+    )?;
+    let rows = stmt.query_map(params![storage_key], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (fid, rel, presence, role) = row?;
+        if rel_paths_case_eq(&rel, held_path) {
+            return Err(DbError::InvalidInput(format!(
+                "refusing to remove held path '{storage_id}:{held_path}': path is concurrently referenced by live catalog file #{fid} ('{rel}', presence='{presence}', role='{role}')"
+            )));
+        }
     }
     Ok(())
 }
 
 /// Check that `(storage_key, rel_path)` is NOT reserved by any active `retained` entry or any
-/// `files` row (case-insensitively). Used for retention destinations (`put_to_retention` and
+/// `files` row (Unicode case-insensitively). Used for retention destinations (`put_to_retention` and
 /// `move_quarantine_to_trash`) both before copy and inside the commit transaction.
 fn ensure_retention_dest_unreserved(
     conn: &rusqlite::Connection,
@@ -585,21 +612,65 @@ fn ensure_retention_dest_unreserved(
     held_rel_path: &str,
 ) -> DbResult<()> {
     ensure_path_not_reserved_by_retained(conn, storage_key, storage_id, held_rel_path)?;
-    let dup_file: Option<(i64, String, String)> = conn
-        .query_row(
-            "SELECT id, rel_path, presence FROM files
-             WHERE storage_key = ?1 AND LOWER(rel_path) = LOWER(?2)
-             LIMIT 1",
-            params![storage_key, held_rel_path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    if let Some((fid, existing_rel, presence)) = dup_file {
-        return Err(DbError::InvalidInput(format!(
-            "refusing retention: destination '{storage_id}:{held_rel_path}' collides with catalog file #{fid} ('{existing_rel}', presence='{presence}')"
-        )));
+    let mut stmt = conn.prepare(
+        "SELECT id, rel_path, presence FROM files WHERE storage_key = ?1",
+    )?;
+    let rows = stmt.query_map(params![storage_key], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (fid, existing_rel, presence) = row?;
+        if rel_paths_case_eq(&existing_rel, held_rel_path) {
+            return Err(DbError::InvalidInput(format!(
+                "refusing retention: destination '{storage_id}:{held_rel_path}' collides with catalog file #{fid} ('{existing_rel}', presence='{presence}')"
+            )));
+        }
     }
     Ok(())
+}
+
+/// Find any active `retained` entry whose `held_path` matches `rel_path` (Unicode case-insensitively)
+/// on `storage_key`.
+fn find_retained_reservation(
+    conn: &rusqlite::Connection,
+    storage_key: i64,
+    rel_path: &str,
+) -> DbResult<Option<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT event_id, held_path FROM retained WHERE storage_key = ?1",
+    )?;
+    let rows = stmt.query_map(params![storage_key], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (ev_id, held) = row?;
+        if rel_paths_case_eq(&held, rel_path) {
+            return Ok(Some((ev_id, held)));
+        }
+    }
+    Ok(None)
+}
+
+/// Find any `files` row on `storage_key` whose `rel_path` differs in spelling from `dst_rel_path`
+/// but matches under Unicode case-folding.
+fn find_case_insensitive_file_collision(
+    conn: &rusqlite::Connection,
+    storage_key: i64,
+    dst_rel_path: &str,
+) -> DbResult<Option<String>> {
+    let mut stmt = conn.prepare("SELECT rel_path FROM files WHERE storage_key = ?1")?;
+    let rows = stmt.query_map(params![storage_key], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        let existing = row?;
+        if existing != dst_rel_path && rel_paths_case_eq(&existing, dst_rel_path) {
+            return Ok(Some(existing));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Clone)]
@@ -1523,12 +1594,15 @@ impl V11Database {
         let hash_algo = parse_hash_algo(&algo_str);
         let byte_size = src_byte_size_raw.max(0) as u64;
 
-        if src_rel_path.eq_ignore_ascii_case(req.held_rel_path) {
+        if rel_paths_case_eq(&src_rel_path, req.held_rel_path) {
             return Err(DbError::InvalidInput(format!(
                 "refusing retention: held_rel_path '{}' collides with source rel_path '{src_rel_path}'",
                 req.held_rel_path
             )));
         }
+
+        // Refuse if source path itself is already reserved by an active retained entry (double-registered catalog).
+        ensure_path_not_reserved_by_retained(&self.conn, src_sk, &src_storage_id, &src_rel_path)?;
 
         // Refuse if active pending journal references this file.
         let pending_refs: i64 = self.conn.query_row(
@@ -1838,6 +1912,7 @@ impl V11Database {
         let commit_res = (|| -> DbResult<(i64, i64)> {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             ensure_journal_verified_pending_in_tx(&tx, journal_id, Some(req.file_id))?;
+            ensure_path_not_reserved_by_retained(&tx, src_sk, &src_storage_id, &src_rel_path)?;
             ensure_retention_dest_unreserved(&tx, src_sk, &src_storage_id, req.held_rel_path)?;
 
             let still_live: bool = tx.query_row(
@@ -2003,10 +2078,7 @@ impl V11Database {
             active.bytes,
         )?;
 
-        if active
-            .held_path
-            .eq_ignore_ascii_case(req.new_trash_held_rel_path)
-        {
+        if rel_paths_case_eq(&active.held_path, req.new_trash_held_rel_path) {
             return Err(DbError::InvalidInput(format!(
                 "refusing quarantine_to_trash: new trash path '{}' matches current quarantine path",
                 req.new_trash_held_rel_path
@@ -2791,36 +2863,20 @@ impl V11Database {
         }
 
         // 1b. Active `retained` reservation check on the destination storage (including unobserved
-        //     or missing held paths of OTHER events, case-insensitively).
-        let retained_reserved: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT event_id, held_path FROM retained
-                 WHERE storage_key = ?1 AND LOWER(held_path) = LOWER(?2)
-                 LIMIT 1",
-                params![dst_sk, dst_rel_path],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((ev_id, reserved_held)) = retained_reserved {
+        //     or missing held paths of OTHER events, Unicode case-insensitively).
+        if let Some((ev_id, reserved_held)) =
+            find_retained_reservation(conn, dst_sk, dst_rel_path)?
+        {
             reasons.push(RestoreConflictReason::RetainedPathReserved {
                 event_id: ev_id,
                 held_path: reserved_held,
             });
         }
 
-        // 2. Case-insensitive path collision in catalog on the same storage.
-        let ci_other: Option<String> = conn
-            .query_row(
-                "SELECT rel_path FROM files
-                 WHERE storage_key = ?1
-                   AND LOWER(rel_path) = LOWER(?2)
-                   AND rel_path != ?2
-                 LIMIT 1",
-                params![dst_sk, dst_rel_path],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(existing_path) = ci_other {
+        // 2. Case-insensitive path collision in catalog on the same storage (Unicode-aware).
+        if let Some(existing_path) =
+            find_case_insensitive_file_collision(conn, dst_sk, dst_rel_path)?
+        {
             reasons.push(RestoreConflictReason::CaseInsensitivePathCollision { existing_path });
         }
 
@@ -3363,33 +3419,13 @@ impl V11Database {
                 &active.held_path,
             )?;
 
-            // Re-check BOTH `retained` reservations and `files` catalog inside the IMMEDIATE lock!
-            let reserved_ret: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT event_id, held_path FROM retained
-                     WHERE storage_key = ?1 AND LOWER(held_path) = LOWER(?2)
-                     LIMIT 1",
-                    params![dst_sk, dst_rel_path],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((ev_id, held)) = reserved_ret {
+            // Re-check BOTH `retained` reservations and `files` catalog inside the IMMEDIATE lock (Unicode-aware)!
+            if let Some((ev_id, held)) = find_retained_reservation(&tx, dst_sk, &dst_rel_path)? {
                 return Err(DbError::InvalidInput(format!(
                     "refusing restore commit: destination '{dst_storage_id}:{dst_rel_path}' is reserved by active retained event #{ev_id} ('{held}')"
                 )));
             }
-            let ci_other: Option<String> = tx
-                .query_row(
-                    "SELECT rel_path FROM files
-                     WHERE storage_key = ?1
-                       AND LOWER(rel_path) = LOWER(?2)
-                       AND rel_path != ?2
-                     LIMIT 1",
-                    params![dst_sk, dst_rel_path],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(other) = ci_other {
+            if let Some(other) = find_case_insensitive_file_collision(&tx, dst_sk, &dst_rel_path)? {
                 return Err(DbError::InvalidInput(format!(
                     "refusing restore commit: case-insensitive catalog collision with '{other}'"
                 )));
@@ -6007,5 +6043,224 @@ mod tests {
             )
             .unwrap();
         assert_eq!(phantom_count, 0, "NO phantom present row may remain at held/a.jpg");
+    }
+
+    #[test]
+    fn rereview2_p1_non_ascii_case_folding_and_double_registered_source_guards() {
+        use crate::v11::V11MoveFileRequest;
+
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let warm_root = dir.path().join("warm");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        let sk_hot = seed_storage(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage(
+            &db,
+            "pc-1",
+            "warm_1",
+            &warm_root,
+            StorageTier::Warm,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-warm-1",
+        );
+
+        let payload = b"non-ascii-case-fold-payload";
+        let (fid_a, cid_a, _, hash_a) =
+            seed_file(&db, "hot_1", &hot_root, "2026/a.jpg", payload, None);
+        let (fid_other, _, _, _) =
+            seed_file(&db, "warm_1", &warm_root, "2026/other.jpg", payload, None);
+
+        // Retain into non-ASCII uppercase `held/É.jpg`.
+        let ev_a = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put-nonascii",
+                host_id: "pc-1",
+                file_id: fid_a,
+                kind: RetentionKind::Quarantine,
+                held_rel_path: "held/\u{00C9}.jpg",
+                reason: "non-ascii test",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+
+        // 1a. Scan (`upsert_scanned_batch`) with lowercase `held/é.jpg` MUST be rejected!
+        let run_scan = db.start_scan_run("hot_1", "incremental").unwrap();
+        let err_scan = db
+            .upsert_scanned_batch(
+                &[UpsertFileInput {
+                    storage_id: "hot_1".into(),
+                    rel_path: "held/\u{00E9}.jpg".into(),
+                    file_name: "\u{00E9}.jpg".into(),
+                    file_stem: "\u{00E9}".into(),
+                    ext: ".jpg".into(),
+                    byte_size: payload.len() as u64,
+                    mtime_ns: 1_700_000_000_000_000_000,
+                    ctime_ns: None,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: hash_a.clone(),
+                    partial_hash: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpg".into(),
+                    role: FileRole::Original,
+                    metadata: None,
+                }],
+                run_scan,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_scan.contains("reserved by active retained"), "got: {err_scan}");
+
+        // 1b. Move same-content `other.jpg` into `held/é.jpg` (physical held file present) -> rejected!
+        let err_mv1 = db
+            .move_file(&V11MoveFileRequest {
+                op_group_id: "mv-nonascii-present",
+                host_id: "pc-1",
+                file_id: fid_other,
+                dst_storage_id: "hot_1",
+                dst_rel_path: "held/\u{00E9}.jpg",
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err_mv1.contains("reserved by active retained"), "got: {err_mv1}");
+        assert_eq!(fs::read(warm_root.join("2026/other.jpg")).unwrap(), payload);
+
+        // 1c. Move same-content `other.jpg` into `held/é.jpg` when physical held file is missing -> rejected!
+        let stashed = dir.path().join("stashed_nonascii.jpg");
+        fs::rename(hot_root.join("held/\u{00C9}.jpg"), &stashed).unwrap();
+        let err_mv2 = db
+            .move_file(&V11MoveFileRequest {
+                op_group_id: "mv-nonascii-missing",
+                host_id: "pc-1",
+                file_id: fid_other,
+                dst_storage_id: "hot_1",
+                dst_rel_path: "held/\u{00E9}.jpg",
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err_mv2.contains("reserved by active retained"), "got: {err_mv2}");
+        assert_eq!(fs::read(warm_root.join("2026/other.jpg")).unwrap(), payload);
+        fs::rename(&stashed, hot_root.join("held/\u{00C9}.jpg")).unwrap();
+
+        // 2. Simulate pre-existing double-registered live `files` row at `held/É.jpg`:
+        //    BOTH `move_file` AND `put_to_retention` using that File ID as source MUST be rejected
+        //    in BOTH dry_run and real runs, preserving held entity, retention history, and source row!
+        db.conn
+            .execute(
+                "INSERT INTO files (
+                    storage_key, rel_path, file_name, file_stem, ext,
+                    byte_size, mtime_ns, content_id, role, presence, created_at, updated_at
+                 ) VALUES (?1, 'held/\u{00C9}.jpg', '\u{00C9}.jpg', '\u{00C9}', '.jpg', ?2, 1000, ?3, 'original', 'present', 1000, 1000)",
+                params![sk_hot, payload.len() as i64, cid_a],
+            )
+            .unwrap();
+        let dup_src_fid = db.conn.last_insert_rowid();
+
+        for dry in [true, false] {
+            let err_mv_src = db
+                .move_file(&V11MoveFileRequest {
+                    op_group_id: "mv-from-reserved-src",
+                    host_id: "pc-1",
+                    file_id: dup_src_fid,
+                    dst_storage_id: "hot_1",
+                    dst_rel_path: "2026/normal.jpg",
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_mv_src.contains("reserved by active retained"),
+                "got: {err_mv_src}"
+            );
+
+            let err_put_src = db
+                .put_to_retention(&PutToRetentionRequest {
+                    op_group_id: "put-from-reserved-src",
+                    host_id: "pc-1",
+                    file_id: dup_src_fid,
+                    kind: RetentionKind::Trash,
+                    held_rel_path: ".trash/from_dup.jpg",
+                    reason: "should fail",
+                    expires_ns: None,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_put_src.contains("reserved by active retained"),
+                "got: {err_put_src}"
+            );
+        }
+
+        // Held file, retention event, and synthetic source row MUST all remain intact!
+        assert_eq!(fs::read(hot_root.join("held/\u{00C9}.jpg")).unwrap(), payload);
+        assert!(!hot_root.join("2026/normal.jpg").exists());
+        assert!(db.get_active_retention(ev_a).unwrap().is_some());
+        let src_pres: String = db
+            .conn
+            .query_row(
+                "SELECT presence FROM files WHERE id = ?1",
+                params![dup_src_fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(src_pres, "present");
+
+        // Remove the synthetic row and confirm clean restore leaves 0 phantom rows.
+        db.conn
+            .execute("DELETE FROM files WHERE id = ?1", params![dup_src_fid])
+            .unwrap();
+        let ok = db
+            .restore_retained(&RestoreRetainedRequest {
+                op_group_id: "rest-nonascii-ok",
+                host_id: "pc-1",
+                event_id: ev_a,
+                conflict_choice: RestoreConflictChoice::RequireExplicitChoice,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(matches!(ok, RestoreRetainedOutcome::Restored { dry_run: false, .. }));
+        let remaining_held: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE storage_key = ?1 AND rel_path LIKE 'held/%' AND presence = 'present'",
+                params![sk_hot],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_held, 0);
     }
 }

@@ -27,7 +27,7 @@ use crate::error::{DbError, DbResult};
 use crate::repo::{JournalEntryInput, JournalOpType, JournalState};
 use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
-use crate::v11::retention::ensure_path_not_reserved_by_retained;
+use crate::v11::retention::{ensure_path_not_reserved_by_retained, rel_paths_case_eq};
 use crate::v11::storage::{
     ensure_path_contained_in_root, validate_safe_rel_path, IdentityRequirement, V11StoragePolicy,
 };
@@ -1915,13 +1915,17 @@ impl V11Database {
         let src = load_source_file_meta(&self.conn, req.file_id)?;
 
         if src.storage_id == req.dst_storage_id
-            && src.rel_path.eq_ignore_ascii_case(req.dst_rel_path)
+            && rel_paths_case_eq(&src.rel_path, req.dst_rel_path)
         {
             return Err(DbError::InvalidInput(format!(
                 "refusing self-move to identical/case-aliased location '{}:{}' -> '{}:{}'",
                 src.storage_id, src.rel_path, req.dst_storage_id, req.dst_rel_path
             )));
         }
+
+        // Refuse moving a file whose source path is reserved by an active retained entry (double-registered catalog).
+        let src_sk_pre = resolve_storage_key(&self.conn, &src.storage_id)?;
+        ensure_path_not_reserved_by_retained(&self.conn, src_sk_pre, &src.storage_id, &src.rel_path)?;
 
         // Refuse moving a file referenced by an active pending journal operation.
         let pending_refs: i64 = self.conn.query_row(
@@ -2326,6 +2330,12 @@ impl V11Database {
         let commit_res = (|| -> DbResult<i64> {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             ensure_journal_verified_pending_in_tx(&tx, journal_id, Some(src.file_id))?;
+            ensure_path_not_reserved_by_retained(
+                &tx,
+                src_assess.storage.storage_key,
+                &src.storage_id,
+                &src.rel_path,
+            )?;
             ensure_path_not_reserved_by_retained(&tx, dst_sk, req.dst_storage_id, req.dst_rel_path)?;
             check_dst_catalog_conflict(
                 &tx,
