@@ -295,7 +295,7 @@ struct V10ColSig {
     pk: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct V10IndexColSig {
     seqno: i64,
     cid: i64,
@@ -314,10 +314,19 @@ struct V10IndexSig {
     columns: Vec<V10IndexColSig>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct V10AutoIndexSig {
+    unique: i64,
+    origin: String,
+    partial: i64,
+    columns: Vec<V10IndexColSig>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct V10SchemaSig {
     tables: BTreeMap<String, Vec<V10ColSig>>,
     indexes: BTreeMap<String, V10IndexSig>,
+    auto_indexes: BTreeMap<String, Vec<V10AutoIndexSig>>,
     views: Vec<String>,
     triggers: Vec<String>,
 }
@@ -359,6 +368,7 @@ fn snapshot_v10_schema(conn: &Connection) -> Result<V10SchemaSig, rusqlite::Erro
 
     let mut tables = BTreeMap::new();
     let mut index_meta: BTreeMap<String, (String, i64, String, i64)> = BTreeMap::new();
+    let mut auto_indexes: BTreeMap<String, Vec<V10AutoIndexSig>> = BTreeMap::new();
     for t in &table_names {
         let q = quote_ident(t);
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({q})"))?;
@@ -374,6 +384,7 @@ fn snapshot_v10_schema(conn: &Connection) -> Result<V10SchemaSig, rusqlite::Erro
         }
         tables.insert(t.clone(), cols);
 
+        let mut table_autos = Vec::new();
         let mut il_stmt = conn.prepare(&format!("PRAGMA index_list({q})"))?;
         let mut il_rows = il_stmt.query([])?;
         while let Some(r) = il_rows.next()? {
@@ -381,8 +392,34 @@ fn snapshot_v10_schema(conn: &Connection) -> Result<V10SchemaSig, rusqlite::Erro
             let unique: i64 = r.get(2)?;
             let origin: String = r.get(3)?;
             let partial: i64 = r.get(4)?;
-            index_meta.insert(idx_name, (t.clone(), unique, origin, partial));
+            if origin == "c" {
+                index_meta.insert(idx_name, (t.clone(), unique, origin, partial));
+            } else {
+                // Capture UNIQUE ('u') and PRIMARY KEY ('pk') auto-indexes created by table DDL.
+                let iq = quote_ident(&idx_name);
+                let mut x_stmt = conn.prepare(&format!("PRAGMA index_xinfo({iq})"))?;
+                let mut x_rows = x_stmt.query([])?;
+                let mut x_cols = Vec::new();
+                while let Some(xr) = x_rows.next()? {
+                    x_cols.push(V10IndexColSig {
+                        seqno: xr.get(0)?,
+                        cid: xr.get(1)?,
+                        name: xr.get(2)?,
+                        desc: xr.get(3)?,
+                        coll: xr.get(4)?,
+                        key: xr.get(5)?,
+                    });
+                }
+                table_autos.push(V10AutoIndexSig {
+                    unique,
+                    origin,
+                    partial,
+                    columns: x_cols,
+                });
+            }
         }
+        table_autos.sort();
+        auto_indexes.insert(t.clone(), table_autos);
     }
 
     let mut indexes = BTreeMap::new();
@@ -421,6 +458,7 @@ fn snapshot_v10_schema(conn: &Connection) -> Result<V10SchemaSig, rusqlite::Erro
     Ok(V10SchemaSig {
         tables,
         indexes,
+        auto_indexes,
         views,
         triggers,
     })
@@ -573,6 +611,16 @@ pub fn validate_v10_source(conn: &Connection) -> MigrationResult<()> {
                 stage,
                 MigrationErrorKind::UnsupportedSourceSchema(format!(
                     "table '{name}' columns do not match canonical v10 schema"
+                )),
+            ));
+        }
+    }
+    for (table_name, exp_autos) in &expected.auto_indexes {
+        if actual.auto_indexes.get(table_name) != Some(exp_autos) {
+            return Err(MigrationError::new(
+                stage,
+                MigrationErrorKind::UnsupportedSourceSchema(format!(
+                    "table '{table_name}' UNIQUE/PRIMARY KEY auto-indexes do not match canonical v10 schema"
                 )),
             ));
         }

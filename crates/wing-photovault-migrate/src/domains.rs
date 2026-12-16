@@ -146,16 +146,32 @@ fn read_sqlite_sequence_opt(
         return Ok(None);
     }
 
-    let row: Option<(String, rusqlite::types::Value)> = conn
-        .query_row(
-            "SELECT typeof(seq), seq FROM sqlite_sequence WHERE name = ?1",
-            params![table_name],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
+    let mut stmt = conn
+        .prepare("SELECT typeof(seq), seq FROM sqlite_sequence WHERE name = ?1 LIMIT 2")
         .map_err(map_sqlite(stage))?;
+    let mut rows = stmt.query(params![table_name]).map_err(map_sqlite(stage))?;
 
-    match row {
+    let mut found: Vec<(String, rusqlite::types::Value)> = Vec::new();
+    while let Some(r) = rows.next().map_err(map_sqlite(stage))? {
+        found.push((
+            r.get(0).map_err(map_sqlite(stage))?,
+            r.get(1).map_err(map_sqlite(stage))?,
+        ));
+    }
+
+    if found.len() > 1 {
+        return Err(MigrationError::new(
+            stage,
+            MigrationErrorKind::ConversionFailure {
+                location: RowLocation::new("sqlite_sequence", "name", table_name),
+                reason: format!(
+                    "duplicate sqlite_sequence entries found for table '{table_name}'"
+                ),
+            },
+        ));
+    }
+
+    match found.into_iter().next() {
         None => Ok(None),
         Some((ty, rusqlite::types::Value::Integer(n))) if ty == "integer" => Ok(Some(n)),
         Some((ty, _)) => Err(MigrationError::new(

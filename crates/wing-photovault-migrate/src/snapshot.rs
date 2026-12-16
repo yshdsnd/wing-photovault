@@ -111,6 +111,23 @@ fn digest_optional_direct_file(path: &Path, stage: MigrationStage) -> MigrationR
         ));
     }
 
+    // Reject Windows 8.3 short names (e.g. LONGCA~1.DB for LongCatalogName.db) or any other
+    // filename alias whose canonical physical file name differs from the passed path's file name,
+    // because SQLite sidecars (-wal/-shm/-journal) live beside the real long filename.
+    let canonical = fs::canonicalize(path).map_err(map_io)?;
+    let input_name = path.file_name();
+    let canonical_name = canonical.file_name();
+    if input_name != canonical_name {
+        return Err(MigrationError::new(
+            stage,
+            MigrationErrorKind::InconsistentSnapshot(format!(
+                "refusing non-canonical filename alias '{}' (physical name is '{}'): short names or filename aliases can hide uncheckpointed WAL files",
+                path.display(),
+                canonical.display()
+            )),
+        ));
+    }
+
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;

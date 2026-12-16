@@ -996,3 +996,202 @@ fn review_p2_rejects_non_unique_replacement_of_unique_v10_index() {
     ));
     assert!(!dst.exists());
 }
+
+#[test]
+fn review2_p1_rejects_windows_83_short_name_and_non_canonical_filename_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let long_db = build_boundary_fixture(dir.path(), "LongCatalogName.db");
+
+    // Put an uncheckpointed WAL commit onto LongCatalogName.db so bypassing the WAL would lose data.
+    {
+        let writer = Connection::open(&long_db).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        let reader = Connection::open(&long_db).unwrap();
+        reader.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM assets;").unwrap();
+        writer
+            .execute(
+                "INSERT INTO assets (id, rating, pick_status, is_favorite, hot_pinned, created_at, updated_at, public_id)
+                 VALUES (300, 5, 'picked', 1, 0, '2025-05-01T00:00:00+00:00', '2025-05-01T00:00:00+00:00', 'pub-wal-300')",
+                [],
+            )
+            .unwrap();
+
+        let copy_dir = dir.path().join("copy_83");
+        fs::create_dir_all(&copy_dir).unwrap();
+        let copy_long = copy_dir.join("LongCatalogName.db");
+        let copy_wal = copy_dir.join("LongCatalogName.db-wal");
+        fs::copy(&long_db, &copy_long).unwrap();
+        fs::copy(dir.path().join("LongCatalogName.db-wal"), &copy_wal).unwrap();
+
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+        drop(writer);
+
+        #[cfg(windows)]
+        {
+            // 1. Query Windows 8.3 short name for copy_long (when 8.3 names are enabled on volume).
+            let out = Command::new("cmd")
+                .args([
+                    "/C",
+                    "for",
+                    "%I",
+                    "in",
+                    &format!("\"{}\"", copy_long.display()),
+                    "do",
+                    "@echo",
+                    "%~sI",
+                ])
+                .output()
+                .unwrap();
+            let short_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let short_path = std::path::PathBuf::from(&short_str);
+            if !short_str.is_empty() && short_path.file_name() != copy_long.file_name() {
+                let dst_83 = dir.path().join("out_from_83.db");
+                let err = migrate_v10_to_v11(
+                    &MigrationOptions::new(&short_path, &dst_83),
+                    &mut MigrationHooks::default(),
+                )
+                .unwrap_err();
+                assert_eq!(err.stage, MigrationStage::PreflightPaths);
+                assert!(matches!(
+                    err.kind.as_ref(),
+                    MigrationErrorKind::InconsistentSnapshot(_)
+                ));
+                assert!(!dst_83.exists());
+            }
+
+            // 2. Different-case filename alias on Windows is also rejected as non-canonical.
+            let upper_alias = copy_dir.join("LONGCATALOGNAME.DB");
+            let dst_case = dir.path().join("out_from_case_alias.db");
+            let err_case = migrate_v10_to_v11(
+                &MigrationOptions::new(&upper_alias, &dst_case),
+                &mut MigrationHooks::default(),
+            )
+            .unwrap_err();
+            assert_eq!(err_case.stage, MigrationStage::PreflightPaths);
+            assert!(matches!(
+                err_case.kind.as_ref(),
+                MigrationErrorKind::InconsistentSnapshot(_)
+            ));
+            assert!(!dst_case.exists());
+        }
+
+        // 3. Passing the exact canonical long name succeeds and captures Asset 300 from WAL.
+        let dst_ok = dir.path().join("out_from_long.db");
+        let report = migrate_v10_to_v11(
+            &MigrationOptions::new(&copy_long, &dst_ok),
+            &mut MigrationHooks::default(),
+        )
+        .unwrap();
+        assert!(report.output_published);
+        assert!(report.wal_frames_applied > 0);
+        let pub_id: String = Connection::open(&dst_ok)
+            .unwrap()
+            .query_row("SELECT public_id FROM assets WHERE id = 300", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pub_id, "pub-wal-300");
+    }
+}
+
+#[test]
+fn review2_p2_rejects_missing_table_unique_autoindex_on_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = build_boundary_fixture(dir.path(), "no_unique_contents.db");
+    {
+        let c = Connection::open(&src).unwrap();
+        c.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE contents_no_unique (
+                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                 hash_algo       TEXT NOT NULL,
+                 hash_hex        TEXT NOT NULL,
+                 byte_size       INTEGER NOT NULL,
+                 partial_hash    TEXT,
+                 media_kind      TEXT NOT NULL,
+                 format          TEXT NOT NULL,
+                 created_at      TEXT NOT NULL
+             );
+             INSERT INTO contents_no_unique SELECT * FROM contents;
+             DROP TABLE contents;
+             ALTER TABLE contents_no_unique RENAME TO contents;
+             CREATE INDEX idx_contents_size ON contents(byte_size);
+             CREATE INDEX idx_contents_format ON contents(format);",
+        )
+        .unwrap();
+    }
+
+    let dst = dir.path().join("out_no_unique_contents.db");
+    let err = migrate_v10_to_v11(
+        &MigrationOptions::new(&src, &dst),
+        &mut MigrationHooks::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.stage, MigrationStage::ValidateSource);
+    assert!(matches!(
+        err.kind.as_ref(),
+        MigrationErrorKind::UnsupportedSourceSchema(msg) if msg.contains("contents")
+    ));
+    assert!(!dst.exists());
+}
+
+#[test]
+fn review2_p2_rejects_duplicate_sqlite_sequence_rows_for_assets_and_trash() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Duplicate sqlite_sequence rows for assets (10 followed by 500) must be rejected.
+    let src1 = build_boundary_fixture(dir.path(), "dup_seq_assets.db");
+    {
+        let c = Connection::open(&src1).unwrap();
+        c.execute("DELETE FROM sqlite_sequence WHERE name = 'assets'", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('assets', 10), ('assets', 500)",
+            [],
+        )
+        .unwrap();
+    }
+    let dst1 = dir.path().join("out_dup_seq_assets.db");
+    let err1 = migrate_v10_to_v11(
+        &MigrationOptions::new(&src1, &dst1),
+        &mut MigrationHooks::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err1.stage, MigrationStage::ConvertDomains);
+    match err1.kind.as_ref() {
+        MigrationErrorKind::ConversionFailure { location, .. } => {
+            assert_eq!(location.table, "sqlite_sequence");
+            assert_eq!(location.column, "name");
+            assert_eq!(location.row_id, "assets");
+        }
+        other => panic!("expected ConversionFailure for duplicate assets sequence, got {other:?}"),
+    }
+    assert!(!dst1.exists());
+
+    // 2. Duplicate sqlite_sequence rows for trash_records (0 followed by 5) must be rejected in D9 gate.
+    let src2 = build_boundary_fixture(dir.path(), "dup_seq_trash.db");
+    Connection::open(&src2)
+        .unwrap()
+        .execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('trash_records', 0), ('trash_records', 5)",
+            [],
+        )
+        .unwrap();
+    let dst2 = dir.path().join("out_dup_seq_trash.db");
+    let err2 = migrate_v10_to_v11(
+        &MigrationOptions::new(&src2, &dst2),
+        &mut MigrationHooks::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err2.stage, MigrationStage::ConvertDomains);
+    match err2.kind.as_ref() {
+        MigrationErrorKind::ConversionFailure { location, .. } => {
+            assert_eq!(location.table, "sqlite_sequence");
+            assert_eq!(location.column, "name");
+            assert_eq!(location.row_id, "trash_records");
+        }
+        other => panic!("expected ConversionFailure for duplicate trash_records sequence, got {other:?}"),
+    }
+    assert!(!dst2.exists());
+}
