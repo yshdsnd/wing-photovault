@@ -7,6 +7,7 @@ pub mod assets;
 pub mod journal;
 pub mod metadata;
 pub mod query;
+pub mod retention;
 pub mod scan;
 pub mod schema;
 pub mod storage;
@@ -31,6 +32,13 @@ pub use journal::{JournalConsistencyReport, JournalPendingRow};
 pub use metadata::{
     CaptureOverrideValue, MetadataField, MetadataOverrideRow, MetadataValue, OffsetConflict,
     RecomputeAssetReport,
+};
+pub use retention::{
+    ActiveRetentionRow, DeleteRetainedOutcome, DeleteRetainedRequest, PutToRetentionOutcome,
+    PutToRetentionRequest, QuarantineToTrashOutcome, QuarantineToTrashRequest,
+    RestoreConflictChoice, RestoreConflictReason, RestoreRetainedOutcome, RestoreRetainedRequest,
+    RetentionEntityStatus, RetentionHistoryRow, RetentionKind, RetentionObservation,
+    RetentionObservationReport, RetentionOutcome,
 };
 pub use scan::{IngestFileOutcome, IngestFileRequest, UpsertBatchReport};
 pub use schema::{SCHEMA_V11_SQL, V11_MIGRATION_NAME, V11_SCHEMA_VERSION};

@@ -23,6 +23,9 @@ use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::metadata::{
     recompute_asset_metadata_in_tx, validate_extracted_metadata, OffsetConflict,
 };
+use crate::v11::retention::{
+    ensure_path_not_reserved_by_retained, ensure_physical_path_not_aliased_to_retained,
+};
 use crate::v11::storage::{validate_safe_rel_path, IdentityRequirement, V11StoragePolicy};
 use crate::v11::time::now_utc_ns;
 use crate::v11::V11Database;
@@ -507,6 +510,7 @@ impl V11Database {
                     item.storage_id
                 )));
             }
+            ensure_path_not_reserved_by_retained(&tx, sk, &item.storage_id, &item.rel_path)?;
 
             // 1. Upsert `contents` (fail closed on byte_size contradiction for same hash).
             let existing_content: Option<(i64, i64)> = tx
@@ -1158,7 +1162,21 @@ impl V11Database {
             });
         }
 
+        let dst_sk = resolve_storage_key(&self.conn, req.dst_storage_id)?;
+        ensure_path_not_reserved_by_retained(
+            &self.conn,
+            dst_sk,
+            req.dst_storage_id,
+            req.dst_rel_path,
+        )?;
         let dst_path = verified_root.join(req.dst_rel_path);
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            dst_sk,
+            req.dst_storage_id,
+            &verified_root,
+            &dst_path,
+        )?;
         if dst_path.try_exists()? {
             let (dst_size, dst_hash) = hash_file_blake3(&dst_path)?;
             if dst_size != src_size || dst_hash != src_hash {

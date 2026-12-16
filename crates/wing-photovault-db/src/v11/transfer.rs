@@ -27,6 +27,10 @@ use crate::error::{DbError, DbResult};
 use crate::repo::{JournalEntryInput, JournalOpType, JournalState};
 use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
+use crate::v11::retention::{
+    ensure_path_not_reserved_by_retained, ensure_physical_path_not_aliased_to_retained,
+    rel_paths_case_eq,
+};
 use crate::v11::storage::{
     ensure_path_contained_in_root, validate_safe_rel_path, IdentityRequirement, V11StoragePolicy,
 };
@@ -185,7 +189,7 @@ struct SourceFileMeta {
     hash_hex: String,
 }
 
-fn split_rel_path_parts(rel_path: &str) -> (String, String, String) {
+pub(crate) fn split_rel_path_parts(rel_path: &str) -> (String, String, String) {
     let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
     let (file_stem, ext) = match file_name.rfind('.') {
         Some(idx) if idx > 0 => (file_name[..idx].to_string(), file_name[idx..].to_string()),
@@ -194,7 +198,7 @@ fn split_rel_path_parts(rel_path: &str) -> (String, String, String) {
     (file_name, file_stem, ext)
 }
 
-fn parse_hash_algo(raw: &str) -> HashAlgorithm {
+pub(crate) fn parse_hash_algo(raw: &str) -> HashAlgorithm {
     match raw {
         "sha256" => HashAlgorithm::Sha256,
         _ => HashAlgorithm::Blake3,
@@ -210,7 +214,7 @@ fn parse_media_kind(raw: &str) -> MediaKind {
     }
 }
 
-fn hash_file_with_algo(path: &Path, algo: HashAlgorithm) -> DbResult<(u64, String)> {
+pub(crate) fn hash_file_with_algo(path: &Path, algo: HashAlgorithm) -> DbResult<(u64, String)> {
     let out = hash_file(path, algo, false)
         .map_err(|e| DbError::InvalidInput(format!("failed to hash '{}': {e}", path.display())))?;
     Ok((out.bytes_read, out.hash_hex))
@@ -231,7 +235,7 @@ fn escape_like_prefix_dir(trimmed: &str) -> String {
     out
 }
 
-fn resolve_storage_key(conn: &rusqlite::Connection, storage_id: &str) -> DbResult<i64> {
+pub(crate) fn resolve_storage_key(conn: &rusqlite::Connection, storage_id: &str) -> DbResult<i64> {
     conn.query_row(
         "SELECT storage_key FROM storage_config WHERE id = ?1",
         params![storage_id],
@@ -241,7 +245,7 @@ fn resolve_storage_key(conn: &rusqlite::Connection, storage_id: &str) -> DbResul
     .ok_or_else(|| DbError::InvalidInput(format!("unknown storage '{storage_id}'")))
 }
 
-fn check_free_space(
+pub(crate) fn check_free_space(
     dst_root: &Path,
     dst_storage_id: &str,
     required_bytes: u64,
@@ -359,30 +363,30 @@ fn load_source_file_meta(conn: &rusqlite::Connection, file_id: i64) -> DbResult<
 }
 
 #[derive(Debug, Clone)]
-struct ExpectedMount {
-    storage_id: String,
-    root_path: PathBuf,
-    expected_volume_id: Option<String>,
+pub(crate) struct ExpectedMount {
+    pub(crate) storage_id: String,
+    pub(crate) root_path: PathBuf,
+    pub(crate) expected_volume_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct OwnedTmpFile {
-    path: PathBuf,
-    rel_path: String,
-    identity: Option<FileIdentity>,
+pub(crate) struct OwnedTmpFile {
+    pub(crate) path: PathBuf,
+    pub(crate) rel_path: String,
+    pub(crate) identity: Option<FileIdentity>,
 }
 
-fn make_tmp_rel_path(dst_rel_path: &str, tmp_name: &str) -> String {
+pub(crate) fn make_tmp_rel_path(dst_rel_path: &str, tmp_name: &str) -> String {
     match dst_rel_path.rfind('/') {
         Some(idx) => format!("{}/{tmp_name}", &dst_rel_path[..idx]),
         None => tmp_name.to_string(),
     }
 }
 
-struct StreamCopyOutcome {
-    created: bool,
-    identity: Option<FileIdentity>,
-    result: DbResult<()>,
+pub(crate) struct StreamCopyOutcome {
+    pub(crate) created: bool,
+    pub(crate) identity: Option<FileIdentity>,
+    pub(crate) result: DbResult<()>,
 }
 
 /// Exclusively create `tmp_path` (`create_new(true)`), capture its OS physical file identity
@@ -394,7 +398,7 @@ struct StreamCopyOutcome {
 /// - If `create_new(true)` succeeds but OS identity cannot be obtained, aborts immediately BEFORE
 ///   copying with `created == true, identity == None` so the caller preserves the unverified file
 ///   and records `uncleaned_tmp` in `journal_history` without panicking.
-fn stream_copy_to_tmp(
+pub(crate) fn stream_copy_to_tmp(
     src_path: &Path,
     tmp_path: &Path,
     force_identity_none: bool,
@@ -482,7 +486,7 @@ fn remove_file_if_same_identity(
 /// Returns `true` if `a` and `b` both exist and refer to the exact same underlying physical file
 /// (including NTFS hard links, case-only aliases, junctions, symlinks, and Unix `(dev, ino)`
 /// hard links) using OS file identity comparison (`same_file::is_same_file`).
-fn is_same_physical_file(a: &Path, b: &Path) -> DbResult<bool> {
+pub(crate) fn is_same_physical_file(a: &Path, b: &Path) -> DbResult<bool> {
     if !a.try_exists()? || !b.try_exists()? {
         return Ok(false);
     }
@@ -490,7 +494,7 @@ fn is_same_physical_file(a: &Path, b: &Path) -> DbResult<bool> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PublishOutcome {
+pub(crate) enum PublishOutcome {
     Published,
     AlreadyExists,
 }
@@ -524,7 +528,7 @@ fn finalize_remove_owned_tmp(tmp: &OwnedTmpFile, expected_id: &FileIdentity) -> 
 /// - Falls back to `OpenOptions::create_new(true)` only when `hard_link` is unsupported, opening
 ///   and re-verifying the owned `tmp` handle before copying.
 /// - Never ignores failure or identity mismatch when removing the temporary name.
-fn publish_tmp_exclusively(tmp: &OwnedTmpFile, dst_path: &Path) -> DbResult<PublishOutcome> {
+pub(crate) fn publish_tmp_exclusively(tmp: &OwnedTmpFile, dst_path: &Path) -> DbResult<PublishOutcome> {
     let Some(expected_id) = tmp.identity.as_ref() else {
         return Err(DbError::InvalidInput(format!(
             "refusing to publish temporary file '{}': missing recorded OS file identity",
@@ -612,6 +616,7 @@ fn check_dst_catalog_conflict(
     expected_content_id: i64,
     exclude_file_id: Option<i64>,
 ) -> DbResult<()> {
+    ensure_path_not_reserved_by_retained(conn, dst_sk, dst_storage_id, dst_rel_path)?;
     let existing: Option<(i64, Option<i64>, String)> = conn
         .query_row(
             "SELECT id, content_id, presence FROM files
@@ -633,7 +638,7 @@ fn check_dst_catalog_conflict(
 /// Record a DB-commit error message on a `verified` journal entry WITHOUT transitioning it out of
 /// `verified` or deleting its `journal_pending` reference, so recovery (`D10b`) and migration
 /// gates (`D11b`) continue tracking the incomplete operation after source removal.
-fn record_commit_error_preserving_verified_pending(
+pub(crate) fn record_commit_error_preserving_verified_pending(
     conn: &rusqlite::Connection,
     journal_id: i64,
     actual_hash: Option<&str>,
@@ -676,7 +681,7 @@ impl V11Database {
     ///
     /// Propagates `dry_run` so dry-run operations (e.g. `verify --dry-run`) NEVER write to
     /// `mount_probe` or any other table.
-    fn reverify_expected_mount_live(
+    pub(crate) fn reverify_expected_mount_live(
         &self,
         expected: &ExpectedMount,
         host_id: &str,
@@ -719,7 +724,7 @@ impl V11Database {
     /// Never deletes an unverified file (e.g., on a swapped volume). Returns `Some(note)` with
     /// the temp relative path whenever cleanup could not remove the file so the caller can record
     /// it in `journal_history.error_message` for later recovery.
-    fn safe_cleanup_owned_tmp(
+    pub(crate) fn safe_cleanup_owned_tmp(
         &self,
         dst_expected: &ExpectedMount,
         host_id: &str,
@@ -965,6 +970,13 @@ impl V11Database {
 
         // 2. Verify source file is contained in approved root (no symlinks/junctions) and matches catalog.
         let src_path = ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            src_assess.storage.storage_key,
+            &src.storage_id,
+            &src_root,
+            &src_path,
+        )?;
         let (actual_src_size, actual_src_hash) = hash_file_with_algo(&src_path, src.hash_algo)?;
         if actual_src_size != src.byte_size || actual_src_hash != src.hash_hex {
             return Err(DbError::InvalidInput(format!(
@@ -983,6 +995,13 @@ impl V11Database {
             None,
         )?;
         let dst_path = ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            dst_sk,
+            req.dst_storage_id,
+            &dst_root,
+            &dst_path,
+        )?;
         if is_same_physical_file(&src_path, &dst_path)? {
             return Err(DbError::InvalidInput(format!(
                 "refusing self-backup: source '{}' and destination '{}' refer to the same physical file",
@@ -1284,6 +1303,7 @@ impl V11Database {
         let commit_res = (|| -> DbResult<i64> {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             ensure_journal_verified_pending_in_tx(&tx, journal_id, Some(src.file_id))?;
+            ensure_path_not_reserved_by_retained(&tx, dst_sk, req.dst_storage_id, req.dst_rel_path)?;
 
             let existing_dst: Option<(i64, Option<i64>)> = tx
                 .query_row(
@@ -1912,13 +1932,17 @@ impl V11Database {
         let src = load_source_file_meta(&self.conn, req.file_id)?;
 
         if src.storage_id == req.dst_storage_id
-            && src.rel_path.eq_ignore_ascii_case(req.dst_rel_path)
+            && rel_paths_case_eq(&src.rel_path, req.dst_rel_path)
         {
             return Err(DbError::InvalidInput(format!(
                 "refusing self-move to identical/case-aliased location '{}:{}' -> '{}:{}'",
                 src.storage_id, src.rel_path, req.dst_storage_id, req.dst_rel_path
             )));
         }
+
+        // Refuse moving a file whose source path is reserved by an active retained entry (double-registered catalog).
+        let src_sk_pre = resolve_storage_key(&self.conn, &src.storage_id)?;
+        ensure_path_not_reserved_by_retained(&self.conn, src_sk_pre, &src.storage_id, &src.rel_path)?;
 
         // Refuse moving a file referenced by an active pending journal operation.
         let pending_refs: i64 = self.conn.query_row(
@@ -1976,6 +2000,13 @@ impl V11Database {
 
         // 2. Verify source file is contained in approved root (no symlinks/junctions) and matches catalog.
         let src_path = ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            src_assess.storage.storage_key,
+            &src.storage_id,
+            &src_root,
+            &src_path,
+        )?;
         let (actual_src_size, actual_src_hash) = hash_file_with_algo(&src_path, src.hash_algo)?;
         if actual_src_size != src.byte_size || actual_src_hash != src.hash_hex {
             return Err(DbError::InvalidInput(format!(
@@ -1994,6 +2025,13 @@ impl V11Database {
             Some(src.file_id),
         )?;
         let dst_path = ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            dst_sk,
+            req.dst_storage_id,
+            &dst_root,
+            &dst_path,
+        )?;
         if is_same_physical_file(&src_path, &dst_path)? {
             return Err(DbError::InvalidInput(format!(
                 "refusing self-move: source '{}' and destination '{}' refer to the same physical file",
@@ -2323,6 +2361,13 @@ impl V11Database {
         let commit_res = (|| -> DbResult<i64> {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             ensure_journal_verified_pending_in_tx(&tx, journal_id, Some(src.file_id))?;
+            ensure_path_not_reserved_by_retained(
+                &tx,
+                src_assess.storage.storage_key,
+                &src.storage_id,
+                &src.rel_path,
+            )?;
+            ensure_path_not_reserved_by_retained(&tx, dst_sk, req.dst_storage_id, req.dst_rel_path)?;
             check_dst_catalog_conflict(
                 &tx,
                 dst_sk,
