@@ -27,7 +27,10 @@ use crate::error::{DbError, DbResult};
 use crate::repo::{JournalEntryInput, JournalOpType, JournalState};
 use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
-use crate::v11::retention::{ensure_path_not_reserved_by_retained, rel_paths_case_eq};
+use crate::v11::retention::{
+    ensure_path_not_reserved_by_retained, ensure_physical_path_not_aliased_to_retained,
+    rel_paths_case_eq,
+};
 use crate::v11::storage::{
     ensure_path_contained_in_root, validate_safe_rel_path, IdentityRequirement, V11StoragePolicy,
 };
@@ -967,6 +970,13 @@ impl V11Database {
 
         // 2. Verify source file is contained in approved root (no symlinks/junctions) and matches catalog.
         let src_path = ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            src_assess.storage.storage_key,
+            &src.storage_id,
+            &src_root,
+            &src_path,
+        )?;
         let (actual_src_size, actual_src_hash) = hash_file_with_algo(&src_path, src.hash_algo)?;
         if actual_src_size != src.byte_size || actual_src_hash != src.hash_hex {
             return Err(DbError::InvalidInput(format!(
@@ -985,6 +995,13 @@ impl V11Database {
             None,
         )?;
         let dst_path = ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            dst_sk,
+            req.dst_storage_id,
+            &dst_root,
+            &dst_path,
+        )?;
         if is_same_physical_file(&src_path, &dst_path)? {
             return Err(DbError::InvalidInput(format!(
                 "refusing self-backup: source '{}' and destination '{}' refer to the same physical file",
@@ -1983,6 +2000,13 @@ impl V11Database {
 
         // 2. Verify source file is contained in approved root (no symlinks/junctions) and matches catalog.
         let src_path = ensure_path_contained_in_root(&src_root, &src.rel_path, true)?;
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            src_assess.storage.storage_key,
+            &src.storage_id,
+            &src_root,
+            &src_path,
+        )?;
         let (actual_src_size, actual_src_hash) = hash_file_with_algo(&src_path, src.hash_algo)?;
         if actual_src_size != src.byte_size || actual_src_hash != src.hash_hex {
             return Err(DbError::InvalidInput(format!(
@@ -2001,6 +2025,13 @@ impl V11Database {
             Some(src.file_id),
         )?;
         let dst_path = ensure_path_contained_in_root(&dst_root, req.dst_rel_path, false)?;
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            dst_sk,
+            req.dst_storage_id,
+            &dst_root,
+            &dst_path,
+        )?;
         if is_same_physical_file(&src_path, &dst_path)? {
             return Err(DbError::InvalidInput(format!(
                 "refusing self-move: source '{}' and destination '{}' refer to the same physical file",

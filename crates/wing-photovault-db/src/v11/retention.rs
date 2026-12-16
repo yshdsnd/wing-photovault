@@ -489,11 +489,74 @@ fn record_d9_commit_error_preserving_verified_pending(
     record_commit_error_preserving_verified_pending(conn, journal_id, actual_hash, &combined);
 }
 
-/// Unicode-aware case-insensitive relative path comparison for case-insensitive filesystems
-/// (Windows NTFS, macOS APFS, exFAT, SMB). SQLite's built-in `LOWER()` only folds ASCII `A-Z`,
-/// so non-ASCII pairs like `É` / `é` MUST be compared in Rust via `to_lowercase()`.
+fn simple_upper_fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        for u in ch.to_uppercase() {
+            out.push(u);
+        }
+    }
+    out
+}
+
+fn simple_lower_fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        for l in ch.to_lowercase() {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// Context-free Unicode case-folding path comparison for case-insensitive filesystems
+/// (Windows NTFS `$UpCase` / `CompareStringOrdinal`, macOS APFS, exFAT, SMB).
+///
+/// Unlike `str::to_lowercase()` (which applies context-sensitive Final_Sigma rules, turning
+/// word-final `Σ` into `ς` so `ΑΣ` != `ασ`), per-character `char::to_uppercase()` maps all
+/// of `Σ`, `σ`, and `ς` to `Σ` identically to OS ordinal uppercase tables, while `simple_lower_fold`
+/// catches any lowercase-equivalent pairs. Works identically across all platforms under
+/// `#![forbid(unsafe_code)]` even when no physical file exists on disk.
 pub(crate) fn rel_paths_case_eq(a: &str, b: &str) -> bool {
-    a == b || a.to_lowercase() == b.to_lowercase()
+    a == b
+        || simple_upper_fold(a) == simple_upper_fold(b)
+        || simple_lower_fold(a) == simple_lower_fold(b)
+}
+
+/// Defense-in-depth physical identity guard: if `target_path` currently exists on disk under
+/// `root`, verify via OS file identity (`is_same_physical_file`) that it does NOT refer to the
+/// same physical file as any active `retained` entry on `storage_key` (catches OS-specific path
+/// equivalences such as Unicode normalization, NTFS 8.3 short names, or hard links).
+pub(crate) fn ensure_physical_path_not_aliased_to_retained(
+    conn: &rusqlite::Connection,
+    storage_key: i64,
+    storage_id: &str,
+    root: &Path,
+    target_path: &Path,
+) -> DbResult<()> {
+    if !target_path.try_exists()? {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT event_id, held_path FROM retained WHERE storage_key = ?1",
+    )?;
+    let rows = stmt.query_map(params![storage_key], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (ev_id, held_rel) = row?;
+        if validate_safe_rel_path(&held_rel).is_err() {
+            continue;
+        }
+        let held_full = root.join(&held_rel);
+        if is_same_physical_file(target_path, &held_full)? {
+            return Err(DbError::InvalidInput(format!(
+                "refusing operation: '{}' refers to the same physical file as active retained event #{ev_id} ('{storage_id}:{held_rel}')",
+                target_path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse starting a new mutating retention operation if any open `journal_pending` entry
@@ -1646,6 +1709,20 @@ impl V11Database {
 
         let src_path = ensure_path_contained_in_root(&root, &src_rel_path, true)?;
         let held_path = ensure_path_contained_in_root(&root, req.held_rel_path, false)?;
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            src_sk,
+            &src_storage_id,
+            &root,
+            &src_path,
+        )?;
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            src_sk,
+            &src_storage_id,
+            &root,
+            &held_path,
+        )?;
         if is_same_physical_file(&src_path, &held_path)? {
             return Err(DbError::InvalidInput(format!(
                 "refusing retention: held path '{}' refers to the same physical file as source",
@@ -6262,5 +6339,164 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining_held, 0);
+    }
+
+    #[test]
+    fn rereview3_p1_greek_final_sigma_and_physical_alias_rejected_in_scan_move_restore() {
+        use crate::v11::V11MoveFileRequest;
+
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let warm_root = dir.path().join("warm");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        let sk_hot = seed_storage(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage(
+            &db,
+            "pc-1",
+            "warm_1",
+            &warm_root,
+            StorageTier::Warm,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-warm-1",
+        );
+
+        // Greek uppercase `ΑΣ/a.jpg` vs lowercase `ασ/a.jpg` (word-final Σ -> ς in str::to_lowercase!)
+        let upper_held = "\u{0391}\u{03A3}/a.jpg";
+        let lower_held = "\u{03B1}\u{03C3}/a.jpg";
+        let final_sigma_held = "\u{03B1}\u{03C2}/a.jpg";
+        assert!(rel_paths_case_eq(upper_held, lower_held));
+        assert!(rel_paths_case_eq(upper_held, final_sigma_held));
+
+        let payload = b"greek-sigma-payload";
+        let (fid_a, _, _, hash_a) =
+            seed_file(&db, "hot_1", &hot_root, "2026/a.jpg", payload, None);
+        let (fid_other, _, _, _) =
+            seed_file(&db, "warm_1", &warm_root, "2026/other.jpg", payload, None);
+
+        let ev_a = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put-sigma",
+                host_id: "pc-1",
+                file_id: fid_a,
+                kind: RetentionKind::Quarantine,
+                held_rel_path: upper_held,
+                reason: "sigma test",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+
+        #[cfg(windows)]
+        assert!(
+            hot_root.join(lower_held).exists(),
+            "sanity check: Windows treats ΑΣ/a.jpg and ασ/a.jpg as the same path"
+        );
+
+        // 1. Scan registration at `ασ/a.jpg` MUST be rejected!
+        let run_scan = db.start_scan_run("hot_1", "incremental").unwrap();
+        let err_scan = db
+            .upsert_scanned_batch(
+                &[UpsertFileInput {
+                    storage_id: "hot_1".into(),
+                    rel_path: lower_held.into(),
+                    file_name: "a.jpg".into(),
+                    file_stem: "a".into(),
+                    ext: ".jpg".into(),
+                    byte_size: payload.len() as u64,
+                    mtime_ns: 1_700_000_000_000_000_000,
+                    ctime_ns: None,
+                    hash_algo: HashAlgorithm::Blake3,
+                    hash_hex: hash_a,
+                    partial_hash: None,
+                    media_kind: MediaKind::Image,
+                    format: "jpg".into(),
+                    role: FileRole::Original,
+                    metadata: None,
+                }],
+                run_scan,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_scan.contains("reserved by active retained"), "got: {err_scan}");
+
+        // 2. Move of same-content `other.jpg` into `ασ/a.jpg` (physical held file present) -> rejected!
+        let err_mv1 = db
+            .move_file(&V11MoveFileRequest {
+                op_group_id: "mv-sigma-present",
+                host_id: "pc-1",
+                file_id: fid_other,
+                dst_storage_id: "hot_1",
+                dst_rel_path: lower_held,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err_mv1.contains("reserved by active retained"), "got: {err_mv1}");
+        assert_eq!(fs::read(warm_root.join("2026/other.jpg")).unwrap(), payload);
+
+        // 3. Move of same-content `other.jpg` into `ασ/a.jpg` when physical held file is missing -> rejected!
+        let stashed = dir.path().join("stashed_sigma.jpg");
+        fs::rename(hot_root.join(upper_held), &stashed).unwrap();
+        let err_mv2 = db
+            .move_file(&V11MoveFileRequest {
+                op_group_id: "mv-sigma-missing",
+                host_id: "pc-1",
+                file_id: fid_other,
+                dst_storage_id: "hot_1",
+                dst_rel_path: lower_held,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err_mv2.contains("reserved by active retained"), "got: {err_mv2}");
+        assert_eq!(fs::read(warm_root.join("2026/other.jpg")).unwrap(), payload);
+        fs::rename(&stashed, hot_root.join(upper_held)).unwrap();
+
+        // 4. Restore ev_a -> succeeds cleanly and NO phantom present row remains at `ασ/a.jpg` or `ΑΣ/a.jpg`!
+        let ok = db
+            .restore_retained(&RestoreRetainedRequest {
+                op_group_id: "rest-sigma-ok",
+                host_id: "pc-1",
+                event_id: ev_a,
+                conflict_choice: RestoreConflictChoice::RequireExplicitChoice,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(matches!(ok, RestoreRetainedOutcome::Restored { dry_run: false, .. }));
+        assert_eq!(fs::read(hot_root.join("2026/a.jpg")).unwrap(), payload);
+        let phantom_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE storage_key = ?1 AND rel_path != '2026/a.jpg' AND presence = 'present'",
+                params![sk_hot],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phantom_count, 0);
     }
 }

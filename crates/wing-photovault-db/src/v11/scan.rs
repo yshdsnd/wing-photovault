@@ -23,7 +23,9 @@ use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::metadata::{
     recompute_asset_metadata_in_tx, validate_extracted_metadata, OffsetConflict,
 };
-use crate::v11::retention::ensure_path_not_reserved_by_retained;
+use crate::v11::retention::{
+    ensure_path_not_reserved_by_retained, ensure_physical_path_not_aliased_to_retained,
+};
 use crate::v11::storage::{validate_safe_rel_path, IdentityRequirement, V11StoragePolicy};
 use crate::v11::time::now_utc_ns;
 use crate::v11::V11Database;
@@ -1168,6 +1170,13 @@ impl V11Database {
             req.dst_rel_path,
         )?;
         let dst_path = verified_root.join(req.dst_rel_path);
+        ensure_physical_path_not_aliased_to_retained(
+            &self.conn,
+            dst_sk,
+            req.dst_storage_id,
+            &verified_root,
+            &dst_path,
+        )?;
         if dst_path.try_exists()? {
             let (dst_size, dst_hash) = hash_file_blake3(&dst_path)?;
             if dst_size != src_size || dst_hash != src_hash {
