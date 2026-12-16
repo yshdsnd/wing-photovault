@@ -22,7 +22,7 @@
 //!   re-validation) is required.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
@@ -247,6 +247,11 @@ pub enum RestoreConflictReason {
         existing_file_id: i64,
         existing_content_id: Option<i64>,
     },
+    /// Path is already reserved by an active `retained` entry (including unobserved/missing).
+    RetainedPathReserved {
+        event_id: i64,
+        held_path: String,
+    },
 }
 
 /// Explicit conflict resolution choice supplied by the caller.
@@ -456,6 +461,112 @@ fn resolve_current_asset_for_content(
             |r| r.get(0),
         )
         .optional()?)
+}
+
+fn encode_d9_recovery_meta(payload: &serde_json::Value) -> String {
+    format!("d9_recovery={payload}")
+}
+
+fn record_d9_commit_error_preserving_verified_pending(
+    conn: &rusqlite::Connection,
+    journal_id: i64,
+    actual_hash: Option<&str>,
+    error_message: &str,
+) {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT error_message FROM journal_history WHERE id = ?1",
+            params![journal_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let combined = match existing.filter(|s| !s.is_empty()) {
+        Some(prev) => format!("{prev} | commit_error: {error_message}"),
+        None => format!("commit_error: {error_message}"),
+    };
+    record_commit_error_preserving_verified_pending(conn, journal_id, actual_hash, &combined);
+}
+
+/// Refuse starting a new mutating retention operation if any open `journal_pending` entry
+/// already targets the same `(storage_id, rel_path)` (case-insensitively) as source or dest.
+fn ensure_no_pending_journal_for_path(
+    conn: &rusqlite::Connection,
+    storage_id: &str,
+    rel_path: &str,
+    exclude_journal_id: Option<i64>,
+) -> DbResult<()> {
+    let conflicting: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT h.id, h.op_type, h.state
+             FROM journal_pending p
+             JOIN journal_history h ON h.id = p.id
+             WHERE (?1 IS NULL OR h.id != ?1)
+               AND (
+                   (h.src_storage_id = ?2 AND LOWER(h.src_rel_path) = LOWER(?3))
+                   OR (h.dst_storage_id = ?2 AND LOWER(h.dst_rel_path) = LOWER(?3))
+               )
+             LIMIT 1",
+            params![exclude_journal_id, storage_id, rel_path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((jid, op_type, state)) = conflicting {
+        return Err(DbError::InvalidInput(format!(
+            "refusing operation on '{storage_id}:{rel_path}': incomplete journal entry #{jid} ('{op_type}', state='{state}') is still pending; run recovery before retrying"
+        )));
+    }
+    Ok(())
+}
+
+/// Check that `(storage_key, rel_path)` is NOT reserved by any active `retained` entry or any
+/// `files` row (case-insensitively). Used for retention destinations (`put_to_retention` and
+/// `move_quarantine_to_trash`) both before copy and inside the commit transaction.
+fn ensure_retention_dest_unreserved(
+    conn: &rusqlite::Connection,
+    storage_key: i64,
+    storage_id: &str,
+    held_rel_path: &str,
+) -> DbResult<()> {
+    let dup_retained: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT event_id, held_path FROM retained
+             WHERE storage_key = ?1 AND LOWER(held_path) = LOWER(?2)
+             LIMIT 1",
+            params![storage_key, held_rel_path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((ev_id, existing_held)) = dup_retained {
+        return Err(DbError::InvalidInput(format!(
+            "refusing retention: path '{storage_id}:{held_rel_path}' collides with active retained event #{ev_id} ('{existing_held}')"
+        )));
+    }
+    let dup_file: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT id, rel_path, presence FROM files
+             WHERE storage_key = ?1 AND LOWER(rel_path) = LOWER(?2)
+             LIMIT 1",
+            params![storage_key, held_rel_path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((fid, existing_rel, presence)) = dup_file {
+        return Err(DbError::InvalidInput(format!(
+            "refusing retention: destination '{storage_id}:{held_rel_path}' collides with catalog file #{fid} ('{existing_rel}', presence='{presence}')"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedHealthyCopy {
+    file_id: i64,
+    storage_key: i64,
+    rel_path: String,
+    expected_mount: ExpectedMount,
+    full_path: PathBuf,
 }
 
 fn count_other_present_copies(
@@ -845,12 +956,15 @@ impl V11Database {
             active.bytes,
         )?;
 
+        // When persist_observation == false, also run the live mount probe in dry-run mode
+        // so `mount_probe` is NEVER written (true ZERO DB writes).
+        let probe_dry_run = dry_run || !persist_observation;
         let (status, new_obs) = self.probe_retained_entity_live(
             &active,
             host_id,
             V11StoragePolicy::ReadSource,
             identity_req,
-            dry_run,
+            probe_dry_run,
         )?;
 
         let mut recorded_observation = active.observation;
@@ -1120,6 +1234,143 @@ impl V11Database {
         ))
     }
 
+    /// Locate and live-verify at least one independent healthy copy of `content_id` on the
+    /// current `host_id` (verified mount/volume, contained path, distinct physical file from
+    /// `exclude_held_path`, exact size + hash match, and no active pending journal referencing it).
+    ///
+    /// Offline, unmounted, mismatched, unreadable, or aliased candidates are skipped (Fail Closed
+    /// toward preserving the retained copy).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_independent_live_healthy_copy(
+        &self,
+        content_id: i64,
+        hash_algo: HashAlgorithm,
+        expected_hash: &str,
+        expected_bytes: u64,
+        exclude_held_path: &Path,
+        host_id: &str,
+        identity_req: IdentityRequirement,
+        dry_run: bool,
+    ) -> DbResult<Option<VerifiedHealthyCopy>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.storage_key, s.id, f.rel_path
+             FROM files f
+             JOIN storage_config s ON s.storage_key = f.storage_key
+             WHERE f.content_id = ?1
+               AND f.presence = 'present'
+               AND f.role NOT IN ('deleted', 'trashed', 'quarantined')
+               AND NOT EXISTS (
+                   SELECT 1 FROM journal_pending p WHERE p.file_id = f.id
+               )
+             ORDER BY f.id ASC",
+        )?;
+        let rows = stmt.query_map(params![content_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+
+        for (fid, sk, storage_id, rel_path) in candidates {
+            if validate_safe_rel_path(&rel_path).is_err() {
+                continue;
+            }
+            let Ok(assess) = self.verify_live_for_operation(
+                &storage_id,
+                host_id,
+                V11StoragePolicy::ReadSource,
+                identity_req,
+                false,
+                dry_run,
+            ) else {
+                continue;
+            };
+            let Some(root) = assess.root_path else {
+                continue;
+            };
+            let Ok(full_path) = ensure_path_contained_in_root(&root, &rel_path, true) else {
+                continue;
+            };
+            match is_same_physical_file(&full_path, exclude_held_path) {
+                Ok(false) => {}
+                _ => continue,
+            }
+            let Ok((actual_sz, actual_hash)) = hash_file_with_algo(&full_path, hash_algo) else {
+                continue;
+            };
+            if actual_sz != expected_bytes || actual_hash != expected_hash {
+                continue;
+            }
+            let expected_mount = ExpectedMount {
+                storage_id,
+                root_path: root,
+                expected_volume_id: assess.storage.volume_id,
+            };
+            if self
+                .reverify_expected_mount_live(
+                    &expected_mount,
+                    host_id,
+                    V11StoragePolicy::ReadSource,
+                    identity_req,
+                    false,
+                    dry_run,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            return Ok(Some(VerifiedHealthyCopy {
+                file_id: fid,
+                storage_key: sk,
+                rel_path,
+                expected_mount,
+                full_path,
+            }));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reverify_healthy_copy_live(
+        &self,
+        copy: &VerifiedHealthyCopy,
+        hash_algo: HashAlgorithm,
+        expected_hash: &str,
+        expected_bytes: u64,
+        exclude_held_path: &Path,
+        host_id: &str,
+        identity_req: IdentityRequirement,
+    ) -> DbResult<()> {
+        self.reverify_expected_mount_live(
+            &copy.expected_mount,
+            host_id,
+            V11StoragePolicy::ReadSource,
+            identity_req,
+            false,
+            false,
+        )?;
+        ensure_path_contained_in_root(&copy.expected_mount.root_path, &copy.rel_path, true)?;
+        if is_same_physical_file(&copy.full_path, exclude_held_path)? {
+            return Err(DbError::InvalidInput(
+                "refusing permanent delete: backup copy became aliased to held entity".into(),
+            ));
+        }
+        let (sz, hash) = hash_file_with_algo(&copy.full_path, hash_algo)?;
+        if sz != expected_bytes || hash != expected_hash {
+            return Err(DbError::InvalidInput(format!(
+                "refusing permanent delete: verified independent copy #{} changed before deletion (expected {expected_bytes}:{expected_hash}, got {sz}:{hash})",
+                copy.file_id
+            )));
+        }
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // 1. Put File Into Retention (Trash / Quarantine)
     // -----------------------------------------------------------------------
@@ -1250,18 +1501,11 @@ impl V11Database {
             )));
         }
 
-        // Refuse duplicate active retained path on the same storage.
-        let dup_retained: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM retained WHERE storage_key = ?1 AND held_path = ?2)",
-            params![src_sk, req.held_rel_path],
-            |r| r.get(0),
-        )?;
-        if dup_retained {
-            return Err(DbError::InvalidInput(format!(
-                "refusing retention: active retained entity already exists at '{src_storage_id}:{}'",
-                req.held_rel_path
-            )));
-        }
+        ensure_no_pending_journal_for_path(&self.conn, &src_storage_id, &src_rel_path, None)?;
+        ensure_no_pending_journal_for_path(&self.conn, &src_storage_id, req.held_rel_path, None)?;
+
+        // Refuse duplicate path in EITHER `retained` OR `files` (case-insensitively).
+        ensure_retention_dest_unreserved(&self.conn, src_sk, &src_storage_id, req.held_rel_path)?;
 
         // Live authorization (ManagedWrite protects read_only, external, backup, retired, offline, mismatch).
         let assess = self.verify_live_for_operation(
@@ -1335,6 +1579,14 @@ impl V11Database {
             RetentionKind::Trash => JournalOpType::TrashPut,
             RetentionKind::Quarantine => JournalOpType::Quarantine,
         };
+        let recovery_meta = encode_d9_recovery_meta(&serde_json::json!({
+            "op": op_type.as_str(),
+            "kind": req.kind.as_str(),
+            "file_id": req.file_id,
+            "reason": req.reason,
+            "expires_ns": req.expires_ns,
+            "restore_role": src_role,
+        }));
         let journal_id = self.insert_journal_entry(&JournalEntryInput {
             op_group_id: req.op_group_id.to_string(),
             op_type,
@@ -1350,7 +1602,7 @@ impl V11Database {
             expected_hash: Some(hash_hex.clone()),
             actual_hash: None,
             byte_size: Some(byte_size as i64),
-            error_message: None,
+            error_message: Some(recovery_meta),
         })?;
 
         if let Some(hook) = hooks.after_planned {
@@ -1544,6 +1796,7 @@ impl V11Database {
         let commit_res = (|| -> DbResult<(i64, i64)> {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             ensure_journal_verified_pending_in_tx(&tx, journal_id, Some(req.file_id))?;
+            ensure_retention_dest_unreserved(&tx, src_sk, &src_storage_id, req.held_rel_path)?;
 
             let still_live: bool = tx.query_row(
                 "SELECT EXISTS(
@@ -1636,7 +1889,7 @@ impl V11Database {
             }),
             Err(err) => {
                 if src_removed {
-                    record_commit_error_preserving_verified_pending(
+                    record_d9_commit_error_preserving_verified_pending(
                         &self.conn,
                         journal_id,
                         observed_actual_hash.as_deref(),
@@ -1770,17 +2023,19 @@ impl V11Database {
                 new_held_path.display()
             )));
         }
-        let dup_retained: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM retained WHERE storage_key = ?1 AND held_path = ?2)",
-            params![active.storage_key, req.new_trash_held_rel_path],
-            |r| r.get(0),
+        ensure_no_pending_journal_for_path(&self.conn, &active.storage_id, &active.held_path, None)?;
+        ensure_no_pending_journal_for_path(
+            &self.conn,
+            &active.storage_id,
+            req.new_trash_held_rel_path,
+            None,
         )?;
-        if dup_retained {
-            return Err(DbError::InvalidInput(format!(
-                "refusing quarantine_to_trash: active retained row already exists at '{}:{}'",
-                active.storage_id, req.new_trash_held_rel_path
-            )));
-        }
+        ensure_retention_dest_unreserved(
+            &self.conn,
+            active.storage_key,
+            &active.storage_id,
+            req.new_trash_held_rel_path,
+        )?;
 
         check_free_space(
             &root,
@@ -1801,6 +2056,13 @@ impl V11Database {
             });
         }
 
+        let recovery_meta = encode_d9_recovery_meta(&serde_json::json!({
+            "op": "quarantine_to_trash",
+            "source_event_id": req.quarantine_event_id,
+            "reason": req.reason,
+            "expires_ns": req.expires_ns,
+            "restore_role": active.restore_role,
+        }));
         let journal_id = self.insert_journal_entry(&JournalEntryInput {
             op_group_id: req.op_group_id.to_string(),
             op_type: JournalOpType::QuarantineToTrash,
@@ -1816,7 +2078,7 @@ impl V11Database {
             expected_hash: Some(active.hash_hex.clone()),
             actual_hash: None,
             byte_size: Some(active.bytes as i64),
-            error_message: None,
+            error_message: Some(recovery_meta),
         })?;
 
         if let Some(hook) = hooks.after_planned {
@@ -1948,11 +2210,23 @@ impl V11Database {
             )?;
             ensure_path_contained_in_root(&root, &active.held_path, true)?;
             ensure_path_contained_in_root(&root, req.new_trash_held_rel_path, true)?;
+            if is_same_physical_file(&old_held_path, &new_held_path)? {
+                return Err(DbError::InvalidInput(
+                    "refusing removal: old quarantine file and new trash file refer to the same physical file".into(),
+                ));
+            }
             let (chk_new_sz, chk_new_hash) = hash_file_with_algo(&new_held_path, active.hash_algo)?;
             if chk_new_sz != active.bytes || chk_new_hash != active.hash_hex {
                 return Err(DbError::InvalidInput(
                     "refusing removal: new trash copy changed before old quarantine removal".into(),
                 ));
+            }
+            let (chk_old_sz, chk_old_hash) = hash_file_with_algo(&old_held_path, active.hash_algo)?;
+            if chk_old_sz != active.bytes || chk_old_hash != active.hash_hex {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing removal: old quarantine entity changed externally before removal (expected {}:{}, got {chk_old_sz}:{chk_old_hash})",
+                    active.bytes, active.hash_hex
+                )));
             }
             Ok(())
         })();
@@ -1986,22 +2260,38 @@ impl V11Database {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             ensure_journal_verified_pending_in_tx(&tx, journal_id, None)?;
 
-            // Confirm the quarantine event is still open before removing old file.
+            // Confirm the quarantine event is still open and unchanged, and destination is still unreserved.
             let still_open: bool = tx.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM retained r
                     JOIN retention_history h ON h.event_id = r.event_id
-                    WHERE r.event_id = ?1 AND h.kind = 'quarantine' AND h.outcome IS NULL
+                    WHERE r.event_id = ?1
+                      AND r.storage_key = ?2
+                      AND r.held_path = ?3
+                      AND r.content_id = ?4
+                      AND h.kind = 'quarantine'
+                      AND h.outcome IS NULL
                  )",
-                params![req.quarantine_event_id],
+                params![
+                    req.quarantine_event_id,
+                    active.storage_key,
+                    active.held_path,
+                    active.content_id
+                ],
                 |r| r.get(0),
             )?;
             if !still_open {
                 return Err(DbError::InvalidInput(format!(
-                    "refusing quarantine_to_trash commit: event #{} is no longer active",
+                    "refusing quarantine_to_trash commit: event #{} is no longer active or changed concurrently",
                     req.quarantine_event_id
                 )));
             }
+            ensure_retention_dest_unreserved(
+                &tx,
+                active.storage_key,
+                &active.storage_id,
+                req.new_trash_held_rel_path,
+            )?;
 
             fs::remove_file(&old_held_path)?;
             old_removed = true;
@@ -2048,6 +2338,31 @@ impl V11Database {
                 &active.restore_role,
             )?;
 
+            // Update the original placeholder `files` row from 'quarantined' -> 'trashed' ONLY if
+            // it still matches exact (source_file, original_storage, original_path, content_id,
+            // presence='missing', role='quarantined'). Never touches missing/reused live rows!
+            if let Some(src_fid) = history.source_file {
+                if let Ok(orig_sk) = resolve_storage_key(&tx, &history.storage) {
+                    tx.execute(
+                        "UPDATE files
+                         SET role = 'trashed', updated_at = ?1
+                         WHERE id = ?2
+                           AND storage_key = ?3
+                           AND rel_path = ?4
+                           AND content_id = ?5
+                           AND presence = 'missing'
+                           AND role = 'quarantined'",
+                        params![
+                            now,
+                            src_fid,
+                            orig_sk,
+                            history.original_path,
+                            active.content_id
+                        ],
+                    )?;
+                }
+            }
+
             bump_v11_catalog_generation(&tx)?;
             tx.commit()?;
             Ok((new_event_id, new_legacy_id))
@@ -2064,7 +2379,7 @@ impl V11Database {
             }),
             Err(err) => {
                 if old_removed {
-                    record_commit_error_preserving_verified_pending(
+                    record_d9_commit_error_preserving_verified_pending(
                         &self.conn,
                         journal_id,
                         observed_actual_hash.as_deref(),
@@ -2096,6 +2411,14 @@ impl V11Database {
         &self,
         req: &DeleteRetainedRequest<'_>,
     ) -> DbResult<DeleteRetainedOutcome> {
+        self.permanently_delete_retained_inner(req, &RetentionTestHooks::default())
+    }
+
+    fn permanently_delete_retained_inner(
+        &self,
+        req: &DeleteRetainedRequest<'_>,
+        hooks: &RetentionTestHooks<'_>,
+    ) -> DbResult<DeleteRetainedOutcome> {
         let active = self.get_active_retention(req.event_id)?.ok_or_else(|| {
             DbError::InvalidInput(format!(
                 "no active retained entity found for event_id #{}",
@@ -2109,6 +2432,7 @@ impl V11Database {
             &active.hash_hex,
             active.bytes,
         )?;
+        ensure_no_pending_journal_for_path(&self.conn, &active.storage_id, &active.held_path, None)?;
 
         let (entity_status, _) = self.probe_retained_entity_live(
             &active,
@@ -2122,16 +2446,6 @@ impl V11Database {
                 event_id: req.event_id,
                 status: entity_status,
             });
-        }
-
-        if !req.allow_last_copy {
-            let other_copies = count_other_present_copies(&self.conn, active.content_id, None)?;
-            if other_copies == 0 {
-                return Err(DbError::InvalidInput(format!(
-                    "refusing permanent delete of event #{}: no other present healthy copy of content_id #{} exists (allow_last_copy=false)",
-                    req.event_id, active.content_id
-                )));
-            }
         }
 
         let assess = self.verify_live_for_operation(
@@ -2155,6 +2469,30 @@ impl V11Database {
         };
         let held_path = ensure_path_contained_in_root(&root, &active.held_path, true)?;
 
+        // When allow_last_copy == false, MUST live-verify an independent healthy copy on this host
+        // (verified mount/volume, distinct physical file, exact size + hash). Never trust DB count alone!
+        let verified_backup_copy = if !req.allow_last_copy {
+            let found = self.verify_independent_live_healthy_copy(
+                active.content_id,
+                active.hash_algo,
+                &active.hash_hex,
+                active.bytes,
+                &held_path,
+                req.host_id,
+                req.identity_req,
+                req.dry_run,
+            )?;
+            if found.is_none() {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing permanent delete of event #{}: no live-verified independent healthy copy of content_id #{} exists on host '{}' (allow_last_copy=false)",
+                    req.event_id, active.content_id, req.host_id
+                )));
+            }
+            found
+        } else {
+            None
+        };
+
         if req.dry_run {
             return Ok(DeleteRetainedOutcome::Deleted {
                 dry_run: true,
@@ -2163,6 +2501,10 @@ impl V11Database {
             });
         }
 
+        let recovery_meta = encode_d9_recovery_meta(&serde_json::json!({
+            "op": "trash_delete",
+            "event_id": req.event_id,
+        }));
         let journal_id = self.insert_journal_entry(&JournalEntryInput {
             op_group_id: req.op_group_id.to_string(),
             op_type: JournalOpType::TrashDelete,
@@ -2178,47 +2520,139 @@ impl V11Database {
             expected_hash: Some(active.hash_hex.clone()),
             actual_hash: Some(active.hash_hex.clone()),
             byte_size: Some(active.bytes as i64),
-            error_message: None,
+            error_message: Some(recovery_meta),
         })?;
 
-        self.reverify_expected_mount_live(
-            &expected_mount,
-            req.host_id,
-            V11StoragePolicy::ManagedWrite,
-            req.identity_req,
-            false,
-            false,
-        )?;
-        ensure_path_contained_in_root(&root, &active.held_path, true)?;
-        let (chk_sz, chk_hash) = hash_file_with_algo(&held_path, active.hash_algo)?;
-        if chk_sz != active.bytes || chk_hash != active.hash_hex {
-            let msg = format!(
-                "refusing permanent delete: held file changed before deletion (expected {}:{}, got {chk_sz}:{chk_hash})",
-                active.bytes, active.hash_hex
-            );
-            let _ = self.update_journal_state(
-                journal_id,
-                JournalState::Failed,
-                Some(&chk_hash),
-                Some(&msg),
-            );
-            return Err(DbError::InvalidInput(msg));
+        if let Some(hook) = hooks.after_planned {
+            hook(&held_path, &held_path);
         }
 
-        self.update_journal_state(
-            journal_id,
-            JournalState::Verified,
-            Some(&chk_hash),
-            None,
-        )?;
+        // Capture ALL pre-removal errors so we transition the journal to `failed` (clearing pending)
+        // instead of leaving an orphaned `planned` row in `journal_pending`!
+        let mut observed_hash: Option<String> = None;
+        let pre_remove_res = (|| -> DbResult<String> {
+            self.reverify_expected_mount_live(
+                &expected_mount,
+                req.host_id,
+                V11StoragePolicy::ManagedWrite,
+                req.identity_req,
+                false,
+                false,
+            )?;
+            ensure_path_contained_in_root(&root, &active.held_path, true)?;
+            if let Some(ref copy) = verified_backup_copy {
+                self.reverify_healthy_copy_live(
+                    copy,
+                    active.hash_algo,
+                    &active.hash_hex,
+                    active.bytes,
+                    &held_path,
+                    req.host_id,
+                    req.identity_req,
+                )?;
+            }
+            let (chk_sz, chk_hash) = hash_file_with_algo(&held_path, active.hash_algo)?;
+            observed_hash = Some(chk_hash.clone());
+            if chk_sz != active.bytes || chk_hash != active.hash_hex {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing permanent delete: held file changed before deletion (expected {}:{}, got {chk_sz}:{chk_hash})",
+                    active.bytes, active.hash_hex
+                )));
+            }
+
+            self.update_journal_state(
+                journal_id,
+                JournalState::Verified,
+                Some(&chk_hash),
+                None,
+            )?;
+
+            if let Some(hook) = hooks.after_verified_before_remove_src {
+                hook(&held_path, &held_path);
+            }
+
+            // Re-verify mount, held entity, and independent healthy copy right before acquiring lock!
+            self.reverify_expected_mount_live(
+                &expected_mount,
+                req.host_id,
+                V11StoragePolicy::ManagedWrite,
+                req.identity_req,
+                false,
+                false,
+            )?;
+            ensure_path_contained_in_root(&root, &active.held_path, true)?;
+            if let Some(ref copy) = verified_backup_copy {
+                self.reverify_healthy_copy_live(
+                    copy,
+                    active.hash_algo,
+                    &active.hash_hex,
+                    active.bytes,
+                    &held_path,
+                    req.host_id,
+                    req.identity_req,
+                )?;
+            }
+            let (final_sz, final_hash) = hash_file_with_algo(&held_path, active.hash_algo)?;
+            observed_hash = Some(final_hash.clone());
+            if final_sz != active.bytes || final_hash != active.hash_hex {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing permanent delete: held file changed right before deletion (expected {}:{}, got {final_sz}:{final_hash})",
+                    active.bytes, active.hash_hex
+                )));
+            }
+            Ok(final_hash)
+        })();
+
+        let chk_hash = match pre_remove_res {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = self.update_journal_state(
+                    journal_id,
+                    JournalState::Failed,
+                    observed_hash.as_deref(),
+                    Some(&err.to_string()),
+                );
+                return Err(err);
+            }
+        };
 
         let now = now_utc_ns()?;
         let mut removed = false;
         let commit_res = (|| -> DbResult<()> {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             ensure_journal_verified_pending_in_tx(&tx, journal_id, None)?;
+            ensure_no_pending_journal_for_path(
+                &tx,
+                &active.storage_id,
+                &active.held_path,
+                Some(journal_id),
+            )?;
+            if let Some(ref copy) = verified_backup_copy {
+                let copy_ok: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM files
+                        WHERE id = ?1 AND storage_key = ?2 AND rel_path = ?3
+                          AND content_id = ?4 AND presence = 'present'
+                          AND role NOT IN ('deleted', 'trashed', 'quarantined')
+                          AND NOT EXISTS (SELECT 1 FROM journal_pending p WHERE p.file_id = files.id)
+                     )",
+                    params![copy.file_id, copy.storage_key, copy.rel_path, active.content_id],
+                    |r| r.get(0),
+                )?;
+                if !copy_ok {
+                    return Err(DbError::InvalidInput(format!(
+                        "refusing permanent delete: verified independent copy #{} changed or became pending in catalog",
+                        copy.file_id
+                    )));
+                }
+            }
             fs::remove_file(&held_path)?;
             removed = true;
+
+            if let Some(hook) = hooks.after_remove_src_before_db_commit {
+                hook(&held_path, &held_path);
+            }
+
             transition_journal_state_in_tx(
                 &tx,
                 journal_id,
@@ -2244,7 +2678,7 @@ impl V11Database {
             }),
             Err(err) => {
                 if removed {
-                    record_commit_error_preserving_verified_pending(
+                    record_d9_commit_error_preserving_verified_pending(
                         &self.conn,
                         journal_id,
                         Some(&chk_hash),
@@ -2288,6 +2722,24 @@ impl V11Database {
         // 1. Same physical file as held entity (hard link / case alias / storage alias).
         if is_same_physical_file(held_path, &dst_path)? {
             reasons.push(RestoreConflictReason::SamePhysicalFileAsHeld);
+        }
+
+        // 1b. Active `retained` reservation check on the destination storage (including unobserved
+        //     or missing held paths of OTHER events, case-insensitively).
+        let retained_reserved: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT event_id, held_path FROM retained
+                 WHERE storage_key = ?1 AND LOWER(held_path) = LOWER(?2)
+                 LIMIT 1",
+                params![dst_sk, dst_rel_path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((ev_id, reserved_held)) = retained_reserved {
+            reasons.push(RestoreConflictReason::RetainedPathReserved {
+                event_id: ev_id,
+                held_path: reserved_held,
+            });
         }
 
         // 2. Case-insensitive path collision in catalog on the same storage.
@@ -2456,6 +2908,8 @@ impl V11Database {
 
         // Always validate both DB-sourced and user-supplied destination rel_paths + containment!
         validate_safe_rel_path(&dst_rel_path)?;
+        ensure_no_pending_journal_for_path(&self.conn, &active.storage_id, &active.held_path, None)?;
+        ensure_no_pending_journal_for_path(&self.conn, &dst_storage_id, &dst_rel_path, None)?;
         let dst_assess = self.verify_live_for_operation(
             &dst_storage_id,
             req.host_id,
@@ -2531,6 +2985,13 @@ impl V11Database {
             RetentionKind::Trash => JournalOpType::TrashRestore,
             RetentionKind::Quarantine => JournalOpType::Restore,
         };
+        let recovery_meta = encode_d9_recovery_meta(&serde_json::json!({
+            "op": op_type.as_str(),
+            "event_id": req.event_id,
+            "dst_storage_id": dst_storage_id,
+            "dst_rel_path": dst_rel_path,
+            "restore_role": active.restore_role,
+        }));
         let journal_id = self.insert_journal_entry(&JournalEntryInput {
             op_group_id: req.op_group_id.to_string(),
             op_type,
@@ -2546,7 +3007,7 @@ impl V11Database {
             expected_hash: Some(active.hash_hex.clone()),
             actual_hash: None,
             byte_size: Some(active.bytes as i64),
-            error_message: None,
+            error_message: Some(recovery_meta),
         })?;
 
         if let Some(hook) = hooks.after_planned {
@@ -2824,7 +3285,21 @@ impl V11Database {
                 )));
             }
 
-            // Re-check catalog destination inside the IMMEDIATE write lock before removing held file.
+            // Re-check BOTH `retained` reservations and `files` catalog inside the IMMEDIATE lock!
+            let reserved_ret: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT event_id, held_path FROM retained
+                     WHERE storage_key = ?1 AND LOWER(held_path) = LOWER(?2)
+                     LIMIT 1",
+                    params![dst_sk, dst_rel_path],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((ev_id, held)) = reserved_ret {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing restore commit: destination '{dst_storage_id}:{dst_rel_path}' is reserved by active retained event #{ev_id} ('{held}')"
+                )));
+            }
             let ci_other: Option<String> = tx
                 .query_row(
                     "SELECT rel_path FROM files
@@ -2976,7 +3451,7 @@ impl V11Database {
             }),
             Err(err) => {
                 if held_removed {
-                    record_commit_error_preserving_verified_pending(
+                    record_d9_commit_error_preserving_verified_pending(
                         &self.conn,
                         journal_id,
                         observed_actual_hash.as_deref(),
@@ -3521,7 +3996,10 @@ mod tests {
             })
             .unwrap_err()
             .to_string();
-        assert!(err_dup.contains("already exists"), "got: {err_dup}");
+        assert!(
+            err_dup.contains("collides with active retained") || err_dup.contains("already exists"),
+            "got: {err_dup}"
+        );
 
         // 3. Offline: move hot_root away -> Offline (NEVER missing!), restore & delete abort!
         fs::rename(&hot_root, &hot_stashed).unwrap();
@@ -4313,5 +4791,860 @@ mod tests {
             .unwrap();
         assert_eq!(chosen_cid, Some(cid_ok));
         let _ = (cid, aid);
+    }
+
+    #[test]
+    fn review_p0_1_delete_requires_live_independent_healthy_copy_in_dry_run_and_real() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let warm_root = dir.path().join("warm");
+        let warm_stashed = dir.path().join("warm_stashed");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage(
+            &db,
+            "pc-1",
+            "warm_1",
+            &warm_root,
+            StorageTier::Warm,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-warm-1",
+        );
+
+        let payload = b"12345678";
+        let (fid_a, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/a.jpg", payload, None);
+        let (_, _, _, _) =
+            seed_file(&db, "warm_1", &warm_root, "2026/b.jpg", payload, None);
+
+        let ev_a = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put-a",
+                host_id: "pc-1",
+                file_id: fid_a,
+                kind: RetentionKind::Trash,
+                held_rel_path: ".trash/a.jpg",
+                reason: "test",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+
+        // (a) B is missing on disk while DB row stays `present` -> MUST refuse in both dry_run & real!
+        fs::remove_file(warm_root.join("2026/b.jpg")).unwrap();
+        for dry in [true, false] {
+            assert!(db
+                .permanently_delete_retained(&DeleteRetainedRequest {
+                    op_group_id: "del-b-missing",
+                    host_id: "pc-1",
+                    event_id: ev_a,
+                    allow_last_copy: false,
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .is_err());
+        }
+        assert_eq!(fs::read(hot_root.join(".trash/a.jpg")).unwrap(), payload);
+
+        // (b) B has same size but different content -> MUST refuse in both dry_run & real!
+        fs::write(warm_root.join("2026/b.jpg"), b"87654321").unwrap();
+        for dry in [true, false] {
+            assert!(db
+                .permanently_delete_retained(&DeleteRetainedRequest {
+                    op_group_id: "del-b-corrupt",
+                    host_id: "pc-1",
+                    event_id: ev_a,
+                    allow_last_copy: false,
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .is_err());
+        }
+        assert_eq!(fs::read(hot_root.join(".trash/a.jpg")).unwrap(), payload);
+
+        // (c) Hard link to held entity A (or rescanned held entity itself) -> NOT an independent copy!
+        fs::remove_file(warm_root.join("2026/b.jpg")).unwrap();
+        let (_, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, ".trash/a.jpg", payload, None);
+        for dry in [true, false] {
+            assert!(db
+                .permanently_delete_retained(&DeleteRetainedRequest {
+                    op_group_id: "del-self-alias",
+                    host_id: "pc-1",
+                    event_id: ev_a,
+                    allow_last_copy: false,
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .is_err());
+        }
+        assert_eq!(fs::read(hot_root.join(".trash/a.jpg")).unwrap(), payload);
+
+        // (d) B is healthy on warm_1, but warm_1 is offline -> MUST refuse (Fail Closed)!
+        fs::write(warm_root.join("2026/b.jpg"), payload).unwrap();
+        fs::rename(&warm_root, &warm_stashed).unwrap();
+        for dry in [true, false] {
+            assert!(db
+                .permanently_delete_retained(&DeleteRetainedRequest {
+                    op_group_id: "del-warm-offline",
+                    host_id: "pc-1",
+                    event_id: ev_a,
+                    allow_last_copy: false,
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: dry,
+                })
+                .is_err());
+        }
+        fs::rename(&warm_stashed, &warm_root).unwrap();
+
+        // (e) B is online, verified, independent, and hash-matched -> dry_run & real succeed!
+        let dry_ok = db
+            .permanently_delete_retained(&DeleteRetainedRequest {
+                op_group_id: "del-ok-dry",
+                host_id: "pc-1",
+                event_id: ev_a,
+                allow_last_copy: false,
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: true,
+            })
+            .unwrap();
+        assert!(matches!(dry_ok, DeleteRetainedOutcome::Deleted { dry_run: true, .. }));
+        assert!(hot_root.join(".trash/a.jpg").exists());
+
+        let real_ok = db
+            .permanently_delete_retained(&DeleteRetainedRequest {
+                op_group_id: "del-ok-real",
+                host_id: "pc-1",
+                event_id: ev_a,
+                allow_last_copy: false,
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(matches!(real_ok, DeleteRetainedOutcome::Deleted { dry_run: false, .. }));
+        assert!(!hot_root.join(".trash/a.jpg").exists());
+        assert_eq!(fs::read(warm_root.join("2026/b.jpg")).unwrap(), payload);
+    }
+
+    #[test]
+    fn review_p0_2_quarantine_to_trash_aborts_if_source_tampered_before_removal() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+
+        let (fid, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/qsrc.jpg", b"original", None);
+        let q_ev = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put-qsrc",
+                host_id: "pc-1",
+                file_id: fid,
+                kind: RetentionKind::Quarantine,
+                held_rel_path: ".quarantine/qsrc.jpg",
+                reason: "dup",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+
+        // Replace 8-byte "original" with same-length "modified" right before removing quarantine source!
+        let tamper_old_q = |old_held: &Path, _new_held: &Path| {
+            fs::write(old_held, b"modified").unwrap();
+        };
+        let err = db
+            .move_quarantine_to_trash_inner(
+                &QuarantineToTrashRequest {
+                    op_group_id: "q2t-tamper",
+                    host_id: "pc-1",
+                    quarantine_event_id: q_ev,
+                    new_trash_held_rel_path: ".trash/qsrc.jpg",
+                    reason: "move to trash",
+                    expires_ns: None,
+                    min_free_bytes: 0,
+                    available_bytes_override: Some(1_000_000),
+                    identity_req: IdentityRequirement::RequireVerified,
+                    dry_run: false,
+                },
+                &RetentionTestHooks {
+                    after_verified_before_remove_src: Some(&tamper_old_q),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed externally"), "got: {err}");
+
+        // Modified quarantine file MUST be preserved, quarantine NOT closed, no trash allocated, 0 committed!
+        assert_eq!(fs::read(hot_root.join(".quarantine/qsrc.jpg")).unwrap(), b"modified");
+        assert!(db.get_retention_history(q_ev).unwrap().unwrap().outcome.is_none());
+        assert!(db.get_active_retention(q_ev).unwrap().is_some());
+        assert!(db.list_active_retentions(Some(RetentionKind::Trash)).unwrap().is_empty());
+        let committed: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM journal_history WHERE op_group_id = 'q2t-tamper' AND state = 'committed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, 0);
+    }
+
+    #[test]
+    fn review_p1_3_files_and_retained_never_double_allocate_same_path() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+
+        let payload = b"shared-payload-ab";
+        let (fid_a, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/a.jpg", payload, None);
+        let (fid_b, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/b.jpg", payload, None);
+        let (fid_c, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/c.jpg", b"other-c", None);
+
+        let ev_a = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put-a",
+                host_id: "pc-1",
+                file_id: fid_a,
+                kind: RetentionKind::Trash,
+                held_rel_path: ".trash/a.jpg",
+                reason: "a",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+        let ev_b = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put-b",
+                host_id: "pc-1",
+                file_id: fid_b,
+                kind: RetentionKind::Trash,
+                held_rel_path: ".trash/b.jpg",
+                reason: "b",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+
+        // Delete physical held file of B only, then try to restore A into B's reserved held_path!
+        fs::remove_file(hot_root.join(".trash/b.jpg")).unwrap();
+        let conf = db
+            .restore_retained(&RestoreRetainedRequest {
+                op_group_id: "rest-a-into-b",
+                host_id: "pc-1",
+                event_id: ev_a,
+                conflict_choice: RestoreConflictChoice::RestoreToAlternate {
+                    dst_storage_id: "hot_1".into(),
+                    dst_rel_path: ".trash/b.jpg".into(),
+                },
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            conf,
+            RestoreRetainedOutcome::Conflict { ref reasons, .. }
+                if reasons.iter().any(|r| matches!(r, RestoreConflictReason::RetainedPathReserved { event_id, .. } if *event_id == ev_b))
+        ));
+
+        // Conversely, try to put C into `2026/a.jpg` where only a missing `files` placeholder exists -> MUST refuse!
+        let err_put = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put-c-into-files-row",
+                host_id: "pc-1",
+                file_id: fid_c,
+                kind: RetentionKind::Trash,
+                held_rel_path: "2026/a.jpg",
+                reason: "collide with files row",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err_put.contains("collides with catalog file"), "got: {err_put}");
+    }
+
+    #[test]
+    fn review_p1_4_quarantine_to_trash_then_restore_to_original_location_works_and_protects_reused_rows()
+    {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+
+        // (a) Normal roundtrip: Quarantine -> Trash -> RequireExplicitChoice restore to original location!
+        let (fid1, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/rt.jpg", b"roundtrip-payload", None);
+        let q1 = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "rt-q",
+                host_id: "pc-1",
+                file_id: fid1,
+                kind: RetentionKind::Quarantine,
+                held_rel_path: ".quarantine/rt.jpg",
+                reason: "dup",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+        let t1 = db
+            .move_quarantine_to_trash(&QuarantineToTrashRequest {
+                op_group_id: "rt-q2t",
+                host_id: "pc-1",
+                quarantine_event_id: q1,
+                new_trash_held_rel_path: ".trash/rt.jpg",
+                reason: "to trash",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .new_trash_event_id
+            .unwrap();
+        let role_mid: String = db
+            .conn
+            .query_row("SELECT role FROM files WHERE id = ?1", params![fid1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(role_mid, "trashed");
+
+        let restored = db
+            .restore_retained(&RestoreRetainedRequest {
+                op_group_id: "rt-rest",
+                host_id: "pc-1",
+                event_id: t1,
+                conflict_choice: RestoreConflictChoice::RequireExplicitChoice,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            restored,
+            RestoreRetainedOutcome::Restored {
+                restored_file_id: Some(f),
+                ref restore_role,
+                ..
+            } if f == fid1 && restore_role == "original"
+        ));
+        let (final_role, final_pres): (String, String) = db
+            .conn
+            .query_row(
+                "SELECT role, presence FROM files WHERE id = ?1",
+                params![fid1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(final_role, "original");
+        assert_eq!(final_pres, "present");
+
+        // (b) Reused original path: Quarantine -> new live file at original path -> Quarantine -> Trash
+        //     MUST NOT modify the new live file's role!
+        let (fid2, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/reused2.jpg", b"old-2", None);
+        let q2 = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "ru-q",
+                host_id: "pc-1",
+                file_id: fid2,
+                kind: RetentionKind::Quarantine,
+                held_rel_path: ".quarantine/reused2.jpg",
+                reason: "dup",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+        let (live_fid2, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/reused2.jpg", b"brand-new-2", None);
+        db.move_quarantine_to_trash(&QuarantineToTrashRequest {
+            op_group_id: "ru-q2t",
+            host_id: "pc-1",
+            quarantine_event_id: q2,
+            new_trash_held_rel_path: ".trash/reused2.jpg",
+            reason: "to trash",
+            expires_ns: None,
+            min_free_bytes: 0,
+            available_bytes_override: Some(1_000_000),
+            identity_req: IdentityRequirement::RequireVerified,
+            dry_run: false,
+        })
+        .unwrap();
+        let (live_role, live_pres): (String, String) = db
+            .conn
+            .query_row(
+                "SELECT role, presence FROM files WHERE id = ?1",
+                params![live_fid2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(live_role, "original");
+        assert_eq!(live_pres, "present");
+    }
+
+    #[test]
+    fn review_p1_5_delete_verified_failure_marks_failed_and_pending_blocks_redelete() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let warm_root = dir.path().join("warm");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+        seed_storage(
+            &db,
+            "pc-1",
+            "warm_1",
+            &warm_root,
+            StorageTier::Warm,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-warm-1",
+        );
+
+        let payload = b"delete-verified-fail-test";
+        let (fid_a, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/dvf.jpg", payload, None);
+        let (_, _, _, _) =
+            seed_file(&db, "warm_1", &warm_root, "2026/dvf.jpg", payload, None);
+        let ev = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put-dvf",
+                host_id: "pc-1",
+                file_id: fid_a,
+                kind: RetentionKind::Trash,
+                held_rel_path: ".trash/dvf.jpg",
+                reason: "test",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+
+        // (a) Reject ONLY `verified` update on journal_history -> fails cleanly, transitions to `failed`, pending == 0!
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_del_verified BEFORE UPDATE ON journal_history
+                 WHEN NEW.state = 'verified' BEGIN
+                     SELECT RAISE(ABORT, 'injected verified failure');
+                 END;",
+            )
+            .unwrap();
+        assert!(db
+            .permanently_delete_retained(&DeleteRetainedRequest {
+                op_group_id: "del-ver-fail",
+                host_id: "pc-1",
+                event_id: ev,
+                allow_last_copy: false,
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        db.conn
+            .execute_batch("DROP TRIGGER fail_del_verified;")
+            .unwrap();
+        assert_eq!(fs::read(hot_root.join(".trash/dvf.jpg")).unwrap(), payload);
+        assert_eq!(db.count_pending_journal().unwrap(), 0, "failed pre-removal MUST clear pending");
+
+        // (b) If an incomplete pending operation exists for the same target, new deletion MUST be refused!
+        let stray_jid = db
+            .insert_journal_entry(&JournalEntryInput {
+                op_group_id: "stray-pending".into(),
+                op_type: JournalOpType::TrashDelete,
+                state: JournalState::Planned,
+                host_id: Some("pc-1".into()),
+                asset_id: None,
+                file_id: None,
+                src_storage_id: Some("hot_1".into()),
+                src_rel_path: Some(".trash/dvf.jpg".into()),
+                dst_storage_id: Some("hot_1".into()),
+                dst_rel_path: Some(".trash/dvf.jpg".into()),
+                expected_algo: Some("blake3".into()),
+                expected_hash: None,
+                actual_hash: None,
+                byte_size: None,
+                error_message: None,
+            })
+            .unwrap();
+        let err_pending = db
+            .permanently_delete_retained(&DeleteRetainedRequest {
+                op_group_id: "del-blocked-by-pending",
+                host_id: "pc-1",
+                event_id: ev,
+                allow_last_copy: false,
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err_pending.contains("still pending"), "got: {err_pending}");
+        db.update_journal_state(stray_jid, JournalState::Failed, None, Some("cleaned"))
+            .unwrap();
+
+        // Retry now succeeds cleanly with 0 pending!
+        let ok = db
+            .permanently_delete_retained(&DeleteRetainedRequest {
+                op_group_id: "del-retry-ok",
+                host_id: "pc-1",
+                event_id: ev,
+                allow_last_copy: false,
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(matches!(ok, DeleteRetainedOutcome::Deleted { dry_run: false, .. }));
+        assert_eq!(db.count_pending_journal().unwrap(), 0);
+    }
+
+    #[test]
+    fn review_p2_6_observe_retained_entity_all_four_flag_combinations() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+
+        let (fid, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/obs4.jpg", b"obs-4-combos", None);
+        let ev = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put-obs4",
+                host_id: "pc-1",
+                file_id: fid,
+                kind: RetentionKind::Trash,
+                held_rel_path: ".trash/obs4.jpg",
+                reason: "obs",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+
+        // All 3 non-persisting combinations MUST produce ZERO SQLite total_changes!
+        for (persist, dry_run) in [(false, false), (false, true), (true, true)] {
+            let before = db.conn.total_changes();
+            let rep = db
+                .observe_retained_entity(
+                    ev,
+                    "pc-1",
+                    IdentityRequirement::RequireVerified,
+                    persist,
+                    dry_run,
+                )
+                .unwrap();
+            assert!(matches!(rep.status, RetentionEntityStatus::VerifiedPresent { .. }));
+            assert_eq!(rep.recorded_observation, RetentionObservation::Unknown);
+            assert_eq!(
+                db.conn.total_changes(),
+                before,
+                "persist={persist}, dry_run={dry_run} MUST perform ZERO DB writes"
+            );
+        }
+
+        // Only (persist=true, dry_run=false) writes observation = 'present'!
+        let rep_persist = db
+            .observe_retained_entity(ev, "pc-1", IdentityRequirement::RequireVerified, true, false)
+            .unwrap();
+        assert_eq!(rep_persist.recorded_observation, RetentionObservation::Present);
+    }
+
+    #[test]
+    fn review_p1_7_post_removal_db_commit_failure_across_all_four_operations_for_d10b() {
+        let dir = tempdir().unwrap();
+        let hot_root = dir.path().join("hot");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "Main PC", "windows").unwrap();
+        seed_storage(
+            &db,
+            "pc-1",
+            "hot_1",
+            &hot_root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot-1",
+        );
+
+        let install_commit_block = |db: &V11Database| {
+            db.conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_committed_only BEFORE UPDATE ON journal_history
+                     WHEN NEW.state = 'committed' BEGIN
+                         SELECT RAISE(ABORT, 'injected committed failure');
+                     END;",
+                )
+                .unwrap();
+        };
+        let drop_commit_block = |db: &V11Database| {
+            db.conn
+                .execute_batch("DROP TRIGGER IF EXISTS fail_committed_only;")
+                .unwrap();
+        };
+
+        // 1. New retention (put_to_retention): src gone, held exists, no new history/retained,
+        //    journal verified + pending=1 with `d9_recovery=` containing reason/expires_ns!
+        let (fid1, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/op1.jpg", b"op1-bytes", None);
+        install_commit_block(&db);
+        assert!(db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "p7-put",
+                host_id: "pc-1",
+                file_id: fid1,
+                kind: RetentionKind::Trash,
+                held_rel_path: ".trash/op1.jpg",
+                reason: "keep-this-reason",
+                expires_ns: Some(9_999_999),
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        drop_commit_block(&db);
+        assert!(!hot_root.join("2026/op1.jpg").exists());
+        assert_eq!(fs::read(hot_root.join(".trash/op1.jpg")).unwrap(), b"op1-bytes");
+        assert!(db.list_active_retentions(None).unwrap().is_empty());
+        let p1 = db.verify_journal_pending_consistency().unwrap().pending_ids;
+        assert_eq!(p1.len(), 1);
+        let j1 = db.get_journal_entry(p1[0]).unwrap().unwrap();
+        assert_eq!(j1.state, "verified");
+        let msg1 = j1.error_message.as_deref().unwrap_or("");
+        assert!(msg1.contains("d9_recovery=") && msg1.contains("keep-this-reason") && msg1.contains("9999999"));
+        db.update_journal_state(p1[0], JournalState::Failed, None, Some("reset")).unwrap();
+
+        // 2. Quarantine -> Trash: old quarantine gone, new trash exists, old quarantine still active, no new trash row!
+        let (fid2, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/op2.jpg", b"op2-bytes", None);
+        let q2 = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "p7-q2-seed",
+                host_id: "pc-1",
+                file_id: fid2,
+                kind: RetentionKind::Quarantine,
+                held_rel_path: ".quarantine/op2.jpg",
+                reason: "q2",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+        install_commit_block(&db);
+        assert!(db
+            .move_quarantine_to_trash(&QuarantineToTrashRequest {
+                op_group_id: "p7-q2t",
+                host_id: "pc-1",
+                quarantine_event_id: q2,
+                new_trash_held_rel_path: ".trash/op2.jpg",
+                reason: "q2t-reason",
+                expires_ns: Some(8_888_888),
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        drop_commit_block(&db);
+        assert!(!hot_root.join(".quarantine/op2.jpg").exists());
+        assert_eq!(fs::read(hot_root.join(".trash/op2.jpg")).unwrap(), b"op2-bytes");
+        assert!(db.get_active_retention(q2).unwrap().is_some());
+        assert!(db.list_active_retentions(Some(RetentionKind::Trash)).unwrap().is_empty());
+        let p2 = db.verify_journal_pending_consistency().unwrap().pending_ids;
+        assert_eq!(p2.len(), 1);
+        let j2 = db.get_journal_entry(p2[0]).unwrap().unwrap();
+        assert_eq!(j2.state, "verified");
+        assert!(j2.error_message.as_deref().unwrap_or("").contains("q2t-reason"));
+        db.update_journal_state(p2[0], JournalState::Failed, None, Some("reset")).unwrap();
+
+        // 3. Permanent delete: held file gone, no copy destination, old event still active!
+        let (fid3, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/op3.jpg", b"op3-bytes", None);
+        let t3 = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "p7-t3-seed",
+                host_id: "pc-1",
+                file_id: fid3,
+                kind: RetentionKind::Trash,
+                held_rel_path: ".trash/op3.jpg",
+                reason: "t3",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+        install_commit_block(&db);
+        assert!(db
+            .permanently_delete_retained(&DeleteRetainedRequest {
+                op_group_id: "p7-del",
+                host_id: "pc-1",
+                event_id: t3,
+                allow_last_copy: true,
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        drop_commit_block(&db);
+        assert!(!hot_root.join(".trash/op3.jpg").exists());
+        assert!(db.get_active_retention(t3).unwrap().is_some());
+        let p3 = db.verify_journal_pending_consistency().unwrap().pending_ids;
+        assert_eq!(p3.len(), 1);
+        assert_eq!(db.get_journal_entry(p3[0]).unwrap().unwrap().state, "verified");
+        db.update_journal_state(p3[0], JournalState::Failed, None, Some("reset")).unwrap();
+
+        // 4. Restore: held file gone, restored destination intact, old event still active!
+        let (fid4, _, _, _) =
+            seed_file(&db, "hot_1", &hot_root, "2026/op4.jpg", b"op4-bytes", None);
+        let t4 = db
+            .put_to_retention(&PutToRetentionRequest {
+                op_group_id: "p7-t4-seed",
+                host_id: "pc-1",
+                file_id: fid4,
+                kind: RetentionKind::Trash,
+                held_rel_path: ".trash/op4.jpg",
+                reason: "t4",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap();
+        install_commit_block(&db);
+        assert!(db
+            .restore_retained(&RestoreRetainedRequest {
+                op_group_id: "p7-rest",
+                host_id: "pc-1",
+                event_id: t4,
+                conflict_choice: RestoreConflictChoice::RequireExplicitChoice,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .is_err());
+        drop_commit_block(&db);
+        assert!(!hot_root.join(".trash/op4.jpg").exists());
+        assert_eq!(fs::read(hot_root.join("2026/op4.jpg")).unwrap(), b"op4-bytes");
+        assert!(db.get_active_retention(t4).unwrap().is_some());
+        let p4 = db.verify_journal_pending_consistency().unwrap().pending_ids;
+        assert_eq!(p4.len(), 1);
+        assert_eq!(db.get_journal_entry(p4[0]).unwrap().unwrap().state, "verified");
     }
 }
