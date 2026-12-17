@@ -30,6 +30,7 @@ use crate::v11::journal::{
 };
 use crate::v11::retention::{
     ensure_path_not_reserved_by_retained, ensure_physical_path_not_aliased_to_retained,
+    RetentionKind,
 };
 use crate::v11::storage::{
     ensure_path_contained_in_root, is_symlink_or_reparse, validate_safe_rel_path,
@@ -484,6 +485,13 @@ fn observe_external_ingest_source(
         };
     }
     let path = Path::new(ext_path_str);
+    if !path.is_absolute() {
+        return EntityObservation::Unverifiable {
+            reason: format!(
+                "external ingest source '{ext_path_str}' is not an absolute path; refusing to resolve against current working directory"
+            ),
+        };
+    }
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return EntityObservation::Missing,
@@ -948,6 +956,16 @@ fn plan_entry_recovery(
                     _ => false,
                 };
                 if !has_retained {
+                    if matches!(
+                        op,
+                        JournalOpType::QuarantineToTrash
+                            | JournalOpType::TrashRestore
+                            | JournalOpType::Restore
+                    ) {
+                        if let Err(reason) = verify_d9_source_retained(db, row, op)? {
+                            return Ok(PlannedDecision::Hold { reason });
+                        }
+                    }
                     return Ok(PlannedDecision::RollBack {
                         reason: format!(
                             "interrupted {} in state '{}': source intact, destination absent, no retained row; safe to roll back",
@@ -969,6 +987,9 @@ fn plan_entry_recovery(
             if state == JournalState::Planned
                 && matches!(src_obs, Some(EntityObservation::Matched { .. }))
             {
+                if let Err(reason) = verify_d9_source_retained(db, row, op)? {
+                    return Ok(PlannedDecision::Hold { reason });
+                }
                 return Ok(PlannedDecision::RollBack {
                     reason: "interrupted trash_delete in state 'planned': held file still intact; safe to roll back".to_string(),
                 });
@@ -989,29 +1010,242 @@ fn plan_entry_recovery(
     }
 }
 
+/// Extract the JSON payload from `d9_recovery={...}` inside `journal_history.error_message`.
+///
+/// Supports trailing suffixes such as ` | commit_error: ...` appended by D9 error paths.
+fn parse_d9_recovery_meta(error_message: Option<&str>) -> Option<serde_json::Value> {
+    let msg = error_message?;
+    let idx = msg.find("d9_recovery=")?;
+    let after = &msg[idx + "d9_recovery=".len()..];
+    let val = serde_json::Deserializer::from_str(after)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    val.is_object().then_some(val)
+}
+
+/// Verify that a D9 retention-source operation (`restore`, `trash_restore`,
+/// `quarantine_to_trash`, `trash_delete`) still refers to a live, open `retained` +
+/// `retention_history` row whose event ID, kind, storage/held path, and content digest
+/// match the journal entry and `d9_recovery` metadata.
+fn verify_d9_source_retained(
+    db: &V11Database,
+    row: &JournalRow,
+    op: JournalOpType,
+) -> DbResult<Result<(), String>> {
+    let (expected_kind, id_key) = match op {
+        JournalOpType::Restore => (RetentionKind::Quarantine, "event_id"),
+        JournalOpType::TrashRestore => (RetentionKind::Trash, "event_id"),
+        JournalOpType::QuarantineToTrash => (RetentionKind::Quarantine, "source_event_id"),
+        JournalOpType::TrashDelete => (RetentionKind::Trash, "event_id"),
+        _ => return Ok(Ok(())),
+    };
+
+    if row.file_id.is_some() {
+        return Ok(Err(format!(
+            "retention operation '{}' unexpectedly carries file_id={:?}; holding",
+            op.as_str(),
+            row.file_id
+        )));
+    }
+
+    let Some(meta) = parse_d9_recovery_meta(row.error_message.as_deref()) else {
+        return Ok(Err(format!(
+            "retention operation '{}' is missing valid d9_recovery metadata; holding",
+            op.as_str()
+        )));
+    };
+    if meta.get("op").and_then(|v| v.as_str()) != Some(op.as_str()) {
+        return Ok(Err(format!(
+            "d9_recovery op ({:?}) does not match journal op '{}'; holding",
+            meta.get("op"),
+            op.as_str()
+        )));
+    }
+    let Some(event_id) = meta.get(id_key).and_then(|v| v.as_i64()) else {
+        return Ok(Err(format!(
+            "d9_recovery metadata is missing integer '{id_key}' for '{}'; holding",
+            op.as_str()
+        )));
+    };
+
+    let Some(active) = db.get_active_retention(event_id)? else {
+        return Ok(Err(format!(
+            "active retained row for event_id={event_id} not found or already closed for '{}'; holding",
+            op.as_str()
+        )));
+    };
+    if active.kind != expected_kind {
+        return Ok(Err(format!(
+            "retained event_id={event_id} has kind '{}', expected '{}' for '{}'; holding",
+            active.kind.as_str(),
+            expected_kind.as_str(),
+            op.as_str()
+        )));
+    }
+    if active.original_storage != active.storage_id {
+        return Ok(Err(format!(
+            "retained event_id={event_id} storage mismatch between retained ('{}') and retention_history ('{}'); holding",
+            active.storage_id, active.original_storage
+        )));
+    }
+    if Some(active.storage_id.as_str()) != row.src_storage_id.as_deref()
+        || Some(active.held_path.as_str()) != row.src_rel_path.as_deref()
+    {
+        return Ok(Err(format!(
+            "retained event_id={event_id} location '{}:{}' does not match journal source '{:?}:{:?}'; holding",
+            active.storage_id, active.held_path, row.src_storage_id, row.src_rel_path
+        )));
+    }
+    if parse_hash_algo(row.expected_algo.as_deref()) != Some(active.hash_algo)
+        || row.expected_hash.as_deref() != Some(active.hash_hex.as_str())
+        || row.byte_size.and_then(|b| u64::try_from(b).ok()) != Some(active.bytes)
+    {
+        return Ok(Err(format!(
+            "retained event_id={event_id} content metadata does not match journal entry; holding"
+        )));
+    }
+
+    if let Some(meta_dst_st) = meta.get("dst_storage_id").and_then(|v| v.as_str()) {
+        if row.dst_storage_id.as_deref() != Some(meta_dst_st) {
+            return Ok(Err(format!(
+                "d9_recovery dst_storage_id '{meta_dst_st}' does not match journal dst_storage_id {:?}; holding",
+                row.dst_storage_id
+            )));
+        }
+    }
+    if let Some(meta_dst_rel) = meta.get("dst_rel_path").and_then(|v| v.as_str()) {
+        if row.dst_rel_path.as_deref() != Some(meta_dst_rel) {
+            return Ok(Err(format!(
+                "d9_recovery dst_rel_path '{meta_dst_rel}' does not match journal dst_rel_path {:?}; holding",
+                row.dst_rel_path
+            )));
+        }
+    }
+
+    let content_row: Option<(String, String, i64)> = db
+        .conn
+        .query_row(
+            "SELECT hash_algo, hash_hex, byte_size FROM contents WHERE id = ?1",
+            params![active.content_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((c_algo, c_hash, c_size)) = content_row else {
+        return Ok(Err(format!(
+            "retained event_id={event_id} references missing content_id={}; holding",
+            active.content_id
+        )));
+    };
+    if parse_hash_algo(Some(&c_algo)) != Some(active.hash_algo)
+        || c_hash != active.hash_hex
+        || u64::try_from(c_size).ok() != Some(active.bytes)
+    {
+        return Ok(Err(format!(
+            "retained event_id={event_id} disagrees with contents row {}; holding",
+            active.content_id
+        )));
+    }
+
+    Ok(Ok(()))
+}
+
 enum EntryPrecondition {
     Ready,
     StateChanged(String),
+    RowModified(String),
     ReferenceMismatch(String),
 }
 
 fn check_entry_still_consistent_in_tx(
     tx: &Transaction<'_>,
-    journal_id: i64,
-    expected_state: &str,
+    expected: &JournalRow,
 ) -> DbResult<EntryPrecondition> {
-    let cur: Option<String> = tx
+    let journal_id = expected.id;
+    #[allow(clippy::type_complexity)]
+    let cur: Option<(
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    )> = tx
         .query_row(
-            "SELECT state FROM journal_history WHERE id = ?1",
+            "SELECT op_group_id, op_type, state, host_id, asset_id, file_id,
+                    src_storage_id, src_rel_path, dst_storage_id, dst_rel_path,
+                    expected_algo, expected_hash, actual_hash, byte_size, error_message
+             FROM journal_history WHERE id = ?1",
             params![journal_id],
-            |r| r.get(0),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
+                ))
+            },
         )
         .optional()?;
-    let Some(cur_state) = cur else {
+    let Some((
+        cur_op_group_id,
+        cur_op_type,
+        cur_state,
+        cur_host_id,
+        cur_asset_id,
+        cur_file_id,
+        cur_src_storage_id,
+        cur_src_rel_path,
+        cur_dst_storage_id,
+        cur_dst_rel_path,
+        cur_expected_algo,
+        cur_expected_hash,
+        cur_actual_hash,
+        cur_byte_size,
+        cur_error_message,
+    )) = cur
+    else {
         return Ok(EntryPrecondition::StateChanged("missing".to_string()));
     };
-    if cur_state != expected_state {
+    if cur_state != expected.state {
         return Ok(EntryPrecondition::StateChanged(cur_state));
+    }
+    if cur_op_group_id != expected.op_group_id
+        || cur_op_type != expected.op_type
+        || cur_host_id != expected.host_id
+        || cur_asset_id != expected.asset_id
+        || cur_file_id != expected.file_id
+        || cur_src_storage_id != expected.src_storage_id
+        || cur_src_rel_path != expected.src_rel_path
+        || cur_dst_storage_id != expected.dst_storage_id
+        || cur_dst_rel_path != expected.dst_rel_path
+        || cur_expected_algo != expected.expected_algo
+        || cur_expected_hash != expected.expected_hash
+        || cur_actual_hash != expected.actual_hash
+        || cur_byte_size != expected.byte_size
+        || cur_error_message != expected.error_message
+    {
+        return Ok(EntryPrecondition::RowModified(cur_state));
     }
 
     #[allow(clippy::type_complexity)]
@@ -1381,13 +1615,20 @@ fn apply_finalize_move_commit(
     };
 
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
-    match check_entry_still_consistent_in_tx(&tx, row.id, &row.state)? {
+    match check_entry_still_consistent_in_tx(&tx, row)? {
         EntryPrecondition::Ready => {}
         EntryPrecondition::StateChanged(cur) => {
             return Ok((
                 RecoverAction::SkippedAlreadyChanged,
                 cur,
                 "journal entry state changed concurrently before recovery commit".to_string(),
+            ));
+        }
+        EntryPrecondition::RowModified(cur) => {
+            return Ok((
+                RecoverAction::SkippedAlreadyChanged,
+                cur,
+                "journal entry fields changed concurrently before recovery commit".to_string(),
             ));
         }
         EntryPrecondition::ReferenceMismatch(reason) => {
@@ -1500,13 +1741,20 @@ fn apply_finalize_copy_commit(
     };
 
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
-    match check_entry_still_consistent_in_tx(&tx, row.id, &row.state)? {
+    match check_entry_still_consistent_in_tx(&tx, row)? {
         EntryPrecondition::Ready => {}
         EntryPrecondition::StateChanged(cur) => {
             return Ok((
                 RecoverAction::SkippedAlreadyChanged,
                 cur,
                 "journal entry state changed concurrently before recovery commit".to_string(),
+            ));
+        }
+        EntryPrecondition::RowModified(cur) => {
+            return Ok((
+                RecoverAction::SkippedAlreadyChanged,
+                cur,
+                "journal entry fields changed concurrently before recovery commit".to_string(),
             ));
         }
         EntryPrecondition::ReferenceMismatch(reason) => {
@@ -1626,13 +1874,20 @@ fn apply_terminal_transition(
 ) -> DbResult<(RecoverAction, String, String)> {
     let now = now_utc_ns()?;
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
-    match check_entry_still_consistent_in_tx(&tx, row.id, &row.state)? {
+    match check_entry_still_consistent_in_tx(&tx, row)? {
         EntryPrecondition::Ready => {}
         EntryPrecondition::StateChanged(cur) => {
             return Ok((
                 RecoverAction::SkippedAlreadyChanged,
                 cur,
                 "journal entry state changed concurrently before recovery transition".to_string(),
+            ));
+        }
+        EntryPrecondition::RowModified(cur) => {
+            return Ok((
+                RecoverAction::SkippedAlreadyChanged,
+                cur,
+                "journal entry fields changed concurrently before recovery transition".to_string(),
             ));
         }
         EntryPrecondition::ReferenceMismatch(reason) => {
@@ -3302,6 +3557,63 @@ mod tests {
             .any(|a| a.journal_id == Some(42) && a.path.contains(".wingpv-tmp-42-")));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn insert_open_journal_with_msg(
+        db: &V11Database,
+        op_type: JournalOpType,
+        state: JournalState,
+        aid: Option<i64>,
+        fid: Option<i64>,
+        src: Option<(&str, &str)>,
+        dst: Option<(&str, &str)>,
+        hash: &str,
+        size: i64,
+        error_message: Option<String>,
+    ) -> i64 {
+        let input = crate::repo::JournalEntryInput {
+            op_group_id: "grp-test".to_string(),
+            op_type,
+            state,
+            host_id: Some("h1".to_string()),
+            asset_id: aid,
+            file_id: fid,
+            src_storage_id: src.map(|(s, _)| s.to_string()),
+            src_rel_path: src.map(|(_, p)| p.to_string()),
+            dst_storage_id: dst.map(|(s, _)| s.to_string()),
+            dst_rel_path: dst.map(|(_, p)| p.to_string()),
+            expected_algo: Some("blake3".to_string()),
+            expected_hash: Some(hash.to_string()),
+            actual_hash: (state == JournalState::Verified).then(|| hash.to_string()),
+            byte_size: Some(size),
+            error_message,
+        };
+        db.insert_journal_entry(&input).unwrap()
+    }
+
+    fn seed_retained_via_d9(
+        db: &V11Database,
+        file_id: i64,
+        kind: RetentionKind,
+        held_rel_path: &str,
+    ) -> i64 {
+        let out = db
+            .put_to_retention(&crate::v11::PutToRetentionRequest {
+                op_group_id: "grp-d9-seed",
+                host_id: "h1",
+                file_id,
+                kind,
+                held_rel_path,
+                reason: "seed test",
+                expires_ns: (kind == RetentionKind::Trash).then_some(2_000_000_000_000_000_000),
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap();
+        out.event_id.expect("put_to_retention must return event_id")
+    }
+
     #[test]
     fn review3_p2_d7_d8_d9_reopen_matrix_and_two_connection_recovery() {
         let (dir, db, src_root, dst_root) = seed_env();
@@ -3319,6 +3631,11 @@ mod tests {
         fs::write(src_root.join("r.jpg"), d_r).unwrap();
         fs::write(src_root.join("tr.jpg"), d_tr).unwrap();
 
+        // Create genuine active retained states via D9 `put_to_retention` for retention-source ops.
+        let ev_qt = seed_retained_via_d9(&db, fqt, RetentionKind::Quarantine, ".q/qt.jpg");
+        let ev_r = seed_retained_via_d9(&db, fr, RetentionKind::Quarantine, ".q/r.jpg");
+        let ev_tr = seed_retained_via_d9(&db, ftr, RetentionKind::Trash, ".t/tr.jpg");
+
         let jq = insert_open_journal(
             &db,
             JournalOpType::Quarantine,
@@ -3326,42 +3643,72 @@ mod tests {
             Some(aq),
             Some(fq),
             Some(("hot", "q.jpg")),
-            Some(("archive", ".q/q.jpg")),
+            Some(("hot", ".q/q.jpg")),
             &hq,
             d_q.len() as i64,
         );
-        let jqt = insert_open_journal(
+        let jqt = insert_open_journal_with_msg(
             &db,
             JournalOpType::QuarantineToTrash,
             JournalState::Planned,
             Some(aqt),
-            Some(fqt),
-            Some(("hot", "qt.jpg")),
-            Some(("archive", ".t/qt.jpg")),
+            None,
+            Some(("hot", ".q/qt.jpg")),
+            Some(("hot", ".t/qt.jpg")),
             &hqt,
             d_qt.len() as i64,
+            Some(format!(
+                "d9_recovery={}",
+                serde_json::json!({
+                    "op": "quarantine_to_trash",
+                    "source_event_id": ev_qt,
+                    "reason": "move",
+                    "expires_ns": 2_000_000_000_000_000_000i64,
+                    "restore_role": "original",
+                })
+            )),
         );
-        let jr = insert_open_journal(
+        let jr = insert_open_journal_with_msg(
             &db,
             JournalOpType::Restore,
             JournalState::Planned,
             Some(ar),
-            Some(fr),
-            Some(("hot", "r.jpg")),
-            Some(("archive", "restored/r.jpg")),
+            None,
+            Some(("hot", ".q/r.jpg")),
+            Some(("hot", "restored/r.jpg")),
             &hr,
             d_r.len() as i64,
+            Some(format!(
+                "d9_recovery={}",
+                serde_json::json!({
+                    "op": "restore",
+                    "event_id": ev_r,
+                    "dst_storage_id": "hot",
+                    "dst_rel_path": "restored/r.jpg",
+                    "restore_role": "original",
+                })
+            )),
         );
-        let jtr = insert_open_journal(
+        let jtr = insert_open_journal_with_msg(
             &db,
             JournalOpType::TrashRestore,
             JournalState::Verified,
             Some(atr),
-            Some(ftr),
-            Some(("hot", "tr.jpg")),
-            Some(("archive", "restored/tr.jpg")),
+            None,
+            Some(("hot", ".t/tr.jpg")),
+            Some(("hot", "restored/tr.jpg")),
             &htr,
             d_tr.len() as i64,
+            Some(format!(
+                "d9_recovery={}",
+                serde_json::json!({
+                    "op": "trash_restore",
+                    "event_id": ev_tr,
+                    "dst_storage_id": "hot",
+                    "dst_rel_path": "restored/tr.jpg",
+                    "restore_role": "original",
+                })
+            )),
         );
         // Close DB (simulate crash without cleanup) and reopen via 2 separate connections.
         drop(db);
@@ -3441,5 +3788,329 @@ mod tests {
         assert_eq!(rep.entries[0].journal_id, jid);
         assert_eq!(rep.entries[0].action, RecoverAction::Held);
         assert!(!rep.readiness_after.ready);
+    }
+
+    #[test]
+    fn review4_p1_d9_source_retained_verification_distinguishes_valid_and_missing() {
+        let (_dir, db, src_root, _dst_root) = seed_env();
+
+        // Valid trash_delete and trash_restore backed by real active retained rows.
+        let d_td = b"TD-VALID";
+        let (atd, _, ftd, htd) = seed_file_record(&db, "hot", "td.jpg", d_td);
+        fs::write(src_root.join("td.jpg"), d_td).unwrap();
+        let ev_td = seed_retained_via_d9(&db, ftd, RetentionKind::Trash, ".t/td.jpg");
+
+        let d_tr = b"TR-VALID";
+        let (atr, _, ftr, htr) = seed_file_record(&db, "hot", "tr.jpg", d_tr);
+        fs::write(src_root.join("tr.jpg"), d_tr).unwrap();
+        let ev_tr = seed_retained_via_d9(&db, ftr, RetentionKind::Trash, ".t/tr.jpg");
+
+        // Orphaned file on disk matching hash, but NO active retained row for event_id=42.
+        let d_orphan = b"ORPHAN-RET";
+        let h_orphan = blake3::hash(d_orphan).to_hex().to_string();
+        fs::create_dir_all(src_root.join(".q")).unwrap();
+        fs::write(src_root.join(".q/orphan.jpg"), d_orphan).unwrap();
+
+        let j_td_ok = insert_open_journal_with_msg(
+            &db,
+            JournalOpType::TrashDelete,
+            JournalState::Planned,
+            Some(atd),
+            None,
+            Some(("hot", ".t/td.jpg")),
+            Some(("hot", ".t/td.jpg")),
+            &htd,
+            d_td.len() as i64,
+            Some(format!(
+                "d9_recovery={}",
+                serde_json::json!({ "op": "trash_delete", "event_id": ev_td })
+            )),
+        );
+        let j_tr_ok = insert_open_journal_with_msg(
+            &db,
+            JournalOpType::TrashRestore,
+            JournalState::Copied,
+            Some(atr),
+            None,
+            Some(("hot", ".t/tr.jpg")),
+            Some(("hot", "restored/tr.jpg")),
+            &htr,
+            d_tr.len() as i64,
+            Some(format!(
+                "d9_recovery={}",
+                serde_json::json!({
+                    "op": "trash_restore",
+                    "event_id": ev_tr,
+                    "dst_storage_id": "hot",
+                    "dst_rel_path": "restored/tr.jpg",
+                })
+            )),
+        );
+        // Exact repro: restore/planned, file_id=NULL, event_id=42, no retained row -> Held.
+        let j_missing_ret = insert_open_journal_with_msg(
+            &db,
+            JournalOpType::Restore,
+            JournalState::Planned,
+            None,
+            None,
+            Some(("hot", ".q/orphan.jpg")),
+            Some(("hot", "restored/orphan.jpg")),
+            &h_orphan,
+            d_orphan.len() as i64,
+            Some(format!(
+                "d9_recovery={}",
+                serde_json::json!({
+                    "op": "restore",
+                    "event_id": 42,
+                    "dst_storage_id": "hot",
+                    "dst_rel_path": "restored/orphan.jpg",
+                })
+            )),
+        );
+        // Wrong kind: Restore expects Quarantine, but ev_tr is Trash -> Held.
+        let j_wrong_kind = insert_open_journal_with_msg(
+            &db,
+            JournalOpType::Restore,
+            JournalState::Planned,
+            Some(atr),
+            None,
+            Some(("hot", ".t/tr.jpg")),
+            Some(("hot", "restored/wrong_kind.jpg")),
+            &htr,
+            d_tr.len() as i64,
+            Some(format!(
+                "d9_recovery={}",
+                serde_json::json!({
+                    "op": "restore",
+                    "event_id": ev_tr,
+                    "dst_storage_id": "hot",
+                    "dst_rel_path": "restored/wrong_kind.jpg",
+                })
+            )),
+        );
+        // Missing d9_recovery metadata on trash_delete -> Held.
+        let j_no_meta = insert_open_journal_with_msg(
+            &db,
+            JournalOpType::TrashDelete,
+            JournalState::Planned,
+            Some(atd),
+            None,
+            Some(("hot", ".t/td.jpg")),
+            Some(("hot", ".t/td.jpg")),
+            &htd,
+            d_td.len() as i64,
+            None,
+        );
+
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal(&req).unwrap();
+        let action_of = |id: i64| {
+            rep.entries
+                .iter()
+                .find(|e| e.journal_id == id)
+                .unwrap()
+                .action
+        };
+        assert_eq!(action_of(j_td_ok), RecoverAction::RolledBack);
+        assert_eq!(action_of(j_tr_ok), RecoverAction::RolledBack);
+        assert_eq!(action_of(j_missing_ret), RecoverAction::Held);
+        assert_eq!(action_of(j_wrong_kind), RecoverAction::Held);
+        assert_eq!(action_of(j_no_meta), RecoverAction::Held);
+        assert!(!rep.readiness_after.ready);
+    }
+
+    #[test]
+    fn review4_p2_tx_reverify_detects_modified_journal_row_fields() {
+        let (dir, db, src_root, dst_root) = seed_env();
+        let data = b"ROW-MUTATION-RACE";
+        let (aid, _, fid, hash) = seed_file_record(&db, "hot", "x.jpg", data);
+        fs::write(src_root.join("x.jpg"), data).unwrap();
+        fs::write(dst_root.join("x.jpg"), data).unwrap();
+
+        let jid = insert_open_journal(
+            &db,
+            JournalOpType::Backup,
+            JournalState::Verified,
+            Some(aid),
+            Some(fid),
+            Some(("hot", "x.jpg")),
+            Some(("archive", "x.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+
+        let db_path = dir.path().join("v11.db");
+        let hook = |entry_id: i64| {
+            let other = V11Database::open(&db_path).unwrap();
+            other
+                .conn()
+                .execute(
+                    "UPDATE journal_history SET dst_rel_path = 'different.jpg' WHERE id = ?1",
+                    params![entry_id],
+                )
+                .unwrap();
+        };
+        let hooks = RecoverTestHooks {
+            before_apply_entry: Some(&hook),
+            force_missing_file_identity: false,
+        };
+
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal_with_hook(&req, &hooks).unwrap();
+        assert_eq!(rep.entries[0].journal_id, jid);
+        assert_eq!(rep.entries[0].action, RecoverAction::SkippedAlreadyChanged);
+        assert_eq!(db.get_journal_entry(jid).unwrap().unwrap().state, "verified");
+        assert!(!rep.readiness_after.ready);
+
+        let dst_sk = db.resolve_storage_key("archive").unwrap().unwrap();
+        let cnt: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE storage_key = ?1",
+                params![dst_sk],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0);
+    }
+
+    #[test]
+    fn review4_p2_ingest_saves_absolute_path_and_recover_holds_relative_path() {
+        let (_dir, db, _src_root, _dst_root) = seed_env();
+        let rel = Path::new("Cargo.toml");
+        assert!(rel.exists(), "expected Cargo.toml in crate working directory");
+        let bytes = fs::read(rel).unwrap();
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+
+        // 1. New ingest must persist an absolute `src_rel_path` even when given a relative path.
+        let scan_run_id = db.start_scan_run("hot", "ingest").unwrap();
+        let out = db
+            .ingest_file_to_storage(&crate::v11::IngestFileRequest {
+                op_group_id: "grp-ing-rel",
+                host_id: "h1",
+                dst_storage_id: "hot",
+                expected_dst_root: None,
+                dst_rel_path: "ingested/cargo.toml",
+                src_path: rel,
+                scan_run_id,
+                media_kind: wing_photovault_core::model::MediaKind::Other,
+                format: "toml",
+                metadata: None,
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap();
+        let j_ing = out.journal_id.expect("ingest must record journal_id");
+        let stored = db
+            .get_journal_entry(j_ing)
+            .unwrap()
+            .unwrap()
+            .src_rel_path
+            .unwrap();
+        assert!(
+            Path::new(&stored).is_absolute(),
+            "expected absolute src_rel_path, got '{stored}'"
+        );
+
+        // 2. Existing open ingest entry with a relative `src_rel_path` MUST be Held even if
+        //    the current working directory happens to contain a file with the same hash.
+        let j_rel = db
+            .insert_journal_entry(&crate::repo::JournalEntryInput {
+                op_group_id: "grp-ing-old-rel".to_string(),
+                op_type: JournalOpType::Ingest,
+                state: JournalState::Planned,
+                host_id: Some("h1".to_string()),
+                asset_id: None,
+                file_id: None,
+                src_storage_id: None,
+                src_rel_path: Some("Cargo.toml".to_string()),
+                dst_storage_id: Some("hot".to_string()),
+                dst_rel_path: Some("ingested/missing.toml".to_string()),
+                expected_algo: Some("blake3".to_string()),
+                expected_hash: Some(hash),
+                actual_hash: None,
+                byte_size: Some(bytes.len() as i64),
+                error_message: None,
+            })
+            .unwrap();
+
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal(&req).unwrap();
+        let entry = rep.entries.iter().find(|e| e.journal_id == j_rel).unwrap();
+        assert_eq!(entry.action, RecoverAction::Held);
+        assert!(!rep.readiness_after.ready);
+    }
+
+    #[test]
+    fn review4_p2_two_connections_racing_same_journal_id_commits_once() {
+        let (dir, db, src_root, dst_root) = seed_env();
+        let data = b"SAME-ID-RACE";
+        let (aid, _, fid, hash) = seed_file_record(&db, "hot", "race.jpg", data);
+        fs::write(src_root.join("race.jpg"), data).unwrap();
+        fs::write(dst_root.join("race.jpg"), data).unwrap();
+
+        let jid = insert_open_journal(
+            &db,
+            JournalOpType::Backup,
+            JournalState::Verified,
+            Some(aid),
+            Some(fid),
+            Some(("hot", "race.jpg")),
+            Some(("archive", "race.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+        drop(db);
+
+        let db_path = dir.path().join("v11.db");
+        let conn1 = V11Database::open(&db_path).unwrap();
+        let conn2_action = std::cell::RefCell::new(None);
+        let hook = |entry_id: i64| {
+            if entry_id == jid {
+                let conn2 = V11Database::open(&db_path).unwrap();
+                let mut req2 = RecoverRequest::new("h1");
+                req2.dry_run = false;
+                let rep2 = conn2.recover_journal(&req2).unwrap();
+                let act = rep2
+                    .entries
+                    .iter()
+                    .find(|e| e.journal_id == jid)
+                    .unwrap()
+                    .action;
+                *conn2_action.borrow_mut() = Some(act);
+            }
+        };
+        let hooks = RecoverTestHooks {
+            before_apply_entry: Some(&hook),
+            force_missing_file_identity: false,
+        };
+
+        let mut req1 = RecoverRequest::new("h1");
+        req1.dry_run = false;
+        let rep1 = conn1.recover_journal_with_hook(&req1, &hooks).unwrap();
+        assert_eq!(*conn2_action.borrow(), Some(RecoverAction::FinalizedCommitted));
+        assert_eq!(rep1.entries[0].journal_id, jid);
+        assert_eq!(rep1.entries[0].action, RecoverAction::SkippedAlreadyChanged);
+        assert_eq!(conn1.get_journal_entry(jid).unwrap().unwrap().state, "committed");
+
+        let dst_sk = conn1.resolve_storage_key("archive").unwrap().unwrap();
+        let file_cnt: i64 = conn1
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE storage_key = ?1 AND rel_path = 'race.jpg'",
+                params![dst_sk],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(file_cnt, 1);
+        let pending_cnt: i64 = conn1
+            .conn()
+            .query_row("SELECT COUNT(*) FROM journal_pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_cnt, 0);
+        assert!(conn1.check_migration_readiness().unwrap().ready);
     }
 }

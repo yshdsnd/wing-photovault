@@ -20,8 +20,8 @@
 - **`failed` は再開しない**: `failed` 行は別レビュー対象として保持し、再試行は必ず新しいジャーナル ID で行う。宛先が同じでも別内容の成功では自動解決しない。
 - **自己バックアップ・エイリアス拒否**: `backup` の `FinalizeCopyCommit` / `ResolveSuperseded` では `same_file::is_same_file` により `src` と `dst` が同一物理ファイル（ハードリンク等）でないことを確認し、同一物理ファイルの場合は **`Held`** とする。
 - **ルート境界の事前検証**: ストレージ上のファイル観測では、`fs::symlink_metadata` の前に `ensure_path_contained_in_root` で親ディレクトリのルート境界逸脱（シンボリックリンク／ジャンクション）を検証し、逸脱時は `Missing` ではなく **`Unavailable`（`Held`）** とする。
-- **`ingest` 外部ソースと `move` ソース行の検証**: `ingest` の `RolledBack` は同一ホスト（`host_id` 一致）・非シンボリックリンク・実測ハッシュ一致を必須とし、異なるホストや不在時は **`Held`** とする。`move` の `RolledBack` でも `files` ソース行の整合性を検証する。
-- **同時実行・冪等性・tx 内再検証**: すべての DB 更新は `TransactionBehavior::Immediate` 内で実行し、計画時の `state` と一致しない場合は `SkippedAlreadyChanged` として二重適用を防ぐ。さらに確定・`RolledBack`・`ResolveSuperseded` 適用時に `IMMEDIATE` tx 内でエンドポイント観測と復旧計画を再検証し、状態が変化していれば **`Held`** とする。
+- **`ingest` 外部ソース・`move` ソース行・D9 保管元の検証**: `ingest` は新規取り込み時に絶対パスを保存し、`RolledBack` は同一ホスト（`host_id` 一致）・絶対パス・非シンボリックリンク・実測ハッシュ一致を必須とする（相対パスや別ホスト・不在時は **`Held`**）。`move` の `RolledBack` でも `files` ソース行の整合性を検証する。D9 の保管元を伴う操作（`restore` / `trash_restore` / `quarantine_to_trash` / `trash_delete`）は、`d9_recovery` メタデータ（`op`・`event_id` / `source_event_id`）・`file_id IS NULL`・アクティブな `retained` 行・未完了 `retention_history`（`outcome IS NULL`）の種別／保管場所／内容および `contents` 行を照合し、不一致や欠落時は **`Held`** とする。
+- **同時実行・冪等性・tx 内再検証**: すべての DB 更新は `TransactionBehavior::Immediate` 内で実行し、計画時の `JournalRow` の `state`・`op_group_id`・`op_type`・参照列・両端パス・期待ハッシュ／サイズ・`error_message` 等が一致しない場合は `SkippedAlreadyChanged` として二重適用・改変後適用を防ぐ。さらに確定・`RolledBack`・`ResolveSuperseded` 適用時に `IMMEDIATE` tx 内でエンドポイント観測と復旧計画を再検証し、状態が変化していれば **`Held`** とする。
 - **残存物（tmp）の安全保護**: `wing-photovault-db` は `#![forbid(unsafe_code)]` のためパス指定 `fs::remove_file` に伴う TOCTOU 窓を避ける目的で、`recover_journal` は残存 tmp を一切削除しない（`tmp_removed_count == 0`）。`OwnedTmpCandidate` は外部から任意パスで構築不可（`pub(crate)`）とし、相対パス・既知命名（`.wingpv-tmp-{journal_id}-{uuid}` / 旧 `.wingpv-copy-*`）・カタログ保護・マウント・境界・`FileIdentity` を検証したうえで、すべての候補を `retained_artifacts` に操作 ID・場所・保留理由付きで報告する。
 - **`dry_run` 純粋性**: `dry_run = true` では `mount_probe`・`journal_history`・`journal_pending`・ディスク上のファイルを一切変更しない。
 
@@ -34,4 +34,4 @@
   3. `consistency.is_consistent() == true`（`only_in_history` / `only_in_pending` が空）
   4. `reference_mismatches.is_empty()`（履歴と pending の参照列が全一致）
 - **`failed` の扱い**: `failed_journal_count` として別枠で返却する。切替ゲートでの確認対象だが、`open_journal_count` とは分離して扱う。
-- **合成テストケース**: `crates/wing-photovault-db/src/v11/recover.rs` 内の `v11::recover` テスト群（`d10b_*` および回帰テスト全 20 件）を参照。
+- **合成テストケース**: `crates/wing-photovault-db/src/v11/recover.rs` 内の `v11::recover` テスト群（`d10b_*` および回帰テスト全 24 件）を参照。
