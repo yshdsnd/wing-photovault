@@ -7,6 +7,7 @@ pub mod assets;
 pub mod journal;
 pub mod metadata;
 pub mod query;
+pub mod recover;
 pub mod retention;
 pub mod scan;
 pub mod schema;
@@ -32,6 +33,10 @@ pub use journal::{JournalConsistencyReport, JournalPendingRow};
 pub use metadata::{
     CaptureOverrideValue, MetadataField, MetadataOverrideRow, MetadataValue, OffsetConflict,
     RecomputeAssetReport,
+};
+pub use recover::{
+    EntityObservation, JournalReferenceMismatch, MigrationReadinessReport, OwnedTmpCandidate,
+    RecoverAction, RecoverEntryReport, RecoverReport, RecoverRequest, RetainedArtifact,
 };
 pub use retention::{
     ActiveRetentionRow, DeleteRetainedOutcome, DeleteRetainedRequest, PutToRetentionOutcome,

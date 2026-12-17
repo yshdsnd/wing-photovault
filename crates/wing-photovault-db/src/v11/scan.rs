@@ -1202,6 +1202,9 @@ impl V11Database {
         }
 
         // 2. Journal Planned (creates journal_history + journal_pending).
+        // Persist an absolute source path (without following symlinks) so crash recovery
+        // from a different working directory can never resolve a relative path ambiguously.
+        let abs_src_path = std::path::absolute(req.src_path)?;
         let journal_id = self.insert_journal_entry(&JournalEntryInput {
             op_group_id: req.op_group_id.to_string(),
             op_type: JournalOpType::Ingest,
@@ -1210,7 +1213,7 @@ impl V11Database {
             asset_id: None,
             file_id: None,
             src_storage_id: None,
-            src_rel_path: Some(req.src_path.to_string_lossy().to_string()),
+            src_rel_path: Some(abs_src_path.to_string_lossy().to_string()),
             dst_storage_id: Some(req.dst_storage_id.to_string()),
             dst_rel_path: Some(req.dst_rel_path.to_string()),
             expected_algo: Some("blake3".to_string()),
