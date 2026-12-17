@@ -36,6 +36,8 @@ D1 [#61](https://github.com/yshdsnd/wing-photovault/issues/61) / 2026-12-14。�
 
 **公開ID**　v10のpublic_idはNULL許容だが、v11では現行・統合元とも必須。NULL・空文字・重複・統合先不明なら対象IDを報告して停止し、変換中に代替IDを発行しない。ID保護のためREPLACEによる削除再挿入は禁止する。
 
+**退避パスの比較（D9・#91）**　有効な退避パスは実体の有無によらず予約する。Windows では Unicode スカラーごとに大小文字を比較し、複数文字への展開を隣の文字と連結しない。`ß` と `SS` は区別し、`Σ` と `σ`・`ς` の予約は共有する。これは各ボリュームの照合表を完全に再現するものではない。実体がある場合の同一ファイル検査も維持する。Windows 以外は従来どおり文字列全体の展開結果も比較する。
+
 **退避履歴**　kindはtrashまたはquarantine。event_idは新規内部キー、id→legacy_id。file_id/asset_id/content_id→source_file/source_asset/source_content、orig_storage_id/orig_rel_path/orig_role→storage/original_path/original_role。trash_pathまたはquarantine_path→held_path、byte_size→bytes、is_last_copy→last_copy、trashed_atまたはquarantined_at→entered、expires_at/restored_at/deleted_at→expires/restored/deleted。隔離にない列はNULL。hash_algo/hash_hex/reasonは同名。各種別の有効statusだけoutcome=NULLとし、他は元のstatus。隔離からゴミ箱への遷移は隔離側を終了とする。根拠は[B7](benchmarks/b7-retention.md)。
 
 ## 更新単位と受け入れ試験

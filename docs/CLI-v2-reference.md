@@ -246,6 +246,12 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   wingpv derivatives --unlink hdd_archive_f:/Export/IMG_1234_edit.jpg -n
   ```
 
+### 開発版 v11 の退避先の予約（Windows）
+
+隔離中・ゴミ箱内のファイル名は、実体が見つからないときも予約されます。スキャン、移動、復元では、たとえば `É.jpg` と `é.jpg`、`ΑΣ.jpg` と `ασ.jpg` は同じ予約として扱います。`Straße.jpg` と `STRASSE.jpg` は別の名前として扱いますが、ハードリンクなどで同じ実体を指す場合は保護が働きます。
+
+実体がない場合も予約の取り違えを防ぐため、大文字・小文字を区別するフォルダーでも、文字ごとの大文字化または小文字化で一致する名前は保守的に予約します。予約と衝突した場合は、大小文字以外も異なる名前を選んでください。
+
 ### `wingpv quarantine`
 隔離ボックス（`quarantine_records`）内のファイル一覧確認と、元パス・元 Asset ID への安全復元、不要確定分のゴミ箱送りを行います。重複ファイルの隔離移動自体は `wingpv duplicates --quarantine` から行います（`tier = "quarantine"` ストレージ未設定時は、各管理ストレージ直下の隠しフォルダ `.wing-photovault-quarantine/` へ同一ボリューム内 O(1) リネーム退避）。
 - 共通グループ: `[G]` `[M]` `[P]`
