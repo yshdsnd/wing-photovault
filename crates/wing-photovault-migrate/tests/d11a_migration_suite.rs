@@ -1195,3 +1195,78 @@ fn review2_p2_rejects_duplicate_sqlite_sequence_rows_for_assets_and_trash() {
     }
     assert!(!dst2.exists());
 }
+
+#[test]
+fn rejects_v10_foreign_key_drift_without_data_violations() {
+    use wing_photovault_migrate::v10::{CANONICAL_V10_MIGRATIONS, CANONICAL_V10_SCHEMA_SQL};
+
+    for reference in [
+        "",
+        "REFERENCES assets(id)",
+        "REFERENCES storages(id) ON DELETE CASCADE",
+        "REFERENCES storages(id) ON UPDATE CASCADE",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.db");
+        let dst = dir.path().join("out.db");
+        let conn = Connection::open(&src).unwrap();
+        let ddl = CANONICAL_V10_SCHEMA_SQL.replace(
+            "src_storage_id  TEXT REFERENCES storages(id)",
+            &format!("src_storage_id  TEXT {reference}"),
+        );
+        conn.execute_batch(&ddl).unwrap();
+        for (version, name) in CANONICAL_V10_MIGRATIONS {
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, CURRENT_TIMESTAMP)",
+                params![version, name],
+            ).unwrap();
+        }
+        assert!(!conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        drop(conn);
+
+        let err = migrate_v10_to_v11(
+            &MigrationOptions::new(&src, &dst),
+            &mut MigrationHooks::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.stage, MigrationStage::ValidateSource);
+        assert!(
+            matches!(err.kind.as_ref(), MigrationErrorKind::UnsupportedSourceSchema(reason)
+            if reason.contains("operation_journal") && reason.contains("foreign keys")),
+            "{reference}: {err}"
+        );
+        assert!(!dst.exists());
+    }
+}
+
+#[test]
+fn rejects_broken_reference_with_canonical_v10_foreign_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = build_boundary_fixture(dir.path(), "source.db");
+    let dst = dir.path().join("out.db");
+    let conn = Connection::open(&src).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+        UPDATE operation_journal SET src_storage_id = 'unknown-storage';",
+    )
+    .unwrap();
+    assert!(conn.changes() > 0);
+    drop(conn);
+
+    let err = migrate_v10_to_v11(
+        &MigrationOptions::new(&src, &dst),
+        &mut MigrationHooks::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.stage, MigrationStage::ValidateSource);
+    assert!(
+        matches!(err.kind.as_ref(), MigrationErrorKind::ConversionFailure { reason, .. }
+        if reason.contains("broken foreign key reference to parent table 'storages'")),
+        "{err}"
+    );
+    assert!(!dst.exists());
+}
