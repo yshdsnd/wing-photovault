@@ -23,3 +23,34 @@ winapi-util = "0.1"
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+legacy-benchmarks = []
+
+[[example]]
+name = "b1"
+required-features = ["legacy-benchmarks"]
+
+[[example]]
+name = "b2"
+required-features = ["legacy-benchmarks"]
+
+[[example]]
+name = "b4"
+required-features = ["legacy-benchmarks"]
+
+[[example]]
+name = "b5"
+required-features = ["legacy-benchmarks"]
+
+[[example]]
+name = "b6"
+required-features = ["legacy-benchmarks"]
+
+[[example]]
+name = "b7"
+required-features = ["legacy-benchmarks"]
+
+[[example]]
+name = "b10"
+required-features = ["legacy-benchmarks"]

@@ -26,9 +26,9 @@ pub(crate) fn cmd_prune_missing(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
     let mut db = if dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        Database::open(&cfg.general.db_path)?
+        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
     };
     let report = db.prune_missing(
         &PruneMissingFilter {

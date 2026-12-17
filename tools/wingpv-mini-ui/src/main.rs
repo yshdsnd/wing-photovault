@@ -157,6 +157,7 @@ struct WingUiApp {
 
     // Two-step confirmation tracking (resets automatically whenever preview_key changes)
     confirmed_preview_key: Option<String>,
+    preview_config: Option<(PathBuf, Vec<u8>)>,
 
     // Setup wizard & advanced config
     setup_state: SetupViewState,
@@ -254,6 +255,7 @@ impl WingUiApp {
             storage_probe: StorageProbe::default(),
             initial_check_triggered: false,
             confirmed_preview_key: None,
+            preview_config: None,
             setup_state: SetupViewState::default(),
             import_params: ImportParams::default(),
             backup_params: BackupParams::default(),
@@ -285,6 +287,9 @@ impl WingUiApp {
     }
 
     fn load_from_path(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if self.runner.is_running() { return; }
+        self.preview_config = None;
+        self.check_fetcher.clear();
         match fs::read_to_string(&path)
             .map_err(|e| format!("ファイル読み込みエラー: {e}"))
             .and_then(|s| ConfigDraft::from_toml_str(&s))
@@ -305,6 +310,9 @@ impl WingUiApp {
     }
 
     fn save_to_path(&mut self, path: PathBuf) -> bool {
+        if self.runner.is_running() { return false; }
+        self.preview_config = None;
+        self.check_fetcher.clear();
         match self.draft.save_safely(&path) {
             Ok(bak) => {
                 self.config_path = path.clone();
@@ -324,6 +332,7 @@ impl WingUiApp {
     }
 
     fn refresh_dashboard(&mut self, ctx: &egui::Context) {
+        self.check_fetcher.clear();
         if self.config_path.is_file() {
             self.check_fetcher
                 .refresh(self.wingpv_bin.clone(), self.config_path.clone(), ctx.clone());
@@ -345,10 +354,13 @@ impl WingUiApp {
     }
 
     fn run_cli(&mut self, ctx: &egui::Context, args: Vec<String>, preview_key: Option<String>) {
-        if !self.ensure_config_ready() {
+        if self.runner.is_running() || !self.ensure_config_ready() {
             return;
         }
-        if preview_key.is_none() {
+        if preview_key.is_some() {
+            self.preview_config = std::fs::read(&self.config_path).ok().map(|bytes| (self.wingpv_bin.clone(), bytes));
+        } else {
+            self.preview_config = None;
             // Clear confirmation after launching an actual mutating run
             self.confirmed_preview_key = None;
         }
@@ -372,7 +384,10 @@ impl WingUiApp {
         confirm_label: &str,
     ) -> StepClick {
         let running = self.runner.is_running();
-        let preview_ok = self.runner.has_verified_preview(preview_key);
+        let preview_ok = self.runner.has_verified_preview(preview_key)
+            && self.preview_config.as_ref().is_some_and(|(bin, bytes)| {
+                bin == &self.wingpv_bin && !self.dirty && std::fs::read(&self.config_path).is_ok_and(|now| now == *bytes)
+            });
         let mut clicked = StepClick::None;
 
         // If preview is no longer valid for current parameters, reset checkbox automatically
@@ -492,6 +507,7 @@ impl WingUiApp {
             if self.show_paths_bar {
                 ui.separator();
                 ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!self.runner.is_running(), |ui| {
                     ui.label("設定ファイル:");
                     let mut cfg_str = self.config_path.to_string_lossy().into_owned();
                     if ui
@@ -499,6 +515,7 @@ impl WingUiApp {
                         .changed()
                     {
                         self.config_path = PathBuf::from(cfg_str);
+                        self.check_fetcher.clear();
                     }
                     ui.label("wingpv バイナリ:");
                     let mut bin_str = self.wingpv_bin.to_string_lossy().into_owned();
@@ -507,7 +524,9 @@ impl WingUiApp {
                         .changed()
                     {
                         self.wingpv_bin = PathBuf::from(bin_str);
+                        self.check_fetcher.clear();
                     }
+                    });
                     if ui.small_button("選択...").clicked() {
                         if let Some(p) = rfd::FileDialog::new().pick_file() {
                             self.wingpv_bin = p;

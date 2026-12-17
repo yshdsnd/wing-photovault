@@ -19,6 +19,10 @@ pub(crate) enum OutputFormat {
     about = "WING PhotoVault CLI — fast, safe photo asset indexing and management"
 )]
 pub(crate) struct Cli {
+    /// Mini UI passes this marker to prevent an older CLI from accepting the request.
+    #[arg(long = "require-v11", hide = true, global = true)]
+    pub(crate) require_v11: bool,
+
     /// Path to TOML configuration file (default: WINGPV_CONFIG -> ./wing-photovault.toml -> OS standard app dir)
     #[arg(short = 'c', long, global = true)]
     pub(crate) config: Option<PathBuf>,

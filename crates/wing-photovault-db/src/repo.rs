@@ -4,6 +4,7 @@ use std::path::Path;
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -13,11 +14,14 @@ use wing_photovault_core::metadata::{
     Focal35Source,
 };
 use wing_photovault_core::model::{
-    classify_extension, sidecar_parent_stem, ExtractedMetadata, FileRole, HashAlgorithm,
+    ExtractedMetadata, FileRole, HashAlgorithm,
     MediaKind, Presence, ScanManifestRecord, StorageStatus,
 };
 
 use crate::error::{DbError, DbResult};
+#[cfg(any(test, feature = "legacy-benchmarks"))]
+use wing_photovault_core::model::{classify_extension,sidecar_parent_stem};
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 use crate::migrations::{run_migrations, validate_schema_for_v10};
 
 
@@ -27,7 +31,10 @@ mod derivatives;
 mod find;
 mod journal;
 mod scan;
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 mod standard;
+mod product;
+pub use product::Catalog;
 mod stats;
 #[cfg(test)]
 mod workloads;
@@ -61,6 +68,7 @@ pub use stats::{
     YearStatsRow,
 };
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 pub struct Database {
     conn: Connection,
 }
@@ -250,7 +258,7 @@ fn escape_like_glob_anchored(normalized_pattern: &str) -> String {
 /// - `target_path`: `<storage>:<path>` target (exact file or directory prefix when no wildcards;
 ///   root-anchored glob matching both file paths and directory subtrees when `*` or `?` is present).
 /// - `path_contains`: `--path` / `--path-contains` case-insensitive substring or glob (`*`, `?`).
-fn append_target_path_and_contains_sql(
+pub(crate) fn append_target_path_and_contains_sql(
     sql: &mut String,
     binds: &mut Vec<rusqlite::types::Value>,
     col: &str,
@@ -343,6 +351,7 @@ pub struct SeedBenchmarkReport {
 }
 
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 impl Database {
     pub fn open(path: &Path) -> DbResult<Self> {
         if let Some(parent) = path.parent() {
@@ -1515,6 +1524,7 @@ impl Database {
 
 }
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 fn opt_eq_if_both(a: &Option<String>, b: &Option<String>) -> bool {
     match (a, b) {
         (Some(x), Some(y)) => x == y,
@@ -1579,6 +1589,7 @@ fn opt_subsec_eq_if_both(a: &Option<String>, b: &Option<String>) -> bool {
 
 /// Domains that can change independently. Unknown or mixed mutations still
 /// use bump_catalog_generation_conn directly and invalidate everything.
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 enum SummaryChange {
     Metadata,
     AssetMerge,
@@ -1589,6 +1600,7 @@ enum SummaryChange {
 
 /// Keep a single publication fence for old readers and concurrent writers.
 /// Never promote an already stale entry, even on consecutive partial changes.
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 fn advance_summaries(tx: &rusqlite::Transaction<'_>, change: SummaryChange) -> DbResult<()> {
     let next = bump_catalog_generation_conn(tx)?;
     if next <= 1 {
@@ -1611,6 +1623,7 @@ fn advance_summaries(tx: &rusqlite::Transaction<'_>, change: SummaryChange) -> D
     Ok(())
 }
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 fn bump_catalog_generation_conn(conn: &Connection) -> DbResult<i64> {
     let now = Utc::now().to_rfc3339();
     let res = conn.execute(
@@ -1641,6 +1654,7 @@ fn bump_catalog_generation_conn(conn: &Connection) -> DbResult<i64> {
 /// Inspect an existing SQLite file in read-only mode before any connection configuration
 /// or migration runs. When no `-wal`/`-shm`/`-journal` sidecars exist, opens with
 /// `immutable=1` so even a closed WAL-mode DB is inspected without creating sidecars.
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 fn preflight_existing_db_for_v10(path: &Path, allow_empty_new: bool) -> DbResult<()> {
     let mut has_sidecar = false;
     for ext in ["-wal", "-shm", "-journal"] {

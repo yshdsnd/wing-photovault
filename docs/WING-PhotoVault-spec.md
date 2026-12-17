@@ -2,7 +2,7 @@
 
 > 開発版の独立ツール wingpv-migrate と wingpv-cutover の操作、照合範囲、書込再開条件は [D11b の切替・復帰手順](d11b-cutover.md) を参照。
 
-> Phase 5 D工程の製品方針は [ADR 0012](adr/0012-v11-cutover.md) と [Schema v11設計契約](schema-v11.md) に従う。本体はv11専用、v10の読み取りと別ファイルへの変換は独立ツールが担当する。現行運用版はv10。
+> Phase 5 D工程の製品方針は [ADR 0012](adr/0012-v11-cutover.md) と [Schema v11設計契約](schema-v11.md) に従う。本体はv11専用、v10の読み取りと別ファイルへの変換は独立ツールが担当する。現行運用版はv10。[D12 の製品入口と検証手順](d12-product.md) に従い、読取確認中は更新を拒否する。未完了操作は実体を照合し、所有不明な一時ファイルは保全する。
 
 - Version: 0.2.0-draft
 - Date: 2026-11-25

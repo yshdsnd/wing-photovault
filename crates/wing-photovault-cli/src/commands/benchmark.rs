@@ -197,7 +197,7 @@ pub(crate) fn cmd_benchmark_db_scale(target_files: usize, format: OutputFormat) 
     std::fs::create_dir_all(&tmp_dir.0)?;
     let db_path = tmp_dir.0.join("synthetic-bench.db");
 
-    let mut db = Database::open(&db_path)?;
+    let mut db = Database::create_new(&db_path)?;
 
     let t_seed = Instant::now();
     let seeded = db.seed_synthetic_benchmark(target_files)?;

@@ -115,6 +115,7 @@ pub struct TrashSummary {
 }
 
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 impl Database {
     /// Record a completed file quarantine and update the `files` row to `role = 'quarantined'`,
     /// `presence = 'missing'` in a single atomic transaction (preserving `asset_id`).
@@ -824,6 +825,7 @@ impl Database {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 fn apply_restore_files_update(
     tx: &rusqlite::Transaction<'_>,
     file_id: Option<i64>,

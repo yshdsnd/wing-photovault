@@ -260,6 +260,7 @@ pub struct DuplicateReport {
 }
 
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 impl Database {
     pub fn status(&self) -> DbResult<StatusReport> {
         if let Some(cached) = self.read_summary_cache::<StatusReport>("status")? {
@@ -1719,7 +1720,7 @@ impl Database {
     }
 }
 
-fn append_stats_asset_where(
+pub(super) fn append_stats_asset_where(
     alias: &str,
     filter: &StatsFilter,
     sql: &mut String,

@@ -100,9 +100,9 @@ pub(crate) fn cmd_sync_backup(
     ensure_storage_online(dst_storage, "destination backup")?;
 
     let mut db = if opts.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db
     };
@@ -913,7 +913,7 @@ pub(crate) fn cmd_backup_restore(
         if online_backups.is_empty() {
             anyhow::bail!("no online backup storage available for `--restore` (Fail Closed)");
         }
-        let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+        let db_ro = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
         let mut found: Option<(&StorageConfig, Vec<wing_photovault_db::SyncBackupCandidateRow>)> =
             None;
         for b in online_backups {
@@ -956,7 +956,7 @@ pub(crate) fn cmd_backup_restore(
                 backup_st.root.display()
             );
         }
-        let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+        let db_ro = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
         let cands = db_ro.select_backup_restore_candidates_filtered(
             &backup_st.id,
             path_prefix.as_deref(),
@@ -1002,9 +1002,9 @@ pub(crate) fn cmd_backup_restore(
     ensure_storage_online(dst_st, "destination")?;
 
     let mut db = if args.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db
     };

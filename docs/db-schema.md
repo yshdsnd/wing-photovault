@@ -1,5 +1,7 @@
 # WING PhotoVault DB スキーマ仕様（Schema v10・Phase 5）
 
+> この文書は旧運用版・変換元の仕様。develop/v11 の製品入口は [v11 設計](schema-v11.md) と [D12 接続一覧](d12-product.md) を参照。
+
 > 開発版の独立ツール wingpv-migrate と wingpv-cutover の操作、照合範囲、書込再開条件は [D11b の切替・復帰手順](d11b-cutover.md) を参照。
 
 > 次期仕様は [v11の変換対応表と不変条件](schema-v11.md)・[全表の参照DDL](schema-v11.sql) を参照。以下はD0保全版の仕様。

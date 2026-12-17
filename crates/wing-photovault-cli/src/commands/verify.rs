@@ -84,9 +84,9 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
     let op_group_id = format!("verify-{}", chrono::Utc::now().timestamp_millis());
 
     let mut db = if opts.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db
     };

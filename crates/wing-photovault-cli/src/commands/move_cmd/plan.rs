@@ -692,6 +692,7 @@ mod tests {
             hash_hex: hash.to_string(),
             partial_hash: None,
             metadata: Some(ExtractedMetadata {
+                    extractor: "fixture".into(),
                 captured_at: Some(captured.to_string()),
                 ..Default::default()
             }),

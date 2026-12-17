@@ -26,3 +26,5 @@ wing-photovault-db = { path = "../wing-photovault-db" }
 
 [dev-dependencies]
 tempfile.workspace = true
+rusqlite.workspace = true
+blake3.workspace = true

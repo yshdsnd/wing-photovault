@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 use std::{error::Error, path::Path};
-use wing_photovault_db::{Database, DerivativeLinkOptions};
+use wing_photovault_db::{repo::Database, DerivativeLinkOptions};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 // Run the production APIs only on a disposable v10 copy, never on the input.

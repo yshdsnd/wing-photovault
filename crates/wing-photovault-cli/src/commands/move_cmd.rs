@@ -95,7 +95,7 @@ pub(crate) fn cmd_move_cascade(
     }
 
     let plan = {
-        let db = Database::open_read_only(&cfg.general.db_path)?;
+        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
         plan_cascade_move(
             cfg,
             &db,
@@ -242,7 +242,7 @@ pub(crate) fn cmd_move_cascade(
             .find(|s| s.id == st.from_storage_id)
             .with_context(|| format!("source storage '{}' not found", st.from_storage_id))?;
         let step_plan = {
-            let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+            let db_ro = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
             plan_from_cascade_step(&db_ro, src_st, st, args.allow_unbacked, args.include_pinned)?
         };
         let _ = execute_move_plan(
@@ -410,7 +410,7 @@ pub(crate) fn cmd_move_dispatch(
             }
         });
         if args.src_target.is_none() || src_tier_opt.is_some() {
-            let db = Database::open_read_only(&cfg.general.db_path)?;
+            let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
             let mut target_storages: Vec<&StorageConfig> = cfg
                 .storages
                 .iter()
@@ -721,7 +721,7 @@ pub(crate) fn cmd_move_dispatch(
         .collect();
 
     {
-        let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+        let db_ro = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
         for (src_st, path_prefix) in source_entries {
             let resolved_dst_tier: Option<StorageTier> = if let Some(steps) = args.demote {
                 match demote_target_tier(src_st.tier, steps) {
@@ -944,7 +944,7 @@ pub(crate) fn execute_move_internal(
     };
 
     if opts.list_folders {
-        let db = Database::open_read_only(&cfg.general.db_path)?;
+        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
         let folders = list_move_folders(&db, &src_storage.id, &selection)?;
         print_move_folders(&src_storage.id, &folders, format)?;
         return Ok(MoveReport {
@@ -999,7 +999,7 @@ pub(crate) fn execute_move_internal(
     }
 
     let plan = {
-        let db = Database::open_read_only(&cfg.general.db_path)?;
+        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
         for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
             verify_storage_volume(&db, st, label)?;
         }

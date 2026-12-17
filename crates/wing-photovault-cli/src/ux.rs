@@ -193,6 +193,7 @@ fn localized_global_arg_help(arg_id: &str, lang: UiLang) -> Option<&'static str>
     match (arg_id, lang) {
         ("_version", UiLang::Ja) => Some("バージョンとビルド時の Git コミットハッシュを表示"),
         ("_version", UiLang::En) => Some("Print version and build git commit hash"),
+        ("require_v11", UiLang::Ja) => Some("Mini UI から v11 専用 CLI を指定する"),
         ("config", UiLang::Ja) => Some("TOML 設定ファイルのパス"),
         ("config", UiLang::En) => Some("Path to TOML configuration file"),
         ("format", UiLang::Ja) => Some("出力形式（text / json / jsonl）"),
@@ -757,6 +758,9 @@ pub fn cmd_setup(config_path: &Path) -> Result<()> {
                 }
                 print_config_diff(original_cfg.as_ref(), &working_cfg);
                 if confirm_yes_no("この内容で保存しますか？")? {
+                    if working_cfg.general.db_path.try_exists()? {
+                        Database::open_read_only(&working_cfg.general.db_path)?;
+                    }
                     let bak =
                         save_config_safely(config_path, existing_toml.as_deref(), &working_cfg)
                             .with_context(|| "設定ファイルの保存に失敗しました")?;
@@ -1161,7 +1165,7 @@ pub fn build_check_report_with_options(
         db.read_summary_cache::<wing_photovault_db::StorageCoverageReport>("coverage")?
     };
 
-    let status = match cached_status {
+    let mut status = match cached_status {
         Some(s) => s,
         None => {
             sp.set_message(if lang == UiLang::Ja {
@@ -1176,6 +1180,7 @@ pub fn build_check_report_with_options(
             s
         }
     };
+    db.refresh_storage_observations(&mut status.storages, &cfg.host.id)?;
     let coverage = match cached_coverage {
         Some(c) => c,
         None => {
@@ -1398,7 +1403,7 @@ pub fn cmd_check(
             );
         }
     }
-    let db = Database::open_read_only(&cfg.general.db_path)?;
+    let db = Database::open_read_only(&cfg.general.db_path)?.with_host(&cfg.host.id);
     let report = build_check_report_with_options(&cfg, &db, no_cache, quiet, lang)?;
 
     match format {

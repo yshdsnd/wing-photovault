@@ -241,7 +241,7 @@ failure_domain = "nas-eagle"
         .unwrap();
     assert!(out.status.success());
     let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(status["schema_version"], 10);
+    assert_eq!(status["schema_version"], 11);
     assert_eq!(status["total_missing_files"], 0);
     let nas_row = status["storages"]
         .as_array()
@@ -300,6 +300,7 @@ fn nas_export_and_windows_import_manifest_tracks_backups_and_rejects_traversal()
 
     // Simulate NAS local scan DB
     let nas_db = tmp.path().join("eagle.db");
+    wing_photovault_db::Database::create_new(&nas_db).unwrap();
     let nas_root = tmp.path().join("eagle_tank_photos");
     let nas_day = nas_root.join("2015").join("08_10").join("RAW");
     fs::create_dir_all(&nas_day).unwrap();
@@ -379,6 +380,7 @@ failure_domain = "nas-eagle"
 
     // Simulate Windows PC DB with local Hot SSD copy (and offline/unmounted NAS root)
     let win_db = tmp.path().join("win.db");
+    wing_photovault_db::Database::create_new(&win_db).unwrap();
     let win_hot = tmp.path().join("win_hot_ssd");
     let win_day = win_hot.join("2015").join("2015_08_10");
     fs::create_dir_all(&win_day).unwrap();
