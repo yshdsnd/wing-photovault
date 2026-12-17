@@ -27,3 +27,12 @@ pub use error::{
     MigrationError, MigrationErrorKind, MigrationResult, MigrationStage, ProgressEvent, RowLocation,
 };
 pub use snapshot::{fingerprint_source, FileDigest, SourceFingerprint};
+
+/// Parse a confirmed migration merge from either command.
+pub fn parse_merge(s: &str) -> std::result::Result<(i64, i64), String> {
+    let (a, b) = s.split_once(':').ok_or("expected old_id:target_id")?;
+    Ok((
+        a.parse().map_err(|_| "invalid old_id")?,
+        b.parse().map_err(|_| "invalid target_id")?,
+    ))
+}

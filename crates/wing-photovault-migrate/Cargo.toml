@@ -26,3 +26,6 @@ wing-photovault-db = { path = "../wing-photovault-db" }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }

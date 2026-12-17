@@ -4,6 +4,7 @@
 //! callers never receive a v11 connection and no runtime v10/v11 branching is added.
 
 pub mod assets;
+pub mod cutover;
 pub mod journal;
 pub mod metadata;
 pub mod query;
@@ -173,7 +174,7 @@ impl V11Database {
     /// files and strict WAL/SHM consistency checks for active WAL sessions), and re-validates
     /// on the opened file handle before applying any connection PRAGMA (`journal_mode = WAL`, etc.).
     pub fn open(path: &Path) -> DbResult<Self> {
-        let _ = open_validated_read_only_conn(path)?;
+        cutover::require_write_permission(path, &open_validated_read_only_conn(path)?)?;
 
         let conn = Connection::open_with_flags(
             path,
@@ -182,6 +183,7 @@ impl V11Database {
         // Re-validate on the opened handle before mutating any connection PRAGMAs
         // to defend against file replacement between preflight and open.
         validate_v11_schema(&conn)?;
+        cutover::require_write_permission(path, &conn)?;
         configure_connection(&conn)?;
         register_regexp_function(&conn)?;
         Ok(Self { conn })
@@ -300,7 +302,7 @@ fn has_any_sidecar(path: &Path) -> DbResult<bool> {
     Ok(false)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct FileIdentity {
     #[cfg(unix)]
     dev: u64,

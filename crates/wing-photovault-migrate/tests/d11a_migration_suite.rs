@@ -176,7 +176,7 @@ fn d3_to_d10a_boundary_migration_and_v11_verification() {
 }
 
 #[test]
-fn d9_retention_rows_fail_closed_and_custom_domain_extensibility() {
+fn d9_retention_rows_migrate_and_custom_domain_extensibility() {
     let dir = tempfile::tempdir().unwrap();
     let src = build_boundary_fixture(dir.path(), "v10_with_trash.db");
     {
@@ -191,14 +191,12 @@ fn d9_retention_rows_fail_closed_and_custom_domain_extensibility() {
 
     let dst = dir.path().join("v11_trash.db");
     let fp_before = fingerprint_source(&src, MigrationStage::PreflightPaths).unwrap();
-    let err = migrate_v10_to_v11(&MigrationOptions::new(&src, &dst), &mut MigrationHooks::default())
-        .unwrap_err();
-    assert_eq!(err.stage, MigrationStage::ConvertDomains);
-    assert!(matches!(
-        err.kind.as_ref(),
-        MigrationErrorKind::UnsupportedDomain { domain, .. } if domain == "D9_retention"
-    ));
-    assert!(!dst.exists());
+    migrate_v10_to_v11(&MigrationOptions::new(&src, &dst), &mut MigrationHooks::default()).unwrap();
+    let db = Connection::open(&dst).unwrap();
+    let event: (String, i64, String) = db.query_row(
+        "SELECT kind,legacy_id,observation FROM retention_history JOIN retained USING(event_id)",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!(event, ("trash".into(), 1, "unknown".into()));
     assert_eq!(
         fp_before,
         fingerprint_source(&src, MigrationStage::PreflightPaths).unwrap()

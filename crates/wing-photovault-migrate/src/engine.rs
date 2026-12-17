@@ -32,6 +32,8 @@ pub struct MigrationOptions {
     pub dst_path: PathBuf,
     pub dry_run: bool,
     pub min_free_bytes: u64,
+    /// Confirmed source -> final target Asset ids. Never infer merges.
+    pub merges: Vec<(i64, i64)>,
 }
 
 impl MigrationOptions {
@@ -41,6 +43,7 @@ impl MigrationOptions {
             dst_path: dst_path.into(),
             dry_run: false,
             min_free_bytes: 0,
+            merges: Vec::new(),
         }
     }
 }
@@ -67,8 +70,7 @@ pub struct MigrationReport {
     pub dst_path: PathBuf,
     pub dry_run: bool,
     pub output_published: bool,
-    /// Always `false` in D11a until D9 retention (#71), D10b recover (#72), and
-    /// D11b full-catalog verification & cutover gate (#74) are complete.
+    /// Conversion alone never authorizes switching. Use wingpv-cutover prepare.
     pub switch_eligible: bool,
     pub switch_eligibility_reason: String,
     pub source_fingerprint: SourceFingerprint,
@@ -358,6 +360,21 @@ fn migrate_inner(
         }
     }
 
+    // Apply only explicitly confirmed D4 merges inside private staging.
+    // Flat plans avoid a clock-dependent intermediate snapshot in asset_redirects.
+    if !options.merges.is_empty() {
+        for &(from, to) in &options.merges {
+            if options.merges.iter().any(|&(source, _)| source == to) {
+                return Err(MigrationError::new(stage, MigrationErrorKind::VerificationFailure {
+                    domain: "asset_redirects".into(),
+                    reason: format!("merge {from}:{to} must point directly to the final Asset"),
+                }));
+            }
+            V11Database::merge_staged_assets(&dst_conn, from, to)
+                .map_err(|e| MigrationError::new(stage, MigrationErrorKind::Db(e)))?;
+        }
+    }
+
     // Close staging DB cleanly and ensure standalone format before product V11Database validation.
     dst_conn
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
@@ -427,10 +444,10 @@ fn migrate_inner(
         .collect();
 
     let switch_eligibility_reason = if pending_domains.is_empty() {
-        "full-catalog cutover gate requires D11b (#74)".to_string()
+        "run wingpv-cutover prepare for full verification before switching".to_string()
     } else {
         format!(
-            "not switch-eligible in D11a: pending domains [{}] and D11b (#74) full-catalog verification & cutover gate",
+            "not switch-eligible: pending domains [{}]",
             pending_domains.join(", ")
         )
     };
