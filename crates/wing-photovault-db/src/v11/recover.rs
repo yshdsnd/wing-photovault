@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
@@ -27,6 +27,9 @@ use crate::repo::{JournalFilter, JournalOpType, JournalRow, JournalState};
 use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::journal::{
     transition_journal_state_in_tx, JournalConsistencyReport,
+};
+use crate::v11::retention::{
+    ensure_path_not_reserved_by_retained, ensure_physical_path_not_aliased_to_retained,
 };
 use crate::v11::storage::{
     ensure_path_contained_in_root, is_symlink_or_reparse, validate_safe_rel_path,
@@ -780,13 +783,58 @@ fn check_entry_still_consistent_in_tx(
     Ok(EntryPrecondition::Ready)
 }
 
-fn apply_finalize_move_commit(
-    db: &V11Database,
+fn check_dst_not_reserved_or_aliased_in_tx(
+    conn: &rusqlite::Connection,
+    dst_sk: i64,
+    dst_st: &str,
+    dst_root: Option<&Path>,
+    dst_rel: &str,
+) -> Option<String> {
+    if let Err(e) = ensure_path_not_reserved_by_retained(conn, dst_sk, dst_st, dst_rel) {
+        return Some(format!(
+            "destination '{dst_st}:{dst_rel}' is reserved by an active retained entry: {e}"
+        ));
+    }
+    if let Some(root) = dst_root {
+        let target_path = root.join(dst_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Err(e) = ensure_physical_path_not_aliased_to_retained(
+            conn,
+            dst_sk,
+            dst_st,
+            root,
+            &target_path,
+        ) {
+            return Some(format!(
+                "destination '{dst_st}:{dst_rel}' is physically aliased to an active retained entry: {e}"
+            ));
+        }
+    }
+    None
+}
+
+struct MoveCommitPlan {
+    dst_sk: i64,
+    file_id: i64,
+    src_aid: Option<i64>,
+    existing_dst_fid: Option<i64>,
+}
+
+/// Read-only precondition check shared between `dry_run` preview and the `IMMEDIATE` tx
+/// commit in `apply_finalize_move_commit`.
+fn check_move_commit_preconditions(
+    conn: &rusqlite::Connection,
     row: &JournalRow,
-    observed_hash: &str,
-) -> DbResult<(RecoverAction, String, String)> {
-    let now = now_utc_ns()?;
-    let (Some(src_st), Some(src_rel), Some(dst_st), Some(dst_rel), Some(file_id), Some(exp_algo), Some(exp_hash)) = (
+    dst_root: Option<&Path>,
+) -> DbResult<Result<MoveCommitPlan, String>> {
+    let (
+        Some(src_st),
+        Some(src_rel),
+        Some(dst_st),
+        Some(dst_rel),
+        Some(file_id),
+        Some(exp_algo),
+        Some(exp_hash),
+    ) = (
         row.src_storage_id.as_deref(),
         row.src_rel_path.as_deref(),
         row.dst_storage_id.as_deref(),
@@ -794,30 +842,14 @@ fn apply_finalize_move_commit(
         row.file_id,
         row.expected_algo.as_deref(),
         row.expected_hash.as_deref(),
-    ) else {
-        return Ok((
-            RecoverAction::Held,
-            row.state.clone(),
+    )
+    else {
+        return Ok(Err(
             "missing source/destination/hash metadata or file_id for move finalization".to_string(),
         ));
     };
 
-    let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
-    match check_entry_still_consistent_in_tx(&tx, row.id, &row.state)? {
-        EntryPrecondition::Ready => {}
-        EntryPrecondition::StateChanged(cur) => {
-            return Ok((
-                RecoverAction::SkippedAlreadyChanged,
-                cur,
-                "journal entry state changed concurrently before recovery commit".to_string(),
-            ));
-        }
-        EntryPrecondition::ReferenceMismatch(reason) => {
-            return Ok((RecoverAction::Held, row.state.clone(), reason));
-        }
-    }
-
-    let Some(dst_sk): Option<i64> = tx
+    let Some(dst_sk): Option<i64> = conn
         .query_row(
             "SELECT storage_key FROM storage_config WHERE id = ?1",
             params![dst_st],
@@ -825,11 +857,9 @@ fn apply_finalize_move_commit(
         )
         .optional()?
     else {
-        return Ok((
-            RecoverAction::Held,
-            row.state.clone(),
-            format!("destination storage '{dst_st}' not found in storage_config"),
-        ));
+        return Ok(Err(format!(
+            "destination storage '{dst_st}' not found in storage_config"
+        )));
     };
 
     #[allow(clippy::type_complexity)]
@@ -840,7 +870,7 @@ fn apply_finalize_move_commit(
         String,
         Option<String>,
         Option<String>,
-    )> = tx
+    )> = conn
         .query_row(
             "SELECT f.content_id, f.asset_id, sc.id, f.rel_path, c.hash_algo, c.hash_hex
              FROM files f
@@ -860,12 +890,11 @@ fn apply_finalize_move_commit(
             },
         )
         .optional()?;
-    let Some((Some(src_cid), src_aid, cur_src_st, cur_src_rel, cur_algo, cur_hash)) = src_file else {
-        return Ok((
-            RecoverAction::Held,
-            row.state.clone(),
-            format!("source file #{file_id} missing or has NULL content_id"),
-        ));
+    let Some((Some(src_cid), src_aid, cur_src_st, cur_src_rel, cur_algo, cur_hash)) = src_file
+    else {
+        return Ok(Err(format!(
+            "source file #{file_id} missing or has NULL content_id"
+        )));
     };
     if cur_src_st != src_st
         || cur_src_rel != src_rel
@@ -875,29 +904,18 @@ fn apply_finalize_move_commit(
             .is_some_and(|a| a.eq_ignore_ascii_case(exp_algo))
         || cur_hash.as_deref() != Some(exp_hash)
     {
-        return Ok((
-            RecoverAction::Held,
-            row.state.clone(),
-            format!(
-                "source file #{file_id} catalog row no longer matches journal entry (storage/path/asset_id/content hash changed); holding"
-            ),
-        ));
+        return Ok(Err(format!(
+            "source file #{file_id} catalog row no longer matches journal entry (storage/path/asset_id/content hash changed); holding"
+        )));
     }
 
-    let reserved_by_retained: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM retained WHERE storage_key = ?1 AND held_path = ?2)",
-        params![dst_sk, dst_rel],
-        |r| r.get(0),
-    )?;
-    if reserved_by_retained {
-        return Ok((
-            RecoverAction::Held,
-            row.state.clone(),
-            format!("destination '{dst_st}:{dst_rel}' is reserved by an active retained entry"),
-        ));
+    if let Some(reason) =
+        check_dst_not_reserved_or_aliased_in_tx(conn, dst_sk, dst_st, dst_root, dst_rel)
+    {
+        return Ok(Err(reason));
     }
 
-    let existing_dst: Option<(i64, Option<i64>)> = tx
+    let existing_dst: Option<(i64, Option<i64>)> = conn
         .query_row(
             "SELECT id, content_id FROM files WHERE storage_key = ?1 AND rel_path = ?2 AND id != ?3",
             params![dst_sk, dst_rel, file_id],
@@ -905,26 +923,172 @@ fn apply_finalize_move_commit(
         )
         .optional()?;
 
-    let note = match existing_dst {
+    let existing_dst_fid = match existing_dst {
         Some((dst_fid, Some(other_cid))) if other_cid != src_cid => {
-            return Ok((
-                RecoverAction::Held,
-                row.state.clone(),
-                format!(
-                    "destination '{dst_st}:{dst_rel}' (file #{dst_fid}) references differing content_id {other_cid} (expected {src_cid})"
-                ),
-            ));
+            return Ok(Err(format!(
+                "destination '{dst_st}:{dst_rel}' (file #{dst_fid}) references differing content_id {other_cid} (expected {src_cid})"
+            )));
         }
         Some((dst_fid, None)) => {
+            return Ok(Err(format!(
+                "destination '{dst_st}:{dst_rel}' (file #{dst_fid}) has NULL content_id; holding"
+            )));
+        }
+        Some((dst_fid, Some(_))) => Some(dst_fid),
+        None => None,
+    };
+
+    Ok(Ok(MoveCommitPlan {
+        dst_sk,
+        file_id,
+        src_aid,
+        existing_dst_fid,
+    }))
+}
+
+struct CopyCommitPlan {
+    dst_sk: i64,
+    content_id: i64,
+    asset_id: Option<i64>,
+    target_role: &'static str,
+    existing_dst_fid: Option<i64>,
+}
+
+/// Read-only precondition check shared between `dry_run` preview and the `IMMEDIATE` tx
+/// commit in `apply_finalize_copy_commit`.
+fn check_copy_commit_preconditions(
+    conn: &rusqlite::Connection,
+    row: &JournalRow,
+    observed_hash: &str,
+    dst_root: Option<&Path>,
+) -> DbResult<Result<CopyCommitPlan, String>> {
+    let (Some(dst_st), Some(dst_rel), Some(algo)) = (
+        row.dst_storage_id.as_deref(),
+        row.dst_rel_path.as_deref(),
+        row.expected_algo.as_deref(),
+    ) else {
+        return Ok(Err(
+            "missing destination metadata for copy finalization".to_string(),
+        ));
+    };
+
+    let Some(dst_sk): Option<i64> = conn
+        .query_row(
+            "SELECT storage_key FROM storage_config WHERE id = ?1",
+            params![dst_st],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(Err(format!(
+            "destination storage '{dst_st}' not found in storage_config"
+        )));
+    };
+
+    let Some(content_id): Option<i64> = conn
+        .query_row(
+            "SELECT id FROM contents WHERE LOWER(hash_algo) = LOWER(?1) AND hash_hex = ?2",
+            params![algo, observed_hash],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(Err(format!(
+            "matching content row ({algo}:{observed_hash}) does not exist yet; holding for explicit re-scan/review"
+        )));
+    };
+
+    if let Some(reason) =
+        check_dst_not_reserved_or_aliased_in_tx(conn, dst_sk, dst_st, dst_root, dst_rel)
+    {
+        return Ok(Err(reason));
+    }
+
+    let target_role = if JournalOpType::parse_str(&row.op_type) == Some(JournalOpType::Backup) {
+        "backup"
+    } else {
+        "original"
+    };
+    let asset_id: Option<i64> = conn
+        .query_row(
+            "SELECT asset_id FROM asset_contents WHERE content_id = ?1",
+            params![content_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .or(row.asset_id);
+
+    let existing_dst: Option<(i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT id, content_id FROM files WHERE storage_key = ?1 AND rel_path = ?2",
+            params![dst_sk, dst_rel],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let existing_dst_fid = match existing_dst {
+        Some((dst_fid, Some(other_cid))) if other_cid != content_id => {
+            return Ok(Err(format!(
+                "destination '{dst_st}:{dst_rel}' (file #{dst_fid}) references differing content_id {other_cid}"
+            )));
+        }
+        Some((dst_fid, None)) => {
+            return Ok(Err(format!(
+                "destination '{dst_st}:{dst_rel}' (file #{dst_fid}) has NULL content_id; holding"
+            )));
+        }
+        Some((dst_fid, Some(_))) => Some(dst_fid),
+        None => None,
+    };
+
+    Ok(Ok(CopyCommitPlan {
+        dst_sk,
+        content_id,
+        asset_id,
+        target_role,
+        existing_dst_fid,
+    }))
+}
+
+fn apply_finalize_move_commit(
+    db: &V11Database,
+    row: &JournalRow,
+    observed_hash: &str,
+    dst_root: Option<&Path>,
+) -> DbResult<(RecoverAction, String, String)> {
+    let now = now_utc_ns()?;
+    let (Some(dst_st), Some(dst_rel)) =
+        (row.dst_storage_id.as_deref(), row.dst_rel_path.as_deref())
+    else {
+        return Ok((
+            RecoverAction::Held,
+            row.state.clone(),
+            "missing destination storage/path for move finalization".to_string(),
+        ));
+    };
+
+    let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
+    match check_entry_still_consistent_in_tx(&tx, row.id, &row.state)? {
+        EntryPrecondition::Ready => {}
+        EntryPrecondition::StateChanged(cur) => {
             return Ok((
-                RecoverAction::Held,
-                row.state.clone(),
-                format!(
-                    "destination '{dst_st}:{dst_rel}' (file #{dst_fid}) has NULL content_id; holding"
-                ),
+                RecoverAction::SkippedAlreadyChanged,
+                cur,
+                "journal entry state changed concurrently before recovery commit".to_string(),
             ));
         }
-        Some((dst_fid, Some(_))) => {
+        EntryPrecondition::ReferenceMismatch(reason) => {
+            return Ok((RecoverAction::Held, row.state.clone(), reason));
+        }
+    }
+
+    let plan = match check_move_commit_preconditions(&tx, row, dst_root)? {
+        Ok(p) => p,
+        Err(reason) => return Ok((RecoverAction::Held, row.state.clone(), reason)),
+    };
+
+    let note = match plan.existing_dst_fid {
+        Some(dst_fid) => {
             transition_journal_state_in_tx(
                 &tx,
                 row.id,
@@ -935,9 +1099,9 @@ fn apply_finalize_move_commit(
             )?;
             tx.execute(
                 "UPDATE files SET asset_id = ?1, presence = 'present', updated_at = ?2, last_seen_at = ?2, last_verified_at = ?2 WHERE id = ?3",
-                params![src_aid, now, dst_fid],
+                params![plan.src_aid, now, dst_fid],
             )?;
-            tx.execute("DELETE FROM files WHERE id = ?1", params![file_id])?;
+            tx.execute("DELETE FROM files WHERE id = ?1", params![plan.file_id])?;
             format!("recovered verified move by merging into matching dst file #{dst_fid}")
         }
         None => {
@@ -955,9 +1119,20 @@ fn apply_finalize_move_commit(
                  SET storage_key = ?1, rel_path = ?2, file_name = ?3, file_stem = ?4, ext = ?5,
                      presence = 'present', updated_at = ?6, last_seen_at = ?6, last_verified_at = ?6
                  WHERE id = ?7",
-                params![dst_sk, dst_rel, file_name, file_stem, ext, now, file_id],
+                params![
+                    plan.dst_sk,
+                    dst_rel,
+                    file_name,
+                    file_stem,
+                    ext,
+                    now,
+                    plan.file_id
+                ],
             )?;
-            format!("recovered verified move by relocating file #{file_id} to '{dst_st}:{dst_rel}'")
+            format!(
+                "recovered verified move by relocating file #{} to '{dst_st}:{dst_rel}'",
+                plan.file_id
+            )
         }
     };
 
@@ -971,13 +1146,12 @@ fn apply_finalize_copy_commit(
     row: &JournalRow,
     observed_hash: &str,
     observed_size: u64,
+    dst_root: Option<&Path>,
 ) -> DbResult<(RecoverAction, String, String)> {
     let now = now_utc_ns()?;
-    let (Some(dst_st), Some(dst_rel), Some(algo)) = (
-        row.dst_storage_id.as_deref(),
-        row.dst_rel_path.as_deref(),
-        row.expected_algo.as_deref(),
-    ) else {
+    let (Some(dst_st), Some(dst_rel)) =
+        (row.dst_storage_id.as_deref(), row.dst_rel_path.as_deref())
+    else {
         return Ok((
             RecoverAction::Held,
             row.state.clone(),
@@ -1000,91 +1174,13 @@ fn apply_finalize_copy_commit(
         }
     }
 
-    let Some(dst_sk): Option<i64> = tx
-        .query_row(
-            "SELECT storage_key FROM storage_config WHERE id = ?1",
-            params![dst_st],
-            |r| r.get(0),
-        )
-        .optional()?
-    else {
-        return Ok((
-            RecoverAction::Held,
-            row.state.clone(),
-            format!("destination storage '{dst_st}' not found in storage_config"),
-        ));
+    let plan = match check_copy_commit_preconditions(&tx, row, observed_hash, dst_root)? {
+        Ok(p) => p,
+        Err(reason) => return Ok((RecoverAction::Held, row.state.clone(), reason)),
     };
 
-    let Some(content_id): Option<i64> = tx
-        .query_row(
-            "SELECT id FROM contents WHERE LOWER(hash_algo) = LOWER(?1) AND hash_hex = ?2",
-            params![algo, observed_hash],
-            |r| r.get(0),
-        )
-        .optional()?
-    else {
-        return Ok((
-            RecoverAction::Held,
-            row.state.clone(),
-            format!("matching content row ({algo}:{observed_hash}) does not exist yet; holding for explicit re-scan/review"),
-        ));
-    };
-
-    let reserved_by_retained: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM retained WHERE storage_key = ?1 AND held_path = ?2)",
-        params![dst_sk, dst_rel],
-        |r| r.get(0),
-    )?;
-    if reserved_by_retained {
-        return Ok((
-            RecoverAction::Held,
-            row.state.clone(),
-            format!("destination '{dst_st}:{dst_rel}' is reserved by an active retained entry"),
-        ));
-    }
-
-    let target_role = if JournalOpType::parse_str(&row.op_type) == Some(JournalOpType::Backup) {
-        "backup"
-    } else {
-        "original"
-    };
-    let asset_id: Option<i64> = tx
-        .query_row(
-            "SELECT asset_id FROM asset_contents WHERE content_id = ?1",
-            params![content_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .or(row.asset_id);
-
-    let existing_dst: Option<(i64, Option<i64>)> = tx
-        .query_row(
-            "SELECT id, content_id FROM files WHERE storage_key = ?1 AND rel_path = ?2",
-            params![dst_sk, dst_rel],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-
-    match existing_dst {
-        Some((dst_fid, Some(other_cid))) if other_cid != content_id => {
-            return Ok((
-                RecoverAction::Held,
-                row.state.clone(),
-                format!(
-                    "destination '{dst_st}:{dst_rel}' (file #{dst_fid}) references differing content_id {other_cid}"
-                ),
-            ));
-        }
-        Some((dst_fid, None)) => {
-            return Ok((
-                RecoverAction::Held,
-                row.state.clone(),
-                format!(
-                    "destination '{dst_st}:{dst_rel}' (file #{dst_fid}) has NULL content_id; holding"
-                ),
-            ));
-        }
-        Some((dst_fid, Some(_))) => {
+    match plan.existing_dst_fid {
+        Some(dst_fid) => {
             tx.execute(
                 "UPDATE files
                  SET asset_id = COALESCE(?1, asset_id),
@@ -1094,31 +1190,36 @@ fn apply_finalize_copy_commit(
                      last_seen_at = ?3,
                      last_verified_at = ?3
                  WHERE id = ?4",
-                params![asset_id, target_role, now, dst_fid],
+                params![plan.asset_id, plan.target_role, now, dst_fid],
             )?;
         }
         None => {
             let (file_name, file_stem, ext) = split_rel_path_parts(dst_rel);
-            let mtime_ns = row.file_id.and_then(|fid| {
-                tx.query_row("SELECT mtime_ns FROM files WHERE id = ?1", params![fid], |r| r.get::<_, i64>(0))
+            let mtime_ns = row
+                .file_id
+                .and_then(|fid| {
+                    tx.query_row("SELECT mtime_ns FROM files WHERE id = ?1", params![fid], |r| {
+                        r.get::<_, i64>(0)
+                    })
                     .ok()
-            }).unwrap_or(now);
+                })
+                .unwrap_or(now);
             tx.execute(
                 "INSERT INTO files (
                     storage_key, rel_path, file_name, file_stem, ext, byte_size, mtime_ns,
                     content_id, asset_id, role, presence, created_at, updated_at, last_seen_at, last_verified_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'present', ?11, ?11, ?11, ?11)",
                 params![
-                    dst_sk,
+                    plan.dst_sk,
                     dst_rel,
                     file_name,
                     file_stem,
                     ext,
                     observed_size as i64,
                     mtime_ns,
-                    content_id,
-                    asset_id,
-                    target_role,
+                    plan.content_id,
+                    plan.asset_id,
+                    plan.target_role,
                     now
                 ],
             )?;
@@ -1325,23 +1426,24 @@ impl V11Database {
                 ),
                 _ => None,
             };
-            let dst_obs = match (row.dst_storage_id.as_deref(), row.dst_rel_path.as_deref()) {
-                (Some(st), Some(rel)) => Some(
-                    observe_storage_file(
-                        self,
-                        req.host_id,
-                        req.identity_req,
-                        st,
-                        rel,
-                        row.expected_algo.as_deref(),
-                        row.expected_hash.as_deref(),
-                        row.byte_size,
-                        req.dry_run,
-                    )
-                    .0,
-                ),
-                _ => None,
-            };
+            let (dst_obs, dst_root) =
+                match (row.dst_storage_id.as_deref(), row.dst_rel_path.as_deref()) {
+                    (Some(st), Some(rel)) => {
+                        let (obs, root) = observe_storage_file(
+                            self,
+                            req.host_id,
+                            req.identity_req,
+                            st,
+                            rel,
+                            row.expected_algo.as_deref(),
+                            row.expected_hash.as_deref(),
+                            row.byte_size,
+                            req.dry_run,
+                        );
+                        (Some(obs), root)
+                    }
+                    _ => (None, None),
+                };
 
             let decision = plan_entry_recovery(self, row, src_obs.as_ref(), dst_obs.as_ref())?;
 
@@ -1381,11 +1483,21 @@ impl V11Database {
                         &reason,
                     )?
                 }
-                PlannedDecision::FinalizeMoveCommit if req.dry_run => (
-                    RecoverAction::FinalizedCommitted,
-                    "committed".to_string(),
-                    "[dry-run] would finalize verified move after source removal".to_string(),
-                ),
+                PlannedDecision::FinalizeMoveCommit if req.dry_run => {
+                    match check_move_commit_preconditions(&self.conn, row, dst_root.as_deref())? {
+                        Ok(_) => (
+                            RecoverAction::FinalizedCommitted,
+                            "committed".to_string(),
+                            "[dry-run] would finalize verified move after source removal"
+                                .to_string(),
+                        ),
+                        Err(reason) => (
+                            RecoverAction::Held,
+                            row.state.clone(),
+                            format!("[dry-run] {reason}"),
+                        ),
+                    }
+                }
                 PlannedDecision::FinalizeMoveCommit => {
                     let Some(EntityObservation::Matched { actual_hash, .. }) = dst_obs.as_ref()
                     else {
@@ -1393,13 +1505,36 @@ impl V11Database {
                             "internal error: FinalizeMoveCommit without matched dst".into(),
                         ));
                     };
-                    apply_finalize_move_commit(self, row, actual_hash)?
+                    apply_finalize_move_commit(self, row, actual_hash, dst_root.as_deref())?
                 }
-                PlannedDecision::FinalizeCopyCommit if req.dry_run => (
-                    RecoverAction::FinalizedCommitted,
-                    "committed".to_string(),
-                    format!("[dry-run] would finalize verified {} into catalog", row.op_type),
-                ),
+                PlannedDecision::FinalizeCopyCommit if req.dry_run => {
+                    let Some(EntityObservation::Matched { actual_hash, .. }) = dst_obs.as_ref()
+                    else {
+                        return Err(DbError::InvalidInput(
+                            "internal error: FinalizeCopyCommit without matched dst".into(),
+                        ));
+                    };
+                    match check_copy_commit_preconditions(
+                        &self.conn,
+                        row,
+                        actual_hash,
+                        dst_root.as_deref(),
+                    )? {
+                        Ok(_) => (
+                            RecoverAction::FinalizedCommitted,
+                            "committed".to_string(),
+                            format!(
+                                "[dry-run] would finalize verified {} into catalog",
+                                row.op_type
+                            ),
+                        ),
+                        Err(reason) => (
+                            RecoverAction::Held,
+                            row.state.clone(),
+                            format!("[dry-run] {reason}"),
+                        ),
+                    }
+                }
                 PlannedDecision::FinalizeCopyCommit => {
                     let Some(EntityObservation::Matched {
                         actual_hash,
@@ -1410,7 +1545,13 @@ impl V11Database {
                             "internal error: FinalizeCopyCommit without matched dst".into(),
                         ));
                     };
-                    apply_finalize_copy_commit(self, row, actual_hash, *byte_size)?
+                    apply_finalize_copy_commit(
+                        self,
+                        row,
+                        actual_hash,
+                        *byte_size,
+                        dst_root.as_deref(),
+                    )?
                 }
             };
 
@@ -2282,6 +2423,12 @@ mod tests {
             )
             .unwrap();
 
+        // dry-run MUST match actual run and report Held (not FinalizedCommitted).
+        let mut dry_req = RecoverRequest::new("h1");
+        dry_req.dry_run = true;
+        let dry_rep = db.recover_journal(&dry_req).unwrap();
+        assert_eq!(dry_rep.entries[0].action, RecoverAction::Held);
+
         let mut req = RecoverRequest::new("h1");
         req.dry_run = false;
         let rep = db.recover_journal(&req).unwrap();
@@ -2336,6 +2483,12 @@ mod tests {
             data.len() as i64,
         );
 
+        // dry-run MUST match actual run and report Held (not FinalizedCommitted).
+        let mut dry_req = RecoverRequest::new("h1");
+        dry_req.dry_run = true;
+        let dry_rep = db.recover_journal(&dry_req).unwrap();
+        assert_eq!(dry_rep.entries[0].action, RecoverAction::Held);
+
         let mut req = RecoverRequest::new("h1");
         req.dry_run = false;
         let rep = db.recover_journal(&req).unwrap();
@@ -2351,6 +2504,50 @@ mod tests {
             )
             .unwrap();
         assert_eq!(file_cnt, 0);
+
+        // Also test hardlink alias to a retained file (different rel_path, same physical file)!
+        let alias_path = dst_root.join("ret_hardlink_alias.jpg");
+        fs::hard_link(dst_root.join("ret.jpg"), &alias_path).unwrap();
+        let j_alias = insert_open_journal(
+            &db,
+            JournalOpType::Backup,
+            JournalState::Verified,
+            Some(aid),
+            Some(fid),
+            Some(("hot", "ret.jpg")),
+            Some(("archive", "ret_hardlink_alias.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+        let dry_alias = db.recover_journal(&dry_req).unwrap();
+        assert_eq!(
+            dry_alias
+                .entries
+                .iter()
+                .find(|e| e.journal_id == j_alias)
+                .unwrap()
+                .action,
+            RecoverAction::Held
+        );
+        let rep_alias = db.recover_journal(&req).unwrap();
+        assert_eq!(
+            rep_alias
+                .entries
+                .iter()
+                .find(|e| e.journal_id == j_alias)
+                .unwrap()
+                .action,
+            RecoverAction::Held
+        );
+        let alias_cnt: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE storage_key = ?1 AND rel_path = 'ret_hardlink_alias.jpg'",
+                params![dst_sk],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alias_cnt, 0);
     }
 
     #[test]
