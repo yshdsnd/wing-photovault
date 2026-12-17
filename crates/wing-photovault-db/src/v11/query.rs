@@ -59,36 +59,6 @@ fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-fn normalize_path_prefix(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_matches('/')
-        .to_string()
-}
-
-fn escape_like_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn escape_like_prefix_dir(norm: &str) -> String {
-    format!("{}/%", escape_like_literal(norm))
-}
-
-fn escape_like_contains(raw: &str) -> String {
-    format!("%{}%", escape_like_literal(raw.trim()))
-}
-
 fn overlay_host_observations(
     rows: &mut [StorageStatsRow],
     live_meta: &[(i64, StorageStatsRow)],
@@ -434,27 +404,18 @@ impl V11Database {
             sql.push_str(" AND a.f_number <= ?");
             bind_values.push(max_f.into());
         }
-        if let Some(raw_prefix) = &filter.path_prefix {
-            let norm = normalize_path_prefix(raw_prefix);
-            if !norm.is_empty() {
-                sql.push_str(
-                    " AND (LOWER(f.rel_path) = LOWER(?) OR LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\')",
-                );
-                bind_values.push(norm.clone().into());
-                bind_values.push(escape_like_prefix_dir(&norm).into());
-            }
-        }
-        if let Some(path_sub) = &filter.path_contains {
-            sql.push_str(" AND LOWER(f.rel_path) LIKE LOWER(?) ESCAPE '\\'");
-            bind_values.push(escape_like_contains(path_sub).into());
-        }
+        crate::repo::append_target_path_and_contains_sql(
+            &mut sql, &mut bind_values, "f.rel_path",
+            filter.path_prefix.as_deref().map(|p|p.trim_start_matches("./")),
+            filter.path_contains.as_deref(),
+        );
         if let Some(pat) = &filter.path_regex {
             let trimmed = pat.trim();
             regex::RegexBuilder::new(trimmed)
                 .case_insensitive(true)
                 .size_limit(2 * 1024 * 1024)
                 .build()
-                .map_err(|e| DbError::InvalidInput(format!("invalid path_regex '{trimmed}': {e}")))?;
+                .map_err(|e| DbError::InvalidInput(format!("invalid --path-regex '{trimmed}': {e}")))?;
             sql.push_str(" AND f.rel_path REGEXP ?");
             bind_values.push(trimmed.to_string().into());
         }
@@ -781,6 +742,18 @@ impl V11Database {
         self.stats_filtered_uncached_in_tx(&tx, filter, host_id)
     }
 
+    /// Cached reports can be shared by hosts, but mount observations cannot.
+    pub fn refresh_storage_observations(
+        &self,
+        rows: &mut [StorageStatsRow],
+        host_id: &str,
+    ) -> DbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let live = self.load_storage_stats_in_tx(&tx, Some(host_id), false)?;
+        overlay_host_observations(rows, &live);
+        Ok(())
+    }
+
     fn load_storage_stats_in_tx(
         &self,
         tx: &Transaction<'_>,
@@ -1075,7 +1048,7 @@ impl V11Database {
         )))
     }
 
-    fn status_uncached_in_tx(
+    pub(crate) fn status_uncached_in_tx(
         &self,
         tx: &Transaction<'_>,
         host_id: Option<&str>,
@@ -1119,7 +1092,7 @@ impl V11Database {
         })
     }
 
-    fn storage_coverage_matrix_uncached_in_tx(
+    pub(crate) fn storage_coverage_matrix_uncached_in_tx(
         &self,
         tx: &Transaction<'_>,
     ) -> DbResult<StorageCoverageReport> {
@@ -1260,7 +1233,7 @@ impl V11Database {
         Ok((by_camera, by_lens))
     }
 
-    fn stats_filtered_uncached_in_tx(
+    pub(crate) fn stats_filtered_uncached_in_tx(
         &self,
         tx: &Transaction<'_>,
         filter: &StatsFilter,

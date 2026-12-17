@@ -5,9 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use tracing::info;
-use wing_photovault_core::model::{
-    current_host_os, StorageStatus,
-};
+use wing_photovault_core::model::{current_host_os, StorageStatus};
 use wing_photovault_db::Database;
 
 pub(crate) fn cmd_init(config_path: &Path, write_config: bool, format: OutputFormat) -> Result<()> {
@@ -19,8 +17,12 @@ pub(crate) fn cmd_init(config_path: &Path, write_config: bool, format: OutputFor
     }
 
     let cfg = load_config_or_default(config_path)?;
-    let db = Database::open(&cfg.general.db_path)
-        .with_context(|| format!("failed to open DB: {}", cfg.general.db_path.display()))?;
+    let db = if cfg.general.db_path.exists() {
+        Database::open(&cfg.general.db_path)
+    } else {
+        Database::create_new(&cfg.general.db_path)
+    }
+    .with_context(|| format!("failed to open DB: {}", cfg.general.db_path.display()))?;
 
     db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
 
@@ -55,5 +57,3 @@ pub(crate) fn cmd_init(config_path: &Path, write_config: bool, format: OutputFor
     }
     Ok(())
 }
-
-

@@ -130,7 +130,7 @@ fn main() -> Result<()> {
 
     let summary = match cli.output {
         Some(out_path) => {
-            let file = File::create(&out_path)
+            let file = File::create_new(&out_path)
                 .with_context(|| format!("failed to create output file: {}", out_path.display()))?;
             let mut writer = BufWriter::new(file);
             emit_manifest_jsonl(&opts, &mut writer, on_progress)?
@@ -151,5 +151,6 @@ fn main() -> Result<()> {
         summary.errors,
         summary.elapsed_ms as f64 / 1000.0
     );
+    anyhow::ensure!(summary.errors == 0, "manifest incomplete ({} errors)", summary.errors);
     Ok(())
 }

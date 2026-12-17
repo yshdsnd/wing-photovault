@@ -98,16 +98,23 @@ fn gate_source(candidate: &Path) -> DbResult<Option<PathBuf>> {
 }
 
 pub(super) fn require_write_permission(path: &Path, conn: &Connection) -> DbResult<()> {
+    require_permission(path, conn, true).map(drop)
+}
+
+/// Returns whether a live connection is allowed. Otherwise use a closed snapshot.
+pub(super) fn require_permission(path: &Path, conn: &Connection, write: bool) -> DbResult<bool> {
     let candidate = fs::canonicalize(path)?;
     let Some(src) = gate_source(&candidate)? else {
         // Conversion always preserves source_migrations. A lost gate must never
         // make a converted candidate look like a native v11 database.
-        let converted: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM source_migrations)",
-            [], |r| r.get(0))?;
+        let converted: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM source_migrations)", [], |r| {
+                r.get(0)
+            })?;
         if converted {
             return Err(invalid("converted database has no write authorization"));
         }
-        return Ok(());
+        return Ok(true);
     };
     let selector = sidecar_path(&src, ".cutover");
     if FileIdentity::from_regular_non_reparse_path(&selector)?.is_none() {
@@ -116,8 +123,9 @@ pub(super) fn require_write_permission(path: &Path, conn: &Connection) -> DbResu
     let db = Connection::open_with_flags(selector, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("PRAGMA trusted_schema=OFF")?;
     let record = Record::read(&db, &src)?;
-    if record.dst != candidate || !record.writable() {
+    if record.dst != candidate || record.active() != candidate || (write && !record.writable()) {
         return Err(invalid("writes have not been resumed for this catalog"));
     }
-    record.verify_gate()
+    record.verify_gate()?;
+    Ok(record.writable())
 }

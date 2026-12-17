@@ -2,7 +2,7 @@
 mod support;
 use rusqlite::{params, Connection};
 use std::{error::Error, path::Path, time::Instant};
-use wing_photovault_db::Database;
+use wing_photovault_db::repo::Database;
 #[path = "support/video.rs"]
 mod video;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;

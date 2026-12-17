@@ -1,7 +1,6 @@
 //! Schema v11 database lifecycle: explicit initialization and strict generation guard.
 //!
-//! Kept isolated from the legacy v10 `Database` until D12 cutover so unported v10
-//! callers never receive a v11 connection and no runtime v10/v11 branching is added.
+//! Product connections validate the catalog before dispatching any command.
 
 pub mod assets;
 pub mod cutover;
@@ -72,7 +71,7 @@ use schema::{read_and_validate_catalog_generation, validate_v11_schema};
 /// Unlike legacy v10 `Database::open`, creation (`create_new`) and opening an existing
 /// catalog (`open` / `open_read_only`) are strictly separated.
 pub struct V11Database {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl V11Database {
@@ -206,6 +205,34 @@ impl V11Database {
         validate_v11_schema(&conn)?;
         register_regexp_function(&conn)?;
         Ok(Self { conn })
+    }
+
+    /// Reuse the validated handle for a single preview. A closed WAL catalog
+    /// must not acquire new -wal/-shm files simply because it was previewed.
+    pub(crate) fn open_preview(path: &Path) -> DbResult<Self> {
+        let conn = open_validated_read_only_conn(path)?;
+        if !cutover::require_permission(path, &conn, false)? {
+            return Self::open_snapshot_read_only(path);
+        }
+        register_regexp_function(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Product reads must honor the selector even when no write is requested.
+    pub(crate) fn open_product_read_only(path: &Path) -> DbResult<Self> {
+        let live = cutover::require_permission(path, &open_validated_read_only_conn(path)?, false)?;
+        let db = if live {
+            let conn = open_ro_query_only(path)?;
+            validate_v11_schema(&conn)?;
+            register_regexp_function(&conn)?;
+            Self { conn }
+        } else {
+            Self::open_snapshot_read_only(path)?
+        };
+        if live != cutover::require_permission(path, &db.conn, false)? {
+            return Err(DbError::InvalidInput("cutover changed during open".into()));
+        }
+        Ok(db)
     }
 
     /// Open a closed, standalone Schema v11 snapshot strictly read-only with `immutable=1`.
@@ -916,6 +943,15 @@ mod tests {
 
         for p in [&v10_wal, &v10_snap] {
             assert_v11_rejected_and_immutable(p, "wingpv-migrate");
+            let before = std::fs::read(p).unwrap();
+            for result in [
+                crate::Database::open(p).map(drop),
+                crate::Database::open_read_only(p).map(drop),
+                crate::Database::validate_restore_source(p),
+            ] {
+                assert!(result.unwrap_err().to_string().contains("wingpv-migrate"));
+                assert_eq!(std::fs::read(p).unwrap(), before);
+            }
             // Also verify the error mentions v10.
             let msg = V11Database::validate_candidate(p).unwrap_err().to_string();
             assert!(msg.contains("schema v10"), "unexpected v10 message: {msg}");

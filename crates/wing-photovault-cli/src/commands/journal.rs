@@ -179,7 +179,7 @@ pub(crate) fn cmd_journal(config_path: &Path, filter: JournalFilter, format: Out
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_read_only(&cfg.general.db_path)?;
+    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
     let rows = db.list_journal_entries(&filter)?;
 
     match format {
@@ -435,9 +435,9 @@ pub(crate) fn cmd_recover(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
     let mut db = if opts.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        Database::open(&cfg.general.db_path)?
+        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
     };
 
     let sp = start_spinner(quiet, "ジャーナルを確認中...");
@@ -473,58 +473,53 @@ pub(crate) fn cmd_recover(
         tmp_actions: Vec::new(),
     };
 
-    for row in &incomplete {
-        let already_present = match (&row.dst_storage_id, &row.dst_rel_path) {
-            (Some(dst_st), Some(dst_rel)) => {
-                db.has_present_file_at(dst_st, dst_rel, row.expected_hash.as_deref())?
+    let mut held = false;
+    if opts.reconcile_incomplete {
+        use wing_photovault_db::v11::recover::{RecoverAction, RecoverRequest};
+        let mut req = RecoverRequest::new(&cfg.host.id);
+        req.dry_run = opts.dry_run;
+        req.scan_tmp_files = false;
+        req.limit = opts.limit;
+        let report = db.recover_journal(&req)?;
+        summary.incomplete_found = report.entries.len();
+        for entry in report.entries {
+            let disposition = match entry.action {
+                RecoverAction::FinalizedCommitted => "committed",
+                RecoverAction::ResolvedSuperseded => {
+                    summary.journal_superseded += 1;
+                    "superseded"
+                }
+                RecoverAction::RolledBack => {
+                    summary.journal_interrupted += 1;
+                    "interrupted_uncommitted"
+                }
+                RecoverAction::Held | RecoverAction::SkippedAlreadyChanged => {
+                    held = true;
+                    "held"
+                }
+            };
+            if !opts.dry_run && disposition != "held" {
+                summary.journal_reconciled += 1;
             }
-            _ => false,
-        };
-
-        let (disposition, reason) = if already_present {
-            summary.journal_superseded += 1;
-            (
-                "superseded".to_string(),
-                "recovered: destination already present in catalog (completed by a subsequent run)"
-                    .to_string(),
-            )
-        } else if row.state.eq_ignore_ascii_case("planned") {
-            summary.journal_interrupted += 1;
-            (
-                "interrupted_planned".to_string(),
-                "recovered: interrupted while planned (no catalog mutation committed)".to_string(),
-            )
-        } else {
-            summary.journal_interrupted += 1;
-            (
-                "interrupted_uncommitted".to_string(),
-                format!(
-                    "recovered: interrupted in state '{}' before DB commit (re-run scan/backup/import if needed)",
-                    row.state
-                ),
-            )
-        };
-
-        if !opts.dry_run {
-            pending_journal_updates.push((row.id, JournalState::RolledBack, reason.clone()));
-            summary.journal_reconciled += 1;
+            let destination = incomplete
+                .iter()
+                .find(|r| r.id == entry.journal_id)
+                .and_then(|r| {
+                    r.dst_rel_path.as_ref().map(|p| match &r.dst_storage_id {
+                        Some(s) => format!("{s}:{p}"),
+                        None => p.clone(),
+                    })
+                });
+            summary.journal_actions.push(RecoverJournalAction {
+                id: entry.journal_id,
+                op_type: entry.op_type,
+                previous_state: entry.previous_state,
+                new_state: entry.resulting_state,
+                disposition: disposition.into(),
+                destination,
+                reason: entry.reason,
+            });
         }
-
-        let destination = match (&row.dst_storage_id, &row.dst_rel_path) {
-            (Some(s), Some(p)) => Some(format!("{s}:{p}")),
-            (None, Some(p)) => Some(p.clone()),
-            _ => None,
-        };
-
-        summary.journal_actions.push(RecoverJournalAction {
-            id: row.id,
-            op_type: row.op_type.clone(),
-            previous_state: row.state.clone(),
-            new_state: "rolled_back".to_string(),
-            disposition,
-            destination,
-            reason,
-        });
     }
 
     let mut resolved_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
@@ -726,22 +721,8 @@ pub(crate) fn cmd_recover(
                     continue;
                 }
 
-                let status = if opts.dry_run {
-                    summary.tmp_would_remove += 1;
-                    summary.tmp_would_remove_bytes =
-                        summary.tmp_would_remove_bytes.saturating_add(cand.byte_size);
-                    "would_remove".to_string()
-                } else {
-                    match std::fs::remove_file(&cand.path) {
-                        Ok(()) => {
-                            summary.tmp_removed += 1;
-                            summary.tmp_removed_bytes =
-                                summary.tmp_removed_bytes.saturating_add(cand.byte_size);
-                            "removed".to_string()
-                        }
-                        Err(err) => format!("failed: {err}"),
-                    }
-                };
+                // A matching name and PID cannot prove ownership after restart.
+                let status = "held_unverified_owner".to_string();
 
                 summary.tmp_actions.push(RecoverTmpAction {
                     storage_id: st.id.clone(),
@@ -831,7 +812,6 @@ pub(crate) fn cmd_recover(
         }
     }
 
+    anyhow::ensure!(!held, "journal recovery held pending manual verification");
     Ok(())
 }
-
-

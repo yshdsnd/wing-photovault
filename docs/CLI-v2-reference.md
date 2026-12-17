@@ -1,5 +1,7 @@
 # WING PhotoVault CLI v2 リファレンス（ユーザーマニュアル兼実装仕様）
 
+> develop/v11 専用。初回は未使用パスで db init を実行する。通常起動での作成、旧 DB の自動変換、試作 DB の利用は行わない。閉じた v10 コピーには [独立ツール](d11b-cutover.md) を使用する。変換済みスナップショットの通常復元は拒否する。manifest のファイル出力には未使用名を指定する。[製品経路と制約](d12-product.md) も参照。
+
 > 開発版の独立ツール wingpv-migrate と wingpv-cutover の操作、照合範囲、書込再開条件は [D11b の切替・復帰手順](d11b-cutover.md) を参照。
 
 > **位置づけ**: 本ドキュメントは `wingpv` CLI の全コマンド・全オプションの正準仕様書であり、そのままユーザーマニュアルとしても利用できます。
@@ -317,13 +319,13 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--resolve-failed`: 既にカタログ上で解消済みの `failed` エントリを一括 `resolved` 化
   - `--ack <SPEC>`: ユーザー確認済みの `failed` を `resolved` 化（単一・範囲 `10-20`・カンマ・`group:<ID>`）
   - `--ignore <SPEC>`: 対応不要な `failed` を `ignored` 化（同書式）
-  - `--cleanup-tmp`: 管理対象ストレージ内の古い中断 `.wingpv-copy-*.tmp` を安全削除（`[TARGET]` でストレージ限定可）
+  - `--cleanup-tmp`: 管理対象ストレージ内の古い中断 `.wingpv-copy-*.tmp` を調査。所有を証明できないものは held_unverified_owner として保存（`[TARGET]` でストレージ限定可）
 - 絞り込み・詳細オプション:
   - `--op <TYPE>`: 操作種別フィルタ（`backup`, `ingest`, `move`, `verify`, `delete`, `resolve_conflict` 等）
   - `--state <STATE>`: 状態フィルタ（`failed`, `committed`, `resolved`, `ignored`, `planned` 等）
   - `--incomplete`: 未完了状態のみ抽出
   - `--reason <TEXT>`: `--ack` / `--ignore` 時の監査理由メモ
-  - `--min-age-mins <N>`: `--cleanup-tmp` で削除対象とする最小経過分（既定: `30`）
+  - `--min-age-mins <N>`: `--cleanup-tmp` で調査対象とする最小経過分（既定: `30`）
 
 ### `wingpv missing [TARGET]`
 ディスクから消えた `presence = 'missing'` レコードの確認と、確認済み不要レコードの DB 掃除を行います（ディスク実体には一切触れません）。

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 pub mod migrations;
 pub mod repo;
 pub mod v11;
@@ -11,7 +12,7 @@ pub use repo::{
     matches_rel_path_filter_with_regex, summarize_move_folders, BackupCopyLocation, BucketCount,
     CameraCropSummary,
     ConflictFileDetail, CopyCandidateRow,
-    Database, DeleteCandidateRow, DerivativeAmbiguousRow, DerivativeConfidence,
+    Catalog as Database, DeleteCandidateRow, DerivativeAmbiguousRow, DerivativeConfidence,
     DerivativeLinkOptions,
     DerivativeLinkReport, DerivativeMatchRow, DuplicateFileRow, DuplicateFilter, DuplicateGroup,
     DuplicateReport, ExistingFileSig, FileCopyLocation, FileDetailRow, FindCursor, FindFilter,

@@ -698,12 +698,25 @@ impl V11Database {
         }
 
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let Some(source) = fetch_live_asset(&tx, source_asset_id)? else {
+        let report = Self::merge_in_tx(&tx, source_asset_id, target_asset_id)?;
+        tx.commit()?;
+        Ok(report)
+    }
+
+    pub(crate) fn merge_in_tx(
+        tx: &Transaction<'_>,
+        source_asset_id: i64,
+        target_asset_id: i64,
+    ) -> DbResult<MergeAssetReport> {
+        if source_asset_id == target_asset_id {
+            return Err(DbError::InvalidInput("self merge".into()));
+        }
+        let Some(source) = fetch_live_asset(tx, source_asset_id)? else {
             return Err(DbError::InvalidInput(format!(
                 "source asset #{source_asset_id} is not a live asset (unknown or already merged)"
             )));
         };
-        let Some(target) = fetch_live_asset(&tx, target_asset_id)? else {
+        let Some(target) = fetch_live_asset(tx, target_asset_id)? else {
             return Err(DbError::InvalidInput(format!(
                 "target asset #{target_asset_id} is not a live asset (unknown or already merged)"
             )));
@@ -711,8 +724,8 @@ impl V11Database {
 
         // 0. Refuse non-0/1 integer flag values on either source or target before conflict checks
         //    or snapshot_json serialization (schema-v11.sql allows arbitrary INTEGER in is_favorite / hot_pinned).
-        validate_boolean_flag_columns(&tx, source.id)?;
-        validate_boolean_flag_columns(&tx, target.id)?;
+        validate_boolean_flag_columns(tx, source.id)?;
+        validate_boolean_flag_columns(tx, target.id)?;
 
         // 1. Refuse user curation conflicts (never silently discard source ratings/picks/flags).
         if source.rating != 0 && source.rating != target.rating {
@@ -760,9 +773,9 @@ impl V11Database {
         }
 
         // 2. Refuse metadata_overrides conflicts (any override on source not identically present on target).
-        let source_overrides = load_asset_overrides(&tx, source.id)?;
+        let source_overrides = load_asset_overrides(tx, source.id)?;
         if !source_overrides.is_empty() {
-            let target_overrides = load_asset_overrides(&tx, target.id)?;
+            let target_overrides = load_asset_overrides(tx, target.id)?;
             for ((field, origin), src_val) in &source_overrides {
                 if target_overrides.get(&(field.clone(), origin.clone())) != Some(src_val) {
                     return Err(DbError::InvalidInput(format!(
@@ -825,14 +838,13 @@ impl V11Database {
 
         let mut offset_conflicts = Vec::new();
         if contents_moved > 0 {
-            let (_, _, conflict) = recompute_asset_metadata_in_tx(&tx, target.id, true)?;
+            let (_, _, conflict) = recompute_asset_metadata_in_tx(tx, target.id, true)?;
             if let Some(c) = conflict {
                 offset_conflicts.push(c);
             }
         }
 
-        let new_gen = bump_v11_catalog_generation(&tx)?;
-        tx.commit()?;
+        let new_gen = bump_v11_catalog_generation(tx)?;
         Ok(MergeAssetReport {
             source_asset_id: source.id,
             source_public_id: source.public_id,

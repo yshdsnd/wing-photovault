@@ -801,7 +801,7 @@ fn verify_content_matches_history_in_tx(
 /// Insert `retention_history` (with atomic `legacy_id` allocation) and its matching single
 /// `retained` row (`observation = 'unknown'`) inside an existing write transaction.
 #[allow(clippy::too_many_arguments)]
-fn insert_retention_and_entity_in_tx(
+pub(crate) fn insert_retention_and_entity_in_tx(
     tx: &Transaction<'_>,
     kind: RetentionKind,
     source_file: Option<i64>,
@@ -822,7 +822,11 @@ fn insert_retention_and_entity_in_tx(
     restore_role: &str,
 ) -> DbResult<(i64, i64)> {
     validate_safe_rel_path(original_path)?;
-    validate_safe_rel_path(held_path)?;
+    // Explicit external CLI quarantine destinations, like migrated v10 entries,
+    // retain their absolute location. Mount-relative APIs reject these on use.
+    if !std::path::Path::new(held_path).is_absolute() {
+        validate_safe_rel_path(held_path)?;
+    }
     verify_content_matches_history_in_tx(tx, content_id, hash_algo, hash_hex, bytes)?;
 
     // Reject duplicate active retained path on the same storage before inserting history.
@@ -894,7 +898,7 @@ fn insert_retention_and_entity_in_tx(
 /// Close an active retention event inside an existing write transaction:
 /// updates ONLY `outcome` (+ `restored` or `deleted` timestamp) on `retention_history` while
 /// keeping all snapshot columns immutable, and removes EXACTLY 1 matching row from `retained`.
-fn close_retention_event_in_tx(
+pub(crate) fn close_retention_event_in_tx(
     tx: &Transaction<'_>,
     event_id: i64,
     outcome: RetentionOutcome,

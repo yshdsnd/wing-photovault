@@ -749,7 +749,7 @@ pub(crate) fn cmd_stats(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_read_only(&cfg.general.db_path)?;
+    let db = Database::open_read_only(&cfg.general.db_path)?.with_host(&cfg.host.id);
     let cache = SummaryCacheLoader {
         db: &db,
         db_path: &cfg.general.db_path,
@@ -760,10 +760,11 @@ pub(crate) fn cmd_stats(
     let filter = req.to_db_filter();
 
     let stats_key = filter.cache_key("stats", "");
-    let report = cache.load_or_compute(&stats_key, "統計", || {
+    let mut report = cache.load_or_compute(&stats_key, "統計", || {
         db.stats_filtered_uncached(&filter)
     })?;
 
+    db.refresh_storage_observations(&mut report.by_storage, &cfg.host.id)?;
     let need_year = req.show_by_year() || req.export_timeline_svg().is_some();
     let need_gear = req.show_gear_history() || req.export_timeline_svg().is_some();
     let by_year = if need_year {
@@ -1291,7 +1292,7 @@ mod tests {
     fn summary_cache_loader_handles_hit_miss_no_cache_generation_and_save_failure() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("stats_cache_test.db");
-        let db_rw = Database::open(&db_path).unwrap();
+        let db_rw = Database::create_new(&db_path).unwrap();
         let gen0 = db_rw.catalog_generation().unwrap();
 
         let db_ro = Database::open_read_only(&db_path).unwrap();

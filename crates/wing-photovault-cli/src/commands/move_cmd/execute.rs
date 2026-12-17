@@ -73,9 +73,9 @@ pub(crate) fn execute_move_plan(
     }
 
     let mut db = if exec_opts.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db.upsert_storage(src_storage, &cfg.host.id, StorageStatus::Online)?;
         db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
@@ -465,7 +465,7 @@ pub(crate) fn evict_backed_archive_folder(
 ) -> Result<(usize, u64)> {
     check_storage_policy(storage, StoragePolicy::ArchiveEvict, "archive")?;
     ensure_storage_online(storage, "archive")?;
-    let mut db = Database::open(&cfg.general.db_path)?;
+    let mut db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
     verify_storage_volume(&db, storage, "archive")?;
     let cands = db.select_move_candidates_range(&storage.id, Some(folder), None, None, None)?;
     if cands.is_empty() {

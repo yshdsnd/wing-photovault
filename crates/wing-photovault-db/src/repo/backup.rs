@@ -66,6 +66,7 @@ pub struct ConflictFileDetail {
 }
 
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 impl Database {
     /// Select present files whose `content_id` does not yet exist on the destination logical
     /// backup domain (`dst_domain`), deduplicated per `content_id` preferring `hot` > `warm` > `archive` > `inbox` > `backup`.

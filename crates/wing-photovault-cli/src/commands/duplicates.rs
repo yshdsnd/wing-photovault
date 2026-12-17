@@ -19,7 +19,7 @@ pub(crate) fn cmd_duplicates(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_read_only(&cfg.general.db_path)?;
+    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
     let sp = start_spinner(quiet, "重複ファイルグループを集計中...");
     let report = db.find_duplicates(&filter);
     sp.finish_and_clear();

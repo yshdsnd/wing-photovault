@@ -114,9 +114,9 @@ pub(crate) fn cmd_ingest(
         if !cfg.general.db_path.exists() {
             anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
         }
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db
     };

@@ -415,21 +415,21 @@ fn e2e_adversarial_pr_a_validation_verify_target_and_stats_parity() {
         "expected future-tense preview wording in db restore -n, got:\n{restore_dry}"
     );
 
-    // M14: `journal --cleanup-tmp -n` must show `would_remove 1` in summary line
+    // M14: `journal --cleanup-tmp -n` must show `would_remove 0` in summary line
     let stale_tmp = vault.ssd_hot.join(".wingpv-copy-99999-1.tmp");
     fs::write(&stale_tmp, b"tmp").unwrap();
     let tmp_dry = vault.run_ok_text(&["journal", "ssd_hot", "--cleanup-tmp", "--min-age-mins", "0", "-n"]);
     assert!(
-        tmp_dry.contains("would_remove 1"),
-        "expected would_remove 1 in cleanup-tmp -n summary, got:\n{tmp_dry}"
+        tmp_dry.contains("would_remove 0"),
+        "expected would_remove 0 in cleanup-tmp -n summary, got:\n{tmp_dry}"
     );
     assert!(stale_tmp.exists(), "dry-run must not delete .tmp file");
     let tmp_apply = vault.run_ok_text(&["journal", "ssd_hot", "--cleanup-tmp", "--min-age-mins", "0"]);
     assert!(
-        tmp_apply.contains("removed 1"),
-        "expected removed 1 in cleanup-tmp apply summary, got:\n{tmp_apply}"
+        tmp_apply.contains("removed 0"),
+        "expected removed 0 in cleanup-tmp apply summary, got:\n{tmp_apply}"
     );
-    assert!(!stale_tmp.exists(), "apply must delete stale .tmp file");
+    assert!(stale_tmp.exists(), "a filename does not prove ownership");
 }
 
 #[test]

@@ -1274,6 +1274,7 @@ dependencies = [
  "anyhow",
  "clap",
  "serde_json",
+ "tempfile",
  "wing-photovault-core",
 ]
 
@@ -1282,11 +1283,13 @@ name = "wing-photovault-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "chrono",
  "clap",
  "console",
  "indicatif",
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

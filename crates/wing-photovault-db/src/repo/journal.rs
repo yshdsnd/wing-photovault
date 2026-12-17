@@ -222,6 +222,7 @@ pub struct JournalFilter {
 }
 
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 impl Database {
     pub fn insert_journal_entry(&self, input: &JournalEntryInput) -> DbResult<i64> {
         let now = Utc::now().to_rfc3339();

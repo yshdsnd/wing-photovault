@@ -240,9 +240,11 @@ pub struct CopyCandidateRow {
     pub hash_hex: Option<String>,
 }
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 const FIND_PROBE_ASSETS: i64 = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 enum FindPlan<'a> {
     General,
     DatedPrefix,
@@ -288,6 +290,7 @@ pub struct FindRow {
 }
 
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 impl Database {
     pub fn find(&self, filter: &FindFilter) -> DbResult<Vec<FindRow>> {
         Ok(self.find_page(filter)?.items)

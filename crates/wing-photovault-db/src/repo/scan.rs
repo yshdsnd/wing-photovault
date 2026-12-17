@@ -99,6 +99,7 @@ pub struct ScanRunSummary {
 }
 
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 impl Database {
     /// Check whether a content hash already exists in the catalog with at least one present file
     /// (O(log N) lookup via `UNIQUE(hash_algo, hash_hex)`), used by `wingpv ingest` to skip
@@ -1072,6 +1073,7 @@ impl Database {
 /// Fast O(1) indexed lookup for a confident RAW<->JPEG partner already present in the DB
 /// (including earlier items in the same `upsert_scanned_batch` transaction).
 /// Returns `Some(asset_id)` only when exactly one unambiguous partner matches.
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 fn find_in_batch_raw_jpeg_asset(
     tx: &rusqlite::Transaction<'_>,
     item: &UpsertFileInput,
@@ -1146,6 +1148,7 @@ fn find_in_batch_raw_jpeg_asset(
     Ok(matched_asset_id)
 }
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 fn is_thm_camera_original_parent(ext: &str, role: &str) -> bool {
     if role.eq_ignore_ascii_case("exported") {
         return false;
@@ -1156,6 +1159,7 @@ fn is_thm_camera_original_parent(ext: &str, role: &str) -> bool {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 struct SidecarParentBucket {
     /// `None` = no candidate seen, `Some(Some(aid))` = unique parent, `Some(None)` = ambiguous
     all: Option<Option<i64>>,
@@ -1163,6 +1167,7 @@ struct SidecarParentBucket {
     thm_original: Option<Option<i64>>,
 }
 
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 impl SidecarParentBucket {
     fn record(&mut self, aid: i64, ext: &str, role: &str) {
         Self::merge_slot(&mut self.all, aid);
@@ -1198,6 +1203,7 @@ impl SidecarParentBucket {
 /// with camera-original format preference (RAW / `.mov` / `.avi`) for `.thm` disambiguation.
 /// Also checks existing copies of the same `content_id` across storages and defers (`Ok(None)`)
 /// if any existing copy is already linked to a different `asset_id`.
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 fn find_in_batch_sidecar_parent_asset(
     tx: &rusqlite::Transaction<'_>,
     item: &UpsertFileInput,
@@ -1265,6 +1271,7 @@ fn find_in_batch_sidecar_parent_asset(
 /// strip every trailing split-folder component so any two exact keys that can
 /// match are in the same coarse group (including nested RAW/JPEG folders).
 /// Keep every group of three or more: even one asset may be ambiguous.
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 fn pairing_candidate_ids(conn: &Connection, storage_id: &str) -> DbResult<Option<Vec<i64>>> {
     use std::collections::hash_map::Entry;
 
@@ -1334,6 +1341,7 @@ fn pairing_candidate_ids(conn: &Connection, storage_id: &str) -> DbResult<Option
 /// Normalize parent directory for RAW+JPEG pairing.
 /// Supports both same-directory pairs (`2026/2026_11_24/IMG_0001.{CR3,JPG}`)
 /// and legacy sibling `RAW/` + `JPEG/` (`JPG/`) folders (`2015/08_10/RAW/IMG_0001.CR2` + `2015/08_10/JPEG/IMG_0001.JPG`).
+#[cfg(any(test, feature = "legacy-benchmarks"))]
 fn pairing_folder_key(rel_path: &str, media_kind: &str) -> String {
     let dir = match rel_path.rfind('/') {
         Some(idx) => &rel_path[..idx],
@@ -1355,6 +1363,38 @@ fn pairing_folder_key(rel_path: &str, media_kind: &str) -> String {
     }
 }
 
+
+impl Catalog {
+    pub fn load_scan_index(&self, storage_id: &str) -> DbResult<ScanIndex> {
+        // Read in rowid order within this storage, then sort the offsets
+        // in place. Ordering by path in SQLite can cause random table reads.
+        let mut stmt = self.inner.conn.prepare(
+            "SELECT id, rel_path, byte_size, mtime_ns, content_id IS NOT NULL
+             FROM files
+             WHERE storage_key = (SELECT storage_key FROM storage_config WHERE id=?1) AND presence = 'present'
+               AND role NOT IN ('deleted', 'trashed', 'quarantined')",
+        )?;
+        let mut rows = stmt.query([storage_id])?;
+        let mut index = ScanIndex::default();
+        while let Some(row) = rows.next()? {
+            index.registered += 1;
+            if !row.get::<_, bool>(4)? {
+                continue; // A file without a Content must be processed again.
+            }
+            let start = index.paths.len();
+            index.paths.push_str(&row.get::<_, String>(1)?);
+            index.entries.push(ScanEntry {
+                path: start..index.paths.len(),
+                file_id: row.get(0)?,
+                byte_size: row.get::<_, i64>(2)? as u64,
+                mtime_ns: row.get(3)?,
+            });
+        }
+        let paths = &index.paths;
+        index.entries.sort_unstable_by(|a, b| paths[a.path.clone()].cmp(&paths[b.path.clone()]));
+        Ok(index)
+    }
+}
 
 #[cfg(test)]
 mod tests {

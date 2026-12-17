@@ -899,6 +899,7 @@ impl CommandRunner {
         if let Ok(mut guard) = self.shared.lock() {
             if let Some(child) = guard.child.as_mut() {
                 let _ = child.kill();
+                guard.preview_key = None;
                 append_bounded(&mut guard.stderr, "\n[ユーザーにより中断されました]\n");
             }
         }
@@ -930,6 +931,7 @@ impl CommandRunner {
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
             let mut cmd = Command::new(&bin_path);
+            cmd.arg("--require-v11");
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -1561,6 +1563,7 @@ mod tests {
         .unwrap();
 
         let init_out = Command::new(&wingpv)
+            .arg("--require-v11")
             .args(["--config", &cfg_path.to_string_lossy(), "db", "init"])
             .output()
             .expect("spawn wingpv db init");
