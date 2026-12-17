@@ -92,18 +92,25 @@ pub struct RetainedArtifact {
     pub reason: String,
 }
 
-/// Physical identity handle captured when an operation created a staging file.
+/// Immutable handle representing a temporary staging file created by an internal operation.
+///
+/// Fields are private so external callers cannot pass arbitrary catalog originals (e.g.
+/// `hot/original.jpg`) for removal. Furthermore, because `wing-photovault-db` enforces
+/// `#![forbid(unsafe_code)]` and cannot perform OS-level handle-pinned atomic unlink without
+/// a TOCTOU window, `recover_journal` always preserves and reports leftover temp files in
+/// `retained_artifacts` instead of unlinking them by path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedTmpCandidate {
-    pub journal_id: Option<i64>,
-    pub storage_id: String,
-    pub rel_path: String,
-    pub(crate) expected_identity: Option<FileIdentity>,
+    journal_id: Option<i64>,
+    storage_id: String,
+    rel_path: String,
+    expected_identity: Option<FileIdentity>,
 }
 
 impl OwnedTmpCandidate {
-    /// Capture an owned temp candidate from an already-open regular `File` handle.
-    pub fn from_open_file(
+    /// Capture an owned temp candidate from an already-open regular `File` handle (crate-internal only).
+    #[allow(dead_code)]
+    pub(crate) fn from_open_file(
         journal_id: Option<i64>,
         storage_id: impl Into<String>,
         rel_path: impl Into<String>,
@@ -118,7 +125,8 @@ impl OwnedTmpCandidate {
     }
 
     /// Create a candidate with unknown/unavailable identity (will always be preserved and reported).
-    pub fn unverified(
+    #[allow(dead_code)]
+    pub(crate) fn unverified(
         journal_id: Option<i64>,
         storage_id: impl Into<String>,
         rel_path: impl Into<String>,
@@ -348,6 +356,21 @@ fn observe_storage_file(
         );
     };
 
+    // Verify parent directory containment BEFORE checking `symlink_metadata`, so a missing
+    // leaf under a symlink/junction pointing outside `root` is reported as `Unavailable` (Held),
+    // never `Missing`.
+    if let Err(e) = ensure_path_contained_in_root(&root, rel_path, false) {
+        return (
+            EntityObservation::Unavailable {
+                reason: format!(
+                    "parent path of '{rel_path}' escaped mount root '{}' (possible symlink/junction): {e}",
+                    root.display()
+                ),
+            },
+            Some(root),
+        );
+    }
+
     let candidate = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
     let meta = match fs::symlink_metadata(&candidate) {
         Ok(m) => m,
@@ -442,6 +465,281 @@ fn observe_storage_file(
     }
 }
 
+/// Observe an external (non-managed) source path for `ingest` operations (`src_storage_id IS NULL`).
+///
+/// Never opens paths belonging to a different host (returns `Unverifiable` -> `Held`).
+fn observe_external_ingest_source(
+    current_host_id: &str,
+    entry_host_id: Option<&str>,
+    ext_path_str: &str,
+    expected_algo: Option<&str>,
+    expected_hash: Option<&str>,
+    expected_size: Option<i64>,
+) -> EntityObservation {
+    if entry_host_id != Some(current_host_id) {
+        return EntityObservation::Unverifiable {
+            reason: format!(
+                "external ingest source belongs to host {entry_host_id:?}, not current host '{current_host_id}'; refusing to open cross-host path"
+            ),
+        };
+    }
+    let path = Path::new(ext_path_str);
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return EntityObservation::Missing,
+        Err(e) => {
+            return EntityObservation::Unavailable {
+                reason: format!("failed to inspect external source '{}': {e}", path.display()),
+            };
+        }
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return EntityObservation::Unavailable {
+            reason: format!(
+                "external source '{}' is a symlink/reparse point or not a regular file",
+                path.display()
+            ),
+        };
+    }
+    let Some(algo) = parse_hash_algo(expected_algo) else {
+        return EntityObservation::Unverifiable {
+            reason: format!("missing or unsupported hash algorithm ({expected_algo:?})"),
+        };
+    };
+    let Some(exp_hash) = expected_hash.filter(|s| !s.is_empty()) else {
+        return EntityObservation::Unverifiable {
+            reason: "missing expected_hash in journal entry".to_string(),
+        };
+    };
+    let hashed = match hash_file(path, algo, false) {
+        Ok(h) => h,
+        Err(e) => {
+            return EntityObservation::Unavailable {
+                reason: format!("failed to hash external source '{}': {e}", path.display()),
+            };
+        }
+    };
+    if let Some(exp_sz) = expected_size {
+        if exp_sz >= 0 && hashed.bytes_read != exp_sz as u64 {
+            return EntityObservation::DifferentContent {
+                byte_size: hashed.bytes_read,
+                actual_hash: hashed.hash_hex,
+            };
+        }
+    }
+    if hashed.hash_hex == exp_hash {
+        EntityObservation::Matched {
+            byte_size: hashed.bytes_read,
+            actual_hash: hashed.hash_hex,
+        }
+    } else {
+        EntityObservation::DifferentContent {
+            byte_size: hashed.bytes_read,
+            actual_hash: hashed.hash_hex,
+        }
+    }
+}
+
+fn observe_entry_endpoints(
+    db: &V11Database,
+    host_id: &str,
+    identity_req: IdentityRequirement,
+    row: &JournalRow,
+    dry_run: bool,
+) -> (
+    Option<EntityObservation>,
+    Option<PathBuf>,
+    Option<EntityObservation>,
+    Option<PathBuf>,
+) {
+    let is_ingest = JournalOpType::parse_str(&row.op_type) == Some(JournalOpType::Ingest);
+    let (src_obs, src_root) = match (row.src_storage_id.as_deref(), row.src_rel_path.as_deref()) {
+        (Some(st), Some(rel)) => {
+            let (obs, root) = observe_storage_file(
+                db,
+                host_id,
+                identity_req,
+                st,
+                rel,
+                row.expected_algo.as_deref(),
+                row.expected_hash.as_deref(),
+                row.byte_size,
+                dry_run,
+            );
+            (Some(obs), root)
+        }
+        (None, Some(ext_rel)) if is_ingest => (
+            Some(observe_external_ingest_source(
+                host_id,
+                row.host_id.as_deref(),
+                ext_rel,
+                row.expected_algo.as_deref(),
+                row.expected_hash.as_deref(),
+                row.byte_size,
+            )),
+            None,
+        ),
+        _ => (None, None),
+    };
+    let (dst_obs, dst_root) = match (row.dst_storage_id.as_deref(), row.dst_rel_path.as_deref()) {
+        (Some(st), Some(rel)) => {
+            let (obs, root) = observe_storage_file(
+                db,
+                host_id,
+                identity_req,
+                st,
+                rel,
+                row.expected_algo.as_deref(),
+                row.expected_hash.as_deref(),
+                row.byte_size,
+                dry_run,
+            );
+            (Some(obs), root)
+        }
+        _ => (None, None),
+    };
+    (src_obs, src_root, dst_obs, dst_root)
+}
+
+/// Parse a v11 staging filename `.wingpv-tmp-{journal_id}-{uuid}` and return `journal_id`.
+fn parse_v11_tmp_filename(file_name: &str) -> Option<i64> {
+    let rest = file_name.strip_prefix(".wingpv-tmp-")?;
+    let dash = rest.find('-')?;
+    let id_str = &rest[..dash];
+    let suffix = &rest[dash + 1..];
+    if id_str.is_empty() || suffix.is_empty() {
+        return None;
+    }
+    id_str.parse::<i64>().ok()
+}
+
+/// Recursively discover v11 `.wingpv-tmp-{journal_id}-{uuid}` files under `root` without
+/// following symlinks or Windows reparse points.
+fn find_v11_tmp_files(root: &Path) -> Vec<(Option<i64>, PathBuf)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if let Some(jid) = parse_v11_tmp_filename(name) {
+                        out.push((Some(jid), path));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn check_same_physical_file_for_backup(
+    row: &JournalRow,
+    src_root: Option<&Path>,
+    dst_root: Option<&Path>,
+) -> Option<String> {
+    let (Some(sr), Some(srel), Some(dr), Some(drel)) = (
+        src_root,
+        row.src_rel_path.as_deref(),
+        dst_root,
+        row.dst_rel_path.as_deref(),
+    ) else {
+        return None;
+    };
+    let sp = sr.join(srel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let dp = dr.join(drel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if !sp.exists() || !dp.exists() {
+        return None;
+    }
+    match same_file::is_same_file(&sp, &dp) {
+        Ok(true) => Some(format!(
+            "self-backup detected: source '{}' and destination '{}' refer to the same physical file; holding",
+            sp.display(),
+            dp.display()
+        )),
+        Ok(false) => None,
+        Err(e) => Some(format!(
+            "failed to verify physical independence of source and destination: {e}; holding"
+        )),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn verify_move_source_catalog_row(
+    conn: &rusqlite::Connection,
+    row: &JournalRow,
+) -> DbResult<Result<(i64, i64, Option<i64>), String>> {
+    let (Some(src_st), Some(src_rel), Some(file_id), Some(exp_algo), Some(exp_hash)) = (
+        row.src_storage_id.as_deref(),
+        row.src_rel_path.as_deref(),
+        row.file_id,
+        row.expected_algo.as_deref(),
+        row.expected_hash.as_deref(),
+    ) else {
+        return Ok(Err(
+            "missing source storage/path/hash metadata or file_id for move".to_string(),
+        ));
+    };
+    #[allow(clippy::type_complexity)]
+    let src_file: Option<(
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    )> = conn
+        .query_row(
+            "SELECT f.content_id, f.asset_id, sc.id, f.rel_path, c.hash_algo, c.hash_hex
+             FROM files f
+             JOIN storage_config sc ON sc.storage_key = f.storage_key
+             LEFT JOIN contents c ON c.id = f.content_id
+             WHERE f.id = ?1",
+            params![file_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((Some(src_cid), src_aid, cur_src_st, cur_src_rel, cur_algo, cur_hash)) = src_file
+    else {
+        return Ok(Err(format!(
+            "source file #{file_id} missing or has NULL content_id"
+        )));
+    };
+    if cur_src_st != src_st
+        || cur_src_rel != src_rel
+        || src_aid != row.asset_id
+        || !cur_algo
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(exp_algo))
+        || cur_hash.as_deref() != Some(exp_hash)
+    {
+        return Ok(Err(format!(
+            "source file #{file_id} catalog row no longer matches journal entry (storage/path/asset_id/content hash changed); holding"
+        )));
+    }
+    Ok(Ok((file_id, src_cid, src_aid)))
+}
+
 fn dst_has_matching_catalog_file(
     db: &V11Database,
     dst_storage_id: &str,
@@ -489,7 +787,9 @@ fn plan_entry_recovery(
     db: &V11Database,
     row: &JournalRow,
     src_obs: Option<&EntityObservation>,
+    src_root: Option<&Path>,
     dst_obs: Option<&EntityObservation>,
+    dst_root: Option<&Path>,
 ) -> DbResult<PlannedDecision> {
     let Some(state) = JournalState::parse_str(&row.state) else {
         return Ok(PlannedDecision::Hold {
@@ -537,6 +837,9 @@ fn plan_entry_recovery(
                 ),
             }),
             (Some(EntityObservation::Matched { .. }), Some(EntityObservation::Missing)) => {
+                if let Err(reason) = verify_move_source_catalog_row(&db.conn, row)? {
+                    return Ok(PlannedDecision::Hold { reason });
+                }
                 Ok(PlannedDecision::RollBack {
                     reason: format!(
                         "interrupted move in state '{}': source intact and destination absent; safe to roll back",
@@ -583,31 +886,41 @@ fn plan_entry_recovery(
             )?;
 
             match dst_obs {
-                Some(EntityObservation::Matched { .. }) if already_in_catalog => {
-                    Ok(PlannedDecision::ResolveSuperseded {
-                        reason: "destination already registered in catalog and verified on disk with matching hash".to_string(),
-                    })
+                Some(EntityObservation::Matched { .. }) => {
+                    if op == JournalOpType::Backup {
+                        if let Some(reason) =
+                            check_same_physical_file_for_backup(row, src_root, dst_root)
+                        {
+                            return Ok(PlannedDecision::Hold { reason });
+                        }
+                    }
+                    if already_in_catalog {
+                        Ok(PlannedDecision::ResolveSuperseded {
+                            reason: "destination already registered in catalog and verified on disk with matching hash".to_string(),
+                        })
+                    } else if state == JournalState::Verified {
+                        Ok(PlannedDecision::FinalizeCopyCommit)
+                    } else {
+                        Ok(PlannedDecision::Hold {
+                            reason: format!(
+                                "destination file matches expected hash on disk but journal is '{}' (not 'verified') and not yet in catalog; holding to avoid adopting unverified file",
+                                state.as_str()
+                            ),
+                        })
+                    }
                 }
-                Some(EntityObservation::Matched { .. }) if state == JournalState::Verified => {
-                    Ok(PlannedDecision::FinalizeCopyCommit)
-                }
-                Some(EntityObservation::Matched { .. }) => Ok(PlannedDecision::Hold {
-                    reason: format!(
-                        "destination file matches expected hash on disk but journal is '{}' (not 'verified') and not yet in catalog; holding to avoid adopting unverified file",
-                        state.as_str()
-                    ),
-                }),
                 Some(EntityObservation::Missing) => {
-                    if op == JournalOpType::Backup
-                        && !matches!(src_obs, Some(EntityObservation::Matched { .. }))
-                    {
+                    if !matches!(src_obs, Some(EntityObservation::Matched { .. })) {
                         return Ok(PlannedDecision::Hold {
-                            reason: "backup destination is absent and source does not match expected hash; holding".to_string(),
+                            reason: format!(
+                                "{} destination is absent and source cannot be verified as intact; holding",
+                                op.as_str()
+                            ),
                         });
                     }
                     Ok(PlannedDecision::RollBack {
                         reason: format!(
-                            "interrupted {} in state '{}': destination absent; safe to roll back",
+                            "interrupted {} in state '{}': source intact and destination absent; safe to roll back",
                             op.as_str(),
                             state.as_str()
                         ),
@@ -1052,9 +1365,9 @@ fn check_copy_commit_preconditions(
 
 fn apply_finalize_move_commit(
     db: &V11Database,
+    host_id: &str,
+    identity_req: IdentityRequirement,
     row: &JournalRow,
-    observed_hash: &str,
-    dst_root: Option<&Path>,
 ) -> DbResult<(RecoverAction, String, String)> {
     let now = now_utc_ns()?;
     let (Some(dst_st), Some(dst_rel)) =
@@ -1082,7 +1395,35 @@ fn apply_finalize_move_commit(
         }
     }
 
-    let plan = match check_move_commit_preconditions(&tx, row, dst_root)? {
+    // Re-observe live endpoints under the write lock (dry_run=true -> zero nested DB writes)
+    // to defend against destination disappearing or being replaced between plan and commit.
+    let (src_obs, src_root, dst_obs, dst_root) =
+        observe_entry_endpoints(db, host_id, identity_req, row, true);
+    let replanned = plan_entry_recovery(
+        db,
+        row,
+        src_obs.as_ref(),
+        src_root.as_deref(),
+        dst_obs.as_ref(),
+        dst_root.as_deref(),
+    )?;
+    if replanned != PlannedDecision::FinalizeMoveCommit {
+        return Ok((
+            RecoverAction::Held,
+            row.state.clone(),
+            format!("pre-commit re-verification changed move recovery decision ({replanned:?}); holding"),
+        ));
+    }
+    let Some(EntityObservation::Matched { actual_hash, .. }) = dst_obs.as_ref() else {
+        return Ok((
+            RecoverAction::Held,
+            row.state.clone(),
+            "destination is no longer matched at commit time; holding".to_string(),
+        ));
+    };
+    let observed_hash = actual_hash.as_str();
+
+    let plan = match check_move_commit_preconditions(&tx, row, dst_root.as_deref())? {
         Ok(p) => p,
         Err(reason) => return Ok((RecoverAction::Held, row.state.clone(), reason)),
     };
@@ -1143,10 +1484,9 @@ fn apply_finalize_move_commit(
 
 fn apply_finalize_copy_commit(
     db: &V11Database,
+    host_id: &str,
+    identity_req: IdentityRequirement,
     row: &JournalRow,
-    observed_hash: &str,
-    observed_size: u64,
-    dst_root: Option<&Path>,
 ) -> DbResult<(RecoverAction, String, String)> {
     let now = now_utc_ns()?;
     let (Some(dst_st), Some(dst_rel)) =
@@ -1174,7 +1514,39 @@ fn apply_finalize_copy_commit(
         }
     }
 
-    let plan = match check_copy_commit_preconditions(&tx, row, observed_hash, dst_root)? {
+    // Re-observe live endpoints under the write lock (dry_run=true -> zero nested DB writes).
+    let (src_obs, src_root, dst_obs, dst_root) =
+        observe_entry_endpoints(db, host_id, identity_req, row, true);
+    let replanned = plan_entry_recovery(
+        db,
+        row,
+        src_obs.as_ref(),
+        src_root.as_deref(),
+        dst_obs.as_ref(),
+        dst_root.as_deref(),
+    )?;
+    if replanned != PlannedDecision::FinalizeCopyCommit {
+        return Ok((
+            RecoverAction::Held,
+            row.state.clone(),
+            format!("pre-commit re-verification changed copy recovery decision ({replanned:?}); holding"),
+        ));
+    }
+    let Some(EntityObservation::Matched {
+        actual_hash,
+        byte_size,
+    }) = dst_obs.as_ref()
+    else {
+        return Ok((
+            RecoverAction::Held,
+            row.state.clone(),
+            "destination is no longer matched at commit time; holding".to_string(),
+        ));
+    };
+    let observed_hash = actual_hash.as_str();
+    let observed_size = *byte_size;
+
+    let plan = match check_copy_commit_preconditions(&tx, row, observed_hash, dst_root.as_deref())? {
         Ok(p) => p,
         Err(reason) => return Ok((RecoverAction::Held, row.state.clone(), reason)),
     };
@@ -1245,6 +1617,8 @@ fn apply_finalize_copy_commit(
 
 fn apply_terminal_transition(
     db: &V11Database,
+    host_id: &str,
+    identity_req: IdentityRequirement,
     row: &JournalRow,
     target_state: JournalState,
     action: RecoverAction,
@@ -1265,6 +1639,35 @@ fn apply_terminal_transition(
             return Ok((RecoverAction::Held, row.state.clone(), reason));
         }
     }
+
+    // Re-observe live endpoints and DB grounds under the write lock before transitioning
+    // to RollBack or ResolveSuperseded (catches dst appearing or catalog row turning missing).
+    let (src_obs, src_root, dst_obs, dst_root) =
+        observe_entry_endpoints(db, host_id, identity_req, row, true);
+    let replanned = plan_entry_recovery(
+        db,
+        row,
+        src_obs.as_ref(),
+        src_root.as_deref(),
+        dst_obs.as_ref(),
+        dst_root.as_deref(),
+    )?;
+    let still_matches = matches!(
+        (target_state, &replanned),
+        (JournalState::RolledBack, PlannedDecision::RollBack { .. })
+            | (JournalState::Resolved, PlannedDecision::ResolveSuperseded { .. })
+    );
+    if !still_matches {
+        return Ok((
+            RecoverAction::Held,
+            row.state.clone(),
+            format!(
+                "pre-transition re-verification changed recovery decision from {:?} to {replanned:?}; holding",
+                target_state.as_str()
+            ),
+        ));
+    }
+
     transition_journal_state_in_tx(&tx, row.id, target_state, None, Some(reason), now)?;
     tx.commit()?;
     Ok((action, target_state.as_str().to_string(), reason.to_string()))
@@ -1379,7 +1782,7 @@ impl V11Database {
 
         let mut entries = Vec::with_capacity(open_rows.len());
         let mut retained_artifacts = Vec::new();
-        let mut tmp_removed_count = 0usize;
+        let tmp_removed_count = 0usize;
 
         for row in &open_rows {
             // Collect any uncleaned_tmp markers recorded on this journal entry (never deleted blindly).
@@ -1409,43 +1812,17 @@ impl V11Database {
                 continue;
             }
 
-            let src_obs = match (row.src_storage_id.as_deref(), row.src_rel_path.as_deref()) {
-                (Some(st), Some(rel)) => Some(
-                    observe_storage_file(
-                        self,
-                        req.host_id,
-                        req.identity_req,
-                        st,
-                        rel,
-                        row.expected_algo.as_deref(),
-                        row.expected_hash.as_deref(),
-                        row.byte_size,
-                        req.dry_run,
-                    )
-                    .0,
-                ),
-                _ => None,
-            };
-            let (dst_obs, dst_root) =
-                match (row.dst_storage_id.as_deref(), row.dst_rel_path.as_deref()) {
-                    (Some(st), Some(rel)) => {
-                        let (obs, root) = observe_storage_file(
-                            self,
-                            req.host_id,
-                            req.identity_req,
-                            st,
-                            rel,
-                            row.expected_algo.as_deref(),
-                            row.expected_hash.as_deref(),
-                            row.byte_size,
-                            req.dry_run,
-                        );
-                        (Some(obs), root)
-                    }
-                    _ => (None, None),
-                };
+            let (src_obs, src_root, dst_obs, dst_root) =
+                observe_entry_endpoints(self, req.host_id, req.identity_req, row, req.dry_run);
 
-            let decision = plan_entry_recovery(self, row, src_obs.as_ref(), dst_obs.as_ref())?;
+            let decision = plan_entry_recovery(
+                self,
+                row,
+                src_obs.as_ref(),
+                src_root.as_deref(),
+                dst_obs.as_ref(),
+                dst_root.as_deref(),
+            )?;
 
             if let Some(hook) = before_apply_entry {
                 hook(row.id);
@@ -1460,29 +1837,29 @@ impl V11Database {
                     "rolled_back".to_string(),
                     format!("[dry-run] {reason}"),
                 ),
-                PlannedDecision::RollBack { reason } => {
-                    apply_terminal_transition(
-                        self,
-                        row,
-                        JournalState::RolledBack,
-                        RecoverAction::RolledBack,
-                        &reason,
-                    )?
-                }
+                PlannedDecision::RollBack { reason } => apply_terminal_transition(
+                    self,
+                    req.host_id,
+                    req.identity_req,
+                    row,
+                    JournalState::RolledBack,
+                    RecoverAction::RolledBack,
+                    &reason,
+                )?,
                 PlannedDecision::ResolveSuperseded { reason } if req.dry_run => (
                     RecoverAction::ResolvedSuperseded,
                     "resolved".to_string(),
                     format!("[dry-run] {reason}"),
                 ),
-                PlannedDecision::ResolveSuperseded { reason } => {
-                    apply_terminal_transition(
-                        self,
-                        row,
-                        JournalState::Resolved,
-                        RecoverAction::ResolvedSuperseded,
-                        &reason,
-                    )?
-                }
+                PlannedDecision::ResolveSuperseded { reason } => apply_terminal_transition(
+                    self,
+                    req.host_id,
+                    req.identity_req,
+                    row,
+                    JournalState::Resolved,
+                    RecoverAction::ResolvedSuperseded,
+                    &reason,
+                )?,
                 PlannedDecision::FinalizeMoveCommit if req.dry_run => {
                     match check_move_commit_preconditions(&self.conn, row, dst_root.as_deref())? {
                         Ok(_) => (
@@ -1499,13 +1876,7 @@ impl V11Database {
                     }
                 }
                 PlannedDecision::FinalizeMoveCommit => {
-                    let Some(EntityObservation::Matched { actual_hash, .. }) = dst_obs.as_ref()
-                    else {
-                        return Err(DbError::InvalidInput(
-                            "internal error: FinalizeMoveCommit without matched dst".into(),
-                        ));
-                    };
-                    apply_finalize_move_commit(self, row, actual_hash, dst_root.as_deref())?
+                    apply_finalize_move_commit(self, req.host_id, req.identity_req, row)?
                 }
                 PlannedDecision::FinalizeCopyCommit if req.dry_run => {
                     let Some(EntityObservation::Matched { actual_hash, .. }) = dst_obs.as_ref()
@@ -1536,22 +1907,7 @@ impl V11Database {
                     }
                 }
                 PlannedDecision::FinalizeCopyCommit => {
-                    let Some(EntityObservation::Matched {
-                        actual_hash,
-                        byte_size,
-                    }) = dst_obs.as_ref()
-                    else {
-                        return Err(DbError::InvalidInput(
-                            "internal error: FinalizeCopyCommit without matched dst".into(),
-                        ));
-                    };
-                    apply_finalize_copy_commit(
-                        self,
-                        row,
-                        actual_hash,
-                        *byte_size,
-                        dst_root.as_deref(),
-                    )?
+                    apply_finalize_copy_commit(self, req.host_id, req.identity_req, row)?
                 }
             };
 
@@ -1567,7 +1923,10 @@ impl V11Database {
             });
         }
 
-        // Handle explicit owned-tmp cleanup candidates (never delete unless mount + containment + FileIdentity match).
+        // Inspect explicit owned-tmp candidates. Because `#![forbid(unsafe_code)]` prohibits
+        // OS-level handle-pinned atomic unlink (e.g. Win32 SetFileInformationByHandle),
+        // `recover_journal` NEVER deletes files by path here; it validates filename/catalog/
+        // mount/identity and ALWAYS preserves and reports every candidate for safe review.
         for cand in req.cleanup_candidates {
             if let Err(e) = validate_safe_rel_path(&cand.rel_path) {
                 retained_artifacts.push(RetainedArtifact {
@@ -1578,10 +1937,41 @@ impl V11Database {
                 });
                 continue;
             }
+            let file_name = cand.rel_path.rsplit('/').next().unwrap_or("");
+            let is_known_tmp_name = parse_v11_tmp_filename(file_name).is_some()
+                || wing_photovault_core::copy::parse_wingpv_copy_tmp_filename(file_name).is_some();
+            if !is_known_tmp_name {
+                retained_artifacts.push(RetainedArtifact {
+                    journal_id: cand.journal_id,
+                    storage_id: Some(cand.storage_id.clone()),
+                    path: cand.rel_path.clone(),
+                    reason: "not a recognized WING PhotoVault temporary filename; preserved".to_string(),
+                });
+                continue;
+            }
+            if let Some(sk) = self.resolve_storage_key(&cand.storage_id)? {
+                let in_files: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM files WHERE storage_key = ?1 AND rel_path = ?2)",
+                    params![sk, cand.rel_path],
+                    |r| r.get(0),
+                )?;
+                let in_retained =
+                    ensure_path_not_reserved_by_retained(&self.conn, sk, &cand.storage_id, &cand.rel_path)
+                        .is_err();
+                if in_files || in_retained {
+                    retained_artifacts.push(RetainedArtifact {
+                        journal_id: cand.journal_id,
+                        storage_id: Some(cand.storage_id.clone()),
+                        path: cand.rel_path.clone(),
+                        reason: "path is protected by catalog (files or retained); preserved".to_string(),
+                    });
+                    continue;
+                }
+            }
             let assess = match self.verify_live_for_operation(
                 &cand.storage_id,
                 req.host_id,
-                V11StoragePolicy::MutableStorage,
+                V11StoragePolicy::ReadSource,
                 req.identity_req,
                 false,
                 req.dry_run,
@@ -1651,26 +2041,16 @@ impl V11Database {
                 });
                 continue;
             }
-            if req.dry_run {
-                retained_artifacts.push(RetainedArtifact {
-                    journal_id: cand.journal_id,
-                    storage_id: Some(cand.storage_id.clone()),
-                    path: full.display().to_string(),
-                    reason: "[dry-run] verified owned tmp would be removed".to_string(),
-                });
-            } else if let Err(e) = fs::remove_file(&full) {
-                retained_artifacts.push(RetainedArtifact {
-                    journal_id: cand.journal_id,
-                    storage_id: Some(cand.storage_id.clone()),
-                    path: full.display().to_string(),
-                    reason: format!("failed to remove verified owned tmp; preserved ({e})"),
-                });
-            } else {
-                tmp_removed_count += 1;
-            }
+            retained_artifacts.push(RetainedArtifact {
+                journal_id: cand.journal_id,
+                storage_id: Some(cand.storage_id.clone()),
+                path: full.display().to_string(),
+                reason: "identity verified, but atomic handle-pinned unlink is unavailable in safe Rust (#![forbid(unsafe_code)]); preserved for review".to_string(),
+            });
         }
 
-        // Report discovered stray `.wingpv-*.tmp` files without blindly deleting unowned files.
+        // Report discovered stray v11 `.wingpv-tmp-{journal_id}-{uuid}` and legacy
+        // `.wingpv-copy-{pid}-{seq}.tmp` files without blindly deleting them.
         if req.scan_tmp_files {
             for cfg in self.list_storage_configs()? {
                 let Ok(assess) = self.verify_live_for_operation(
@@ -1684,12 +2064,20 @@ impl V11Database {
                     continue;
                 };
                 if let Some(root) = assess.root_path {
+                    for (jid, path) in find_v11_tmp_files(&root) {
+                        retained_artifacts.push(RetainedArtifact {
+                            journal_id: jid,
+                            storage_id: Some(cfg.id.clone()),
+                            path: path.display().to_string(),
+                            reason: "discovered leftover v11 temporary file (.wingpv-tmp-*); preserved for review".to_string(),
+                        });
+                    }
                     for stray in find_wingpv_copy_tmp_files(&root) {
                         retained_artifacts.push(RetainedArtifact {
                             journal_id: None,
                             storage_id: Some(cfg.id.clone()),
                             path: stray.path.display().to_string(),
-                            reason: "discovered leftover temporary file without verified ownership handle; preserved for review".to_string(),
+                            reason: "discovered leftover legacy temporary file (.wingpv-copy-*); preserved for review".to_string(),
                         });
                     }
                 }
@@ -2183,12 +2571,18 @@ mod tests {
         fs::write(&unverified_path, b"KEEP-UNVERIFIED").unwrap();
         let unverified_cand = OwnedTmpCandidate::unverified(Some(11), "archive", ".unverified.tmp");
 
-        // 3. Valid owned candidate (should be removed when dry_run=false and identity matches)
-        let valid_path = dst_root.join(".valid.tmp");
+        // 3. Valid owned tmp candidate (identity verified, still preserved because atomic
+        //    handle-pinned unlink is unavailable in safe Rust)
+        let valid_path = dst_root.join(".wingpv-tmp-12-00000000-0000-7000-8000-000000000012");
         let valid_cand = {
             let mut f = fs::File::create(&valid_path).unwrap();
             f.write_all(b"owned-tmp").unwrap();
-            OwnedTmpCandidate::from_open_file(Some(12), "archive", ".valid.tmp", &f)
+            OwnedTmpCandidate::from_open_file(
+                Some(12),
+                "archive",
+                ".wingpv-tmp-12-00000000-0000-7000-8000-000000000012",
+                &f,
+            )
         };
 
         let candidates = [orig_cand, unverified_cand, valid_cand];
@@ -2199,12 +2593,13 @@ mod tests {
         req.cleanup_candidates = &candidates;
 
         let rep = db.recover_journal(&req).unwrap();
-        assert_eq!(rep.tmp_removed_count, 1);
-        assert!(!valid_path.exists());
+        assert_eq!(rep.tmp_removed_count, 0);
+        assert_eq!(fs::read(&valid_path).unwrap(), b"owned-tmp");
         assert_eq!(fs::read(&reused_path).unwrap(), b"UNRELATED-NEW-FILE");
         assert_eq!(fs::read(&unverified_path).unwrap(), b"KEEP-UNVERIFIED");
         assert!(rep.retained_artifacts.iter().any(|a| a.journal_id == Some(10)));
         assert!(rep.retained_artifacts.iter().any(|a| a.journal_id == Some(11)));
+        assert!(rep.retained_artifacts.iter().any(|a| a.journal_id == Some(12)));
 
         // 4. Forced missing FileIdentity preserves file cleanly without panic
         let no_id_path = dst_root.join(".noid.tmp");
@@ -2591,6 +2986,460 @@ mod tests {
         assert_eq!(rep.entries[0].action, RecoverAction::Held);
         assert_eq!(db.get_journal_entry(jid).unwrap().unwrap().state, "planned");
         assert_eq!(db.count_pending_journal().unwrap(), 1);
+        assert!(!rep.readiness_after.ready);
+    }
+
+    #[test]
+    fn review3_p1_self_backup_hardlink_is_held_in_dry_run_and_apply() {
+        let (_dir, db, src_root, dst_root) = seed_env();
+        let data = b"SELF-BACKUP-DATA";
+        let (aid, _, fid, hash) = seed_file_record(&db, "hot", "sb.jpg", data);
+        let sp = src_root.join("sb.jpg");
+        let dp = dst_root.join("sb.jpg");
+        fs::write(&sp, data).unwrap();
+        // Replace dst with a hardlink to src (same physical file, no independent backup copy!)
+        fs::hard_link(&sp, &dp).unwrap();
+
+        let jid = insert_open_journal(
+            &db,
+            JournalOpType::Backup,
+            JournalState::Verified,
+            Some(aid),
+            Some(fid),
+            Some(("hot", "sb.jpg")),
+            Some(("archive", "sb.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+
+        let mut dry_req = RecoverRequest::new("h1");
+        dry_req.dry_run = true;
+        assert_eq!(
+            db.recover_journal(&dry_req).unwrap().entries[0].action,
+            RecoverAction::Held
+        );
+
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal(&req).unwrap();
+        assert_eq!(rep.entries[0].journal_id, jid);
+        assert_eq!(rep.entries[0].action, RecoverAction::Held);
+        assert!(!rep.readiness_after.ready);
+    }
+
+    #[test]
+    fn review3_p1_dst_disappearing_before_commit_is_held_for_move_and_backup() {
+        let (_dir, db, _src_root, dst_root) = seed_env();
+        let data = b"DISAPPEAR-MOVE";
+        let (aid, _, fid, hash) = seed_file_record(&db, "hot", "gone.jpg", data);
+        let dp = dst_root.join("gone.jpg");
+        fs::write(&dp, data).unwrap();
+        let jid = insert_open_journal(
+            &db,
+            JournalOpType::Move,
+            JournalState::Verified,
+            Some(aid),
+            Some(fid),
+            Some(("hot", "gone.jpg")),
+            Some(("archive", "gone.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+
+        let dp_clone = dp.clone();
+        let hook = move |_: i64| {
+            let _ = fs::remove_file(&dp_clone);
+        };
+        let hooks = RecoverTestHooks {
+            before_apply_entry: Some(&hook),
+            force_missing_file_identity: false,
+        };
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal_with_hook(&req, &hooks).unwrap();
+        assert_eq!(rep.entries[0].journal_id, jid);
+        assert_eq!(rep.entries[0].action, RecoverAction::Held);
+        assert!(!rep.readiness_after.ready);
+    }
+
+    #[test]
+    fn review3_p1_rollback_and_resolve_superseded_reverify_grounds_in_tx() {
+        let (dir, db, src_root, dst_root) = seed_env();
+        let data = b"REVERIFY-ROLLBACK";
+        let (aid, _, fid, hash) = seed_file_record(&db, "hot", "rb.jpg", data);
+        fs::write(src_root.join("rb.jpg"), data).unwrap();
+
+        // 1. Copied backup with missing dst -> dst appears before RollBack apply -> MUST Hold!
+        let j_rb = insert_open_journal(
+            &db,
+            JournalOpType::Backup,
+            JournalState::Copied,
+            Some(aid),
+            Some(fid),
+            Some(("hot", "rb.jpg")),
+            Some(("archive", "rb.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+        let dst_rb = dst_root.join("rb.jpg");
+        let hook_rb = move |id: i64| {
+            if id == j_rb {
+                fs::write(&dst_rb, data).unwrap();
+            }
+        };
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep_rb = db
+            .recover_journal_with_hook(
+                &req,
+                &RecoverTestHooks {
+                    before_apply_entry: Some(&hook_rb),
+                    force_missing_file_identity: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep_rb.entries[0].action, RecoverAction::Held);
+        assert_eq!(db.get_journal_entry(j_rb).unwrap().unwrap().state, "copied");
+
+        // Clear j_rb, then test ResolveSuperseded where catalog row turns `missing` before apply.
+        db.update_journal_state(j_rb, JournalState::Failed, None, Some("reset"))
+            .unwrap();
+        let (_, _, dst_fid, _) = {
+            let dst_sk = db.resolve_storage_key("archive").unwrap().unwrap();
+            let cid: i64 = db
+                .conn()
+                .query_row("SELECT content_id FROM files WHERE id = ?1", params![fid], |r| r.get(0))
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO files (storage_key, rel_path, file_name, file_stem, ext, byte_size, mtime_ns, content_id, asset_id, role, presence, created_at, updated_at)
+                     VALUES (?1, 'rb.jpg', 'rb.jpg', 'rb', 'jpg', ?2, 1000, ?3, ?4, 'backup', 'present', 1000, 1000)",
+                    params![dst_sk, data.len() as i64, cid, aid],
+                )
+                .unwrap();
+            (aid, cid, db.conn().last_insert_rowid(), hash.clone())
+        };
+        let j_sup = insert_open_journal(
+            &db,
+            JournalOpType::Backup,
+            JournalState::Planned,
+            Some(aid),
+            Some(fid),
+            Some(("hot", "rb.jpg")),
+            Some(("archive", "rb.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+        let db_path = dir.path().join("v11.db");
+        let hook_sup = move |id: i64| {
+            if id == j_sup {
+                let other = V11Database::open(&db_path).unwrap();
+                other
+                    .conn()
+                    .execute(
+                        "UPDATE files SET presence = 'missing' WHERE id = ?1",
+                        params![dst_fid],
+                    )
+                    .unwrap();
+            }
+        };
+        let rep_sup = db
+            .recover_journal_with_hook(
+                &req,
+                &RecoverTestHooks {
+                    before_apply_entry: Some(&hook_sup),
+                    force_missing_file_identity: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep_sup.entries[0].action, RecoverAction::Held);
+        assert_eq!(db.get_journal_entry(j_sup).unwrap().unwrap().state, "planned");
+    }
+
+    #[test]
+    fn review3_p1_move_rollback_holds_when_source_catalog_row_changed() {
+        let (_dir, db, src_root, _dst_root) = seed_env();
+        let data_a = b"MOVE-RB-A";
+        let data_b = b"MOVE-RB-B";
+        let (aid_a, _, fid_a, hash_a) = seed_file_record(&db, "hot", "mrb.jpg", data_a);
+        let (aid_b, cid_b, _, _) = seed_file_record(&db, "hot", "mrb_b.jpg", data_b);
+        fs::write(src_root.join("mrb.jpg"), data_a).unwrap();
+
+        let jid = insert_open_journal(
+            &db,
+            JournalOpType::Move,
+            JournalState::Planned,
+            Some(aid_a),
+            Some(fid_a),
+            Some(("hot", "mrb.jpg")),
+            Some(("archive", "mrb.jpg")),
+            &hash_a,
+            data_a.len() as i64,
+        );
+        // Update catalog row for fid_a to B while disk still has A -> rollback must Hold!
+        db.conn()
+            .execute(
+                "UPDATE files SET content_id = ?1, asset_id = ?2 WHERE id = ?3",
+                params![cid_b, aid_b, fid_a],
+            )
+            .unwrap();
+
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal(&req).unwrap();
+        assert_eq!(rep.entries[0].journal_id, jid);
+        assert_eq!(rep.entries[0].action, RecoverAction::Held);
+    }
+
+    #[test]
+    fn review3_p1_ingest_holds_when_external_source_missing_or_different_host() {
+        let (dir, db, _src_root, _dst_root) = seed_env();
+        db.upsert_host("h2", "OtherPC", "windows").unwrap();
+        let data = b"INGEST-EXT-DATA";
+        let hash = blake3::hash(data).to_hex().to_string();
+        let ext_path = dir.path().join("external_card.jpg");
+
+        // 1. Both external source and dst missing on same host -> MUST Hold!
+        let j_missing = insert_open_journal(
+            &db,
+            JournalOpType::Ingest,
+            JournalState::Verified,
+            None,
+            None,
+            None,
+            Some(("hot", "ing1.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+        db.conn()
+            .execute(
+                "UPDATE journal_history SET src_rel_path = ?1 WHERE id = ?2",
+                params![ext_path.to_str().unwrap(), j_missing],
+            )
+            .unwrap();
+
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal(&req).unwrap();
+        assert_eq!(rep.entries[0].journal_id, j_missing);
+        assert_eq!(rep.entries[0].action, RecoverAction::Held);
+
+        // 2. Different host ('h2') owning external source -> MUST Hold (even if file exists locally)!
+        fs::write(&ext_path, data).unwrap();
+        let j_other_host = db
+            .insert_journal_entry(&crate::repo::JournalEntryInput {
+                op_group_id: "grp-ing".to_string(),
+                op_type: JournalOpType::Ingest,
+                state: JournalState::Planned,
+                host_id: Some("h2".to_string()),
+                asset_id: None,
+                file_id: None,
+                src_storage_id: None,
+                src_rel_path: Some(ext_path.to_str().unwrap().to_string()),
+                dst_storage_id: Some("hot".to_string()),
+                dst_rel_path: Some("ing2.jpg".to_string()),
+                expected_algo: Some("blake3".to_string()),
+                expected_hash: Some(hash.clone()),
+                actual_hash: None,
+                byte_size: Some(data.len() as i64),
+                error_message: None,
+            })
+            .unwrap();
+        let rep2 = db.recover_journal(&req).unwrap();
+        assert_eq!(
+            rep2.entries
+                .iter()
+                .find(|e| e.journal_id == j_other_host)
+                .unwrap()
+                .action,
+            RecoverAction::Held
+        );
+
+        // 3. Same host ('h1') with intact external source and missing dst -> RolledBack!
+        // (j_missing now sees ext_path matching data)
+        assert_eq!(
+            rep2.entries
+                .iter()
+                .find(|e| e.journal_id == j_missing)
+                .unwrap()
+                .action,
+            RecoverAction::RolledBack
+        );
+    }
+
+    #[test]
+    fn review3_p2_scan_tmp_files_detects_v11_tmp_naming_and_protects_catalog_original() {
+        let (_dir, db, src_root, dst_root) = seed_env();
+        let data = b"ORIGINAL-FILE";
+        let _ = seed_file_record(&db, "hot", "original.jpg", data);
+        let orig_path = src_root.join("original.jpg");
+        fs::write(&orig_path, data).unwrap();
+
+        // Create an actual v11 tmp file `.wingpv-tmp-42-<uuid>` under archive/sub
+        let sub = dst_root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let v11_tmp = sub.join(".wingpv-tmp-42-0193f1a2-b3c4-7000-8000-123456789abc");
+        fs::write(&v11_tmp, b"partial-v11-tmp").unwrap();
+
+        // Even if an internal candidate points to `hot/original.jpg`, it MUST NOT be deleted!
+        let cand = {
+            let f = fs::File::open(&orig_path).unwrap();
+            OwnedTmpCandidate::from_open_file(None, "hot", "original.jpg", &f)
+        };
+        let cands = [cand];
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        req.scan_tmp_files = true;
+        req.cleanup_candidates = &cands;
+
+        let rep = db.recover_journal(&req).unwrap();
+        assert_eq!(rep.tmp_removed_count, 0);
+        assert_eq!(fs::read(&orig_path).unwrap(), data);
+        assert_eq!(fs::read(&v11_tmp).unwrap(), b"partial-v11-tmp");
+        assert!(rep
+            .retained_artifacts
+            .iter()
+            .any(|a| a.journal_id == Some(42) && a.path.contains(".wingpv-tmp-42-")));
+    }
+
+    #[test]
+    fn review3_p2_d7_d8_d9_reopen_matrix_and_two_connection_recovery() {
+        let (dir, db, src_root, dst_root) = seed_env();
+        let d_q = b"QUAR-DATA";
+        let d_qt = b"Q2T-DATA";
+        let d_r = b"REST-DATA";
+        let d_tr = b"TREST-DATA";
+        let (aq, _, fq, hq) = seed_file_record(&db, "hot", "q.jpg", d_q);
+        let (aqt, _, fqt, hqt) = seed_file_record(&db, "hot", "qt.jpg", d_qt);
+        let (ar, _, fr, hr) = seed_file_record(&db, "hot", "r.jpg", d_r);
+        let (atr, _, ftr, htr) = seed_file_record(&db, "hot", "tr.jpg", d_tr);
+
+        fs::write(src_root.join("q.jpg"), d_q).unwrap();
+        fs::write(src_root.join("qt.jpg"), d_qt).unwrap();
+        fs::write(src_root.join("r.jpg"), d_r).unwrap();
+        fs::write(src_root.join("tr.jpg"), d_tr).unwrap();
+
+        let jq = insert_open_journal(
+            &db,
+            JournalOpType::Quarantine,
+            JournalState::Copied,
+            Some(aq),
+            Some(fq),
+            Some(("hot", "q.jpg")),
+            Some(("archive", ".q/q.jpg")),
+            &hq,
+            d_q.len() as i64,
+        );
+        let jqt = insert_open_journal(
+            &db,
+            JournalOpType::QuarantineToTrash,
+            JournalState::Planned,
+            Some(aqt),
+            Some(fqt),
+            Some(("hot", "qt.jpg")),
+            Some(("archive", ".t/qt.jpg")),
+            &hqt,
+            d_qt.len() as i64,
+        );
+        let jr = insert_open_journal(
+            &db,
+            JournalOpType::Restore,
+            JournalState::Planned,
+            Some(ar),
+            Some(fr),
+            Some(("hot", "r.jpg")),
+            Some(("archive", "restored/r.jpg")),
+            &hr,
+            d_r.len() as i64,
+        );
+        let jtr = insert_open_journal(
+            &db,
+            JournalOpType::TrashRestore,
+            JournalState::Verified,
+            Some(atr),
+            Some(ftr),
+            Some(("hot", "tr.jpg")),
+            Some(("archive", "restored/tr.jpg")),
+            &htr,
+            d_tr.len() as i64,
+        );
+        // Close DB (simulate crash without cleanup) and reopen via 2 separate connections.
+        drop(db);
+
+        let db_path = dir.path().join("v11.db");
+        let conn1 = V11Database::open(&db_path).unwrap();
+        let conn2 = V11Database::open(&db_path).unwrap();
+
+        // Recover with limit=2 first (partial recovery), then finish with conn2.
+        let mut req_part = RecoverRequest::new("h1");
+        req_part.dry_run = false;
+        req_part.limit = Some(2);
+        let rep1 = conn1.recover_journal(&req_part).unwrap();
+        assert_eq!(rep1.entries.len(), 2);
+
+        let mut req_all = RecoverRequest::new("h1");
+        req_all.dry_run = false;
+        let rep2 = conn2.recover_journal(&req_all).unwrap();
+        let _ = rep2;
+
+        // Verify expected states: jq/jqt/jr rolled back, jtr (verified) held for D9 review.
+        assert_eq!(conn1.get_journal_entry(jq).unwrap().unwrap().state, "rolled_back");
+        assert_eq!(conn1.get_journal_entry(jqt).unwrap().unwrap().state, "rolled_back");
+        assert_eq!(conn1.get_journal_entry(jr).unwrap().unwrap().state, "rolled_back");
+        assert_eq!(conn1.get_journal_entry(jtr).unwrap().unwrap().state, "verified");
+        assert!(!conn1.check_migration_readiness().unwrap().ready);
+        let _ = dst_root;
+    }
+
+    #[test]
+    fn review3_p1_parent_junction_outside_root_is_held_even_when_file_missing() {
+        let (dir, db, src_root, dst_root) = seed_env();
+        let data = b"JUNCTION-DATA";
+        let (aid, _, fid, hash) = seed_file_record(&db, "hot", "sub/x.jpg", data);
+        fs::create_dir_all(dst_root.join("sub")).unwrap();
+        fs::write(dst_root.join("sub/x.jpg"), data).unwrap();
+
+        let outside = dir.path().join("outside_empty");
+        fs::create_dir_all(&outside).unwrap();
+        let sub_link = src_root.join("sub");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                sub_link.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &sub_link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+
+        if !linked {
+            return;
+        }
+
+        let jid = insert_open_journal(
+            &db,
+            JournalOpType::Move,
+            JournalState::Verified,
+            Some(aid),
+            Some(fid),
+            Some(("hot", "sub/x.jpg")),
+            Some(("archive", "sub/x.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal(&req).unwrap();
+        assert_eq!(rep.entries[0].journal_id, jid);
+        assert_eq!(rep.entries[0].action, RecoverAction::Held);
         assert!(!rep.readiness_after.ready);
     }
 }
