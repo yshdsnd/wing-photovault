@@ -683,11 +683,10 @@ fn check_same_physical_file_for_backup(
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn verify_move_source_catalog_row(
+fn verify_source_catalog_row(
     conn: &rusqlite::Connection,
     row: &JournalRow,
-) -> DbResult<Result<(i64, i64, Option<i64>), String>> {
+) -> DbResult<Result<(), String>> {
     let (Some(src_st), Some(src_rel), Some(file_id), Some(exp_algo), Some(exp_hash)) = (
         row.src_storage_id.as_deref(),
         row.src_rel_path.as_deref(),
@@ -696,7 +695,7 @@ fn verify_move_source_catalog_row(
         row.expected_hash.as_deref(),
     ) else {
         return Ok(Err(
-            "missing source storage/path/hash metadata or file_id for move".to_string(),
+            "missing source storage/path/hash metadata or file_id".to_string(),
         ));
     };
     #[allow(clippy::type_complexity)]
@@ -727,7 +726,7 @@ fn verify_move_source_catalog_row(
             },
         )
         .optional()?;
-    let Some((Some(src_cid), src_aid, cur_src_st, cur_src_rel, cur_algo, cur_hash)) = src_file
+    let Some((Some(_), src_aid, cur_src_st, cur_src_rel, cur_algo, cur_hash)) = src_file
     else {
         return Ok(Err(format!(
             "source file #{file_id} missing or has NULL content_id"
@@ -745,7 +744,7 @@ fn verify_move_source_catalog_row(
             "source file #{file_id} catalog row no longer matches journal entry (storage/path/asset_id/content hash changed); holding"
         )));
     }
-    Ok(Ok((file_id, src_cid, src_aid)))
+    Ok(Ok(()))
 }
 
 fn dst_has_matching_catalog_file(
@@ -845,7 +844,7 @@ fn plan_entry_recovery(
                 ),
             }),
             (Some(EntityObservation::Matched { .. }), Some(EntityObservation::Missing)) => {
-                if let Err(reason) = verify_move_source_catalog_row(&db.conn, row)? {
+                if let Err(reason) = verify_source_catalog_row(&db.conn, row)? {
                     return Ok(PlannedDecision::Hold { reason });
                 }
                 Ok(PlannedDecision::RollBack {
@@ -956,15 +955,14 @@ fn plan_entry_recovery(
                     _ => false,
                 };
                 if !has_retained {
-                    if matches!(
-                        op,
-                        JournalOpType::QuarantineToTrash
-                            | JournalOpType::TrashRestore
-                            | JournalOpType::Restore
-                    ) {
-                        if let Err(reason) = verify_d9_source_retained(db, row, op)? {
-                            return Ok(PlannedDecision::Hold { reason });
+                    let source = match op {
+                        JournalOpType::TrashPut | JournalOpType::Quarantine => {
+                            verify_source_catalog_row(&db.conn, row)?
                         }
+                        _ => verify_d9_source_retained(db, row, op)?,
+                    };
+                    if let Err(reason) = source {
+                        return Ok(PlannedDecision::Hold { reason });
                     }
                     return Ok(PlannedDecision::RollBack {
                         reason: format!(
@@ -1087,6 +1085,19 @@ fn verify_d9_source_retained(
         return Ok(Err(format!(
             "retained event_id={event_id} storage mismatch between retained ('{}') and retention_history ('{}'); holding",
             active.storage_id, active.original_storage
+        )));
+    }
+    // ActiveRetentionRow exposes retained.held_path, not the historical path.
+    let history_matches: bool = db.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM retention_history
+                       WHERE event_id = ?1 AND held_path = ?2 AND outcome IS NULL)",
+        params![event_id, row.src_rel_path],
+        |r| r.get(0),
+    )?;
+    if !history_matches {
+        return Ok(Err(format!(
+            "retention_history.held_path for event_id={event_id} does not match journal source {:?}; holding",
+            row.src_rel_path
         )));
     }
     if Some(active.storage_id.as_str()) != row.src_storage_id.as_deref()
@@ -3788,6 +3799,156 @@ mod tests {
         assert_eq!(rep.entries[0].journal_id, jid);
         assert_eq!(rep.entries[0].action, RecoverAction::Held);
         assert!(!rep.readiness_after.ready);
+    }
+
+    fn assert_d9_held(db: &V11Database, jid: i64) {
+        let journal = || {
+            db.conn()
+                .query_row(
+                    "SELECT h.*, p.* FROM journal_history h JOIN journal_pending p USING(id)
+                     WHERE h.id = ?1",
+                    [jid],
+                    |row| {
+                        (0..row.as_ref().column_count())
+                            .map(|i| row.get(i))
+                            .collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()
+                    },
+                )
+                .unwrap()
+        };
+        let before = journal();
+        for dry_run in [true, false] {
+            let mut req = RecoverRequest::new("h1");
+            req.dry_run = dry_run;
+            let rep = db.recover_journal(&req).unwrap();
+            assert_eq!(rep.entries.len(), 1);
+            assert_eq!(rep.entries[0].journal_id, jid);
+            assert_eq!(
+                rep.entries[0].action,
+                RecoverAction::Held,
+                "{:?}",
+                rep.entries[0]
+            );
+            assert!(!rep.readiness_after.ready);
+            assert_eq!(journal(), before);
+        }
+    }
+
+    fn assert_d9_rollback(db: &V11Database, jid: i64) {
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal(&req).unwrap();
+        assert_eq!(rep.entries[0].journal_id, jid);
+        assert_eq!(rep.entries[0].action, RecoverAction::RolledBack);
+        assert!(rep.readiness_after.ready);
+    }
+
+    #[test]
+    fn issue95_d9_history_path_mismatch_holds() {
+        for (op, kind, dst) in [
+            (JournalOpType::TrashDelete, RetentionKind::Trash, ".t/a.jpg"),
+            (
+                JournalOpType::TrashRestore,
+                RetentionKind::Trash,
+                "restored.jpg",
+            ),
+            (
+                JournalOpType::Restore,
+                RetentionKind::Quarantine,
+                "restored.jpg",
+            ),
+            (
+                JournalOpType::QuarantineToTrash,
+                RetentionKind::Quarantine,
+                ".trash/a.jpg",
+            ),
+        ] {
+            let (_dir, db, root, _) = seed_env();
+            let (aid, _, fid, hash) = seed_file_record(&db, "hot", "a.jpg", b"AAAA");
+            fs::write(root.join("a.jpg"), b"AAAA").unwrap();
+            let held = ".t/a.jpg";
+            let event = seed_retained_via_d9(&db, fid, kind, held);
+            let key = if op == JournalOpType::QuarantineToTrash {
+                "source_event_id"
+            } else {
+                "event_id"
+            };
+            let meta = serde_json::json!({"op": op.as_str(), (key): event});
+            let jid = insert_open_journal_with_msg(
+                &db,
+                op,
+                JournalState::Planned,
+                Some(aid),
+                None,
+                Some(("hot", held)),
+                Some(("hot", dst)),
+                &hash,
+                4,
+                Some(format!("d9_recovery={meta}")),
+            );
+            let set_path = |path: &str| {
+                assert_eq!(
+                    db.conn()
+                        .execute(
+                            "UPDATE retention_history SET held_path=?1 WHERE event_id=?2",
+                            params![path, event],
+                        )
+                        .unwrap(),
+                    1
+                );
+            };
+            set_path(".t/other.jpg");
+            let history = db.get_retention_history(event).unwrap().unwrap();
+            let active = db.get_active_retention(event).unwrap().unwrap();
+            assert_d9_held(&db, jid);
+            assert_eq!(db.get_retention_history(event).unwrap().unwrap(), history);
+            assert_eq!(db.get_active_retention(event).unwrap().unwrap(), active);
+            assert_eq!(fs::read(root.join(held)).unwrap(), b"AAAA");
+            assert!(!root.join(".t/other.jpg").exists());
+            if dst != held {
+                assert!(!root.join(dst).exists());
+            }
+            set_path(held);
+            assert_d9_rollback(&db, jid);
+        }
+    }
+
+    #[test]
+    fn issue95_d9_source_catalog_mismatch_holds() {
+        for op in [JournalOpType::TrashPut, JournalOpType::Quarantine] {
+            let (_dir, db, root, _) = seed_env();
+            let (aid, cid, fid, hash) = seed_file_record(&db, "hot", "a.jpg", b"AAAA");
+            let (other_aid, other_cid, _, _) = seed_file_record(&db, "hot", "b.jpg", b"BBBB");
+            fs::write(root.join("a.jpg"), b"AAAA").unwrap();
+            let jid = insert_open_journal(
+                &db,
+                op,
+                JournalState::Planned,
+                Some(aid),
+                Some(fid),
+                Some(("hot", "a.jpg")),
+                Some(("hot", ".t/a.jpg")),
+                &hash,
+                4,
+            );
+            let set_source = |content: i64, asset: i64| {
+                assert_eq!(
+                    db.conn()
+                        .execute(
+                            "UPDATE files SET content_id=?1, asset_id=?2 WHERE id=?3",
+                            params![content, asset, fid],
+                        )
+                        .unwrap(),
+                    1
+                );
+            };
+            set_source(other_cid, other_aid);
+            assert_d9_held(&db, jid);
+            assert_eq!(fs::read(root.join("a.jpg")).unwrap(), b"AAAA");
+            assert!(!root.join(".t/a.jpg").exists());
+            set_source(cid, aid);
+            assert_d9_rollback(&db, jid);
+        }
     }
 
     #[test]
