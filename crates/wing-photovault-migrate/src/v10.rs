@@ -322,8 +322,21 @@ struct V10AutoIndexSig {
     columns: Vec<V10IndexColSig>,
 }
 
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Clone)]
+struct V10ForeignKeyColumn {
+    seq: i64,
+    parent: String,
+    from: String,
+    to: Option<String>,
+    on_update: String,
+    on_delete: String,
+}
+
+type V10ForeignKey = Vec<V10ForeignKeyColumn>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct V10SchemaSig {
+    foreign_keys: BTreeMap<String, Vec<V10ForeignKey>>,
     tables: BTreeMap<String, Vec<V10ColSig>>,
     indexes: BTreeMap<String, V10IndexSig>,
     auto_indexes: BTreeMap<String, Vec<V10AutoIndexSig>>,
@@ -366,6 +379,7 @@ fn snapshot_v10_schema(conn: &Connection) -> Result<V10SchemaSig, rusqlite::Erro
         }
     }
 
+    let mut foreign_keys = BTreeMap::new();
     let mut tables = BTreeMap::new();
     let mut index_meta: BTreeMap<String, (String, i64, String, i64)> = BTreeMap::new();
     let mut auto_indexes: BTreeMap<String, Vec<V10AutoIndexSig>> = BTreeMap::new();
@@ -383,6 +397,30 @@ fn snapshot_v10_schema(conn: &Connection) -> Result<V10SchemaSig, rusqlite::Erro
             });
         }
         tables.insert(t.clone(), cols);
+
+        // SQLite assigns ids by declaration order. Preserve composite key grouping
+        // and column order, then compare the constraints as a multiset.
+        let mut keys = BTreeMap::<i64, V10ForeignKey>::new();
+        let mut stmt = conn.prepare(&format!("PRAGMA foreign_key_list({q})"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            keys.entry(r.get(0)?)
+                .or_default()
+                .push(V10ForeignKeyColumn {
+                    seq: r.get(1)?,
+                    parent: r.get(2)?,
+                    from: r.get(3)?,
+                    to: r.get(4)?,
+                    on_update: r.get(5)?,
+                    on_delete: r.get(6)?,
+                });
+        }
+        let mut keys: Vec<_> = keys.into_values().collect();
+        for key in &mut keys {
+            key.sort();
+        }
+        keys.sort();
+        foreign_keys.insert(t.clone(), keys);
 
         let mut table_autos = Vec::new();
         let mut il_stmt = conn.prepare(&format!("PRAGMA index_list({q})"))?;
@@ -456,6 +494,7 @@ fn snapshot_v10_schema(conn: &Connection) -> Result<V10SchemaSig, rusqlite::Erro
     views.sort();
     triggers.sort();
     Ok(V10SchemaSig {
+        foreign_keys,
         tables,
         indexes,
         auto_indexes,
@@ -483,7 +522,7 @@ fn expected_v10_schema() -> &'static V10SchemaSig {
 /// - corrupted databases (`PRAGMA integrity_check`)
 /// - prototype `1001..=1003`, `v11` (`user_version=11`), or any unknown `user_version != 0`
 /// - missing/incomplete/extra `schema_migrations` history (must be exact `1..=10`)
-/// - unexpected tables, columns, views, triggers, or missing indexes
+/// - unexpected tables, columns, foreign keys, views, triggers, or missing indexes
 /// - any `PRAGMA foreign_key_check` violation
 /// - any unfinished operation in `operation_journal`
 pub fn validate_v10_source(conn: &Connection) -> MigrationResult<()> {
@@ -606,6 +645,14 @@ pub fn validate_v10_source(conn: &Connection) -> MigrationResult<()> {
                 )),
             ));
         };
+        if actual.foreign_keys.get(name) != expected.foreign_keys.get(name) {
+            return Err(MigrationError::new(
+                stage,
+                MigrationErrorKind::UnsupportedSourceSchema(format!(
+                    "table '{name}' foreign keys do not match canonical v10 schema"
+                )),
+            ));
+        }
         if act_cols != exp_cols {
             return Err(MigrationError::new(
                 stage,
