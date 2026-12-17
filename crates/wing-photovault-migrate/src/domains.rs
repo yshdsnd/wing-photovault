@@ -1,9 +1,6 @@
 //! Extensible per-domain v10 -> v11 converters and verifiers.
 //!
-//! Covers integrated D2, D3a, D3b, D4, D5, D6, D7, D8, and D10a domains, plus explicit
-//! fail-closed gates for pending domains (D9 retention #71, D10b recover #72) so unsupported
-//! data is NEVER silently dropped or reported as migrated.
-
+mod retention;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,26 +64,15 @@ pub trait MigrationDomain: Send + Sync {
     fn verify(&self, ctx: &VerifyContext<'_>) -> MigrationResult<Vec<String>>;
 }
 
-/// Return the default ordered list of migration domains for D11a.
-///
-/// Order respects foreign-key dependencies:
-/// 1. D9 Retention fail-closed gate (rejects unsupported retention rows early)
-/// 2. D2 Meta (`source_migrations`, `catalog_meta`)
-/// 3. D3a Storage & Hosts (`storage_config`, `legacy_location`, `hosts`, `storage_mounts`)
-/// 4. D4 Contents & Assets (`contents`, `assets`, `asset_contents`, `asset_redirects`)
-/// 5. D7 Scan Runs & Files (`scan_runs`, `files`) + D8 transfer metadata columns
-/// 6. D5 Metadata (`content_metadata`, `chosen`, `metadata_overrides`, `assets.captured_offset_minutes`)
-/// 7. D6 Summary Cache discard & curation check
-/// 8. D10a Operation Journal (`journal_history`, `journal_pending`)
-/// 9. D2 Sequences (`sqlite_sequence` high-water marks)
-/// 10. D10b Recover pending gate (informational; unfinished ops already rejected in ValidateSource)
+/// Preserve dependency order. Files and active retention require the membership
+/// built by D4. D5 chooses representatives after both domains are populated.
 pub fn default_domains() -> Vec<Box<dyn MigrationDomain>> {
     vec![
-        Box::new(D9RetentionGateDomain),
         Box::new(D2MetaDomain),
         Box::new(D3aStorageDomain),
         Box::new(D4AssetsDomain),
         Box::new(D7D8ScanFilesDomain),
+        Box::new(retention::Retention),
         Box::new(D5MetadataDomain),
         Box::new(D6CurationCacheDomain),
         Box::new(D10aJournalDomain),
@@ -194,82 +180,6 @@ fn verify_err(domain: &str, reason: impl Into<String>) -> MigrationError {
             reason: reason.into(),
         },
     )
-}
-
-// ---------------------------------------------------------------------------
-// D9 Retention Gate (Pending #71)
-// ---------------------------------------------------------------------------
-
-struct D9RetentionGateDomain;
-
-impl MigrationDomain for D9RetentionGateDomain {
-    fn id(&self) -> &'static str {
-        "D9_retention"
-    }
-
-    fn label(&self) -> &'static str {
-        "Retention (trash_records / quarantine_records -> retention_history / retained)"
-    }
-
-    fn status(&self) -> DomainStatus {
-        DomainStatus::PendingGate {
-            issue: "#71 / #74".to_string(),
-            reason: "D9 retention conversion is not yet integrated on develop/v11; fails closed if any trash_records or quarantine_records exist".to_string(),
-        }
-    }
-
-    fn convert(&self, ctx: &mut ConvertContext<'_>) -> MigrationResult<(u64, Vec<String>)> {
-        let stage = MigrationStage::ConvertDomains;
-        let trash_count: i64 = ctx
-            .src
-            .query_row("SELECT COUNT(*) FROM trash_records", [], |r| r.get(0))
-            .map_err(map_sqlite(stage))?;
-        let quarantine_count: i64 = ctx
-            .src
-            .query_row("SELECT COUNT(*) FROM quarantine_records", [], |r| r.get(0))
-            .map_err(map_sqlite(stage))?;
-
-        let trash_seq = read_sqlite_sequence_opt(ctx.src, "trash_records", stage)?.unwrap_or(0);
-        let quarantine_seq =
-            read_sqlite_sequence_opt(ctx.src, "quarantine_records", stage)?.unwrap_or(0);
-        let has_retention_seq = i64::from(trash_seq > 0) + i64::from(quarantine_seq > 0);
-
-        if trash_count > 0 || quarantine_count > 0 || has_retention_seq > 0 {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnsupportedDomain {
-                    domain: self.id().to_string(),
-                    reason: format!(
-                        "source contains unsupported D9 retention state (trash_records={trash_count}, quarantine_records={quarantine_count}, retention_sequences={has_retention_seq}); refusing to drop or treat as migrated until D9 (#71) / D11b (#74) is integrated"
-                    ),
-                },
-            ));
-        }
-
-        Ok((
-            0,
-            vec!["verified 0 rows in trash_records and quarantine_records (D9 pending)".to_string()],
-        ))
-    }
-
-    fn verify(&self, ctx: &VerifyContext<'_>) -> MigrationResult<Vec<String>> {
-        let stage = MigrationStage::VerifyTarget;
-        let hist: i64 = ctx
-            .dst
-            .query_row("SELECT COUNT(*) FROM retention_history", [], |r| r.get(0))
-            .map_err(map_sqlite(stage))?;
-        let ret: i64 = ctx
-            .dst
-            .query_row("SELECT COUNT(*) FROM retained", [], |r| r.get(0))
-            .map_err(map_sqlite(stage))?;
-        if hist != 0 || ret != 0 {
-            return Err(verify_err(
-                self.id(),
-                format!("expected 0 retention rows while D9 is pending, found history={hist}, retained={ret}"),
-            ));
-        }
-        Ok(vec!["retention_history=0, retained=0".to_string()])
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -821,6 +731,8 @@ impl MigrationDomain for D4AssetsDomain {
                 .prepare(
                     "SELECT id, asset_id, content_id FROM files
                      WHERE asset_id IS NOT NULL AND content_id IS NOT NULL
+                     UNION ALL SELECT id,asset_id,content_id FROM trash_records WHERE status='trashed' AND asset_id IS NOT NULL AND content_id IS NOT NULL
+                     UNION ALL SELECT id,asset_id,content_id FROM quarantine_records WHERE status='quarantined' AND asset_id IS NOT NULL
                      ORDER BY id ASC",
                 )
                 .map_err(map_sqlite(stage))?;
@@ -2003,7 +1915,7 @@ impl MigrationDomain for D2SequenceDomain {
 }
 
 // ---------------------------------------------------------------------------
-// D10b Recover Gate (Pending #72)
+// D10b source gate. The cutover controller checks v11 readiness separately.
 // ---------------------------------------------------------------------------
 
 struct D10bRecoverGateDomain;
@@ -2018,10 +1930,7 @@ impl MigrationDomain for D10bRecoverGateDomain {
     }
 
     fn status(&self) -> DomainStatus {
-        DomainStatus::PendingGate {
-            issue: "#72 / #74".to_string(),
-            reason: "D10b recover integration is pending; unfinished operations are rejected at ValidateSource".to_string(),
-        }
+        DomainStatus::Implemented
     }
 
     fn convert(&self, _ctx: &mut ConvertContext<'_>) -> MigrationResult<(u64, Vec<String>)> {
@@ -2029,6 +1938,6 @@ impl MigrationDomain for D10bRecoverGateDomain {
     }
 
     fn verify(&self, _ctx: &VerifyContext<'_>) -> MigrationResult<Vec<String>> {
-        Ok(vec!["D10b pending gate acknowledged".to_string()])
+        Ok(vec!["unfinished operations rejected".to_string()])
     }
 }

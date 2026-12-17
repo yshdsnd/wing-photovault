@@ -1340,6 +1340,7 @@ dependencies = [
  "chrono",
  "clap",
  "rusqlite",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",

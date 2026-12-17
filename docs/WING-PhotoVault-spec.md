@@ -1,5 +1,7 @@
 # WING PhotoVault プロジェクト仕様書
 
+> 開発版の独立ツール wingpv-migrate と wingpv-cutover の操作、照合範囲、書込再開条件は [D11b の切替・復帰手順](d11b-cutover.md) を参照。
+
 > Phase 5 D工程の製品方針は [ADR 0012](adr/0012-v11-cutover.md) と [Schema v11設計契約](schema-v11.md) に従う。本体はv11専用、v10の読み取りと別ファイルへの変換は独立ツールが担当する。現行運用版はv10。
 
 - Version: 0.2.0-draft

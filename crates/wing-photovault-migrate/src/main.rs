@@ -37,6 +37,10 @@ struct Cli {
     #[arg(short = 'n', long)]
     dry_run: bool,
 
+    /// Confirmed Asset merge old_id:final_id (repeat for multiple sources).
+    #[arg(long, value_parser = wing_photovault_migrate::parse_merge)]
+    merge: Vec<(i64, i64)>,
+
     /// Additional minimum free space reserve (in bytes) required on the output volume.
     #[arg(long, default_value_t = 0)]
     min_free_bytes: u64,
@@ -65,6 +69,7 @@ fn main() -> ExitCode {
 
     let mut options = MigrationOptions::new(cli.src, cli.dst);
     options.dry_run = cli.dry_run;
+    options.merges = cli.merge;
     options.min_free_bytes = cli.min_free_bytes;
 
     let mut hooks = MigrationHooks::default();
