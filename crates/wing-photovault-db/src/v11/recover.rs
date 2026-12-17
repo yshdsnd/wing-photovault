@@ -673,11 +673,17 @@ fn plan_entry_recovery(
     }
 }
 
-fn ensure_still_open_expected_in_tx(
+enum EntryPrecondition {
+    Ready,
+    StateChanged(String),
+    ReferenceMismatch(String),
+}
+
+fn check_entry_still_consistent_in_tx(
     tx: &Transaction<'_>,
     journal_id: i64,
     expected_state: &str,
-) -> DbResult<bool> {
+) -> DbResult<EntryPrecondition> {
     let cur: Option<String> = tx
         .query_row(
             "SELECT state FROM journal_history WHERE id = ?1",
@@ -685,7 +691,93 @@ fn ensure_still_open_expected_in_tx(
             |r| r.get(0),
         )
         .optional()?;
-    Ok(cur.as_deref() == Some(expected_state))
+    let Some(cur_state) = cur else {
+        return Ok(EntryPrecondition::StateChanged("missing".to_string()));
+    };
+    if cur_state != expected_state {
+        return Ok(EntryPrecondition::StateChanged(cur_state));
+    }
+
+    #[allow(clippy::type_complexity)]
+    let paired: Option<(
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    )> = tx
+        .query_row(
+            "SELECT h.host_id, p.host_id,
+                    h.asset_id, p.asset_id,
+                    h.file_id, p.file_id,
+                    h.src_storage_id, sc_src.storage_key, p.src_key,
+                    h.dst_storage_id, sc_dst.storage_key, p.dst_key
+             FROM journal_history h
+             JOIN journal_pending p ON p.id = h.id
+             LEFT JOIN storage_config sc_src ON sc_src.id = h.src_storage_id
+             LEFT JOIN storage_config sc_dst ON sc_dst.id = h.dst_storage_id
+             WHERE h.id = ?1",
+            params![journal_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        h_host,
+        p_host,
+        h_asset,
+        p_asset,
+        h_file,
+        p_file,
+        h_src_id,
+        h_src_key,
+        p_src_key,
+        h_dst_id,
+        h_dst_key,
+        p_dst_key,
+    )) = paired
+    else {
+        return Ok(EntryPrecondition::ReferenceMismatch(
+            "journal_pending row disappeared before terminal transition; holding".to_string(),
+        ));
+    };
+
+    if h_host != p_host
+        || h_asset != p_asset
+        || h_file != p_file
+        || h_src_id.is_some() != p_src_key.is_some()
+        || h_src_key != p_src_key
+        || h_dst_id.is_some() != p_dst_key.is_some()
+        || h_dst_key != p_dst_key
+    {
+        return Ok(EntryPrecondition::ReferenceMismatch(
+            "journal_history/journal_pending reference mismatch detected right before commit; preserving both rows and holding".to_string(),
+        ));
+    }
+
+    Ok(EntryPrecondition::Ready)
 }
 
 fn apply_finalize_move_commit(
@@ -694,32 +786,35 @@ fn apply_finalize_move_commit(
     observed_hash: &str,
 ) -> DbResult<(RecoverAction, String, String)> {
     let now = now_utc_ns()?;
-    let (Some(dst_st), Some(dst_rel), Some(file_id)) = (
+    let (Some(src_st), Some(src_rel), Some(dst_st), Some(dst_rel), Some(file_id), Some(exp_algo), Some(exp_hash)) = (
+        row.src_storage_id.as_deref(),
+        row.src_rel_path.as_deref(),
         row.dst_storage_id.as_deref(),
         row.dst_rel_path.as_deref(),
         row.file_id,
+        row.expected_algo.as_deref(),
+        row.expected_hash.as_deref(),
     ) else {
         return Ok((
             RecoverAction::Held,
             row.state.clone(),
-            "missing dst_storage_id, dst_rel_path, or file_id for move finalization".to_string(),
+            "missing source/destination/hash metadata or file_id for move finalization".to_string(),
         ));
     };
 
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
-    if !ensure_still_open_expected_in_tx(&tx, row.id, &row.state)? {
-        let cur: String = tx
-            .query_row(
-                "SELECT state FROM journal_history WHERE id = ?1",
-                params![row.id],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| "unknown".to_string());
-        return Ok((
-            RecoverAction::SkippedAlreadyChanged,
-            cur,
-            "journal entry state changed concurrently before recovery commit".to_string(),
-        ));
+    match check_entry_still_consistent_in_tx(&tx, row.id, &row.state)? {
+        EntryPrecondition::Ready => {}
+        EntryPrecondition::StateChanged(cur) => {
+            return Ok((
+                RecoverAction::SkippedAlreadyChanged,
+                cur,
+                "journal entry state changed concurrently before recovery commit".to_string(),
+            ));
+        }
+        EntryPrecondition::ReferenceMismatch(reason) => {
+            return Ok((RecoverAction::Held, row.state.clone(), reason));
+        }
     }
 
     let Some(dst_sk): Option<i64> = tx
@@ -737,20 +832,57 @@ fn apply_finalize_move_commit(
         ));
     };
 
-    let src_file: Option<(Option<i64>, Option<i64>)> = tx
+    #[allow(clippy::type_complexity)]
+    let src_file: Option<(
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    )> = tx
         .query_row(
-            "SELECT content_id, asset_id FROM files WHERE id = ?1",
+            "SELECT f.content_id, f.asset_id, sc.id, f.rel_path, c.hash_algo, c.hash_hex
+             FROM files f
+             JOIN storage_config sc ON sc.storage_key = f.storage_key
+             LEFT JOIN contents c ON c.id = f.content_id
+             WHERE f.id = ?1",
             params![file_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((Some(src_cid), src_aid)) = src_file else {
+    let Some((Some(src_cid), src_aid, cur_src_st, cur_src_rel, cur_algo, cur_hash)) = src_file else {
         return Ok((
             RecoverAction::Held,
             row.state.clone(),
             format!("source file #{file_id} missing or has NULL content_id"),
         ));
     };
+    if cur_src_st != src_st
+        || cur_src_rel != src_rel
+        || src_aid != row.asset_id
+        || !cur_algo
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(exp_algo))
+        || cur_hash.as_deref() != Some(exp_hash)
+    {
+        return Ok((
+            RecoverAction::Held,
+            row.state.clone(),
+            format!(
+                "source file #{file_id} catalog row no longer matches journal entry (storage/path/asset_id/content hash changed); holding"
+            ),
+        ));
+    }
 
     let reserved_by_retained: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM retained WHERE storage_key = ?1 AND held_path = ?2)",
@@ -854,19 +986,18 @@ fn apply_finalize_copy_commit(
     };
 
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
-    if !ensure_still_open_expected_in_tx(&tx, row.id, &row.state)? {
-        let cur: String = tx
-            .query_row(
-                "SELECT state FROM journal_history WHERE id = ?1",
-                params![row.id],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| "unknown".to_string());
-        return Ok((
-            RecoverAction::SkippedAlreadyChanged,
-            cur,
-            "journal entry state changed concurrently before recovery commit".to_string(),
-        ));
+    match check_entry_still_consistent_in_tx(&tx, row.id, &row.state)? {
+        EntryPrecondition::Ready => {}
+        EntryPrecondition::StateChanged(cur) => {
+            return Ok((
+                RecoverAction::SkippedAlreadyChanged,
+                cur,
+                "journal entry state changed concurrently before recovery commit".to_string(),
+            ));
+        }
+        EntryPrecondition::ReferenceMismatch(reason) => {
+            return Ok((RecoverAction::Held, row.state.clone(), reason));
+        }
     }
 
     let Some(dst_sk): Option<i64> = tx
@@ -899,6 +1030,33 @@ fn apply_finalize_copy_commit(
         ));
     };
 
+    let reserved_by_retained: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM retained WHERE storage_key = ?1 AND held_path = ?2)",
+        params![dst_sk, dst_rel],
+        |r| r.get(0),
+    )?;
+    if reserved_by_retained {
+        return Ok((
+            RecoverAction::Held,
+            row.state.clone(),
+            format!("destination '{dst_st}:{dst_rel}' is reserved by an active retained entry"),
+        ));
+    }
+
+    let target_role = if JournalOpType::parse_str(&row.op_type) == Some(JournalOpType::Backup) {
+        "backup"
+    } else {
+        "original"
+    };
+    let asset_id: Option<i64> = tx
+        .query_row(
+            "SELECT asset_id FROM asset_contents WHERE content_id = ?1",
+            params![content_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .or(row.asset_id);
+
     let existing_dst: Option<(i64, Option<i64>)> = tx
         .query_row(
             "SELECT id, content_id FROM files WHERE storage_key = ?1 AND rel_path = ?2",
@@ -928,19 +1086,18 @@ fn apply_finalize_copy_commit(
         }
         Some((dst_fid, Some(_))) => {
             tx.execute(
-                "UPDATE files SET presence = 'present', updated_at = ?1, last_seen_at = ?1, last_verified_at = ?1 WHERE id = ?2",
-                params![now, dst_fid],
+                "UPDATE files
+                 SET asset_id = COALESCE(?1, asset_id),
+                     role = ?2,
+                     presence = 'present',
+                     updated_at = ?3,
+                     last_seen_at = ?3,
+                     last_verified_at = ?3
+                 WHERE id = ?4",
+                params![asset_id, target_role, now, dst_fid],
             )?;
         }
         None => {
-            let asset_id: Option<i64> = tx
-                .query_row(
-                    "SELECT asset_id FROM asset_contents WHERE content_id = ?1",
-                    params![content_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .or(row.asset_id);
             let (file_name, file_stem, ext) = split_rel_path_parts(dst_rel);
             let mtime_ns = row.file_id.and_then(|fid| {
                 tx.query_row("SELECT mtime_ns FROM files WHERE id = ?1", params![fid], |r| r.get::<_, i64>(0))
@@ -950,7 +1107,7 @@ fn apply_finalize_copy_commit(
                 "INSERT INTO files (
                     storage_key, rel_path, file_name, file_stem, ext, byte_size, mtime_ns,
                     content_id, asset_id, role, presence, created_at, updated_at, last_seen_at, last_verified_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'original', 'present', ?10, ?10, ?10, ?10)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'present', ?11, ?11, ?11, ?11)",
                 params![
                     dst_sk,
                     dst_rel,
@@ -961,6 +1118,7 @@ fn apply_finalize_copy_commit(
                     mtime_ns,
                     content_id,
                     asset_id,
+                    target_role,
                     now
                 ],
             )?;
@@ -993,19 +1151,18 @@ fn apply_terminal_transition(
 ) -> DbResult<(RecoverAction, String, String)> {
     let now = now_utc_ns()?;
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
-    if !ensure_still_open_expected_in_tx(&tx, row.id, &row.state)? {
-        let cur: String = tx
-            .query_row(
-                "SELECT state FROM journal_history WHERE id = ?1",
-                params![row.id],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| "unknown".to_string());
-        return Ok((
-            RecoverAction::SkippedAlreadyChanged,
-            cur,
-            "journal entry state changed concurrently before recovery transition".to_string(),
-        ));
+    match check_entry_still_consistent_in_tx(&tx, row.id, &row.state)? {
+        EntryPrecondition::Ready => {}
+        EntryPrecondition::StateChanged(cur) => {
+            return Ok((
+                RecoverAction::SkippedAlreadyChanged,
+                cur,
+                "journal entry state changed concurrently before recovery transition".to_string(),
+            ));
+        }
+        EntryPrecondition::ReferenceMismatch(reason) => {
+            return Ok((RecoverAction::Held, row.state.clone(), reason));
+        }
     }
     transition_journal_state_in_tx(&tx, row.id, target_state, None, Some(reason), now)?;
     tx.commit()?;
@@ -1968,6 +2125,16 @@ mod tests {
         assert_eq!(rep.entries.len(), 1);
         assert_eq!(rep.entries[0].journal_id, j_ver);
         assert_eq!(rep.entries[0].action, RecoverAction::FinalizedCommitted);
+        // Recovered backup MUST be registered with role='backup' (not 'original').
+        let dst_role: String = db
+            .conn()
+            .query_row(
+                "SELECT f.role FROM files f JOIN storage_config sc ON sc.storage_key = f.storage_key WHERE sc.id = 'archive' AND f.rel_path = 'b.jpg'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dst_role, "backup");
         // Different-content failed entry at same destination MUST remain 'failed'.
         assert_eq!(db.get_journal_entry(j_diff_failed).unwrap().unwrap().state, "failed");
 
@@ -2083,5 +2250,150 @@ mod tests {
         assert_eq!(rep.tmp_removed_count, 0);
         assert_eq!(fs::read(&tmp_path).unwrap(), b"swap-tmp");
         assert!(rep.retained_artifacts.iter().any(|a| a.journal_id == Some(99)));
+    }
+
+    #[test]
+    fn review_p1_move_holds_when_source_catalog_row_changed_to_different_content() {
+        let (_dir, db, _src_root, dst_root) = seed_env();
+        let data_a = b"CONTENT-A-ORIGINAL";
+        let data_b = b"CONTENT-B-RESCANNED";
+        let (aid_a, _, fid_a, hash_a) = seed_file_record(&db, "hot", "x.jpg", data_a);
+        let (aid_b, cid_b, _, _) = seed_file_record(&db, "hot", "other_b.jpg", data_b);
+
+        // Destination holds old content A, source is gone, journal is verified for A.
+        fs::write(dst_root.join("x.jpg"), data_a).unwrap();
+        let jid = insert_open_journal(
+            &db,
+            JournalOpType::Move,
+            JournalState::Verified,
+            Some(aid_a),
+            Some(fid_a),
+            Some(("hot", "x.jpg")),
+            Some(("archive", "x.jpg")),
+            &hash_a,
+            data_a.len() as i64,
+        );
+
+        // Simulate rescan updating the same file_id `fid_a` to point to content B!
+        db.conn()
+            .execute(
+                "UPDATE files SET content_id = ?1, asset_id = ?2 WHERE id = ?3",
+                params![cid_b, aid_b, fid_a],
+            )
+            .unwrap();
+
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal(&req).unwrap();
+        assert_eq!(rep.entries[0].journal_id, jid);
+        assert_eq!(rep.entries[0].action, RecoverAction::Held);
+        assert!(!rep.readiness_after.ready);
+        // file_id was NOT relocated to archive.
+        let st: String = db
+            .conn()
+            .query_row(
+                "SELECT sc.id FROM files f JOIN storage_config sc ON sc.storage_key = f.storage_key WHERE f.id = ?1",
+                params![fid_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(st, "hot");
+    }
+
+    #[test]
+    fn review_p1_backup_holds_when_destination_is_reserved_by_retained() {
+        let (_dir, db, src_root, dst_root) = seed_env();
+        let data = b"RETAINED-COLLISION";
+        let (aid, cid, fid, hash) = seed_file_record(&db, "hot", "ret.jpg", data);
+        fs::write(src_root.join("ret.jpg"), data).unwrap();
+        fs::write(dst_root.join("ret.jpg"), data).unwrap();
+
+        let dst_sk = db.resolve_storage_key("archive").unwrap().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO retention_history (event_id, kind, legacy_id, storage, original_path, original_role, held_path, hash_algo, hash_hex, bytes, reason, entered)
+                 VALUES (1, 'trash', 1, 'archive', 'ret.jpg', 'backup', 'ret.jpg', 'blake3', ?1, ?2, 'test', 1000)",
+                params![hash, data.len() as i64],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO retained (event_id, storage_key, held_path, asset_id, content_id, restore_role, observation)
+                 VALUES (1, ?1, 'ret.jpg', ?2, ?3, 'backup', 'present')",
+                params![dst_sk, aid, cid],
+            )
+            .unwrap();
+
+        let jid = insert_open_journal(
+            &db,
+            JournalOpType::Backup,
+            JournalState::Verified,
+            Some(aid),
+            Some(fid),
+            Some(("hot", "ret.jpg")),
+            Some(("archive", "ret.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal(&req).unwrap();
+        assert_eq!(rep.entries[0].journal_id, jid);
+        assert_eq!(rep.entries[0].action, RecoverAction::Held);
+        // Must NOT be double-registered in `files`!
+        let file_cnt: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE storage_key = ?1 AND rel_path = 'ret.jpg'",
+                params![dst_sk],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(file_cnt, 0);
+    }
+
+    #[test]
+    fn review_p2_concurrent_pending_reference_mutation_between_plan_and_apply_is_held() {
+        let (dir, db, src_root, _dst_root) = seed_env();
+        let data = b"PENDING-REF-RACE";
+        let (aid, _, fid, hash) = seed_file_record(&db, "hot", "p.jpg", data);
+        fs::write(src_root.join("p.jpg"), data).unwrap();
+        let jid = insert_open_journal(
+            &db,
+            JournalOpType::Backup,
+            JournalState::Planned,
+            Some(aid),
+            Some(fid),
+            Some(("hot", "p.jpg")),
+            Some(("archive", "p.jpg")),
+            &hash,
+            data.len() as i64,
+        );
+
+        let db_path = dir.path().join("v11.db");
+        let hook = |entry_id: i64| {
+            let other = V11Database::open(&db_path).unwrap();
+            other
+                .conn()
+                .execute(
+                    "UPDATE journal_pending SET asset_id = NULL WHERE id = ?1",
+                    params![entry_id],
+                )
+                .unwrap();
+        };
+        let hooks = RecoverTestHooks {
+            before_apply_entry: Some(&hook),
+            force_missing_file_identity: false,
+        };
+
+        let mut req = RecoverRequest::new("h1");
+        req.dry_run = false;
+        let rep = db.recover_journal_with_hook(&req, &hooks).unwrap();
+        assert_eq!(rep.entries[0].journal_id, jid);
+        assert_eq!(rep.entries[0].action, RecoverAction::Held);
+        assert_eq!(db.get_journal_entry(jid).unwrap().unwrap().state, "planned");
+        assert_eq!(db.count_pending_journal().unwrap(), 1);
+        assert!(!rep.readiness_after.ready);
     }
 }
