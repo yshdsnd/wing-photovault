@@ -500,38 +500,31 @@ fn record_d9_commit_error_preserving_verified_pending(
     record_commit_error_preserving_verified_pending(conn, journal_id, actual_hash, &combined);
 }
 
-fn simple_upper_fold(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        for u in ch.to_uppercase() {
-            out.push(u);
-        }
-    }
-    out
-}
-
-fn simple_lower_fold(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        for l in ch.to_lowercase() {
-            out.push(l);
-        }
-    }
-    out
-}
-
-/// Context-free Unicode case-folding path comparison for case-insensitive filesystems
-/// (Windows NTFS `$UpCase` / `CompareStringOrdinal`, macOS APFS, exFAT, SMB).
-///
-/// Unlike `str::to_lowercase()` (which applies context-sensitive Final_Sigma rules, turning
-/// word-final `Σ` into `ς` so `ΑΣ` != `ασ`), per-character `char::to_uppercase()` maps all
-/// of `Σ`, `σ`, and `ς` to `Σ` identically to OS ordinal uppercase tables, while `simple_lower_fold`
-/// catches any lowercase-equivalent pairs. Works identically across all platforms under
-/// `#![forbid(unsafe_code)]` even when no physical file exists on disk.
+/// Compare reservations even if the held file is offline or missing.
+/// Windows compares names without expanding one character into several positions.
+/// Keep character boundaries (ß must not consume SS) and use context-free mappings
+/// so both σ and ς still match Σ. Existing files also get a physical identity check.
+#[cfg(windows)]
 pub(crate) fn rel_paths_case_eq(a: &str, b: &str) -> bool {
     a == b
-        || simple_upper_fold(a) == simple_upper_fold(b)
-        || simple_lower_fold(a) == simple_lower_fold(b)
+        || (a.chars().count() == b.chars().count()
+            && a.chars().zip(b.chars()).all(|(x, y)| {
+                x == y
+                    || x.to_uppercase().eq(y.to_uppercase())
+                    || x.to_lowercase().eq(y.to_lowercase())
+            }))
+}
+
+/// Keep the existing conservative expansion rules on other platforms.
+#[cfg(not(windows))]
+pub(crate) fn rel_paths_case_eq(a: &str, b: &str) -> bool {
+    a == b
+        || a.chars()
+            .flat_map(char::to_uppercase)
+            .eq(b.chars().flat_map(char::to_uppercase))
+        || a.chars()
+            .flat_map(char::to_lowercase)
+            .eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// Defense-in-depth physical identity guard: if `target_path` currently exists on disk under
@@ -6509,5 +6502,234 @@ mod tests {
             )
             .unwrap();
         assert_eq!(phantom_count, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn issue91_windows_retained_names_present_and_missing() {
+        for (held, other, alias) in [
+            ("held/Straße.jpg", "held/STRASSE.jpg", false),
+            ("held/É.jpg", "held/é.jpg", true),
+            ("held/ΑΣ.jpg", "held/ασ.jpg", true),
+        ] {
+            for missing in [false, true] {
+                check_windows_reservation(held, other, alias, missing);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn check_windows_reservation(held: &str, other: &str, alias: bool, missing: bool) {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("hot");
+        let warm = dir.path().join("warm");
+        let db = V11Database::create_in_memory().unwrap();
+        db.upsert_host("pc-1", "PC", "windows").unwrap();
+        let sk = seed_storage(
+            &db,
+            "pc-1",
+            "hot",
+            &root,
+            StorageTier::Hot,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-hot",
+        );
+        seed_storage(
+            &db,
+            "pc-1",
+            "warm",
+            &warm,
+            StorageTier::Warm,
+            AccessMode::Managed,
+            BackupMode::None,
+            "vol-warm",
+        );
+
+        let retain = |src: &str, dst: &str, data: &[u8]| {
+            let (fid, _, _, _) = seed_file(&db, "hot", &root, src, data, None);
+            db.put_to_retention(&PutToRetentionRequest {
+                op_group_id: "put",
+                host_id: "pc-1",
+                file_id: fid,
+                kind: RetentionKind::Quarantine,
+                held_rel_path: dst,
+                reason: "test",
+                expires_ns: None,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run: false,
+            })
+            .unwrap()
+            .event_id
+            .unwrap()
+        };
+        let event = retain("a.jpg", held, b"original");
+        let second = retain("b.jpg", "held/b.jpg", b"restore");
+        let (fid, _, _, _) = seed_file(&db, "warm", &warm, "move.jpg", b"move", None);
+        let path = root.join(held);
+        let target = root.join(other);
+        let stash = dir.path().join("stash");
+        // Probe the filesystem independently of the catalog comparator.
+        if target.try_exists().unwrap() {
+            assert!(same_file::is_same_file(&path, &target).unwrap());
+            assert!(alias);
+        } else {
+            fs::File::create_new(&target).unwrap();
+            assert!(!same_file::is_same_file(&path, &target).unwrap());
+            fs::remove_file(&target).unwrap();
+        }
+        if missing {
+            fs::rename(&path, &stash).unwrap();
+        }
+        let restore = |event_id, conflict_choice, dry_run| {
+            db.restore_retained(&RestoreRetainedRequest {
+                op_group_id: "restore",
+                host_id: "pc-1",
+                event_id,
+                conflict_choice,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run,
+            })
+            .unwrap()
+        };
+        let alternate = || RestoreConflictChoice::RestoreToAlternate {
+            dst_storage_id: "hot".into(),
+            dst_rel_path: other.into(),
+        };
+        let move_to = |dry_run| {
+            db.move_file(&crate::v11::V11MoveFileRequest {
+                op_group_id: "move",
+                host_id: "pc-1",
+                file_id: fid,
+                dst_storage_id: "hot",
+                dst_rel_path: other,
+                min_free_bytes: 0,
+                available_bytes_override: Some(1_000_000),
+                identity_req: IdentityRequirement::RequireVerified,
+                dry_run,
+            })
+        };
+
+        let before = db.conn.total_changes();
+        if !alias && !missing {
+            // Distinct names must not bypass the physical identity guard.
+            fs::hard_link(&path, &target).unwrap();
+            let err = move_to(true).unwrap_err().to_string();
+            assert!(
+                err.contains("same physical file as active retained"),
+                "{err}"
+            );
+            fs::remove_file(&target).unwrap();
+        }
+        let existed = target.try_exists().unwrap();
+        eprintln!("{held} / {other}: missing={missing}, target exists={existed}");
+        let planned = move_to(true);
+        let restored = restore(second, alternate(), true);
+        assert_eq!(db.conn.total_changes(), before);
+        assert_eq!(target.try_exists().unwrap(), existed);
+        assert_eq!(path.try_exists().unwrap(), !missing);
+        assert_eq!(
+            fs::read(if missing { &stash } else { &path }).unwrap(),
+            b"original"
+        );
+        assert_eq!(fs::read(root.join("held/b.jpg")).unwrap(), b"restore");
+        assert_eq!(fs::read(warm.join("move.jpg")).unwrap(), b"move");
+
+        if alias {
+            for result in [planned, move_to(false)] {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("reserved by active retained"));
+            }
+            for outcome in [restored, restore(second, alternate(), false)] {
+                let RestoreRetainedOutcome::Conflict { reasons, .. } = outcome else {
+                    panic!("expected a reservation conflict for {other}");
+                };
+                assert!(reasons.iter().any(|r| matches!(
+                    r,
+                    RestoreConflictReason::RetainedPathReserved { event_id, .. } if *event_id == event
+                )));
+            }
+        } else {
+            assert!(planned.unwrap().dry_run);
+            assert!(matches!(
+                restored,
+                RestoreRetainedOutcome::Restored { dry_run: true, .. }
+            ));
+            if missing {
+                assert!(matches!(
+                    restore(second, alternate(), false),
+                    RestoreRetainedOutcome::Restored { dry_run: false, .. }
+                ));
+            } else {
+                move_to(false).unwrap();
+                assert!(!same_file::is_same_file(&path, &target).unwrap());
+            }
+        }
+
+        // Submit a scan record even for a missing alias (e.g. stale scan batch).
+        let run = db.start_scan_run("hot", "incremental").unwrap();
+        let (file_name, file_stem, ext) = split_rel_path_parts(other);
+        let bytes: &[u8] = if alias {
+            b"original"
+        } else if missing {
+            b"restore"
+        } else {
+            b"move"
+        };
+        let scan = db.upsert_scanned_batch(
+            &[UpsertFileInput {
+                storage_id: "hot".into(),
+                rel_path: other.into(),
+                file_name,
+                file_stem,
+                ext,
+                byte_size: bytes.len() as u64,
+                mtime_ns: 1_700_000_000_000_000_000,
+                ctime_ns: None,
+                hash_algo: HashAlgorithm::Blake3,
+                hash_hex: blake3::hash(bytes).to_hex().to_string(),
+                partial_hash: None,
+                media_kind: MediaKind::Image,
+                format: "jpg".into(),
+                role: FileRole::Original,
+                metadata: None,
+            }],
+            run,
+        );
+        if alias {
+            assert!(scan
+                .unwrap_err()
+                .to_string()
+                .contains("reserved by active retained"));
+        } else {
+            scan.unwrap();
+        }
+        if missing {
+            fs::rename(&stash, &path).unwrap();
+        }
+        assert!(matches!(
+            restore(event, RestoreConflictChoice::RequireExplicitChoice, false),
+            RestoreRetainedOutcome::Restored { dry_run: false, .. }
+        ));
+        assert_eq!(fs::read(root.join("a.jpg")).unwrap(), b"original");
+        assert!(!path.exists());
+        let present = |rel: &str| {
+            db.conn.query_row(
+                "SELECT count(*) FROM files WHERE storage_key=?1 AND rel_path=?2 AND presence='present'",
+                params![sk, rel],
+                |r| r.get::<_, i64>(0),
+            ).unwrap()
+        };
+        assert_eq!(present(held), 0);
+        assert_eq!(present(other), i64::from(!alias));
+        if !alias {
+            assert_eq!(fs::read(target).unwrap(), bytes);
+        }
     }
 }
