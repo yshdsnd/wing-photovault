@@ -997,6 +997,38 @@ fn review_p2_rejects_non_unique_replacement_of_unique_v10_index() {
     assert!(!dst.exists());
 }
 
+#[cfg(windows)]
+fn windows_short_path(path: &Path) -> std::path::PathBuf {
+    // Keep Rust unsafe-free. Pass the path as data and explicitly encode the result.
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .env("WINGPV_TEST_LONG_PATH", path)
+        .arg(r#"
+            $ErrorActionPreference = 'Stop'
+            Add-Type -Namespace Test -Name Paths -MemberDefinition '
+                [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+                public static extern uint GetShortPathNameW(string path, System.Text.StringBuilder buffer, uint size);'
+            $buf = New-Object System.Text.StringBuilder 32768
+            $n = [Test.Paths]::GetShortPathNameW($env:WINGPV_TEST_LONG_PATH, $buf, $buf.Capacity)
+            if (!$n -or $n -ge $buf.Capacity) {
+                throw "GetShortPathNameW failed (length $n, error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+            }
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            [Console]::Write($buf.ToString())
+        "#)
+        .output()
+        .expect("launch Windows PowerShell for GetShortPathNameW");
+    assert!(
+        out.status.success(),
+        "short path query failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let short = String::from_utf8(out.stdout).unwrap();
+    assert!(!short.is_empty(), "empty GetShortPathNameW result");
+    short.into()
+}
+
 #[test]
 fn review2_p1_rejects_windows_83_short_name_and_non_canonical_filename_alias() {
     let dir = tempfile::tempdir().unwrap();
@@ -1031,23 +1063,12 @@ fn review2_p1_rejects_windows_83_short_name_and_non_canonical_filename_alias() {
 
         #[cfg(windows)]
         {
-            // 1. Query Windows 8.3 short name for copy_long (when 8.3 names are enabled on volume).
-            let out = Command::new("cmd")
-                .args([
-                    "/C",
-                    "for",
-                    "%I",
-                    "in",
-                    &format!("\"{}\"", copy_long.display()),
-                    "do",
-                    "@echo",
-                    "%~sI",
-                ])
-                .output()
-                .unwrap();
-            let short_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let short_path = std::path::PathBuf::from(&short_str);
-            if !short_str.is_empty() && short_path.file_name() != copy_long.file_name() {
+            let short_path = windows_short_path(&copy_long);
+            assert!(same_file::is_same_file(&short_path, &copy_long).unwrap());
+            if short_path.file_name() == copy_long.file_name() {
+                eprintln!("Skipping only the 8.3 check: GetShortPathNameW returned the long filename (no short alias)");
+            } else {
+                eprintln!("Checking 8.3 alias: {}", short_path.display());
                 let dst_83 = dir.path().join("out_from_83.db");
                 let err = migrate_v10_to_v11(
                     &MigrationOptions::new(&short_path, &dst_83),
