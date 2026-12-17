@@ -1,0 +1,34 @@
+# D10b 中断復旧マトリクス・移行引き渡し契約 (`recover_journal`)
+
+関連: [D10b #72](https://github.com/yshdsnd/wing-photovault/issues/72) · [親 #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [D11a #73](https://github.com/yshdsnd/wing-photovault/issues/73) · [D11b #74](https://github.com/yshdsnd/wing-photovault/issues/74) · [v11 設計契約](schema-v11.md) · [B9](benchmarks/b9-journal.md)
+
+## 1. 操作種別ごとの状態遷移と中断点一覧
+
+| 工程 | `op_type` | 使用する状態 | 主な副作用 | 例外後始末あり（通常エラー経路） | 後始末なし中断（クラッシュ／強制終了） |
+|---|---|---|---|---|---|
+| **D7** (#69) | `ingest` | `planned` → `copied` → `verified` → `committed` / `failed` | 外部→管理ストレージコピー、一時公開、`files`/`contents`/`assets` 登録 | D7 自身のエラー経路で `failed` へ遷移し一時ファイル清掃 | `planned`/`copied`/`verified` + `journal_pending` が残存。DB 再オープン後に `recover_journal` で判定 |
+| **D8** (#70) | `backup` | `planned` → `copied` → `verified` → `committed` / `failed` | `src`→`dst` コピー（`src` 非削除）、一時公開、`files` 登録 | 検証失敗・公開失敗時は `failed` 遷移＋所有確認済み tmp 削除（未削除は `uncleaned_tmp=` 記録） | `dst` 公開前は `RolledBack`、`verified`+`dst` 実測ハッシュ一致時は `FinalizedCommitted` |
+| **D8** (#70) | `move` | `planned` → `copied` → `verified` → `committed` / `failed` | `src`→`dst` コピー、一時公開、**`src` 除去**、`files` 移動/統合 | `src` 除去前に失敗すれば `failed` 遷移。**`src` 除去後＋DB 確定失敗時は `verified` + `journal_pending` を意図的に保持** | `src` なし＆`dst` ハッシュ一致＆`verified` → `FinalizedCommitted`（`file_id`/`asset_id` 維持） |
+| **D9** (#71) | `trash_put`, `quarantine`, `quarantine_to_trash`, `trash_restore`, `restore` | `planned` → `copied` → `verified` → `committed` / `failed` | 退避先へのコピー・公開・元除去、`retention_history`/`retained` 更新 | D9 自身の `IMMEDIATE` tx 内でロールバックまたは `verified`+`pending` 保持 | `planned`/`copied` かつ `src` 一致・`dst` 不在・`retained` なし → `RolledBack`。それ以外は **`Held`** |
+| **D9** (#71) | `trash_delete` | `planned` → `verified` → `committed` / `failed` | 退避実体の削除、`retained` 削除、`retention_history.outcome` 更新 | DB 確定失敗時は `verified`+`pending` 保持 | `planned` かつ退避実体一致 → `RolledBack`。それ以外は **`Held`** |
+
+## 2. 確定判断ルール（`recover_journal`）
+
+- **サイズのみで同一判定しない**: 必ず `expected_algo`（`blake3` / `sha256`）で実測ハッシュ（`hash_file`）を取得し、`expected_hash`・`byte_size`・カタログ行（`files` / `contents` / `retained`）と照合する。
+- **未接続 ≠ `missing`**: `verify_live_for_operation` でオフライン・未マウント・ボリューム不一致・マウント変更を検知した場合は **`Held`** とし、`files.presence` は変更しない。
+- **不整合を隠さない**: `journal_open` と `journal_pending` の双方向不一致（`only_in_history` / `only_in_pending`）および参照列不一致（`host_id` / `asset_id` / `file_id` / `src_storage` / `dst_storage`）は **`Held`** とし、終端遷移で隠蔽しない。
+- **`failed` は再開しない**: `failed` 行は別レビュー対象として保持し、再試行は必ず新しいジャーナル ID で行う。宛先が同じでも別内容の成功では自動解決しない。
+- **同時実行・冪等性**: すべての DB 更新は `TransactionBehavior::Immediate` 内で実行し、計画時の `state` と一致しない場合は `SkippedAlreadyChanged` として二重適用を防ぐ。
+- **残存物（tmp）の保護**: 一時名再利用・ボリューム交換・`FileIdentity` 取得失敗・`uncleaned_tmp=` マーカーのみの一時ファイルは削除せず、`retained_artifacts` に操作 ID・場所・保留理由を報告する。
+- **`dry_run` 純粋性**: `dry_run = true` では `mount_probe`・`journal_history`・`journal_pending`・ディスク上のファイルを一切変更しない。
+
+## 3. 移行・切替（#73 / #74）への引き渡し契約
+
+- **判定 API**: `V11Database::check_migration_readiness(&self) -> DbResult<MigrationReadinessReport>`（`wing_photovault_db::v11` から公開）
+- **`ready == true` の条件**:
+  1. `open_journal_count == 0`（`planned` / `copied` / `verified` が 0 件）
+  2. `pending_journal_count == 0`（`journal_pending` が 0 件）
+  3. `consistency.is_consistent() == true`（`only_in_history` / `only_in_pending` が空）
+  4. `reference_mismatches.is_empty()`（履歴と pending の参照列が全一致）
+- **`failed` の扱い**: `failed_journal_count` として別枠で返却する。切替ゲートでの確認対象だが、`open_journal_count` とは分離して扱う。
+- **合成テストケース**: `crates/wing-photovault-db/src/v11/recover.rs` 内の `d10b_*` テスト群（全 9 件）を参照。
