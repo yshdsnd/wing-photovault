@@ -764,6 +764,9 @@ pub(crate) fn cmd_stats(
         db.stats_filtered_uncached(&filter)
     })?;
 
+    // Pre-E1 v11 summaries could contain all gear buckets.
+    report.by_camera.truncate(30);
+    report.by_lens.truncate(30);
     db.refresh_storage_observations(&mut report.by_storage, &cfg.host.id)?;
     let need_year = req.show_by_year() || req.export_timeline_svg().is_some();
     let need_gear = req.show_gear_history() || req.export_timeline_svg().is_some();

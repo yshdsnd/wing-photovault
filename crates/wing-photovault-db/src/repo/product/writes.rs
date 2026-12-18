@@ -265,10 +265,12 @@ impl Catalog {
             bind_values.push(pat.trim().to_string().into());
         }
 
+        // Like v10, keep every quarantine reference, including those moved
+        // to trash and later deleted. Only active trash rows protect a file.
         let skipped_sql = format!(
             "SELECT COUNT(*) FROM files f {where_clause}
              AND (
-                EXISTS (SELECT 1 FROM retention_history h WHERE h.outcome IS NULL AND h.source_file=f.id)
+                EXISTS (SELECT 1 FROM retention_history h WHERE h.source_file=f.id AND (h.kind='quarantine' OR h.outcome IS NULL))
                 OR EXISTS (SELECT 1 FROM journal_pending p WHERE p.file_id=f.id)
              )"
         );
@@ -281,7 +283,7 @@ impl Catalog {
         let select_sql = format!(
             "SELECT f.id, (SELECT id FROM storage_config WHERE storage_key=f.storage_key), f.rel_path
              FROM files f {where_clause}
-             AND NOT EXISTS (SELECT 1 FROM retention_history h WHERE h.outcome IS NULL AND h.source_file=f.id)
+             AND NOT EXISTS (SELECT 1 FROM retention_history h WHERE h.source_file=f.id AND (h.kind='quarantine' OR h.outcome IS NULL))
              AND NOT EXISTS (SELECT 1 FROM journal_pending p WHERE p.file_id=f.id)
              ORDER BY (SELECT id FROM storage_config WHERE storage_key=f.storage_key) ASC, f.rel_path ASC"
         );
@@ -330,7 +332,7 @@ impl Catalog {
         for id in eligible_ids {
             deleted_files += tx.execute(
                 "DELETE FROM files WHERE id=?1 AND presence='missing'
-            AND NOT EXISTS(SELECT 1 FROM retention_history WHERE source_file=?1 AND outcome IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM retention_history WHERE source_file=?1 AND (kind='quarantine' OR outcome IS NULL))
             AND NOT EXISTS(SELECT 1 FROM journal_pending WHERE file_id=?1)",
                 [id],
             )? as u64;

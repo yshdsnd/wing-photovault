@@ -1,10 +1,10 @@
 # WING PhotoVault — 開発状況
 
-2026-12-18 更新 · **Phase 5、D12 製品統合** · 運用版は v10、開発版は `develop/v11`
+2026-12-18 更新 · **Phase 5、E1 新旧比較** · 運用版は v10、開発版は `develop/v11`
 
 ## 次の作業
 
-1. **E 工程**　[D12 の入口一覧と実機検証手順](d12-product.md) に従い、実機・実画像・実 DB の専用コピーで検証する。本番切替は未承認。
+1. **E1 #103**　[比較結果](benchmarks/e1-parity.md) の複数親と統合元公開 ID の保全を [#110](https://github.com/yshdsnd/wing-photovault/issues/110) で検証する。本番切替は保留。
 
 [親 Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [依存関係と完了条件](ROADMAP.md#d-plan) · [v11 設計契約](schema-v11.md) · [ADR 0012](adr/0012-v11-cutover.md)
 
@@ -18,7 +18,7 @@
 | D4〜D11a | D4〜D7（[PR #87](https://github.com/yshdsnd/wing-photovault/pull/87)）・D8（[PR #88](https://github.com/yshdsnd/wing-photovault/pull/88)）・D9（[PR #89](https://github.com/yshdsnd/wing-photovault/pull/89)）・D10a（[PR #86](https://github.com/yshdsnd/wing-photovault/pull/86)）・D11a（[PR #90](https://github.com/yshdsnd/wing-photovault/pull/90)）統合済み。D10b（#72）で `v11::recover`（`recover_journal`・`check_migration_readiness`・[中断復旧マトリクス](d10b-recovery-matrix.md)）を実装。 |
 | D11b | [#74](https://github.com/yshdsnd/wing-photovault/issues/74) で退避変換、全件比較、切替・読取確認・明示再開・復帰を実装。実運用の切替は未承認。 |
 | D12 | [#75](https://github.com/yshdsnd/wing-photovault/issues/75) で CLI を v11 専用化。Mini UI は同世代の CLI を呼出し、Agent は DB に接続しない。 |
-| E | 統合試験・正式移行は未着手。本体は v11 専用とし、v10 は変換ツールで別ファイルに移す。自動移行は行わない。 |
+| E | E1 で実 DB コピー・合成データの新旧比較を実施。正式移行は未着手。本体は v11 専用とし、v10 は変換ツールで別ファイルに移す。自動移行は行わない。 |
 
 Phase 1〜4.5 の Core・Agent、SQLite、CLI 19 コマンド、Mini UI は実装済み。[全体仕様](WING-PhotoVault-spec.md) · [CLI](CLI-v2-reference.md) · [導入ガイド](ARCHITECTURE_AND_GUIDE.md) · [AI 運用](AI_OPERATOR_GUIDE.md)
 

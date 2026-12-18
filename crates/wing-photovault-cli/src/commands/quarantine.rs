@@ -93,7 +93,7 @@ pub(crate) fn cmd_quarantine(
 
     if opts.list_only {
         let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        let rows = db.list_quarantine_records(true, opts.limit)?;
+        let rows = db.list_quarantine_for_display(true, opts.limit)?;
         match format {
             OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&rows)?),
             OutputFormat::Jsonl => {

@@ -97,6 +97,16 @@ fn finish(tx: Transaction<'_>, journal: Option<i64>) -> DbResult<()> {
 }
 
 impl Catalog {
+    fn display_held_path(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+        // A migrated absolute path is historical evidence, not a mount.
+        // Only the non-mutating list commands may display it without a mount.
+        let held: String = r.get(7)?;
+        if Path::new(&held).is_absolute() {
+            return Ok(held);
+        }
+        self.held_path(r)
+    }
+
     fn held_path(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
         let root:String=self.inner.conn.query_row("SELECT m.root_path FROM storage_mounts m JOIN storage_config s USING(storage_key) WHERE s.id=?1 AND (?2 IS NULL OR m.host_id=?2) GROUP BY m.storage_key HAVING count(*)=1",params![r.get::<_,String>(4)?,self.host],|row|row.get(0))?;
         let held: String = r.get(7)?;
@@ -352,6 +362,27 @@ impl Catalog {
         now_rfc3339: &str,
         limit: Option<usize>,
     ) -> DbResult<Vec<TrashRecordRow>> {
+        self.query_trash_records(only_active, expired_only, now_rfc3339, limit, false)
+    }
+
+    pub fn list_trash_for_display(
+        &self,
+        only_active: bool,
+        expired_only: bool,
+        now_rfc3339: &str,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<TrashRecordRow>> {
+        self.query_trash_records(only_active, expired_only, now_rfc3339, limit, true)
+    }
+
+    fn query_trash_records(
+        &self,
+        only_active: bool,
+        expired_only: bool,
+        now_rfc3339: &str,
+        limit: Option<usize>,
+        display_only: bool,
+    ) -> DbResult<Vec<TrashRecordRow>> {
         let mut sql = String::from(
             "SELECT legacy_id,source_file,source_asset,source_content,storage,original_path,original_role,held_path,hash_algo,hash_hex,bytes,reason,last_copy,coalesce(outcome,'trashed'),entered,expires,restored,deleted FROM retention_history WHERE kind='trash'",
         );
@@ -380,7 +411,11 @@ impl Catalog {
                 orig_storage_id: r.get(4)?,
                 orig_rel_path: r.get(5)?,
                 orig_role: r.get(6)?,
-                trash_path: self.held_path(r)?,
+                trash_path: if display_only {
+                    self.display_held_path(r)?
+                } else {
+                    self.held_path(r)?
+                },
                 hash_algo: r.get(8)?,
                 hash_hex: r.get(9)?,
                 byte_size: r.get(10)?,
@@ -404,6 +439,23 @@ impl Catalog {
         &self,
         only_active: bool,
         limit: Option<usize>,
+    ) -> DbResult<Vec<QuarantineRecordRow>> {
+        self.query_quarantine_records(only_active, limit, false)
+    }
+
+    pub fn list_quarantine_for_display(
+        &self,
+        only_active: bool,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<QuarantineRecordRow>> {
+        self.query_quarantine_records(only_active, limit, true)
+    }
+
+    fn query_quarantine_records(
+        &self,
+        only_active: bool,
+        limit: Option<usize>,
+        display_only: bool,
     ) -> DbResult<Vec<QuarantineRecordRow>> {
         let mut sql = String::from(
             "SELECT legacy_id,source_file,source_asset,source_content,storage,original_path,original_role,held_path,hash_algo,hash_hex,bytes,reason,coalesce(outcome,'quarantined'),entered,restored FROM retention_history WHERE kind='quarantine'",
@@ -429,7 +481,11 @@ impl Catalog {
                 orig_storage_id: r.get(4)?,
                 orig_rel_path: r.get(5)?,
                 orig_role: r.get(6)?,
-                quarantine_path: self.held_path(r)?,
+                quarantine_path: if display_only {
+                    self.display_held_path(r)?
+                } else {
+                    self.held_path(r)?
+                },
                 hash_algo: r.get(8)?,
                 hash_hex: r.get(9)?,
                 byte_size: r.get(10)?,
