@@ -1,5 +1,7 @@
 # WING PhotoVault CLI v2 リファレンス（ユーザーマニュアル兼実装仕様）
 
+> E1 互換性確認。status と stats のストレージ一覧は ID 昇順、機材集計は各上位 30 件。missing --prune は終了済みを含む隔離履歴の参照を保護する。変換済み退避履歴の絶対パスは未マウントでも一覧表示できるが、実体操作の許可には使わない。[比較結果](benchmarks/e1-parity.md)
+
 > develop/v11 専用。初回は未使用パスで db init を実行する。通常起動での作成、旧 DB の自動変換、試作 DB の利用は行わない。閉じた v10 コピーには [独立ツール](d11b-cutover.md) を使用する。変換済みスナップショットの通常復元は拒否する。manifest のファイル出力には未使用名を指定する。[製品経路と制約](d12-product.md) も参照。
 
 > 開発版の独立ツール wingpv-migrate と wingpv-cutover の操作、照合範囲、書込再開条件は [D11b の切替・復帰手順](d11b-cutover.md) を参照。

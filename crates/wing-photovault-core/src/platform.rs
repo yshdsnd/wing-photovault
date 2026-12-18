@@ -261,6 +261,9 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
 
     #[cfg(windows)]
     {
+        // GetDriveName cannot determine a drive from "." or a relative output
+        // directory. Resolve it in the caller, before starting PowerShell.
+        let path = std::path::absolute(path).ok()?;
         // Pass path via environment variable so it is never interpolated into shell text.
         let out = std::process::Command::new("powershell.exe")
             .args([
@@ -300,6 +303,14 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn free_space_accepts_relative_output_directories() {
+        for dir in [".", "../wing-photovault-core"] {
+            assert!(available_disk_bytes(Path::new(dir)).is_some(), "{dir}");
+        }
+    }
 
     #[test]
     fn detects_network_paths_and_suggests_tokens() {

@@ -63,6 +63,9 @@ fn overlay_host_observations(
     rows: &mut [StorageStatsRow],
     live_meta: &[(i64, StorageStatsRow)],
 ) {
+    // Older v11 cache entries were written in priority order. Keep the v10
+    // status/stats contract on cache hits too, without rewriting the cache.
+    rows.sort_by(|a, b| a.storage_id.cmp(&b.storage_id));
     let by_id: HashMap<&str, &StorageStatsRow> = live_meta
         .iter()
         .map(|(_, s)| (s.storage_id.as_str(), s))
@@ -724,6 +727,8 @@ impl V11Database {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
             let live = self.load_storage_stats_in_tx(&tx, host_id, false)?;
             overlay_host_observations(&mut cached.by_storage, &live);
+            cached.by_camera.truncate(30);
+            cached.by_lens.truncate(30);
             return Ok(cached);
         }
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
@@ -780,7 +785,7 @@ impl V11Database {
                  LEFT JOIN mount_probe mp ON mp.storage_key = sc.storage_key AND mp.host_id = ?1
                  LEFT JOIN files f ON f.storage_key = sc.storage_key
                  GROUP BY sc.storage_key
-                 ORDER BY sc.priority DESC, sc.id ASC",
+                 ORDER BY sc.id ASC",
             )?
         } else {
             tx.prepare(
@@ -798,7 +803,7 @@ impl V11Database {
                  FROM storage_config sc
                  LEFT JOIN storage_mounts sm ON sm.storage_key = sc.storage_key AND sm.host_id = ?1
                  LEFT JOIN mount_probe mp ON mp.storage_key = sc.storage_key AND mp.host_id = ?1
-                 ORDER BY sc.priority DESC, sc.id ASC",
+                 ORDER BY sc.id ASC",
             )?
         };
 
@@ -1170,7 +1175,7 @@ impl V11Database {
             "SELECT COALESCE(NULLIF(TRIM(a.camera_model), ''), '(unknown)') AS label, COUNT(*) AS cnt
              FROM assets a {where_sql}
              GROUP BY label
-             ORDER BY cnt DESC, label ASC"
+             ORDER BY cnt DESC, label DESC LIMIT 30"
         );
         let mut cam_stmt = tx.prepare(&cam_sql)?;
         let by_camera = cam_stmt
@@ -1187,7 +1192,7 @@ impl V11Database {
             "SELECT COALESCE(NULLIF(TRIM(a.lens_model), ''), '(unknown)') AS label, COUNT(*) AS cnt
              FROM assets a {where_sql}
              GROUP BY label
-             ORDER BY cnt DESC, label ASC"
+             ORDER BY cnt DESC, label DESC"
         );
         let mut lens_stmt = tx.prepare(&lens_sql)?;
         let raw_lenses: Vec<(String, i64)> = lens_stmt
@@ -1218,10 +1223,12 @@ impl V11Database {
                 })
                 .collect();
             v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+            v.truncate(30);
             v
         } else {
             raw_lenses
                 .into_iter()
+                .take(30)
                 .map(|(label, count)| BucketCount {
                     label,
                     count,
@@ -1591,6 +1598,42 @@ mod tests {
             )
             .unwrap();
         db.conn().last_insert_rowid()
+    }
+
+    #[test]
+    fn status_and_stats_keep_v10_id_order_even_with_an_old_cache() {
+        let db = V11Database::create_in_memory().unwrap();
+        seed_storage(&db, "z", "hot", 100, None);
+        seed_storage(&db, "a", "warm", 1, None);
+        let mut status = db.status(None).unwrap();
+        let mut stats = db.stats(None).unwrap();
+        assert_eq!(status.storages[0].storage_id, "a");
+        assert_eq!(stats.by_storage[0].storage_id, "a");
+        status.storages.reverse();
+        stats.by_storage.reverse();
+        let gen = db.catalog_generation().unwrap();
+        assert!(db.write_summary_cache("status", gen, &status).unwrap());
+        assert!(db.write_summary_cache("stats:default", gen, &stats).unwrap());
+        assert_eq!(db.status(None).unwrap().storages[0].storage_id, "a");
+        assert_eq!(db.stats(None).unwrap().by_storage[0].storage_id, "a");
+    }
+
+    #[test]
+    fn equipment_reports_keep_top_thirty_after_grouping() {
+        let db = V11Database::create_in_memory().unwrap();
+        db.conn().execute_batch(
+            "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<35)
+             INSERT INTO assets(public_id,camera_model,lens_model,created_at,updated_at)
+             SELECT printf('id%02d',n),printf('camera%02d',n),printf('lens%02d',n),1,1 FROM series"
+        ).unwrap();
+        for split_extenders in [false, true] {
+            let filter = StatsFilter { split_extenders, ..Default::default() };
+            let stats = db.stats_filtered(&filter, None).unwrap();
+            assert_eq!(stats.by_camera.len(), 30);
+            assert_eq!(stats.by_lens.len(), 30);
+            assert_eq!(stats.by_camera[0].label, "camera35");
+            assert_eq!(stats.by_lens[0].label, if split_extenders { "lens01" } else { "lens35" });
+        }
     }
 
     fn seed_content_and_file(

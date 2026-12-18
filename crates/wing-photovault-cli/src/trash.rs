@@ -117,7 +117,7 @@ fn cmd_trash_list(
     let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
     let now = Utc::now().to_rfc3339();
     let summary = db.trash_summary(&now)?;
-    let items = db.list_trash_records(
+    let items = db.list_trash_for_display(
         true,
         expired_only,
         &now,
