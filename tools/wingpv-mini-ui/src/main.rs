@@ -214,7 +214,10 @@ fn detect_default_config_path() -> PathBuf {
 
 impl WingUiApp {
     fn new() -> Self {
-        let default_cfg_path = detect_default_config_path();
+        Self::with_config_path(detect_default_config_path())
+    }
+
+    fn with_config_path(default_cfg_path: PathBuf) -> Self {
         let (draft, banner, initial_view) = if default_cfg_path.is_file() {
             match fs::read_to_string(&default_cfg_path)
                 .map_err(|e| e.to_string())
@@ -286,10 +289,25 @@ impl WingUiApp {
             .probe_roots(roots, force_recheck, ctx.clone());
     }
 
-    fn load_from_path(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if self.runner.is_running() { return; }
+    fn invalidate_context(&mut self) {
+        self.confirmed_preview_key = None;
         self.preview_config = None;
         self.check_fetcher.clear();
+        self.runner.clear();
+    }
+
+    fn set_paths(&mut self, config: PathBuf, bin: PathBuf) {
+        if self.runner.is_running() || (self.config_path == config && self.wingpv_bin == bin) {
+            return;
+        }
+        self.invalidate_context();
+        self.config_path = config;
+        self.wingpv_bin = bin;
+    }
+
+    fn load_from_path(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if self.runner.is_running() { return; }
+        self.invalidate_context();
         match fs::read_to_string(&path)
             .map_err(|e| format!("ファイル読み込みエラー: {e}"))
             .and_then(|s| ConfigDraft::from_toml_str(&s))
@@ -298,7 +316,6 @@ impl WingUiApp {
                 self.config_path = path.clone();
                 self.draft = d;
                 self.dirty = false;
-                self.confirmed_preview_key = None;
                 self.status_banner = Some((true, format!("読み込みました: {}", path.display())));
                 self.probe_configured_storages(ctx, true);
                 self.refresh_dashboard(ctx);
@@ -311,8 +328,7 @@ impl WingUiApp {
 
     fn save_to_path(&mut self, path: PathBuf) -> bool {
         if self.runner.is_running() { return false; }
-        self.preview_config = None;
-        self.check_fetcher.clear();
+        self.invalidate_context();
         match self.draft.save_safely(&path) {
             Ok(bak) => {
                 self.config_path = path.clone();
@@ -508,33 +524,31 @@ impl WingUiApp {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!self.runner.is_running(), |ui| {
-                    ui.label("設定ファイル:");
-                    let mut cfg_str = self.config_path.to_string_lossy().into_owned();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut cfg_str).desired_width(280.0))
-                        .changed()
-                    {
-                        self.config_path = PathBuf::from(cfg_str);
-                        self.check_fetcher.clear();
-                    }
-                    ui.label("wingpv バイナリ:");
-                    let mut bin_str = self.wingpv_bin.to_string_lossy().into_owned();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut bin_str).desired_width(280.0))
-                        .changed()
-                    {
-                        self.wingpv_bin = PathBuf::from(bin_str);
-                        self.check_fetcher.clear();
-                    }
-                    });
-                    if ui.small_button("選択...").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().pick_file() {
-                            self.wingpv_bin = p;
+                        ui.label("設定ファイル:");
+                        let mut cfg_str = self.config_path.to_string_lossy().into_owned();
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut cfg_str).desired_width(280.0))
+                            .changed()
+                        {
+                            self.set_paths(PathBuf::from(cfg_str), self.wingpv_bin.clone());
                         }
-                    }
-                    if ui.small_button("自動検出").clicked() {
-                        self.wingpv_bin = detect_wingpv_binary();
-                    }
+                        ui.label("wingpv バイナリ:");
+                        let mut bin_str = self.wingpv_bin.to_string_lossy().into_owned();
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut bin_str).desired_width(280.0))
+                            .changed()
+                        {
+                            self.set_paths(self.config_path.clone(), PathBuf::from(bin_str));
+                        }
+                        if ui.small_button("選択...").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                self.set_paths(self.config_path.clone(), p);
+                            }
+                        }
+                        if ui.small_button("自動検出").clicked() {
+                            self.set_paths(self.config_path.clone(), detect_wingpv_binary());
+                        }
+                    });
                 });
             }
             ui.add_space(2.0);
@@ -2286,5 +2300,28 @@ impl eframe::App for WingUiApp {
             ActiveView::Setup => self.render_setup_view(ctx, ui),
             ActiveView::Expert => self.render_expert_view(ctx, ui),
         });
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn path_round_trip_cannot_reuse_confirmation() {
+        let config = PathBuf::from("not-created-e4.toml");
+        let mut app = WingUiApp::with_config_path(config.clone());
+        let original = app.wingpv_bin.clone();
+        for (cfg, bin) in [
+            (config.clone(), PathBuf::from("other-cli")),
+            (PathBuf::from("other-config.toml"), original.clone()),
+        ] {
+            app.preview_config = Some((original.clone(), vec![]));
+            app.confirmed_preview_key = Some("backup".into());
+            app.set_paths(cfg, bin);
+            app.set_paths(config.clone(), original.clone());
+            assert!(app.preview_config.is_none());
+            assert!(app.confirmed_preview_key.is_none());
+        }
     }
 }

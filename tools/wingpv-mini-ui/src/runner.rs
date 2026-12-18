@@ -840,6 +840,7 @@ struct SharedOutput {
     exit_code: Option<i32>,
     preview_key: Option<String>,
     child: Option<Child>,
+    cancel_requested: bool,
 }
 
 /// Non-blocking background runner for `wingpv` CLI commands.
@@ -897,10 +898,14 @@ impl CommandRunner {
 
     pub fn cancel(&self) {
         if let Ok(mut guard) = self.shared.lock() {
-            if let Some(child) = guard.child.as_mut() {
-                let _ = child.kill();
+            if guard.running {
+                guard.cancel_requested = true;
                 guard.preview_key = None;
-                append_bounded(&mut guard.stderr, "\n[ユーザーにより中断されました]\n");
+                if let Some(child) = guard.child.as_mut() {
+                    if let Err(err) = child.kill() {
+                        append_bounded(&mut guard.stderr, &format!("中断に失敗しました: {err}\n"));
+                    }
+                }
             }
         }
     }
@@ -919,6 +924,7 @@ impl CommandRunner {
                 return;
             }
             guard.running = true;
+            guard.cancel_requested = false;
             guard.command_line = format!("{} {}", bin_path.display(), args.join(" "));
             guard.stdout.clear();
             guard.stderr.clear();
@@ -948,6 +954,16 @@ impl CommandRunner {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
+            {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.cancel_requested {
+                    guard.running = false;
+                    guard.exit_status = Some("起動前に中断しました".into());
+                    drop(guard);
+                    ctx.request_repaint();
+                    return;
+                }
+            }
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(err) => {
@@ -972,6 +988,12 @@ impl CommandRunner {
             let stderr = child.stderr.take();
 
             if let Ok(mut guard) = shared.lock() {
+                // Cancellation may have arrived while the OS was starting the CLI.
+                if guard.cancel_requested {
+                    if let Err(err) = child.kill() {
+                        append_bounded(&mut guard.stderr, &format!("中断に失敗しました: {err}\n"));
+                    }
+                }
                 guard.child = Some(child);
             }
 
@@ -1009,8 +1031,13 @@ impl CommandRunner {
 
             if let Ok(mut guard) = shared.lock() {
                 guard.running = false;
-                guard.exit_status = Some(status_text);
-                guard.exit_code = exit_code;
+                if guard.cancel_requested {
+                    guard.exit_status = Some(format!("中断要求あり（{status_text}）"));
+                    guard.exit_code = None;
+                } else {
+                    guard.exit_status = Some(status_text);
+                    guard.exit_code = exit_code;
+                }
             }
             ctx.request_repaint();
         });
@@ -1868,6 +1895,20 @@ mod tests {
                 "--dry-run",
             ]
         );
+    }
+
+    #[test]
+    fn cancel_before_child_registration_revokes_preview() {
+        let runner = CommandRunner::default();
+        {
+            let mut state = runner.shared.lock().unwrap();
+            state.running = true;
+            state.preview_key = Some("backup".into());
+        }
+        runner.cancel();
+        let state = runner.shared.lock().unwrap();
+        assert!(state.cancel_requested);
+        assert!(state.preview_key.is_none());
     }
 
     #[test]
