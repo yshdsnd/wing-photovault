@@ -30,7 +30,7 @@ use uuid::Uuid;
 use wing_photovault_core::model::HashAlgorithm;
 
 use crate::error::{DbError, DbResult};
-use crate::repo::{JournalEntryInput, JournalOpType, JournalState};
+use crate::model::{JournalEntryInput, JournalOpType, JournalState};
 use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
 use crate::v11::metadata::recompute_asset_metadata_in_tx;
@@ -3681,7 +3681,7 @@ mod tests {
     };
     use wing_photovault_core::volume::VOLUME_ID_FILENAME;
 
-    use crate::repo::UpsertFileInput;
+    use crate::model::UpsertFileInput;
 
     fn write_marker(root: &Path, vid: &str) {
         fs::create_dir_all(root).unwrap();

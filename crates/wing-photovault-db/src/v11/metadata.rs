@@ -1,8 +1,7 @@
 //! D5: Original EXIF (`content_metadata`), deterministic representative selection (`chosen`),
 //! user/legacy overrides (`metadata_overrides`), and migration protection (`assets.legacy_protected`).
 //!
-//! Design contract: `docs/development/schema-v11.md` §代表値と補正 / §D5・D6, `docs/development/benchmarks/b2-exif.md`,
-//! and `crates/wing-photovault-db/examples/support/representatives.rs`.
+//! Design contract: `docs/development/schema-v11.md` §代表値と補正 / §D5・D6 and `docs/development/benchmarks/b2-exif.md`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};

@@ -15,7 +15,7 @@ use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::model::{sidecar_parent_stem, FileRole, HashAlgorithm, MediaKind};
 
 use crate::error::{DbError, DbResult};
-use crate::repo::{
+use crate::model::{
     ExistingFileSig, JournalEntryInput, JournalOpType, JournalState, PairReport, ScanRunSummary,
     SidecarConflict, SidecarLinkReport, UpsertFileInput,
 };

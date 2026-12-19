@@ -750,7 +750,6 @@ fn open_ro_query_only(path: &Path) -> DbResult<Connection> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repo::Database;
     use tempfile::tempdir;
 
     fn checkpoint_and_close_v11(db: V11Database) {
@@ -904,44 +903,16 @@ mod tests {
     }
 
     #[test]
-    fn d0_v10_opener_rejects_v11_db_without_mutating_input() {
-        let dir = tempdir().unwrap();
-        let v11_path = dir.path().join("canonical-v11.db");
-        make_standalone_v11(&v11_path);
-        let bytes_before = fs::read(&v11_path).unwrap();
-
-        assert!(matches!(
-            Database::open(&v11_path),
-            Err(DbError::UnsupportedSchema(ref m)) if m.contains("schema v11")
-        ));
-        assert!(!has_any_sidecar(&v11_path).unwrap());
-        assert_eq!(fs::read(&v11_path).unwrap(), bytes_before);
-
-        assert!(matches!(
-            Database::open_read_only(&v11_path),
-            Err(DbError::UnsupportedSchema(ref m)) if m.contains("schema v11")
-        ));
-        assert!(!has_any_sidecar(&v11_path).unwrap());
-        assert_eq!(fs::read(&v11_path).unwrap(), bytes_before);
-    }
-
-    #[test]
     fn v11_rejects_v10_with_migration_guidance_and_keeps_input_immutable() {
         let dir = tempdir().unwrap();
-        let v10_wal = dir.path().join("v10-wal.db");
-        let v10_snap = dir.path().join("v10-snapshot.db");
-        {
-            let db = Database::open(&v10_wal).unwrap();
-            db.backup_to_snapshot(&v10_snap).unwrap();
-        }
-        // Checkpoint and close v10_wal to make it a closed standalone WAL file.
-        {
-            let conn = Connection::open(&v10_wal).unwrap();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                .unwrap();
-        }
-
-        for p in [&v10_wal, &v10_snap] {
+        for mode in ["WAL", "DELETE"] {
+            let path = dir.path().join(format!("legacy-{mode}.db"));
+            let p = &path;
+            let conn = Connection::open(p).unwrap();
+            conn.pragma_update(None, "journal_mode", mode).unwrap();
+            conn.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);
+                                INSERT INTO schema_migrations VALUES (10);").unwrap();
+            drop(conn);
             assert_v11_rejected_and_immutable(p, "wingpv-migrate");
             let before = std::fs::read(p).unwrap();
             for result in [

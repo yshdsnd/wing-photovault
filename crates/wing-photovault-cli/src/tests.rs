@@ -194,7 +194,7 @@ backup_mode = "external"
 
 #[test]
 fn stats_text_formatting_toggles_percentages_cleanly_and_handles_zero_totals() {
-    use wing_photovault_db::repo::BucketCount;
+    use wing_photovault_db::BucketCount;
     use wing_photovault_db::StatsReport;
 
     let report = StatsReport {
