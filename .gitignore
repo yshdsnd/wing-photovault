@@ -14,6 +14,8 @@
 wing-photovault.toml
 test-*.toml
 /logs/
+# Local import reports contain private media paths
+import-report-*.json
 /dist/
 client_secret.json
 gphotos_token.json
