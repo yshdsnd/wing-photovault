@@ -179,85 +179,6 @@ fn check_rfc3339_fractional_precision(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Strictly parse a v10 management timestamp (`TEXT`) into signed 64-bit UTC nanoseconds (`i64`).
-///
-/// Enforces the D1/B6/B10 lossless migration contract:
-/// - Must be a valid RFC 3339 UTC timestamp with `+00:00` offset (rejects non-UTC offsets,
-///   missing offsets, whitespace, and local timezone inference).
-/// - Must not exceed nanosecond precision (<= 9 fractional digits) and must not use leap second `:60`.
-/// - Must fit within `i64` Unix nanoseconds (rejects out-of-range years such as `< 1677` or `> 2262`).
-/// - Must round-trip identically: `format_utc_ns(nanos) == raw` (rejects `Z`, trailing fractional
-///   zeros, lowercase `t`, or any non-canonical representation that cannot be restored losslessly).
-/// - On any violation, returns an error naming `loc.table`, `loc.column`, and `loc.row_id`.
-pub fn parse_strict_v10_management_timestamp(raw: &str, loc: &TimeFieldLocation) -> DbResult<i64> {
-    if raw.is_empty() {
-        return Err(loc.format_error("management timestamp", raw, "empty string (use NULL for absent timestamps)"));
-    }
-    if raw.trim() != raw {
-        return Err(loc.format_error("management timestamp", raw, "leading or trailing whitespace is not allowed"));
-    }
-    if let Err(reason) = check_rfc3339_fractional_precision(raw) {
-        return Err(loc.format_error("management timestamp", raw, &reason));
-    }
-
-    let parsed = DateTime::parse_from_rfc3339(raw).map_err(|e| {
-        loc.format_error(
-            "management timestamp",
-            raw,
-            &format!("not a valid RFC 3339 timestamp with explicit offset ({e})"),
-        )
-    })?;
-
-    if parsed.nanosecond() >= 1_000_000_000 {
-        return Err(loc.format_error(
-            "management timestamp",
-            raw,
-            "leap second (:60) cannot be represented unambiguously in Unix nanoseconds",
-        ));
-    }
-
-    if parsed.offset().local_minus_utc() != 0 {
-        return Err(loc.format_error(
-            "management timestamp",
-            raw,
-            &format!(
-                "non-UTC offset ({}) is not allowed for v10 management timestamps",
-                parsed.offset()
-            ),
-        ));
-    }
-
-    let nanos = parsed.with_timezone(&Utc).timestamp_nanos_opt().ok_or_else(|| {
-        loc.format_error(
-            "management timestamp",
-            raw,
-            "timestamp is outside signed 64-bit Unix nanosecond range (~1677-09-21..2262-04-11)",
-        )
-    })?;
-
-    let restored = format_utc_ns(nanos);
-    if restored != raw {
-        return Err(loc.format_error(
-            "management timestamp",
-            raw,
-            &format!("non-canonical RFC 3339 representation (round-trips as '{restored}')"),
-        ));
-    }
-
-    Ok(nanos)
-}
-
-/// Optional wrapper around `parse_strict_v10_management_timestamp` that preserves `None` (`NULL`).
-pub fn parse_optional_v10_management_timestamp(
-    raw: Option<&str>,
-    loc: &TimeFieldLocation,
-) -> DbResult<Option<i64>> {
-    match raw {
-        None => Ok(None),
-        Some(s) => parse_strict_v10_management_timestamp(s, loc).map(Some),
-    }
-}
-
 /// Parse a user/CLI RFC 3339 timestamp (accepting `Z`, `+00:00`, or any explicit offset)
 /// into exact UTC `i64` nanoseconds.
 ///
@@ -496,9 +417,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn management_timestamp_roundtrip_extremes_precision_and_null() {
-        let loc = TimeFieldLocation::new("files", "last_verified_at", "42");
-
+    fn management_timestamp_roundtrip_extremes_and_precision() {
         // 1. Range endpoints (i64::MIN, i64::MAX), epoch 0, pre-1970 negative, nanosecond precision.
         let samples = [
             i64::MIN,
@@ -514,21 +433,18 @@ mod tests {
         ];
         for nanos in samples {
             let formatted = format_utc_ns(nanos);
-            let reparsed = parse_strict_v10_management_timestamp(&formatted, &loc).unwrap();
-            assert_eq!(reparsed, nanos, "roundtrip mismatch for {nanos} ({formatted})");
+            let reparsed = parse_rfc3339_utc_input(&formatted).unwrap();
+            assert_eq!(
+                reparsed, nanos,
+                "roundtrip mismatch for {nanos} ({formatted})"
+            );
             assert_eq!(format_utc_ns(reparsed), formatted);
         }
 
         // Exact string check on sub-microsecond nanosecond precision (B6 requirement).
         let exact = "2026-12-13T10:20:30.123456789+00:00";
-        let ns = parse_strict_v10_management_timestamp(exact, &loc).unwrap();
+        let ns = parse_rfc3339_utc_input(exact).unwrap();
         assert_eq!(format_utc_ns(ns), exact);
-
-        // NULL is preserved as None (never converted to 0).
-        assert_eq!(
-            parse_optional_v10_management_timestamp(None, &loc).unwrap(),
-            None
-        );
 
         // CLI/user RFC 3339 input accepts Z and explicit offsets and converts to exact UTC ns.
         assert_eq!(
@@ -538,39 +454,19 @@ mod tests {
     }
 
     #[test]
-    fn management_timestamp_rejects_out_of_range_non_utc_and_non_canonical_with_location() {
-        let loc = TimeFieldLocation::new("operation_journal", "updated_at", "9001");
-
-        let bad_cases = [
-            ("", "empty string"),
-            (" 2026-12-13T10:20:30+00:00 ", "whitespace"),
-            ("2026-12-13T10:20:30", "not a valid RFC 3339"),
-            ("2026-12-13 10:20:30+00:00", "non-canonical"),
-            ("2026-12-13T10:20:30Z", "non-canonical"),
-            ("2026-12-13T10:20:30.1+00:00", "non-canonical"),
-            ("2026-12-13T10:20:30.1000+00:00", "non-canonical"),
-            ("2026-12-13T19:20:30+09:00", "non-UTC offset"),
-            ("2026-12-13T05:20:30-05:00", "non-UTC offset"),
-            ("1677-09-21T00:12:43.145224191+00:00", "outside signed 64-bit"),
-            ("2262-04-11T23:47:16.854775808+00:00", "outside signed 64-bit"),
-            ("9999-12-31T23:59:59+00:00", "outside signed 64-bit"),
-            ("not-a-timestamp", "not a valid RFC 3339"),
-        ];
-
-        for (raw, expected_reason) in bad_cases {
-            let err = parse_strict_v10_management_timestamp(raw, &loc).unwrap_err();
-            let msg = err.to_string();
-            assert!(
-                msg.contains("operation_journal.updated_at")
-                    && msg.contains("row 9001")
-                    && msg.contains(expected_reason),
-                "unexpected error for '{raw}': {msg}"
-            );
+    fn management_timestamp_rejects_invalid_input_and_overflow() {
+        for raw in [
+            "",
+            " 2026-12-13T10:20:30+00:00 ",
+            "2026-12-13T10:20:30",
+            "2026-12-13T10:20:30.1234567890Z",
+            "1677-09-21T00:12:43.145224191+00:00",
+            "2262-04-11T23:47:16.854775808+00:00",
+            "9999-12-31T23:59:59+00:00",
+            "not-a-timestamp",
+        ] {
+            assert!(parse_rfc3339_utc_input(raw).is_err(), "{raw}");
         }
-
-        // User input parser also rejects missing offset and out-of-range years.
-        assert!(parse_rfc3339_utc_input("2026-12-15T10:00:00").is_err());
-        assert!(parse_rfc3339_utc_input("2263-01-01T00:00:00Z").is_err());
     }
 
     #[test]
@@ -770,11 +666,7 @@ mod tests {
     #[test]
     fn catalog_sqlite_strict_roundtrip_for_timestamps_and_offset_check_constraints() {
         let db = Database::open_in_memory().unwrap();
-        let created = parse_strict_v10_management_timestamp(
-            "2026-12-13T10:20:30.123456789+00:00",
-            &TimeFieldLocation::new("assets", "created_at", "1"),
-        )
-        .unwrap();
+        let created = parse_rfc3339_utc_input("2026-12-13T10:20:30.123456789+00:00").unwrap();
 
         // Insert 3 assets: unknown offset (NULL), explicit UTC (0), negative offset (-1439).
         for (pid, offset) in [("p-null", None), ("p-utc", Some(0i32)), ("p-neg", Some(-1439i32))] {
@@ -886,7 +778,6 @@ mod tests {
 
     #[test]
     fn review_item3_leap_second_60_rejected_for_rfc3339_and_not_rolled_over_in_capture_utc() {
-        let loc = TimeFieldLocation::new("files", "created_at", "123");
 
         // CLI / RFC 3339 inputs with second :60 (including year boundary) must error.
         for bad_rfc in [
@@ -900,13 +791,6 @@ mod tests {
                 "unexpected error for '{bad_rfc}': {err}"
             );
         }
-        let err_v10 =
-            parse_strict_v10_management_timestamp("2016-12-31T23:59:60+00:00", &loc).unwrap_err();
-        assert!(
-            err_v10.to_string().contains("files.created_at")
-                && err_v10.to_string().contains("leap second"),
-            "unexpected v10 leap second error: {err_v10}"
-        );
 
         // CaptureTimestamp with second :60 (including year boundary 2016-12-31T23:59:60)
         // preserves original TEXT and returns Ok(None) instead of rolling over to next minute/year.

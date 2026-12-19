@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "wing-photovault-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "wing-photovault-db"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "wing-photovault-migrate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "clap",

@@ -478,7 +478,7 @@ flowchart TD
   - `auto_clean = false` の場合は自動削除を行わず、`wingpv trash`（`-l/--list`）や `wingpv check` で「保持期限超過のファイルあり（N 件 / XX GB）」を通知し、明示的な `wingpv trash --clean`（全削除）または `--clean --expired`（期限超過分のみ削除）で物理削除する。
   - 個別操作として `wingpv trash --restore <SPEC>` / `--restore-all`（元パス＆元 Asset ID 維持復元）、`wingpv trash --quarantine <SPEC>` / `--quarantine-all`（`quarantine --trash` と対称に隔離ボックスへ戻す操作）、および `wingpv trash --delete <SPEC>`（単一・範囲 `10-20`・カンマ指定で個別完全削除）を提供する。
   - `quarantine --restore` / `trash --restore` の双方で、元パスへの衝突時や比較用取り出しのために `--to <DEST>`（Vault 内 `storage_id:rel_path` 指定なら新パスで `files` 登録＆Asset ID 維持、Vault 外ローカルパス指定なら管理外取り出し）および `--rename-on-conflict`（`_restored` / `_restored_2` … の自動付与で上書き回避）を提供する（`read_only` / `external` / `backup` 配下への復元は Fail Closed で拒否）。
-  - DB（`trash_records` テーブル・Migration v9）で元ストレージ・元パス・Asset ID・投入日時・期限・理由・`is_last_copy` を管理し、投入・復元・隔離戻し・完全削除のすべてを `operation_journal` に監査記録する。完全削除時に DB の孤児 `assets` / `contents` 掃除とキャッシュ更新を行う。
+  - 保管中の項目は `retained`、元パス・保管先・期限・理由・最終コピー判定・復元や削除の結果は `retention_history` に記録する。処理中の操作は `journal_pending`、操作履歴は `journal_history` で管理する。完全削除時に DB の孤児 `assets` / `contents` 掃除とキャッシュ更新を行う。
 
 ### 12.2 Security by Design（信頼境界・入力検証・Core不変条件）
 個人用であっても家庭内LAN・外部ファイル・外部カタログを無条件に信頼しない。

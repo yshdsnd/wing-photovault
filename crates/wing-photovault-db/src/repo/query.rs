@@ -63,7 +63,7 @@ fn overlay_host_observations(
     rows: &mut [StorageStatsRow],
     live_meta: &[(i64, StorageStatsRow)],
 ) {
-    // Older cache entries were written in priority order. Keep the v10
+    // Older cache entries were written in priority order. Keep the
     // status/stats contract on cache hits too, without rewriting the cache.
     rows.sort_by(|a, b| a.storage_id.cmp(&b.storage_id));
     let by_id: HashMap<&str, &StorageStatsRow> = live_meta
@@ -1599,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn status_and_stats_keep_v10_id_order_even_with_an_old_cache() {
+    fn status_and_stats_keep_storage_id_order_even_with_an_old_cache() {
         let db = Database::open_in_memory().unwrap();
         seed_storage(&db, "z", "hot", 100, None);
         seed_storage(&db, "a", "warm", 1, None);

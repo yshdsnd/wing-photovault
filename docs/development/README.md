@@ -17,7 +17,7 @@
 |検索・集計・スキャンの計測方法を調べる|[調査レポート一覧](benchmarks/README.md)|
 |操作テストを準備する|[実施ガイド](testing/BLIND_TEST_GUIDE.md) ・ [出題テンプレート](testing/templates/BLIND_TEST_MISSION.md) ・ [採点資料](testing/BLIND_TEST_ANSWER_KEY.md)|
 |障害時の状態遷移を調べる|[中断復旧の検証表](history/d10b-recovery-matrix.md)|
-|リファクタリング後の検証範囲を確認する|[製品の入口一覧](history/d12-product.md) ・ [統合試験結果](history/e7-readiness.md)|
+|リファクタリング後の検証範囲を確認する|[製品の入口一覧](history/d12-product.md) ・ [統合試験結果](history/e7-readiness.md) ・ [0.3.0 の回帰試験](history/r7-regression.md)|
 
 ## 過去の開発記録
 

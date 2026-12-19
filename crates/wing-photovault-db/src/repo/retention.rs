@@ -811,7 +811,7 @@ pub(crate) fn insert_retention_and_entity_in_tx(
     restore_role: &str,
 ) -> DbResult<(i64, i64)> {
     validate_safe_rel_path(original_path)?;
-    // Explicit external CLI quarantine destinations, like migrated v10 entries,
+    // Explicit external CLI quarantine destinations
     // retain their absolute location. Mount-relative APIs reject these on use.
     if !std::path::Path::new(held_path).is_absolute() {
         validate_safe_rel_path(held_path)?;
