@@ -35,6 +35,19 @@ cargo clippy --manifest-path tools/wingpv-mini-ui/Cargo.toml --all-targets -- -D
 
 [移行ツール](../../tools/wingpv-migrate/README.md) も独立したパッケージ。変更時は `cargo test --locked --manifest-path tools/wingpv-migrate/Cargo.toml` を別途実行する。
 
+### Rust のテスト配置
+
+本体・ツールともに単体テストと専用の補助関数は子モジュールの別ファイルに置く。実装側には次の宣言を残す。
+
+```rust
+#[cfg(test)]
+mod tests;
+```
+
+- `src/foo.rs` の単体テストは `src/foo/tests.rs` に置く。`lib.rs`、`main.rs`、`mod.rs` の場合は同じディレクトリの `tests.rs` に置く。
+- 既存の `context_tests` などはモジュール名と同名のファイルを使う。非公開項目は `super` 経由で参照し、テストのために公開範囲を広げない。
+- 結合テストは各クレート直下の `tests/` に置く。
+
 ## 文書の更新
 
 利用者向けには現在の操作と制約を記載する。設計や将来案は [開発者向け資料](README.md)、計測値は [調査レポート](benchmarks/README.md)、完了した作業の詳細は [履歴](history/integration-status.md) に分ける。

@@ -40,6 +40,12 @@ Every change in Core, DB, CLI, and future UI/API must uphold these invariants:
   - Do not adopt durability-compromising SQLite settings (e.g. `synchronous = OFF`) without explicit measurement and approval.
 - **Scope discipline**: Keep changes small and focused. Distinguish "keeping room for future extension" from "prematurely implementing future-phase features". Do not expand Phase 1 scope unnecessarily.
 
+### Rust test layout
+
+- Keep unit tests in separate child modules in every crate, including tools. In `src/foo.rs` declare `#[cfg(test)]` followed by `mod tests;` and put the tests in `src/foo/tests.rs`. For `lib.rs`, `main.rs` and `mod.rs`, place `tests.rs` alongside the parent. Preserve existing named test modules such as `context_tests` in files of the same name.
+- Keep test-only helpers with the tests. Use `use super::*;` or explicit imports for private items. Follow Rust's default module paths and keep production visibility unchanged.
+- Keep integration tests under the crate's top-level `tests/` directory.
+
 ## 4. Security by Design Rules
 
 - **SQL Injection**: Use parameterized queries only. Any dynamic SQL identifiers must be validated against an explicit allowlist.

@@ -1132,11 +1132,6 @@ pub struct CheckReport {
     pub recommendations: Vec<RecommendedAction>,
 }
 
-#[cfg(test)]
-pub fn build_check_report(cfg: &Config, db: &Database) -> Result<CheckReport> {
-    build_check_report_with_options(cfg, db, false, true, UiLang::En)
-}
-
 pub fn build_check_report_with_options(
     cfg: &Config,
     db: &Database,

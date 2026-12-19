@@ -538,7 +538,14 @@ fn check_report_and_default_import_target_work() {
     )
     .unwrap();
 
-    let report = ux::build_check_report(&cfg, &db).unwrap();
+    let report = ux::build_check_report_with_options(
+        &cfg,
+        &db,
+        false,
+        true,
+        wing_photovault_core::config::UiLang::En,
+    )
+    .unwrap();
     assert_eq!(report.unbacked_contents, 1);
     assert_eq!(report.unbacked_bytes, 8192);
     assert_eq!(report.unbacked_by_storage.len(), 1);
