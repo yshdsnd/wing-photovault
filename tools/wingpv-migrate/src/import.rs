@@ -30,17 +30,18 @@ pub fn import_with_progress(
     if same_file::is_same_file(src, dst)? {
         return Err("source and destination must be distinct".into());
     }
-    // Reject links and live databases before SQLite can touch a sidecar.
     let original = snapshot::fingerprint_source(src)?;
-    for fp in [&original, &snapshot::fingerprint_source(dst)?] {
-        if fp.wal.exists || fp.shm.exists || fp.journal.exists {
-            return Err("close both databases and use standalone copies without sidecars".into());
-        }
+    if original.journal.exists {
+        return Err("旧DBに -journal が残っています。手動で削除せず、旧アプリで復旧して正常終了してください。".into());
     }
-    progress("[2/6] 新旧DBの形式と整合性を検査中".into());
+    let dest = snapshot::fingerprint_source(dst)?;
+    if dest.wal.exists || dest.shm.exists || dest.journal.exists {
+        return Err("新DBに付随ファイルが残っています。新DBを使うアプリを終了し、空の新DBを指定してください。".into());
+    }
     Database::validate_candidate(dst)?;
+    progress("[2/6] 旧DBの一時コピーを作成し、WALの反映と整合性を確認中".into());
     let work = tempfile::tempdir()?;
-    let source = src.canonicalize()?;
+    let source = snapshot::copy_catalog(src, &original, work.path())?;
     let input = snapshot::open_immutable_read_only(&source)?;
     v10::validate_import_source(&input)?;
     drop(input);

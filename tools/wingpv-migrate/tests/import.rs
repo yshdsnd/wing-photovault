@@ -239,7 +239,56 @@ fn retired_conversion_invocation_cannot_publish_or_update_a_database() {
 }
 
 #[test]
-fn import_rejects_sidecars_and_aliases_without_writing() {
+fn import_includes_wal_only_updates_without_touching_source() {
+    let (dir, src, dst) = setup();
+    let old = Connection::open(&src).unwrap();
+    old.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    old.execute(
+        "UPDATE files SET mtime_ns=123456789 WHERE content_id=10",
+        [],
+    )
+    .unwrap();
+    let wal = dir.path().join("old.db-wal");
+    let shm = dir.path().join("old.db-shm");
+    let bytes = || [&src, &wal, &shm].map(|p| fs::read(p).unwrap());
+    let before = bytes();
+    let empty = fs::read(&dst).unwrap();
+    let preview = import_catalog(&src, &dst, true).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), empty);
+    assert_eq!(bytes(), before);
+    assert_eq!(
+        import_catalog(&src, &dst, false).unwrap()["unconfirmed"],
+        preview["unconfirmed"]
+    );
+    assert_eq!(bytes(), before);
+    let db = Database::open(&dst).unwrap();
+    let index = db.load_scan_index("A_ssd").unwrap();
+    assert!(index
+        .unchanged_id("2025/IMG_0001.CR3", 30000000, 123456789)
+        .is_some());
+}
+
+#[test]
+fn reject_source_journal_and_destination_sidecars() {
+    for name in [
+        "old.db-journal",
+        "fresh.db-wal",
+        "fresh.db-shm",
+        "fresh.db-journal",
+    ] {
+        let (dir, src, dst) = setup();
+        let before = fs::read(&dst).unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, b"untouched").unwrap();
+        assert!(import_catalog(&src, &dst, false).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), before);
+        assert_eq!(fs::read(path).unwrap(), b"untouched");
+    }
+}
+
+#[test]
+fn import_rejects_invalid_wal_and_aliases_without_writing() {
     let (dir, src, dst) = setup();
     let original = fs::read(&dst).unwrap();
     let old = fs::read(&src).unwrap();

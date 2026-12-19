@@ -14,14 +14,14 @@ cargo clippy --locked --manifest-path tools/wingpv-migrate/Cargo.toml --all-targ
 
 インポートは任意。省略する場合は `db init` の後にそのまま `scan` を実行する。
 
-1. 旧アプリを終了し、書き込みが完了した旧 DB の独立したコピーを用意する。WAL などの付随ファイルが残っていたら手で消さず、閉じた状態のバックアップを取り直す。
+1. 旧アプリを終了し、旧 DB のパスをそのまま指定する。予行・本番ともに、ツールが一時フォルダーに旧 DB と WAL をコピーし、コピー上で WAL の確定済み更新を反映する。SHM はコピー先で再生成する。元の付随ファイルは削除しない。一時コピーは終了時に破棄するため、実行中は旧 DB と WAL を収める空き容量を確保する。
 2. 新しい設定ファイルの `db_path` に未使用のパスを指定する。以下では `fresh.db` を使用する。媒体 ID は旧設定に合わせる。媒体の照合には両方に登録済みのボリューム ID、未登録ならルートパスを使う。
 3. CLI と Mini UI が同時に DB を開かない状態で実行する。予行では新 DB の一時コピーを使う。実行結果の JSON には個人のパスが含まれるため、ローカルで保管する。
 
 ```sh
 wingpv -c fresh.toml db init
-wingpv-migrate --import --dry-run old-copy.db fresh.db
-wingpv-migrate --import old-copy.db fresh.db > import-report.json
+wingpv-migrate --import --dry-run old.db fresh.db
+wingpv-migrate --import old.db fresh.db > import-report.json
 wingpv -c fresh.toml scan
 ```
 

@@ -19,7 +19,7 @@ use clap::Parser;
     about = "Import a closed catalog into a freshly initialized database with --import"
 )]
 struct Cli {
-    /// Path to the closed or consistent-copy v10 SQLite catalog (never modified).
+    /// Path to the closed v10 catalog. Its WAL is included in an automatic temporary copy.
     src: PathBuf,
 
     /// Empty catalog created by db init.
