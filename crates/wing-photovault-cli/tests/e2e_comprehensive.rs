@@ -596,3 +596,105 @@ fn e2e_issue21_quarantine_restore_exit_codes_across_formats() {
     assert_eq!(ok_json["restored"], 1);
     assert_eq!(ok_json["errors"], 0);
 }
+
+#[test]
+fn e5_backup_and_restore_report_incomplete_without_overwriting() {
+    let vault = TestVault::new("e5_conflict");
+    vault.write_file("ssd_hot", "ok.jpg", b"healthy");
+    let original = vault.write_file("ssd_hot", "occupied.jpg", b"original");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    let occupied = vault.write_file("nas_backup", "occupied.jpg", b"unrelated");
+    let output = vault.run(&["--format", "json", "backup", "--to", "nas_backup", "--yes"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["targets"][0]["copied"], 1);
+    assert!(!output.status.success());
+    assert_eq!(fs::read(original).unwrap(), b"original");
+    assert_eq!(fs::read(occupied).unwrap(), b"unrelated");
+
+    let other = vault.write_file("ssd_warm", "ok.jpg", b"keep me");
+    let restore = vault.run(&[
+        "--format",
+        "json",
+        "backup",
+        "--restore",
+        "nas_backup:/ok.jpg",
+        "--to",
+        "ssd_warm",
+        "--yes",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&restore.stdout).unwrap();
+    assert_eq!(report["restored"], 0);
+    assert!(!restore.status.success());
+    assert_eq!(fs::read(other).unwrap(), b"keep me");
+}
+
+#[test]
+fn e5_capacity_stop_fails_apply_but_allows_preview_and_retry() {
+    let vault = TestVault::new("e5_capacity");
+    vault.write_file("ssd_hot", "pending.jpg", b"pending");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    let cfg = fs::read_to_string(&vault.config_path).unwrap();
+    let limited = cfg.replace(
+        "id = \"nas_backup\"",
+        "id = \"nas_backup\"\nmin_free_gb = 999999",
+    );
+    fs::write(&vault.config_path, limited).unwrap();
+    let preview = vault.run_json(&["backup", "--to", "nas_backup", "-n"]);
+    assert_eq!(preview["targets"][0]["stopped_min_free_gb"], true);
+    let out = vault.run(&["backup", "--to", "nas_backup", "--yes"]);
+    assert!(!out.status.success());
+    assert!(!vault.nas_backup.join("pending.jpg").exists());
+    fs::write(&vault.config_path, cfg).unwrap();
+    vault.run_ok_text(&["backup", "--to", "nas_backup", "--yes"]);
+    assert_eq!(
+        fs::read(vault.nas_backup.join("pending.jpg")).unwrap(),
+        b"pending"
+    );
+}
+
+#[test]
+fn e5_sqlite_full_does_not_commit_history_before_backup_registration() {
+    let vault = TestVault::new("e5_sqlite_full");
+    let original = vault.write_file("ssd_hot", "full.jpg", b"protected");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    let db = rusqlite::Connection::open(&vault.db_path).unwrap();
+    // Exhaust the fixture's AUTOINCREMENT range to produce SQLITE_FULL without filling a disk.
+    let seq: i64 = db
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='files'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE sqlite_sequence SET seq=? WHERE name='files'",
+        [i64::MAX],
+    )
+    .unwrap();
+    let committed = || -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM journal_history WHERE state='committed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let before = committed();
+    let output = vault.run(&["backup", "--to", "nas_backup", "--yes"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("database is full"));
+    assert_eq!(committed(), before);
+    assert_eq!(fs::read(original).unwrap(), b"protected");
+    assert_eq!(
+        fs::read(vault.nas_backup.join("full.jpg")).unwrap(),
+        b"protected"
+    );
+
+    db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='files'", [seq])
+        .unwrap();
+    for _ in 0..2 {
+        vault.run_ok_text(&["backup", "--to", "nas_backup", "--yes"]);
+        assert_eq!(committed(), before + 1);
+        vault.assert_all_storages_match_db();
+    }
+}
