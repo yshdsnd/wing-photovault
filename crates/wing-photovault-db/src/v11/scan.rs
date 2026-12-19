@@ -474,7 +474,19 @@ impl V11Database {
         items: &[UpsertFileInput],
         scan_run_id: i64,
     ) -> DbResult<UpsertBatchReport> {
+        self.upsert_scanned_batch_with_journal(items, scan_run_id, &[])
+    }
+
+    /// Publish backup history and destination rows together, even if SQLite
+    /// runs out of space between writing the two sets of records.
+    pub fn upsert_scanned_batch_with_journal(
+        &self,
+        items: &[UpsertFileInput],
+        scan_run_id: i64,
+        journal: &[JournalEntryInput],
+    ) -> DbResult<UpsertBatchReport> {
         if items.is_empty() {
+            self.insert_journal_entries_batch(journal)?;
             let gen = self.catalog_generation()?;
             return Ok(UpsertBatchReport {
                 added: 0,
@@ -741,6 +753,9 @@ impl V11Database {
             }
         }
 
+        for entry in journal {
+            super::journal::insert_entry_in_tx(&tx, entry, now)?;
+        }
         let new_gen = bump_v11_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(UpsertBatchReport {

@@ -106,7 +106,7 @@ fn validate_state_transition(id: i64, current: JournalState, next: JournalState)
     Ok(())
 }
 
-fn insert_entry_in_tx(
+pub(super) fn insert_entry_in_tx(
     tx: &Transaction<'_>,
     input: &JournalEntryInput,
     now_ns: i64,
