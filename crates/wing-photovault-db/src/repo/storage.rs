@@ -47,7 +47,7 @@ pub struct StorageMountRow {
     pub updated_at: i64,
 }
 
-/// Read-only historical row from `legacy_location` (migrated from v10 `storages`).
+/// Read-only historical row from `legacy_location`.
 /// Never used as a mount path fallback or current host observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LegacyLocationRow {
@@ -564,7 +564,7 @@ impl Database {
         Ok(rows)
     }
 
-    /// Fetch read-only historical v10 location/online metadata from `legacy_location`, if any.
+    /// Fetch read-only historical location/online metadata from `legacy_location`, if any.
     pub fn get_legacy_location(&self, storage_key: i64) -> DbResult<Option<LegacyLocationRow>> {
         self.conn
             .query_row(

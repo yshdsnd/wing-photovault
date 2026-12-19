@@ -217,8 +217,6 @@ impl Database {
     ///
     /// Enforces D3b validation on `captured_subsec` (rejects empty string, non-digits, >9 digits;
     /// preserves leading zeros) and `captured_offset_minutes` (`-1439..=1439`) before inserting.
-    /// Legacy/migration paths that must preserve unvalidated raw v10 text are separate from this
-    /// normal creation API.
     ///
     /// SQLite's `protect_alias` trigger automatically rejects reusing any `public_id` or `id`
     /// reserved in `asset_redirects`.

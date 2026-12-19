@@ -56,7 +56,7 @@ pub use metadata::{
     RecomputeAssetReport,
 };
 pub use recover::{
-    EntityObservation, JournalReferenceMismatch, JournalHealthReport, OwnedTmpCandidate,
+    EntityObservation, JournalHealthReport, JournalReferenceMismatch, OwnedTmpCandidate,
     RecoverAction, RecoverEntryReport, RecoverReport, RecoverRequest, RetainedArtifact,
 };
 pub use retention::{
@@ -75,8 +75,7 @@ pub use storage::{
 };
 pub use time::{
     extract_matching_exif_offset, format_offset_minutes, format_utc_ns, is_valid_capture_timestamp,
-    now_utc_ns, parse_exif_offset_minutes, parse_optional_v10_management_timestamp,
-    parse_rfc3339_utc_input, parse_strict_v10_management_timestamp, validate_capture_subsec,
+    now_utc_ns, parse_exif_offset_minutes, parse_rfc3339_utc_input, validate_capture_subsec,
     validate_offset_minutes, CaptureTimestamp, TimeFieldLocation, OFFSET_MINUTES_MAX,
     OFFSET_MINUTES_MIN,
 };

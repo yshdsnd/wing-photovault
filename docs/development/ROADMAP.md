@@ -94,7 +94,7 @@ C1〜C8 および独立Issue 4件（#27〜#29, #33）をすべて完了した。
 
 [親Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [マイルストーン](https://github.com/yshdsnd/wing-photovault/milestone/1) · [ブランチ運用](STATUS.md#d-git)
 
-**対象範囲**　既存機能の移植、安全性強化、データ基盤の刷新に限定する。製品本体はv11専用とし、独立した `wingpv-migrate` だけがv10を読み、別ファイルへ一方向変換する。自動移行、二重書き込み、逆変換、検証形式1003への製品接続は行わない。Live Photosのペアリング（[#42](https://github.com/yshdsnd/wing-photovault/issues/42)）、一括補正CLI、補正GUI、高度な時差検索は別途扱う。
+**対象範囲**　既存機能の移植、安全性強化、データ基盤の刷新に限定する。本体では `db init` で新しいカタログを作り、スキャンで登録する。初回スキャンを短縮したい場合のみ、独立ツール `wingpv-migrate` で旧 DB から新規カタログへ取り込む。Live Photosのペアリング（[#42](https://github.com/yshdsnd/wing-photovault/issues/42)）、一括補正CLI、補正GUI、高度な時差検索は別途扱う。
 
 #### [D1設計契約・移行対応表](schema-v11.md) と決定事項
 
