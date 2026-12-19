@@ -1,6 +1,7 @@
 # Rust
 /target/
 /tools/wingpv-mini-ui/target/
+/tools/wingpv-migrate/target/
 
 # SQLite databases & journals
 *.db

@@ -6,12 +6,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { deepStrictEqual, equal, ok } from 'node:assert/strict';
 
-if (process.argv.length !== 4) throw Error('node tools/e1-compare.mjs V10_CLI V11_BIN_DIRECTORY');
+if (![4, 5].includes(process.argv.length)) throw Error('node tools/e1-compare.mjs V10_CLI V11_BIN_DIRECTORY [MIGRATE_BIN_DIRECTORY]');
 const root = mkdtempSync(join(tmpdir(), 'wingpv-e1-'));
 console.log('Synthetic fixture:', root);
-const binary = name => resolve(process.argv[3], name + (process.platform === 'win32' ? '.exe' : ''));
+const [, , oldCli, productDir, migrationDir = productDir] = process.argv;
+const binary = name => resolve(name === 'wingpv' ? productDir : migrationDir, name + (process.platform === 'win32' ? '.exe' : ''));
 const db = [join(root, 'old.db'), join(root, 'new.db')];
-const cli = [resolve(process.argv[2]), binary('wingpv')];
+const cli = [resolve(oldCli), binary('wingpv')];
 const folders = ['old', 'new'].map(name => join(root, name));
 const configs = folders.map((dir, side) => {
     mkdirSync(dir);
