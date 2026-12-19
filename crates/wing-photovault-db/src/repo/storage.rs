@@ -11,11 +11,12 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use uuid::Uuid;
 use wing_photovault_core::config::StorageConfig;
+use wing_photovault_core::model::StorageStatus;
 use wing_photovault_core::volume::{read_volume_id_marker, verify_volume_identity, VolumeCheck};
 
 use crate::error::{DbError, DbResult};
 use crate::repo::assets::bump_catalog_generation;
-use crate::repo::CatalogStore;
+use crate::Database;
 
 /// Row from `storage_config`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -461,7 +462,25 @@ pub fn authorize_storage_operation(
     }
 }
 
-impl CatalogStore {
+impl Database {
+    pub fn upsert_storage(
+        &self,
+        s: &StorageConfig,
+        host: &str,
+        status: StorageStatus,
+    ) -> DbResult<()> {
+        self.upsert_storage_config(s, status == StorageStatus::Retired)?;
+        self.upsert_storage_mount(&s.id, host, &s.root)?;
+        if status != StorageStatus::Retired {
+            self.probe_mount_live(&s.id, host, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn get_storage_volume_id(&self, id: &str) -> DbResult<Option<String>> {
+        Ok(self.get_storage_config(id)?.and_then(|s| s.volume_id))
+    }
+
     /// Insert or update a host record in `hosts` using UTC nanosecond timestamps.
     pub fn upsert_host(&self, host_id: &str, name: &str, os: &str) -> DbResult<()> {
         let host_id = validate_exact_identifier("host_id", host_id)?;
@@ -1389,7 +1408,7 @@ mod tests {
         fs::create_dir_all(&host_a_root).unwrap();
         // host_b_root intentionally NOT created yet (offline).
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-win", "Windows PC", "windows").unwrap();
         db.upsert_host("nas-eagle", "Eagle NAS", "freebsd").unwrap();
 
@@ -1477,7 +1496,7 @@ mod tests {
     #[test]
     fn staged_migration_of_eight_unregistered_storages_registration_and_reregistration() {
         let dir = tempdir().unwrap();
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("h1", "Main PC", "windows").unwrap();
         db.upsert_host("h2", "Backup PC", "windows").unwrap();
 
@@ -1665,7 +1684,7 @@ mod tests {
             fs::write(r.join(VOLUME_ID_FILENAME), "VOL-X\n").unwrap();
         }
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("h1", "Host 1", "windows").unwrap();
         db.upsert_host("h2", "Host 2", "linux").unwrap();
         let cfg = mk_storage(
@@ -1751,7 +1770,7 @@ mod tests {
         let root = dir.path().join("drive");
         fs::create_dir_all(&root).unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "hot_1",
@@ -1828,7 +1847,7 @@ mod tests {
     #[test]
     fn operation_scoped_policy_matrix_protects_read_only_external_retired_sealed_and_backup() {
         let dir = tempdir().unwrap();
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
 
         let specs = [
@@ -1959,7 +1978,7 @@ mod tests {
         fs::write(root.join(VOLUME_ID_FILENAME), "VID-DRY\n").unwrap();
 
         {
-            let db = CatalogStore::create_new(&db_path).unwrap();
+            let db = Database::create_new(&db_path).unwrap();
             db.upsert_host("h1", "PC", "windows").unwrap();
             let cfg = mk_storage(
                 "hot_dry",
@@ -1977,7 +1996,7 @@ mod tests {
         }
 
         // Open strictly read-only (PRAGMA query_only = ON) — any write attempt would fail!
-        let ro = CatalogStore::open_read_only(&db_path).unwrap();
+        let ro = Database::open_read_only(&db_path).unwrap();
         let assessment = ro
             .verify_live_for_operation(
                 "hot_dry",
@@ -2011,7 +2030,7 @@ mod tests {
         fs::create_dir_all(&root_a).unwrap();
         fs::create_dir_all(&root_b).unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         assert!(db.upsert_host(" h1 ", "Spaced PC", "windows").is_err());
 
@@ -2066,7 +2085,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join(VOLUME_ID_FILENAME), "VID-S\n").unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "s1",
@@ -2162,7 +2181,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "hot_1",
@@ -2220,7 +2239,7 @@ mod tests {
         fs::write(root_a.join(VOLUME_ID_FILENAME), "VID-A\n").unwrap();
         fs::write(root_b.join(VOLUME_ID_FILENAME), "VID-B\n").unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "s_race",
@@ -2269,7 +2288,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "hot_skew",
@@ -2361,7 +2380,7 @@ mod tests {
         fs::write(root_a.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
         fs::write(root_b.join(VOLUME_ID_FILENAME), "vol-b\n").unwrap();
 
-        let conn_a = CatalogStore::create_new(&db_path).unwrap();
+        let conn_a = Database::create_new(&db_path).unwrap();
         conn_a.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "hot_aba",
@@ -2374,7 +2393,7 @@ mod tests {
         conn_a.upsert_storage_config(&cfg, false).unwrap();
         conn_a.upsert_storage_mount("hot_aba", "h1", &root_a).unwrap();
 
-        let conn_b = CatalogStore::open(&db_path).unwrap();
+        let conn_b = Database::open(&db_path).unwrap();
 
         // --- Case 1: Retire round-trip (true -> false) ABA ---
         let ctx_a1 = conn_a.begin_mount_probe("hot_aba", "h1").unwrap();

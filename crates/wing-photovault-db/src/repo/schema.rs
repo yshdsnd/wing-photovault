@@ -313,7 +313,7 @@ pub(crate) fn validate_schema(conn: &Connection) -> DbResult<()> {
         }
         other => {
             return Err(DbError::UnsupportedSchema(format!(
-                "unsupported schema user_version={other} (expected {SCHEMA_VERSION})"
+                "unsupported schema v{other} (user_version={other}, expected {SCHEMA_VERSION})"
             )));
         }
     }

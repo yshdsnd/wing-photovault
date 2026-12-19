@@ -5,7 +5,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use wing_photovault_db::repo::cutover::{identity, Phase, Record};
+use wing_photovault_db::cutover::{identity, Phase, Record};
 use wing_photovault_migrate::{
     fingerprint_source,
     output::FileIdentity,

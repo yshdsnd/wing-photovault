@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+mod database;
 pub mod error;
 pub mod model;
-pub mod repo;
+mod repo;
+pub use database::Database;
 
 pub use error::{DbError, DbResult};
 pub use model::{
@@ -22,7 +24,4 @@ pub use model::{
     UnlinkAffectedFile, UnlinkDerivativePlan, UnlinkDerivativeResult, UpsertFileInput,
     VaultRestoreDest, VerifyCandidateRow, YearStatsRow,
 };
-pub use repo::{
-    compile_path_regex, matches_rel_path_filter, matches_rel_path_filter_with_regex,
-    Catalog as Database,
-};
+pub use repo::*;

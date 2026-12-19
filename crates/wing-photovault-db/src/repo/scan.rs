@@ -28,9 +28,9 @@ use crate::repo::retention::{
 };
 use crate::repo::storage::{validate_safe_rel_path, IdentityRequirement, StoragePolicy};
 use crate::repo::time::now_utc_ns;
-use crate::repo::CatalogStore;
+use crate::Database;
 
-/// Result of `CatalogStore::upsert_scanned_batch`.
+/// Result of `Database::upsert_scanned_batch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpsertBatchReport {
     pub added: u64,
@@ -61,7 +61,7 @@ pub struct IngestFileRequest<'a> {
     pub dry_run: bool,
 }
 
-/// Outcome of `CatalogStore::ingest_file_to_storage`.
+/// Outcome of `Database::ingest_file_to_storage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IngestFileOutcome {
     pub dry_run: bool,
@@ -243,7 +243,7 @@ fn validate_scan_run_for_write_in_tx(
     Ok((sk, run_started_at))
 }
 
-impl CatalogStore {
+impl Database {
     // -----------------------------------------------------------------------
     // Duplicate / Content Pre-filtering (for parallel ingest & scan)
     // -----------------------------------------------------------------------
@@ -1391,7 +1391,7 @@ mod tests {
     use super::*;
     use wing_photovault_core::model::ExtractedMetadata;
 
-    fn seed_host(db: &CatalogStore, id: &str) {
+    fn seed_host(db: &Database, id: &str) {
         db.conn()
             .execute(
                 "INSERT INTO hosts (id, name, os, created_at, updated_at)
@@ -1401,7 +1401,7 @@ mod tests {
             .unwrap();
     }
 
-    fn seed_storage(db: &CatalogStore, id: &str, tier: &str, access_mode: &str) -> i64 {
+    fn seed_storage(db: &Database, id: &str, tier: &str, access_mode: &str) -> i64 {
         db.conn()
             .execute(
                 "INSERT INTO storage_config (
@@ -1413,7 +1413,7 @@ mod tests {
         db.conn().last_insert_rowid()
     }
 
-    fn seed_online_probe(db: &CatalogStore, sk: i64, host_id: &str, root: &str) {
+    fn seed_online_probe(db: &Database, sk: i64, host_id: &str, root: &str) {
         db.conn()
             .execute(
                 "INSERT INTO storage_mounts (storage_key, host_id, root_path, created_at, updated_at)
@@ -1465,7 +1465,7 @@ mod tests {
 
     #[test]
     fn scan_new_incremental_duplicates_raw_jpeg_sidecars_multi_copy_and_rerun_idempotency() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
         let _sk_bak = seed_storage(&db, "bak_1", "backup", "managed");
@@ -1583,7 +1583,8 @@ mod tests {
         assert_eq!(sc.linked, 1);
         assert!(sc.conflicts.is_empty());
 
-        let (st1, cov1, stats1) = db.refresh_standard_summaries(Some("pc-1")).unwrap();
+        let db = db.with_host("pc-1");
+        let (st1, cov1, stats1) = db.refresh_standard_summaries().unwrap();
         assert_eq!(st1.total_assets, 2);
         assert_eq!(st1.total_present_files, 5);
         assert_eq!(cov1.backed_up_contents, 1);
@@ -1601,7 +1602,7 @@ mod tests {
         assert_eq!(db.pair_raw_jpeg_assets("hot_1").unwrap().pairs_merged, 0);
         assert_eq!(db.link_sidecar_files("hot_1").unwrap().linked, 0);
 
-        let (st2, cov2, stats2) = db.refresh_standard_summaries(Some("pc-1")).unwrap();
+        let (st2, cov2, stats2) = db.refresh_standard_summaries().unwrap();
         assert_eq!(serde_json::to_value(&st1).unwrap(), serde_json::to_value(&st2).unwrap());
         assert_eq!(serde_json::to_value(&cov1).unwrap(), serde_json::to_value(&cov2).unwrap());
         assert_eq!(serde_json::to_value(&stats1).unwrap(), serde_json::to_value(&stats2).unwrap());
@@ -1647,7 +1648,7 @@ mod tests {
         let src_file = src_dir.join("IMG_100.JPG");
         fs::write(&src_file, b"original-photo-bytes-100").unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
         let sk_ro = seed_storage(&db, "ro_1", "backup", "read_only");
@@ -1812,7 +1813,7 @@ mod tests {
         let src_file = src_dir.join("x.jpg");
         fs::write(&src_file, b"photo-x").unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot", "hot", "managed");
         let sk_off = seed_storage(&db, "off_hot", "hot", "managed");
@@ -1879,7 +1880,7 @@ mod tests {
         let src_file = src_dir.join("abc.jpg");
         fs::write(&src_file, b"abc").unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
         seed_online_probe(&db, sk_hot, "pc-1", dst_dir.to_str().unwrap());
@@ -1928,7 +1929,7 @@ mod tests {
 
     #[test]
     fn review_p1_3_mark_unseen_rejects_unknown_other_storage_and_ineligible_scan_run_ids() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_a = seed_storage(&db, "hot_a", "hot", "managed");
         let sk_b = seed_storage(&db, "hot_b", "hot", "managed");
@@ -1971,7 +1972,7 @@ mod tests {
 
     #[test]
     fn review_p1_4_pair_raw_jpeg_never_transitively_merges_distinct_raws_via_shared_jpeg_across_reruns() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
         seed_online_probe(&db, sk_hot, "pc-1", "D:/Hot");
@@ -2059,7 +2060,7 @@ mod tests {
 
     #[test]
     fn rereview_p1_1_mark_unseen_rejects_stale_scan_run_and_preserves_newer_scan_files() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
         seed_online_probe(&db, sk_hot, "pc-1", "D:/Hot");
@@ -2159,7 +2160,7 @@ mod tests {
 
     #[test]
     fn rereview_p1_2_pair_raw_jpeg_skips_staged_second_jpeg_when_raw_asset_already_has_jpeg() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
         seed_online_probe(&db, sk_hot, "pc-1", "D:/Hot");
@@ -2298,7 +2299,7 @@ mod tests {
     #[test]
     fn rereview2_p1_stale_scan_touch_and_upsert_rejected_so_latest_scan_never_marks_present_as_missing()
     {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot", "managed");
         seed_online_probe(&db, sk_hot, "pc-1", "D:/Hot");

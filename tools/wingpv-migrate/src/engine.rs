@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
-use wing_photovault_db::repo::{CatalogStore, SCHEMA_SQL};
+use wing_photovault_db::{Database, SCHEMA_SQL};
 
 use crate::domains::{
     default_domains, ConvertContext, DomainReport, DomainStatus, MigrationDomain, VerifyContext,
@@ -326,7 +326,7 @@ fn migrate_inner(
         .map_err(|e| MigrationError::new(stage, MigrationErrorKind::Sqlite(e)))?;
 
     // -----------------------------------------------------------------------
-    // Stage 6: VerifyTarget (domain verifiers + product CatalogStore validation)
+    // Stage 6: VerifyTarget (domain verifiers + product Database validation)
     // -----------------------------------------------------------------------
     let stage = MigrationStage::VerifyTarget;
     run_hook(stage, hooks)?;
@@ -334,7 +334,7 @@ fn migrate_inner(
         progress_log,
         hooks,
         stage,
-        "verifying Schema v11 output across all domains and product CatalogStore guard",
+        "verifying Schema v11 output across all domains and product Database guard",
         Some(0),
         Some(domains.len() as u64),
     );
@@ -370,12 +370,12 @@ fn migrate_inner(
                     reason: format!("merge {from}:{to} must point directly to the final Asset"),
                 }));
             }
-            CatalogStore::merge_staged_assets(&dst_conn, from, to)
+            Database::merge_staged_assets(&dst_conn, from, to)
                 .map_err(|e| MigrationError::new(stage, MigrationErrorKind::Db(e)))?;
         }
     }
 
-    // Close staging DB cleanly and ensure standalone format before product CatalogStore validation.
+    // Close staging DB cleanly and ensure standalone format before product Database validation.
     dst_conn
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
         .map_err(|e| MigrationError::new(stage, MigrationErrorKind::Sqlite(e)))?;
@@ -384,11 +384,11 @@ fn migrate_inner(
         .map_err(|(_, e)| MigrationError::new(stage, MigrationErrorKind::Sqlite(e)))?;
     drop(src_conn);
 
-    // Validate the staging v11 DB through the real product `CatalogStore` guard & queries.
-    CatalogStore::validate_candidate(&staging_db_path)
+    // Validate the staging v11 DB through the real product `Database` guard & queries.
+    Database::validate_candidate(&staging_db_path)
         .map_err(|e| MigrationError::new(stage, MigrationErrorKind::Db(e)))?;
     {
-        let v11 = CatalogStore::open_snapshot_read_only(&staging_db_path)
+        let v11 = Database::open_snapshot_read_only(&staging_db_path)
             .map_err(|e| MigrationError::new(stage, MigrationErrorKind::Db(e)))?;
         let integrity = v11
             .integrity_check()
@@ -397,7 +397,7 @@ fn migrate_inner(
             return Err(MigrationError::new(
                 stage,
                 MigrationErrorKind::VerificationFailure {
-                    domain: "CatalogStore".to_string(),
+                    domain: "Database".to_string(),
                     reason: format!("v11 integrity_check failed: {}", integrity.join("; ")),
                 },
             ));
@@ -409,17 +409,17 @@ fn migrate_inner(
             return Err(MigrationError::new(
                 stage,
                 MigrationErrorKind::VerificationFailure {
-                    domain: "CatalogStore".to_string(),
+                    domain: "Database".to_string(),
                     reason: format!("v11 foreign_key_check failed: {}", fks.join("; ")),
                 },
             ));
         }
         // Exercise D6 read paths (status, stats, storage_coverage_matrix) on the migrated DB.
         let _ = v11
-            .status(None)
+            .status()
             .map_err(|e| MigrationError::new(stage, MigrationErrorKind::Db(e)))?;
         let _ = v11
-            .stats(None)
+            .stats()
             .map_err(|e| MigrationError::new(stage, MigrationErrorKind::Db(e)))?;
         let _ = v11
             .storage_coverage_matrix()

@@ -17,7 +17,7 @@ use crate::repo::time::{
     is_valid_capture_timestamp, now_utc_ns, validate_capture_subsec, validate_offset_minutes,
     TimeFieldLocation,
 };
-use crate::repo::CatalogStore;
+use crate::Database;
 
 /// Allowlisted `metadata_overrides.field` values (`docs/development/schema-v11.md` §代表値と補正).
 ///
@@ -944,7 +944,7 @@ pub(crate) fn recompute_asset_metadata_in_tx(
     Ok((chosen_content_id, newly_protected, offset_conflict))
 }
 
-impl CatalogStore {
+impl Database {
     /// Insert or re-extract `content_metadata` for `content_id` (preserving `raw_json`),
     /// then recompute ONLY the single Asset owning `content_id` (if assigned) and bump
     /// `catalog_generation` in the same transaction.
@@ -1246,7 +1246,7 @@ mod tests {
     use super::*;
     use crate::repo::assets::CreateAssetInput;
 
-    fn seed_storage(db: &CatalogStore, id: &str) -> i64 {
+    fn seed_storage(db: &Database, id: &str) -> i64 {
         db.conn()
             .execute(
                 "INSERT INTO storage_config (id, media_type, tier, created_at, updated_at, retired)
@@ -1258,7 +1258,7 @@ mod tests {
     }
 
     fn seed_content_only(
-        db: &CatalogStore,
+        db: &Database,
         hash_hex: &str,
         media_kind: &str,
         format: &str,
@@ -1274,7 +1274,7 @@ mod tests {
     }
 
     fn seed_file_with_role(
-        db: &CatalogStore,
+        db: &Database,
         storage_key: i64,
         rel_path: &str,
         content_id: i64,
@@ -1295,7 +1295,7 @@ mod tests {
 
     #[test]
     fn representative_selection_handles_1s_diff_subsec_mismatch_offset_conflict_and_thm_exclusion() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let a = db.create_asset(&CreateAssetInput::default()).unwrap();
 
@@ -1421,7 +1421,7 @@ mod tests {
 
     #[test]
     fn overrides_distinguish_explicit_null_preserve_raw_json_and_enforce_legacy_protection_lifecycle() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
 
         // Simulate a migrated Asset (D11 state): c1 is assigned with matching initial EXIF,
@@ -1548,7 +1548,7 @@ mod tests {
 
     #[test]
     fn representative_disappearance_and_only_affected_asset_recomputed_with_strict_field_validation() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
         let a2 = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1624,7 +1624,7 @@ mod tests {
 
     #[test]
     fn review_item1_same_value_and_null_user_override_preserve_legacy_protection_until_explicit_clear() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
 
         // Migrated Asset: camera_model = Some("A"), lens_model = None, legacy_protected = 1, no legacy rows yet.
@@ -1697,7 +1697,7 @@ mod tests {
 
     #[test]
     fn review_item3_membership_changes_report_offset_conflicts_without_extra_recompute() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
         let a2 = db.create_asset(&CreateAssetInput::default()).unwrap();

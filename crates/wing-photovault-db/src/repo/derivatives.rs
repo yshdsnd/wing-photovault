@@ -1285,15 +1285,15 @@ fn plan_unlink(
     })
 }
 
-impl Catalog {
+impl Database {
     pub fn plan_derivative_jpegs(
         &self,
         opts: &DerivativeLinkOptions,
     ) -> DbResult<DerivativeLinkReport> {
-        plan_derivatives(&self.inner.conn, DERIVATIVE_FILES, opts)
+        plan_derivatives(&self.conn, DERIVATIVE_FILES, opts)
     }
     pub fn plan_unlink_derivative(&self, id: i64, all: bool) -> DbResult<UnlinkDerivativePlan> {
-        plan_unlink(&self.inner.conn, id, all)
+        plan_unlink(&self.conn, id, all)
     }
     pub fn unlink_derivative_file_with_scope(
         &mut self,
@@ -1301,7 +1301,6 @@ impl Catalog {
         all: bool,
     ) -> DbResult<UnlinkDerivativeResult> {
         let tx = self
-            .inner
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let plan = plan_unlink(&tx, id, all)?;
@@ -1349,14 +1348,13 @@ impl Catalog {
             return self.plan_derivative_jpegs(opts);
         }
         let tx = self
-            .inner
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let report = plan_derivatives(&tx, DERIVATIVE_FILES, opts)?;
         for m in &report.matches {
             tx.execute("UPDATE files SET role='exported' WHERE asset_id=?1 AND role NOT IN ('sidecar','deleted','trashed','quarantined')",[m.derivative_asset_id])?;
             tx.execute("UPDATE retained SET restore_role='exported' WHERE asset_id=?1 AND restore_role<>'sidecar'",[m.derivative_asset_id])?;
-            crate::repo::CatalogStore::merge_in_tx(&tx, m.derivative_asset_id, m.target_asset_id)?;
+            crate::Database::merge_in_tx(&tx, m.derivative_asset_id, m.target_asset_id)?;
         }
         tx.commit()?;
         Ok(report)

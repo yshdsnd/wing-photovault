@@ -16,7 +16,7 @@ use crate::repo::schema::read_and_validate_catalog_generation;
 use crate::repo::time::{
     now_utc_ns, validate_capture_subsec, validate_offset_minutes, TimeFieldLocation,
 };
-use crate::repo::CatalogStore;
+use crate::Database;
 
 /// Full row from `assets` (also serialized losslessly into `asset_redirects.snapshot_json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,7 +211,7 @@ fn row_to_redirect(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRedirectRow> 
     })
 }
 
-impl CatalogStore {
+impl Database {
     /// Create a new live Asset on the normal product write path with a required non-empty
     /// `public_id` (UUIDv7 by default).
     ///
@@ -1016,7 +1016,7 @@ mod tests {
     use wing_photovault_core::config::StorageConfig;
     use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier};
 
-    fn seed_storage(db: &CatalogStore, id: &str) -> i64 {
+    fn seed_storage(db: &Database, id: &str) -> i64 {
         let cfg = StorageConfig {
             id: id.to_string(),
             root: PathBuf::from(format!("/{id}")),
@@ -1036,7 +1036,7 @@ mod tests {
         db.upsert_storage_config(&cfg, false).unwrap()
     }
 
-    fn seed_content(db: &CatalogStore, hash_hex: &str) -> i64 {
+    fn seed_content(db: &Database, hash_hex: &str) -> i64 {
         db.conn()
             .execute(
                 "INSERT INTO contents (hash_algo, hash_hex, byte_size, media_kind, format, created_at)
@@ -1056,7 +1056,7 @@ mod tests {
     }
 
     fn seed_file(
-        db: &CatalogStore,
+        db: &Database,
         storage_key: i64,
         rel_path: &str,
         content_id: i64,
@@ -1076,7 +1076,7 @@ mod tests {
     }
 
     fn seed_retained(
-        db: &CatalogStore,
+        db: &Database,
         event_id: i64,
         storage_key: i64,
         held_path: &str,
@@ -1104,7 +1104,7 @@ mod tests {
 
     #[test]
     fn multi_copy_cascade_single_unlink_refused_full_unlink_and_remerge() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk1 = seed_storage(&db, "hot_1");
         let sk2 = seed_storage(&db, "backup_1");
         let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1180,7 +1180,7 @@ mod tests {
 
     #[test]
     fn merge_alias_chains_cycle_rejection_reissue_prevention_and_no_double_count_for_17_sources() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk1 = seed_storage(&db, "hot_1");
 
         // Create 1 final target + 17 source assets (matching B10-3 17 merged sources case).
@@ -1279,7 +1279,7 @@ mod tests {
 
     #[test]
     fn merge_stops_on_rating_pick_favorite_pinned_override_and_pending_journal_conflicts() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let target = db
             .create_asset(&CreateAssetInput {
                 rating: 4,
@@ -1386,7 +1386,7 @@ mod tests {
 
     #[test]
     fn mid_transaction_failure_rolls_back_all_copies_unchanged() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk1 = seed_storage(&db, "hot_1");
         let sk2 = seed_storage(&db, "backup_1");
         let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1422,7 +1422,7 @@ mod tests {
 
     #[test]
     fn review_item1_pending_journal_blocks_move_unlink_and_file_only_merge_until_completed() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let a = db.create_asset(&CreateAssetInput::default()).unwrap();
         let b = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1528,7 +1528,7 @@ mod tests {
 
     #[test]
     fn review_item2_create_asset_enforces_d3b_subsec_and_offset_validation() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let gen_before = db.catalog_generation().unwrap();
 
         // Empty string, non-digits, whitespace, and >=10 digits MUST be rejected before INSERT.
@@ -1578,7 +1578,7 @@ mod tests {
 
     #[test]
     fn review_item3_merge_rejects_non_finite_real_values_before_snapshot() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let src = db.create_asset(&CreateAssetInput::default()).unwrap();
         let dst = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1629,7 +1629,7 @@ mod tests {
 
     #[test]
     fn rereview_merge_rejects_non_boolean_flag_values_on_source_or_target() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let src = db
             .create_asset(&CreateAssetInput {

@@ -701,7 +701,7 @@ mod tests {
 
     #[test]
     fn plan_single_move_matches_across_repeated_eval_and_cascade_step_never_widens() {
-        let mut db = Database::open_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("h1", "Host", "windows").unwrap();
         let hot = mk_storage("hot", StorageTier::Hot, BackupMode::None);
         let warm = mk_storage("warm", StorageTier::Warm, BackupMode::None);

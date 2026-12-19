@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection};
-use wing_photovault_db::repo::{MetadataField, CatalogStore};
+use wing_photovault_db::{MetadataField, Database};
 use wing_photovault_migrate::domains::{
     default_domains, ConvertContext, DomainStatus, MigrationDomain, VerifyContext,
 };
@@ -55,15 +55,15 @@ fn d3_to_d10a_boundary_migration_and_v11_verification() {
     assert!(!fp_after.shm.exists);
     assert!(!fp_after.journal.exists);
 
-    // Inspect migrated v11 database through both raw SQL and product CatalogStore.
-    CatalogStore::validate_candidate(&dst).unwrap();
-    let v11 = CatalogStore::open_snapshot_read_only(&dst).unwrap();
+    // Inspect migrated v11 database through both raw SQL and product Database.
+    Database::validate_candidate(&dst).unwrap();
+    let v11 = Database::open_snapshot_read_only(&dst).unwrap();
     assert_eq!(v11.schema_version().unwrap(), 11);
     assert_eq!(v11.catalog_generation().unwrap(), 7);
     assert!(v11.integrity_check().unwrap().is_empty());
     assert!(v11.foreign_key_check().unwrap().is_empty());
 
-    // D5 checks via CatalogStore API
+    // D5 checks via Database API
     assert_eq!(v11.get_chosen_content(100).unwrap(), Some(10)); // RAW wins over JPEG
     assert_eq!(v11.get_chosen_content(101).unwrap(), Some(12));
     assert_eq!(v11.get_chosen_content(102).unwrap(), Some(13));
@@ -87,10 +87,10 @@ fn d3_to_d10a_boundary_migration_and_v11_verification() {
         .any(|o| o.field == MetadataField::Capture.as_str() && o.origin == "legacy"));
 
     // D6 product read APIs succeed on migrated DB
-    let status = v11.status(None).unwrap();
+    let status = v11.status().unwrap();
     assert_eq!(status.total_assets, 4);
     assert_eq!(status.total_contents, 5);
-    let _stats = v11.stats(None).unwrap();
+    let _stats = v11.stats().unwrap();
     let _cov = v11.storage_coverage_matrix().unwrap();
     drop(v11);
 
@@ -288,7 +288,7 @@ fn rejects_empty_corrupt_missing_history_prototype_1003_v11_and_unknown_generati
     }
     // 6. Real v11 database
     let v11_src = dir.path().join("already_v11.db");
-    drop(CatalogStore::create_new(&v11_src).unwrap());
+    drop(Database::create_new(&v11_src).unwrap());
     // 7. Unknown user_version = 99
     let unknown_99 = dir.path().join("unknown_99.db");
     {
@@ -805,7 +805,7 @@ fn handles_prestart_and_midwrite_disk_full_faults_and_interruption_then_retries_
     .unwrap();
     assert!(report.output_published);
     assert!(!report.switch_eligible);
-    CatalogStore::validate_candidate(&dst_retry).unwrap();
+    Database::validate_candidate(&dst_retry).unwrap();
 }
 
 #[test]

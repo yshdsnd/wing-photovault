@@ -35,7 +35,7 @@ use crate::repo::storage::{
     ensure_path_contained_in_root, validate_safe_rel_path, IdentityRequirement, StoragePolicy,
 };
 use crate::repo::time::now_utc_ns;
-use crate::repo::{FileIdentity, CatalogStore};
+use crate::database::{Database, FileIdentity};
 
 // ---------------------------------------------------------------------------
 // Public Types
@@ -672,10 +672,10 @@ struct TransferTestHooks<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// CatalogStore: Backup, Verify, Move
+// Database: Backup, Verify, Move
 // ---------------------------------------------------------------------------
 
-impl CatalogStore {
+impl Database {
     /// Re-verify live host mount & volume identity mid-operation and confirm neither the mounted
     /// `root_path` nor the expected `volume_id` changed since operation start.
     ///
@@ -2540,7 +2540,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn seed_storage_with_marker(
-        db: &CatalogStore,
+        db: &Database,
         host_id: &str,
         id: &str,
         root: &Path,
@@ -2565,7 +2565,7 @@ mod tests {
     }
 
     fn seed_file_on_disk_and_db(
-        db: &CatalogStore,
+        db: &Database,
         storage_id: &str,
         root: &Path,
         rel_path: &str,
@@ -2621,7 +2621,7 @@ mod tests {
         let ro_root = dir.path().join("bak_readonly");
         let off_root = dir.path().join("bak_offline");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
 
         seed_storage_with_marker(
@@ -2841,7 +2841,7 @@ mod tests {
     fn d8_verify_normal_dry_run_offline_mismatch_and_mid_run_disconnect_never_marks_missing() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -2974,7 +2974,7 @@ mod tests {
         let arch_root = dir.path().join("archive");
         let bak_root = dir.path().join("backup");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3199,7 +3199,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3351,7 +3351,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Host 1", "windows").unwrap();
         db.upsert_host("pc-2", "Host 2", "freebsd").unwrap();
 
@@ -3441,7 +3441,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3534,7 +3534,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3656,7 +3656,7 @@ mod tests {
         let arch_root = dir.path().join("arch");
         let bak_root = dir.path().join("bak");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3748,7 +3748,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let arch_root = dir.path().join("arch");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3846,7 +3846,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let bak_root = dir.path().join("bak");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3962,7 +3962,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let bak_root = dir.path().join("bak");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -4040,7 +4040,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let bak_stashed = dir.path().join("bak_original_vol_stashed");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -4142,7 +4142,7 @@ mod tests {
         let outside_file = dir.path().join("outside.jpg");
         fs::write(&outside_file, b"outside-precious-data").unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         let sk_hot = seed_storage_with_marker(
             &db,
@@ -4350,7 +4350,7 @@ mod tests {
         let arch_root = dir.path().join("arch");
         let arch_moved = dir.path().join("arch_moved");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -4540,7 +4540,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let arch_root = dir.path().join("arch");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -4663,7 +4663,7 @@ mod tests {
         let arch_root = dir.path().join("arch");
         let bak_root = dir.path().join("bak");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -4881,7 +4881,7 @@ mod tests {
         let arch_root = dir.path().join("arch");
         let arch_stashed = dir.path().join("arch_stashed");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -5021,7 +5021,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -5124,7 +5124,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -5286,7 +5286,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -5434,7 +5434,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,

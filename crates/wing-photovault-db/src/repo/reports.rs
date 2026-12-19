@@ -1,6 +1,6 @@
 use super::*;
 
-impl Catalog {
+impl Database {
     pub fn stats_by_year(&self) -> DbResult<Vec<YearStatsRow>> {
         self.stats_by_year_with_options(false)
     }
@@ -35,7 +35,7 @@ impl Catalog {
                  GROUP BY yr
                  ORDER BY CASE WHEN yr = '(unknown)' THEN 1 ELSE 0 END, yr ASC"
             );
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(asset_binds.clone()), |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
@@ -52,7 +52,7 @@ impl Catalog {
                  {asset_where} AND a.camera_model IS NOT NULL
                  GROUP BY yr, a.camera_model"
             );
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(asset_binds.clone()), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -82,7 +82,7 @@ impl Catalog {
                  {asset_where} AND a.lens_model IS NOT NULL
                  GROUP BY yr, a.lens_model"
             );
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(asset_binds), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -171,7 +171,7 @@ impl Catalog {
                  {asset_where} AND a.camera_model IS NOT NULL AND a.lens_model IS NOT NULL
                  GROUP BY a.camera_model, a.lens_model"
             );
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(asset_binds.clone()), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -251,7 +251,7 @@ impl Catalog {
                  ORDER BY CASE WHEN MIN({VALID_DAY}) IS NULL THEN 1 ELSE 0 END,
                           MIN({VALID_DAY}) ASC, COUNT(*) DESC, a.camera_model ASC"
             );
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(asset_binds.clone()), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -286,7 +286,7 @@ impl Catalog {
                  ORDER BY CASE WHEN MIN({VALID_DAY}) IS NULL THEN 1 ELSE 0 END,
                           MIN({VALID_DAY}) ASC, COUNT(*) DESC, a.lens_model ASC"
             );
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(asset_binds), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -337,7 +337,7 @@ impl Catalog {
                  {asset_where} AND a.lens_model IS NOT NULL
                  GROUP BY a.lens_model, d"
             );
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(asset_binds), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -438,7 +438,7 @@ impl Catalog {
                  {asset_where}
                  GROUP BY a.camera_model, a.focal_length_mm, a.focal_length_35mm"
             );
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(asset_binds), |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
@@ -675,7 +675,7 @@ impl Catalog {
 
         let mut grouped: BTreeMap<i64, Vec<RawRow>> = BTreeMap::new();
         {
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), |r| {
                 Ok(RawRow {
                     content_id: r.get(0)?,
@@ -893,5 +893,33 @@ impl Catalog {
             reclaimable_bytes,
             groups,
         })
+    }
+}
+
+impl Database {
+    pub fn status_uncached(&self) -> DbResult<StatusReport> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.status_uncached_in_tx(&tx, self.host.as_deref())
+    }
+    pub fn storage_coverage_matrix_uncached(&self) -> DbResult<StorageCoverageReport> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.storage_coverage_matrix_uncached_in_tx(&tx)
+    }
+    pub fn stats_filtered_uncached(&self, f: &StatsFilter) -> DbResult<StatsReport> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.stats_filtered_uncached_in_tx(&tx, f, self.host.as_deref())
+    }
+}
+
+impl Database {
+    pub fn try_cache_summary_at_path<T: Serialize>(
+        path: &Path,
+        key: &str,
+        generation: i64,
+        value: &T,
+    ) {
+        if let Ok(db) = Self::open(path) {
+            let _ = db.write_summary_cache(key, generation, value);
+        }
     }
 }

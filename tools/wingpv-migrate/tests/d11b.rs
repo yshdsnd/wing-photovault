@@ -63,7 +63,7 @@ impl Pair {
 #[test]
 fn restart_and_resume() {
     let p = Pair::new();
-    assert!(wing_photovault_db::repo::CatalogStore::open(&p.dst).is_err());
+    assert!(wing_photovault_db::Database::open(&p.dst).is_err());
     let old = fs::read(&p.src).unwrap();
     let new = fs::read(&p.dst).unwrap();
     p.run("prepare", true);
@@ -78,7 +78,7 @@ fn restart_and_resume() {
     assert_eq!(fs::read(&p.dst).unwrap(), new);
     p.run("resume", true);
     p.phase("Writable");
-    let product = wing_photovault_db::repo::CatalogStore::open(&p.dst).unwrap();
+    let product = wing_photovault_db::Database::open(&p.dst).unwrap();
     drop(product);
     let db = Connection::open(&p.dst).unwrap();
     db.execute(
@@ -222,7 +222,7 @@ fn approved_merge_preserves_old_ids_and_sequence() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let db = wing_photovault_db::repo::CatalogStore::open_snapshot_read_only(&p.dst).unwrap();
+    let db = wing_photovault_db::Database::open_snapshot_read_only(&p.dst).unwrap();
     assert_eq!(
         db.resolve_asset_by_public_id("pub-asset-103")
             .unwrap()
@@ -283,8 +283,8 @@ fn fresh_retry_after_external_write() {
     p.run("rollback", true);
     p.phase("RolledBack");
     assert_eq!(fs::read(&old).unwrap(), prior);
-    assert!(wing_photovault_db::repo::CatalogStore::open(&old).is_err());
-    assert!(wing_photovault_db::repo::CatalogStore::open(&p.dst).is_err());
+    assert!(wing_photovault_db::Database::open(&old).is_err());
+    assert!(wing_photovault_db::Database::open(&p.dst).is_err());
 }
 
 #[test]
@@ -301,5 +301,5 @@ fn reject_active_writer_and_unverifiable_gate() {
     p.run("rollback", false);
     p.run("check", false);
     p.phase("ReadOnly");
-    assert!(wing_photovault_db::repo::CatalogStore::open(&p.dst).is_err());
+    assert!(wing_photovault_db::Database::open(&p.dst).is_err());
 }

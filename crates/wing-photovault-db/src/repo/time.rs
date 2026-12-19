@@ -491,7 +491,7 @@ pub fn extract_matching_exif_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repo::CatalogStore;
+    use crate::Database;
     use rusqlite::params;
     use serde_json::json;
 
@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn catalog_sqlite_strict_roundtrip_for_timestamps_and_offset_check_constraints() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let created = parse_strict_v10_management_timestamp(
             "2026-12-13T10:20:30.123456789+00:00",
             &TimeFieldLocation::new("assets", "created_at", "1"),

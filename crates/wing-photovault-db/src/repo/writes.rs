@@ -1,5 +1,5 @@
 use super::*;
-impl Catalog {
+impl Database {
     pub fn register_restored_backup_file(
         &mut self,
         dst_storage_id: &str,
@@ -13,7 +13,7 @@ impl Catalog {
         } else {
             src.role.as_str()
         };
-        let tx = self.inner.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO files (
                 storage_key, rel_path, file_name, file_stem, ext, byte_size, mtime_ns, ctime_ns,
@@ -51,7 +51,14 @@ impl Catalog {
             |r| r.get(0),
         )?;
         if let Some(jid) = journal_id {
-            transition_journal_state_in_tx(&tx, jid, JournalState::Committed, None, None, now)?;
+            journal::transition_journal_state_in_tx(
+                &tx,
+                jid,
+                JournalState::Committed,
+                None,
+                None,
+                now,
+            )?;
         }
         bump_catalog_generation(&tx)?;
         tx.commit()?;
@@ -72,8 +79,8 @@ impl Catalog {
         failed_journal_id: Option<i64>,
     ) -> DbResult<i64> {
         let now = now_utc_ns()?;
-        let tx = self.inner.conn.transaction()?;
-        let qrec_id = super::retention::begin(
+        let tx = self.conn.transaction()?;
+        let qrec_id = super::retention_records::begin(
             self.host.as_deref(),
             &tx,
             crate::repo::RetentionKind::Quarantine,
@@ -164,7 +171,7 @@ impl Catalog {
         failed_journal_id: Option<i64>,
     ) -> DbResult<()> {
         let now = now_utc_ns()?;
-        let tx = self.inner.conn.transaction()?;
+        let tx = self.conn.transaction()?;
 
         let collision: Option<i64> = tx
             .query_row(
@@ -274,7 +281,7 @@ impl Catalog {
                 OR EXISTS (SELECT 1 FROM journal_pending p WHERE p.file_id=f.id)
              )"
         );
-        let skipped_quarantined: i64 = self.inner.conn.query_row(
+        let skipped_quarantined: i64 = self.conn.query_row(
             &skipped_sql,
             rusqlite::params_from_iter(bind_values.clone()),
             |r| r.get(0),
@@ -293,7 +300,7 @@ impl Catalog {
         let mut eligible_ids: Vec<i64> = Vec::new();
         let mut sample_paths: Vec<String> = Vec::new();
         {
-            let mut stmt = self.inner.conn.prepare(&select_sql)?;
+            let mut stmt = self.conn.prepare(&select_sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -327,7 +334,7 @@ impl Catalog {
             });
         }
 
-        let tx = self.inner.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         let mut deleted_files = 0;
         for id in eligible_ids {
             deleted_files += tx.execute(
@@ -351,7 +358,7 @@ impl Catalog {
         })
     }
     pub fn commit_deleted_file(&mut self, file_id: i64, journal_id: i64) -> DbResult<(u64, u64)> {
-        let tx = self.inner.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         let now = now_utc_ns()?;
         transition_journal_state_in_tx(&tx, journal_id, JournalState::Committed, None, None, now)?;
         if tx.execute("DELETE FROM files WHERE id=?1", [file_id])? != 1 {
@@ -368,7 +375,7 @@ impl Catalog {
         dst_rel_path: &str,
         journal_id: i64,
     ) -> DbResult<()> {
-        let tx = self.inner.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         let now = now_utc_ns()?;
         let sk: i64 = tx.query_row(
             "SELECT storage_key FROM storage_config WHERE id=?1",

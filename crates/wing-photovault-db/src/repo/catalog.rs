@@ -1,6 +1,6 @@
 use super::*;
 
-impl Catalog {
+impl Database {
     pub fn backup_to_snapshot(&self, dst_path: &Path) -> DbResult<u64> {
         if let Some(parent) = dst_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -35,14 +35,14 @@ impl Catalog {
             DbError::InvalidInput("non-UTF-8 snapshot path is not supported".into())
         })?;
 
-        if let Err(err) = self.inner.conn.execute("VACUUM INTO ?1", params![tmp_str]) {
+        if let Err(err) = self.conn.execute("VACUUM INTO ?1", params![tmp_str]) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
         }
 
         // Verify the snapshot before publishing it to dst_path (Fail Closed).
         let verify_res = (|| -> DbResult<()> {
-            let snap_db = CatalogStore::open_snapshot_read_only(&tmp_path)?;
+            let snap_db = Database::open_snapshot_read_only(&tmp_path)?;
             let mut issues = snap_db.integrity_check()?;
             issues.extend(snap_db.foreign_key_check()?);
             if !issues.is_empty() {
@@ -70,7 +70,7 @@ impl Catalog {
         storage_id: &str,
         rel_path: &str,
     ) -> DbResult<Option<(String, String)>> {
-        self.inner.conn
+        self.conn
             .query_row(
                 "SELECT role, presence FROM files WHERE (SELECT id FROM storage_config WHERE storage_key=files.storage_key) = ?1 AND rel_path = ?2",
                 params![storage_id, rel_path],
@@ -87,8 +87,7 @@ impl Catalog {
         expected_hash: Option<&str>,
     ) -> DbResult<bool> {
         let found: Option<i64> = if let Some(hash) = expected_hash.filter(|h| !h.is_empty()) {
-            self.inner
-                .conn
+            self.conn
                 .query_row(
                     "SELECT 1
                      FROM files f
@@ -103,8 +102,7 @@ impl Catalog {
                 )
                 .optional()?
         } else {
-            self.inner
-                .conn
+            self.conn
                 .query_row(
                     "SELECT 1
                      FROM files
@@ -122,7 +120,7 @@ impl Catalog {
 
     pub fn mark_file_presence(&self, file_id: i64, presence: Presence) -> DbResult<()> {
         let now = now_utc_ns()?;
-        let tx = self.inner.conn.unchecked_transaction()?;
+        let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE files SET presence = ?1, updated_at = ?2 WHERE id = ?3",
             params![presence.as_str(), now, file_id],
@@ -137,7 +135,7 @@ impl Catalog {
         content_id: i64,
         exclude_file_id: i64,
     ) -> DbResult<Vec<String>> {
-        let mut stmt = self.inner.conn.prepare(
+        let mut stmt = self.conn.prepare(
             "SELECT (SELECT id FROM storage_config WHERE storage_key=files.storage_key), rel_path
              FROM files
              WHERE content_id = ?1
@@ -180,7 +178,7 @@ impl Catalog {
                  WHERE f.id IN ({placeholders})"
             );
             let binds: Vec<rusqlite::types::Value> = chunk.iter().map(|&id| id.into()).collect();
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
                 Ok(FileDetailRow {
                     file_id: r.get(0)?,
@@ -218,7 +216,7 @@ impl Catalog {
                 );
                 let binds: Vec<rusqlite::types::Value> =
                     chunk.iter().map(|&id| id.into()).collect();
-                let mut stmt = self.inner.conn.prepare(&sql)?;
+                let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -266,7 +264,7 @@ impl Catalog {
                  GROUP BY content_id"
             );
             let binds: Vec<rusqlite::types::Value> = chunk.iter().map(|&id| id.into()).collect();
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
             })?;
@@ -284,12 +282,12 @@ impl Catalog {
         exclude_file_id: Option<i64>,
     ) -> DbResult<u64> {
         let count: i64 = match exclude_file_id {
-            Some(fid) => self.inner.conn.query_row(
+            Some(fid) => self.conn.query_row(
                 "SELECT COUNT(*) FROM files WHERE content_id = ?1 AND presence = 'present' AND id != ?2",
                 params![content_id, fid],
                 |r| r.get(0),
             )?,
-            None => self.inner.conn.query_row(
+            None => self.conn.query_row(
                 "SELECT COUNT(*) FROM files WHERE content_id = ?1 AND presence = 'present'",
                 params![content_id],
                 |r| r.get(0),
@@ -302,7 +300,7 @@ impl Catalog {
     where
         F: FnMut(ScanManifestRecord) -> std::io::Result<()>,
     {
-        let mut stmt = self.inner.conn.prepare(
+        let mut stmt = self.conn.prepare(
             "SELECT (SELECT id FROM storage_config WHERE storage_key=f.storage_key), f.rel_path, f.file_name, f.file_stem, f.ext,
                     f.byte_size, f.mtime_ns, f.ctime_ns,
                     c.media_kind, c.format, c.hash_algo, c.hash_hex, c.partial_hash,
@@ -406,7 +404,7 @@ impl Catalog {
         let mut content_updates: BTreeMap<String, Option<String>> = BTreeMap::new();
 
         {
-            let mut stmt = self.inner.conn.prepare(
+            let mut stmt = self.conn.prepare(
                 "SELECT lens_model_raw, lens_model, COUNT(*)
                  FROM assets
                  WHERE lens_model_raw IS NOT NULL
@@ -436,7 +434,7 @@ impl Catalog {
         }
 
         {
-            let mut stmt = self.inner.conn.prepare(
+            let mut stmt = self.conn.prepare(
                 "SELECT lens_model_raw, lens_model, COUNT(*)
                  FROM content_metadata
                  WHERE lens_model_raw IS NOT NULL
@@ -492,7 +490,7 @@ impl Catalog {
             (0, 0)
         } else {
             let now = now_utc_ns()?;
-            let tx = self.inner.conn.transaction()?;
+            let tx = self.conn.transaction()?;
             let mut a_total = 0u64;
             let mut c_total = 0u64;
 
@@ -616,7 +614,7 @@ impl Catalog {
         let mut asset_idx = 0usize;
         while asset_idx < total_assets {
             let chunk_end = (asset_idx + batch_assets).min(total_assets);
-            let tx = self.inner.conn.transaction()?;
+            let tx = self.conn.transaction()?;
             {
                 let mut ins_asset = tx.prepare_cached(
                     "INSERT INTO assets (
@@ -789,7 +787,6 @@ impl Catalog {
         // `idx_files_presence_content_storage(presence, content_id, storage_id)` to avoid
         // scanning all files on `storage_id` per journal entry.
         let hit: Option<i64> = self
-            .inner
             .conn
             .query_row(
                 "SELECT 1
@@ -806,5 +803,14 @@ impl Catalog {
             )
             .optional()?;
         Ok(hit.is_some())
+    }
+}
+
+impl Database {
+    pub fn bump_catalog_generation(&self) -> DbResult<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let g = bump_catalog_generation(&tx)?;
+        tx.commit()?;
+        Ok(g)
     }
 }

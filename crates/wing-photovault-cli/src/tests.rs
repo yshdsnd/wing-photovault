@@ -510,7 +510,7 @@ fn check_report_and_default_import_target_work() {
     assert_eq!(chosen.id, "ssd_hot_j");
 
     // Populate 1 unbacked file in DB and verify `build_check_report`
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("ikaros", "Ikaros", "windows").unwrap();
     for s in &cfg.storages {
         db.upsert_storage(s, "ikaros", StorageStatus::Online).unwrap();
@@ -668,7 +668,7 @@ fn recover_holds_unverified_entries_and_preserves_unowned_tmp() {
     };
     wing_photovault_core::config_edit::save_config_safely(&cfg_path, None, &cfg).unwrap();
 
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("test-host", "Test Host", "windows").unwrap();
     for s in &cfg.storages {
         db.upsert_storage(s, "test-host", StorageStatus::Online)
@@ -1004,7 +1004,7 @@ fn db_backup_mirror_and_restore_work_with_read_only_protection() {
     };
     wing_photovault_core::config_edit::save_config_safely(&cfg_path, None, &cfg).unwrap();
 
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("ikaros", "Ikaros", "windows").unwrap();
     for s in &cfg.storages {
         db.upsert_storage(s, "ikaros", StorageStatus::Online)
@@ -1163,7 +1163,7 @@ backup_mode = "managed"
     std::fs::write(&p_bak_dup, b"backed-up-bytes").unwrap();
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("test-host", "Test Host", "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, "test-host", StorageStatus::Online).unwrap();
@@ -1475,7 +1475,7 @@ backup_mode = "managed"
     .hash_hex;
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("test-host", "Test Host", "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, "test-host", StorageStatus::Online).unwrap();
@@ -2918,7 +2918,7 @@ sealed = false
     std::fs::write(&cfg_path, toml_text).unwrap();
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("host1", "Host 1", "windows").unwrap();
     for s in &cfg.storages {
         db.upsert_storage(s, "host1", StorageStatus::Online).unwrap();
@@ -5228,7 +5228,7 @@ backup_mode = "none"
     std::fs::write(&p_dup, b"shared-dup-bytes").unwrap();
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -5458,7 +5458,7 @@ backup_mode = "external"
     std::fs::write(&p_c, b"photo-c-bytes").unwrap();
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -5740,7 +5740,7 @@ backup_mode = "none"
     ];
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -5918,7 +5918,7 @@ backup_mode = "none"
     let p_a = hot_root.join("a.jpg");
     std::fs::write(&p_a, b"12345678").unwrap();
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -6083,7 +6083,7 @@ backup_mode = "external"
         let p_a = hot_root.join("a.jpg");
         std::fs::write(&p_a, b"nested-test-bytes").unwrap();
         let cfg = Config::load(&cfg_path).unwrap();
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
         db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
         for st in &cfg.storages {
             db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -6220,7 +6220,7 @@ volume_id = "EXPECTED-Q"
     let p_a = hot_root.join("a.jpg");
     std::fs::write(&p_a, b"volid-test-bytes").unwrap();
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();

@@ -54,7 +54,7 @@ fn path_wildcards_and_regex_work_consistently_across_sql_and_rust() {
     assert!(compile_path_regex("[unclosed").is_err());
 
     // 2. SQLite `find` with wildcard `--path` and `--path-regex` (REGEXP scalar function)
-    let mut db = Catalog::open_in_memory().unwrap();
+    let db = Database::open_in_memory().unwrap();
     db.upsert_host("h1", "Host", "windows").unwrap();
     let st = StorageConfig {
         id: "ssd_hot".into(),
@@ -172,7 +172,7 @@ fn path_wildcards_and_regex_work_consistently_across_sql_and_rust() {
 
 #[test]
 fn links_retouched_jpegs_safely_with_fail_closed_guards() {
-    let mut db = Catalog::open_in_memory().unwrap();
+    let mut db = Database::open_in_memory().unwrap();
     db.upsert_host("h1", "Host", "windows").unwrap();
     let hot = StorageConfig {
         id: "ssd_hot".into(),
@@ -602,7 +602,7 @@ fn links_retouched_jpegs_safely_with_fail_closed_guards() {
 
 #[test]
 fn links_lightroom_enhanced_dng_derivatives_and_preserves_native_dng() {
-    let mut db = Catalog::open_in_memory().unwrap();
+    let mut db = Database::open_in_memory().unwrap();
     db.upsert_host("h1", "Host", "windows").unwrap();
     let hot = StorageConfig {
         id: "ssd_hot".into(),
@@ -782,7 +782,7 @@ fn links_lightroom_enhanced_dng_derivatives_and_preserves_native_dng() {
 
 #[test]
 fn computes_yearly_stats_and_chronological_gear_history_ignoring_malformed_dates() {
-    let mut db = Catalog::open_in_memory().unwrap();
+    let db = Database::open_in_memory().unwrap();
     db.upsert_host("eagle", "Eagle NAS", "freebsd").unwrap();
     let nas = StorageConfig {
         id: "nas_backup_eagle".into(),
@@ -927,7 +927,7 @@ fn computes_yearly_stats_and_chronological_gear_history_ignoring_malformed_dates
 
 #[test]
 fn find_duplicates_protects_backups_and_detects_managed_and_internal_duplicates() {
-    let mut db = Catalog::open_in_memory().unwrap();
+    let db = Database::open_in_memory().unwrap();
     db.upsert_host("pc", "PC", "windows").unwrap();
     let hot = StorageConfig {
         id: "ssd_hot".into(),
@@ -1122,7 +1122,7 @@ fn find_duplicates_protects_backups_and_detects_managed_and_internal_duplicates(
 
 #[test]
 fn focal_distribution_computes_35mm_equivalent_for_non_full_frame_cameras() {
-    let mut db = Catalog::open_in_memory().unwrap();
+    let db = Database::open_in_memory().unwrap();
     db.upsert_host("h1", "Host", "windows").unwrap();
     let st = StorageConfig {
         id: "ssd_hot".into(),
@@ -1224,7 +1224,7 @@ fn focal_distribution_computes_35mm_equivalent_for_non_full_frame_cameras() {
 
 #[test]
 fn keyset_pagination_traverses_ties_and_nulls_without_duplicates_or_gaps() {
-    let mut db = Catalog::open_in_memory().unwrap();
+    let db = Database::open_in_memory().unwrap();
     db.upsert_host("pc", "PC", "windows").unwrap();
     let st = StorageConfig {
         id: "ssd_hot".into(),
@@ -1320,7 +1320,7 @@ fn keyset_pagination_traverses_ties_and_nulls_without_duplicates_or_gaps() {
 
 #[test]
 fn find_filters_by_focal_iso_aperture_path_asset_unbacked_and_resolves_companions() {
-    let mut db = Catalog::open_in_memory().unwrap();
+    let db = Database::open_in_memory().unwrap();
     db.upsert_host("pc", "PC", "windows").unwrap();
     let hot = StorageConfig {
         id: "ssd_hot".into(),
@@ -1623,7 +1623,7 @@ fn find_filters_by_focal_iso_aperture_path_asset_unbacked_and_resolves_companion
 
 #[test]
 fn pairing_preserves_all_files_and_contents_across_reruns() {
-    let mut db = Catalog::open_in_memory().unwrap();
+    let db = Database::open_in_memory().unwrap();
     db.upsert_host("main-pc", "Main PC", "windows").unwrap();
     let hot = StorageConfig {
         id: "ssd_hot_g".into(),

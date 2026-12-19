@@ -45,7 +45,7 @@ use crate::repo::transfer::{
     resolve_storage_key, split_rel_path_parts, stream_copy_to_tmp, ExpectedMount, OwnedTmpFile,
     PublishOutcome,
 };
-use crate::repo::CatalogStore;
+use crate::Database;
 
 // ---------------------------------------------------------------------------
 // Public Types
@@ -408,7 +408,7 @@ enum CatalogDestPlan {
     Placeholder { file_id: i64 },
 }
 
-impl CatalogStore {
+impl Database {
     /// Exercise the real allocator on a private verification copy. Never commit probe IDs.
     pub fn probe_retention_ids(conn: &mut rusqlite::Connection) -> DbResult<(i64, i64)> {
         let tx = conn.transaction()?;
@@ -989,10 +989,10 @@ fn row_to_active(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActiveRetentionRow> 
 }
 
 // ---------------------------------------------------------------------------
-// CatalogStore: Retention History, Active Entities, Observation, & Safe Restore
+// Database: Retention History, Active Entities, Observation, & Safe Restore
 // ---------------------------------------------------------------------------
 
-impl CatalogStore {
+impl Database {
     /// Fetch a `retention_history` row by `event_id`.
     pub fn get_retention_history(&self, event_id: i64) -> DbResult<Option<RetentionHistoryRow>> {
         self.conn
@@ -3690,7 +3690,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn seed_storage(
-        db: &CatalogStore,
+        db: &Database,
         host_id: &str,
         id: &str,
         root: &Path,
@@ -3722,7 +3722,7 @@ mod tests {
     }
 
     fn seed_file(
-        db: &CatalogStore,
+        db: &Database,
         storage_id: &str,
         root: &Path,
         rel_path: &str,
@@ -3801,7 +3801,7 @@ mod tests {
     fn d9_1_history_and_entity_separation_same_legacy_id_and_quarantine_to_trash() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -3957,7 +3957,7 @@ mod tests {
     fn d9_2_source_file_id_and_path_reuse_plus_merged_asset_membership() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -4136,7 +4136,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
         let hot_stashed = dir.path().join("hot_stashed");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -4329,7 +4329,7 @@ mod tests {
     fn d9_4_restore_conflicts_require_explicit_choice_cancel_alternate_and_post_choice_race() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         let sk_hot = seed_storage(
             &db,
@@ -4568,7 +4568,7 @@ mod tests {
         let outside_file = dir.path().join("outside.jpg");
         fs::write(&outside_file, b"outside-do-not-touch").unwrap();
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -4761,7 +4761,7 @@ mod tests {
     fn d9_6_interruptions_preserve_last_copy_and_success_recomputes_asset_chosen_and_stats() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5000,7 +5000,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let warm_root = dir.path().join("warm");
         let warm_stashed = dir.path().join("warm_stashed");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5171,7 +5171,7 @@ mod tests {
     fn review_p0_2_quarantine_to_trash_aborts_if_source_tampered_before_removal() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5251,7 +5251,7 @@ mod tests {
     fn review_p1_3_files_and_retained_never_double_allocate_same_path() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5355,7 +5355,7 @@ mod tests {
     {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5494,7 +5494,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
         let warm_root = dir.path().join("warm");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5619,7 +5619,7 @@ mod tests {
     fn review_p2_6_observe_retained_entity_all_four_flag_combinations() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5684,7 +5684,7 @@ mod tests {
     fn review_p1_7_post_removal_db_commit_failure_across_all_four_operations_for_d10b() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5697,7 +5697,7 @@ mod tests {
             "vol-hot-1",
         );
 
-        let install_commit_block = |db: &CatalogStore| {
+        let install_commit_block = |db: &Database| {
             db.conn
                 .execute_batch(
                     "CREATE TRIGGER fail_committed_only BEFORE UPDATE ON journal_history
@@ -5707,7 +5707,7 @@ mod tests {
                 )
                 .unwrap();
         };
-        let drop_commit_block = |db: &CatalogStore| {
+        let drop_commit_block = |db: &Database| {
             db.conn
                 .execute_batch("DROP TRIGGER IF EXISTS fail_committed_only;")
                 .unwrap();
@@ -5882,7 +5882,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let warm_root = dir.path().join("warm");
         let bak_root = dir.path().join("bak");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         let sk_hot = seed_storage(
             &db,
@@ -6137,7 +6137,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
         let warm_root = dir.path().join("warm");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         let sk_hot = seed_storage(
             &db,
@@ -6356,7 +6356,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
         let warm_root = dir.path().join("warm");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         let sk_hot = seed_storage(
             &db,
@@ -6527,7 +6527,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path().join("hot");
         let warm = dir.path().join("warm");
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.upsert_host("pc-1", "PC", "windows").unwrap();
         let sk = seed_storage(
             &db,
