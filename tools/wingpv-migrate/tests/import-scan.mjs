@@ -28,7 +28,7 @@ const before = readFileSync(db(old));
 command(cli, 'db', 'init');
 writeFileSync(file('changed'), 'different');
 writeFileSync(file('new'), 'new');
-const report = run(tool, '--import', db(old), db(cli));
+const report = run(tool, '--import', '--json', db(old), db(cli));
 console.log(report);
 equal(report.unconfirmed, 2);
 equal(command(cli, 'db', 'status').total_present_files, 0);

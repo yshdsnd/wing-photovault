@@ -1007,6 +1007,7 @@ name = "wing-photovault-migrate"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "chrono",
  "clap",
  "rusqlite",
  "same-file",
