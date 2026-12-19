@@ -698,3 +698,53 @@ fn e5_sqlite_full_does_not_commit_history_before_backup_registration() {
         vault.assert_all_storages_match_db();
     }
 }
+
+#[test]
+fn e6_restore_preview_preserves_closed_wal_target_and_allows_apply() {
+    let vault = TestVault::new("e6_restore_preview");
+    let snap = vault.root_dir.join("snapshot.db");
+    let config = vault.root_dir.join("saved.toml");
+    let original = vault.write_file("ssd_hot", "original.jpg", b"first");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    vault.run_ok_text(&["db", "backup", snap.to_str().unwrap()]);
+    fs::copy(&vault.config_path, &config).unwrap();
+
+    let extra = vault.write_file("ssd_hot", "extra.jpg", b"second");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    let before = fs::read(&vault.db_path).unwrap();
+    let saved = fs::read(&config).unwrap();
+    let mut modified = saved.clone();
+    modified.extend_from_slice(b"\n# after snapshot\n");
+    fs::write(&vault.config_path, &modified).unwrap();
+
+    let restore = [
+        "db",
+        "restore",
+        snap.to_str().unwrap(),
+        "--config-from",
+        config.to_str().unwrap(),
+    ];
+    let assert_closed = || {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut side = vault.db_path.as_os_str().to_owned();
+            side.push(suffix);
+            assert!(!std::path::Path::new(&side).exists(), "unexpected {suffix}");
+        }
+    };
+    assert_closed();
+    let mut preview = restore.to_vec();
+    preview.push("-n");
+    vault.run_ok_text(&preview);
+    assert_closed();
+    assert_eq!(fs::read(&vault.db_path).unwrap(), before);
+    assert_eq!(fs::read(&vault.config_path).unwrap(), modified);
+
+    vault.run_ok_text(&restore);
+    assert_closed();
+    assert_eq!(fs::read(&vault.config_path).unwrap(), saved);
+    assert_eq!(vault.run_json(&["find"]).as_array().unwrap().len(), 1);
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    assert_eq!(vault.run_json(&["find"]).as_array().unwrap().len(), 2);
+    assert_eq!(fs::read(original).unwrap(), b"first");
+    assert_eq!(fs::read(extra).unwrap(), b"second");
+}

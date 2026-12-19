@@ -443,7 +443,9 @@ pub(crate) fn cmd_db_restore(
     }
     let prev_db_bak = if target_db.try_exists()? {
         Database::validate_restore_source(&target_db)?;
-        Database::open_read_only(&target_db)?;
+        // A live SQLite reader can create WAL sidecars on a closed catalog,
+        // causing this restore's own next validation to reject the target.
+        Database::open_preview(&target_db)?;
         let mut s = target_db.as_os_str().to_os_string();
         s.push(format!(".pre-restore-{stamp}.bak"));
         Some(PathBuf::from(s))
@@ -510,7 +512,7 @@ pub(crate) fn cmd_db_restore(
         }
 
         // Final integrity check on restored DB
-        let restored_db = Database::open_read_only(&target_db)?;
+        let restored_db = Database::open_preview(&target_db)?;
         let issues = restored_db.integrity_check()?;
         if !issues.is_empty() {
             anyhow::bail!(
