@@ -165,6 +165,40 @@ pub fn verify_source_unchanged(src_path: &Path, expected: &SourceFingerprint) ->
     Ok(())
 }
 
+/// SQLite may write its shared-memory index even on a read-only WAL connection.
+/// Open only private copies, rebuilding the index from the copied WAL.
+pub(crate) fn copy_catalog(
+    src: &Path,
+    original: &SourceFingerprint,
+    work: &Path,
+) -> ImportResult<PathBuf> {
+    fn copy_bytes(from: &Path, to: &Path) -> io::Result<()> {
+        // Do not inherit a read-only attribute from the original.
+        io::copy(&mut File::open(from)?, &mut File::create_new(to)?)?;
+        Ok(())
+    }
+
+    let copy = work.join("source.db");
+    copy_bytes(src, &copy)?;
+    if original.wal.byte_size.unwrap_or(0) > 0 {
+        copy_bytes(&sidecar_path(src, "-wal"), &sidecar_path(&copy, "-wal"))?;
+        let db = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+        let (busy, frames, flushed): (i64, i64, i64) =
+            db.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        if busy != 0 || frames <= 0 || flushed != frames {
+            return Err(ImportError::InconsistentSnapshot(
+                "旧DBのWALを一時コピーに反映できません。旧アプリを正常終了して再試行してください。"
+                    .into(),
+            ));
+        }
+        db.close().map_err(|(_, err)| err)?;
+    }
+    Ok(copy)
+}
+
 /// Open a closed standalone SQLite snapshot strictly read-only with `immutable=1`.
 pub(crate) fn immutable_uri(path: &Path) -> ImportResult<String> {
     let raw = path.to_str().ok_or_else(|| {
