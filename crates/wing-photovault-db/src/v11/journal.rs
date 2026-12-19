@@ -10,7 +10,7 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 
 use crate::error::{DbError, DbResult};
-use crate::repo::{JournalEntryInput, JournalFilter, JournalRow, JournalState};
+use crate::model::{JournalEntryInput, JournalFilter, JournalRow, JournalState};
 use crate::v11::time::{format_utc_ns, now_utc_ns};
 use crate::v11::V11Database;
 
@@ -625,7 +625,7 @@ impl V11Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repo::JournalOpType;
+    use crate::model::JournalOpType;
     use crate::v11::assets::CreateAssetInput;
 
     fn seed_host(db: &V11Database, id: &str) {

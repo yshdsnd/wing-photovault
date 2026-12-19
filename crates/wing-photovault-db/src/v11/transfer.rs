@@ -24,7 +24,7 @@ use wing_photovault_core::model::{HashAlgorithm, MediaKind};
 use wing_photovault_core::platform::available_disk_bytes;
 
 use crate::error::{DbError, DbResult};
-use crate::repo::{JournalEntryInput, JournalOpType, JournalState};
+use crate::model::{JournalEntryInput, JournalOpType, JournalState};
 use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
 use crate::v11::retention::{
@@ -2506,7 +2506,7 @@ mod tests {
     use wing_photovault_core::config::StorageConfig;
     use wing_photovault_core::model::{AccessMode, BackupMode, FileRole, MediaType, StorageTier};
     use wing_photovault_core::volume::VOLUME_ID_FILENAME;
-    use crate::repo::UpsertFileInput;
+    use crate::model::UpsertFileInput;
 
     fn write_volume_id_marker(root: &Path, volume_id: &str) -> std::io::Result<()> {
         fs::write(root.join(VOLUME_ID_FILENAME), format!("{volume_id}\n"))

@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use wing_photovault_core::metadata::split_lens_extender;
 
 use crate::error::{DbError, DbResult};
-use crate::repo::{
+use crate::model::{
     BucketCount, FindCursor, FindFilter, FindPage, FindRow, StatsFilter, StatsReport,
     StatusReport, StorageCoverageReport, StorageCoverageSegment, StorageCoverageStorage,
     StorageStatsRow,

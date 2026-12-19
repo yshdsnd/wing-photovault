@@ -1,8 +1,5 @@
 //! Isolated Schema v10 reader and strict generation gate for `wingpv-migrate`.
-//!
-//! This module is completely independent of `wing-photovault-db`'s legacy v10 `Database`
-//! and `migrations` modules so the product crate can drop v10 code cleanly in D12 without
-//! affecting `wingpv-migrate`.
+//! The source schema and its validation are owned by this tool.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;

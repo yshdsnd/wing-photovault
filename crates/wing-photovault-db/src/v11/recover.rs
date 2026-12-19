@@ -23,7 +23,7 @@ use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::model::HashAlgorithm;
 
 use crate::error::{DbError, DbResult};
-use crate::repo::{JournalFilter, JournalOpType, JournalRow, JournalState};
+use crate::model::{JournalFilter, JournalOpType, JournalRow, JournalState};
 use crate::v11::assets::bump_v11_catalog_generation;
 use crate::v11::journal::{
     transition_journal_state_in_tx, JournalConsistencyReport,
@@ -2493,7 +2493,7 @@ mod tests {
         hash: &str,
         size: i64,
     ) -> i64 {
-        let input = crate::repo::JournalEntryInput {
+        let input = crate::model::JournalEntryInput {
             op_group_id: "grp-test".to_string(),
             op_type,
             state,
@@ -3493,7 +3493,7 @@ mod tests {
         // 2. Different host ('h2') owning external source -> MUST Hold (even if file exists locally)!
         fs::write(&ext_path, data).unwrap();
         let j_other_host = db
-            .insert_journal_entry(&crate::repo::JournalEntryInput {
+            .insert_journal_entry(&crate::model::JournalEntryInput {
                 op_group_id: "grp-ing".to_string(),
                 op_type: JournalOpType::Ingest,
                 state: JournalState::Planned,
@@ -3581,7 +3581,7 @@ mod tests {
         size: i64,
         error_message: Option<String>,
     ) -> i64 {
-        let input = crate::repo::JournalEntryInput {
+        let input = crate::model::JournalEntryInput {
             op_group_id: "grp-test".to_string(),
             op_type,
             state,
@@ -4178,7 +4178,7 @@ mod tests {
         // 2. Existing open ingest entry with a relative `src_rel_path` MUST be Held even if
         //    the current working directory happens to contain a file with the same hash.
         let j_rel = db
-            .insert_journal_entry(&crate::repo::JournalEntryInput {
+            .insert_journal_entry(&crate::model::JournalEntryInput {
                 op_group_id: "grp-ing-old-rel".to_string(),
                 op_type: JournalOpType::Ingest,
                 state: JournalState::Planned,
