@@ -6,8 +6,8 @@
 
 ## 1. 依存分離の方針
 
-- 変換エンジンと `wingpv-migrate` CLI は独立クレート `crates/wing-photovault-migrate` に配置する。
-- v10 スキーマ定義と厳格検証ゲートは `crates/wing-photovault-migrate/src/v10.rs` に隔離し、製品クレート（`wing-photovault-core` / `wing-photovault-db` / `wing-photovault-cli` / `wing-photovault-agent`）から `wing-photovault-migrate` への依存を持たない。
+- 変換エンジンと `wingpv-migrate` CLI は独立クレート `tools/wingpv-migrate` に配置する。
+- v10 スキーマ定義と厳格検証ゲートは `tools/wingpv-migrate/src/v10.rs` に隔離し、製品クレート（`wing-photovault-core` / `wing-photovault-db` / `wing-photovault-cli` / `wing-photovault-agent`）から `wing-photovault-migrate` への依存を持たない。
 - `wingpv-migrate` は D11a 時点では常に `switch_eligible = false` を返し、D9（#71）・D10b（#72）・D11b（#74）の全件照合と切替ゲートが完了するまで未完成品を切替可能と示さない。
 
 ## 2. ドメイン別 変換・検証・未対応一覧

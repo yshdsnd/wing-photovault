@@ -29,6 +29,8 @@ cargo test --manifest-path tools/wingpv-mini-ui/Cargo.toml
 cargo clippy --manifest-path tools/wingpv-mini-ui/Cargo.toml --all-targets -- -D warnings
 ```
 
+[移行ツール](../../tools/wingpv-migrate/README.md) も独立したパッケージ。変更時は `cargo test --locked --manifest-path tools/wingpv-migrate/Cargo.toml` を別途実行する。
+
 ## 文書の更新
 
 利用者向けには現在の操作と制約を記載する。設計や将来案は [開発者向け資料](README.md)、計測値は [調査レポート](benchmarks/README.md)、完了した作業の詳細は [履歴](history/integration-status.md) に分ける。

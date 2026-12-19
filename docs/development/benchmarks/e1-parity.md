@@ -33,8 +33,9 @@ Windows、release、v10-preserved（c74e140）、develop/v11（7583e41）。[B4 
 ```powershell
 git worktree add --detach ../e1-v10 v10-preserved
 cargo build --release --manifest-path ../e1-v10/Cargo.toml -p wing-photovault-cli
-cargo build --release -p wing-photovault-cli -p wing-photovault-migrate --bins
-node tools/e1-compare.mjs ../e1-v10/target/release/wingpv.exe target/release
+cargo build --release -p wing-photovault-cli --bins
+cargo build --release --manifest-path tools/wingpv-migrate/Cargo.toml
+node tools/e1-compare.mjs ../e1-v10/target/release/wingpv.exe target/release tools/wingpv-migrate/target/release
 ```
 
 試験先は毎回新しい一時ディレクトリ。hot、warm、managed backup の複製を使い、旧 CLI でのみ最初の 13 件を登録してから移行する。独立に初回スキャンすると並列処理で採番順が異なるため、同じ入力 DB から ID とページを比較する。切替後の書込再開はこの合成 DB に限定。結果 OK。以下の「成功」は終了コードと JSON の解析成功を指し、値を比較した項目は明記した。
