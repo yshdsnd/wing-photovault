@@ -1,16 +1,16 @@
 // Run with Node.js 20+ and explicit paths to the preserved CLI and new binary directory.
 // Only the generated fixture is writable. Keep the directory for comparison after failures.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { deepStrictEqual, equal, ok } from 'node:assert/strict';
 
-if (![4, 5].includes(process.argv.length)) throw Error('node tools/e1-compare.mjs V10_CLI V11_BIN_DIRECTORY [MIGRATE_BIN_DIRECTORY]');
+if (process.argv.length !== 4) throw Error('node tools/e1-compare.mjs V10_CLI V11_BIN_DIRECTORY');
 const root = mkdtempSync(join(tmpdir(), 'wingpv-e1-'));
 console.log('Synthetic fixture:', root);
-const [, , oldCli, productDir, migrationDir = productDir] = process.argv;
-const binary = name => resolve(name === 'wingpv' ? productDir : migrationDir, name + (process.platform === 'win32' ? '.exe' : ''));
+const [, , oldCli, productDir] = process.argv;
+const binary = name => resolve(productDir, name + (process.platform === 'win32' ? '.exe' : ''));
 const db = [join(root, 'old.db'), join(root, 'new.db')];
 const cli = [resolve(oldCli), binary('wingpv')];
 const folders = ['old', 'new'].map(name => join(root, name));
@@ -52,29 +52,20 @@ function both(args, format, exit) {
     return result;
 }
 
-// Seed exactly once so file IDs and public IDs are independent of scan scheduling.
-command(0, ['db','init']);
-command(0, ['scan']);
-// Exercise a relative output directory, including the Windows free-space check.
-run(binary('wingpv-migrate'), [db[0], './new.db', '-n']);
-ok(!existsSync(db[1]));
-run(binary('wingpv-migrate'), db);
-for (const step of ['prepare','switch','check','resume']) {
-    run(binary('wingpv-cutover'), [step, db[0], ...(step === 'prepare' ? [db[1]] : [])]);
-    if (step === 'switch') {
-        equal(command(1, ['db','status']).schema_version, 11);
-        const rejected = run(cli[1], ['--config',configs[1],'db','init'], 1);
-        ok(rejected.stderr.includes('not been resumed'));
-    }
-}
-command(1, ['db','init']);
-const stable = rows => rows.map(({full_path, ...fields}) => fields);
+// The two independent scans can allocate different IDs and observation times.
+both(['db','init']);
+both(['scan']);
+const stable = rows => rows.map(({file_id, asset_id, asset_public_id, full_path, ...fields}) => fields)
+    .sort((a,b) => a.rel_path.localeCompare(b.rel_path));
 const first = both(['find','--limit','7','--page-info']);
 ok(first.every(page => page.has_more && page.next_cursor));
 const last = both(i => ['find','--limit','7','--page-info','--cursor',first[i].next_cursor]);
 ok(last.every(page => !page.has_more && page.next_cursor === null));
 const rows = first.map((page,i) => stable([...page.items,...last[i].items]));
-equal(new Set(rows[0].map(r => r.file_id)).size, 13);
+for (const [i, page] of first.entries()) {
+    equal(new Set([...page.items, ...last[i].items].map(r => r.file_id)).size, 13);
+    equal(new Set(rows[i].map(r => r.rel_path)).size, 13);
+}
 deepStrictEqual(...rows);
 deepStrictEqual(...both(['find','--limit','13'], 'jsonl').map(stable));
 for (const result of both(['find','--path','no-match-e1'])) deepStrictEqual(result, []);
@@ -91,12 +82,7 @@ for (const flags of [['-n'], []]) {
     both(i => ['db','backup',join(folders[i],'snapshot.db'),...flags]);
 }
 for (const flags of [['-n'], []]) {
-    // A backup of a converted catalog does not inherit the cutover authorization.
-    for (const i of [0,1]) {
-        const args = ['db','restore',join(folders[i],'snapshot.db'),'--to',join(folders[i],'restore.db'),...flags];
-        if (i === 0) command(i,args);
-        else ok(run(cli[i], ['--config', configs[i], ...args], 1).stderr.includes('cutover authorization'));
-    }
+    both(i => ['db','restore',join(folders[i],'snapshot.db'),'--to',join(folders[i],'restore.db'),...flags]);
     both(i => ['import',join(folders[i],'card'),'--to','hot1',...flags]);
     both(['verify','hot1',...flags]);
     both(['backup','--to','bak','--yes',...flags]);

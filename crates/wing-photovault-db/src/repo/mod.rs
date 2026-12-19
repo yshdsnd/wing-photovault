@@ -1,6 +1,5 @@
 //! Catalog queries and operations.
 pub(crate) mod assets;
-pub mod cutover;
 pub(crate) mod journal;
 pub(crate) mod metadata;
 pub(crate) mod query;
@@ -57,7 +56,7 @@ pub use metadata::{
     RecomputeAssetReport,
 };
 pub use recover::{
-    EntityObservation, JournalReferenceMismatch, MigrationReadinessReport, OwnedTmpCandidate,
+    EntityObservation, JournalReferenceMismatch, JournalHealthReport, OwnedTmpCandidate,
     RecoverAction, RecoverEntryReport, RecoverReport, RecoverRequest, RetainedArtifact,
 };
 pub use retention::{

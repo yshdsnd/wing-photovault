@@ -1,5 +1,4 @@
-//! D10b: Catalog interrupted-operation recovery (`recover_journal`) and migration
-//! readiness gate (`check_migration_readiness`).
+//! Interrupted-operation recovery and journal consistency checks.
 //!
 //! Design contract: `docs/development/schema-v11.md` §D10a/b, `docs/development/benchmarks/b9-journal.md`,
 //! Issue #72 (D10b), and `GEMINI.md` safety invariants:
@@ -174,12 +173,12 @@ pub struct RecoverReport {
     pub entries: Vec<RecoverEntryReport>,
     pub retained_artifacts: Vec<RetainedArtifact>,
     pub tmp_removed_count: usize,
-    pub readiness_after: MigrationReadinessReport,
+    pub readiness_after: JournalHealthReport,
 }
 
-/// Shared readiness gate contract consumed by `wingpv-migrate` (#73) and D11b (#74).
+/// Consistency and outstanding journal entries after recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MigrationReadinessReport {
+pub struct JournalHealthReport {
     pub ready: bool,
     pub open_journal_count: usize,
     pub pending_journal_count: usize,
@@ -1940,14 +1939,13 @@ fn apply_terminal_transition(
 }
 
 impl Database {
-    /// Evaluate whether this catalog has a clean, consistent journal suitable for
-    /// migration/cutover handoff (#73 / #74).
+    /// Check for unresolved operations and inconsistent journal records.
     ///
     /// - `ready` is `true` ONLY when there are 0 open operations, 0 pending rows,
     ///   0 consistency discrepancies, and 0 history/pending reference mismatches.
     /// - `failed_journal_count` is reported separately for operator review and does NOT
     ///   get automatically cleared or resumed.
-    pub fn check_migration_readiness(&self) -> DbResult<MigrationReadinessReport> {
+    pub fn check_journal_health(&self) -> DbResult<JournalHealthReport> {
         let consistency = self.verify_journal_pending_consistency()?;
         let reference_mismatches = collect_reference_mismatches(self)?;
         let failed_journal_count: i64 = self.conn.query_row(
@@ -1984,7 +1982,7 @@ impl Database {
         }
 
         let ready = blocking_reasons.is_empty();
-        Ok(MigrationReadinessReport {
+        Ok(JournalHealthReport {
             ready,
             open_journal_count: consistency.open_history_ids.len(),
             pending_journal_count: consistency.pending_ids.len(),
@@ -2370,7 +2368,7 @@ impl Database {
             }
         }
 
-        let readiness_after = self.check_migration_readiness()?;
+        let readiness_after = self.check_journal_health()?;
         Ok(RecoverReport {
             dry_run: req.dry_run,
             consistency,
@@ -2537,7 +2535,7 @@ mod tests {
 
         // Reopen DB (simulating fresh process after crash without cleanup).
         let db2 = Database::open(&dir.path().join("catalog.db")).unwrap();
-        assert!(!db2.check_migration_readiness().unwrap().ready);
+        assert!(!db2.check_journal_health().unwrap().ready);
 
         // dry-run must NOT mutate DB or mount_probe.
         let mut dry_req = RecoverRequest::new("h1");
@@ -3029,7 +3027,7 @@ mod tests {
             )
             .unwrap();
 
-        let readiness = db.check_migration_readiness().unwrap();
+        let readiness = db.check_journal_health().unwrap();
         assert!(!readiness.ready);
         assert!(readiness.consistency.only_in_pending.contains(&j_term));
 
@@ -3745,7 +3743,7 @@ mod tests {
         assert_eq!(conn1.get_journal_entry(jqt).unwrap().unwrap().state, "rolled_back");
         assert_eq!(conn1.get_journal_entry(jr).unwrap().unwrap().state, "rolled_back");
         assert_eq!(conn1.get_journal_entry(jtr).unwrap().unwrap().state, "verified");
-        assert!(!conn1.check_migration_readiness().unwrap().ready);
+        assert!(!conn1.check_journal_health().unwrap().ready);
         let _ = dst_root;
     }
 
@@ -4272,6 +4270,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM journal_pending", [], |r| r.get(0))
             .unwrap();
         assert_eq!(pending_cnt, 0);
-        assert!(conn1.check_migration_readiness().unwrap().ready);
+        assert!(conn1.check_journal_health().unwrap().ready);
     }
 }

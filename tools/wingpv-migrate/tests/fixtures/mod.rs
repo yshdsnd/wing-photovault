@@ -1,13 +1,9 @@
-//! Reusable synthetic v10 test fixture builders for D11a, D9, D10b, and D11b.
-//!
-//! Uses only `crate::v10::CANONICAL_V10_SCHEMA_SQL` (never `wing_photovault_db::migrations`)
-//! so migration tests remain completely decoupled from legacy v10 product code.
-
+//! Synthetic closed catalogs for import tests.
 use std::path::Path;
 
 use rusqlite::{params, Connection};
 
-use crate::v10::{CANONICAL_V10_MIGRATIONS, CANONICAL_V10_SCHEMA_SQL};
+use wing_photovault_migrate::v10::{CANONICAL_V10_MIGRATIONS, CANONICAL_V10_SCHEMA_SQL};
 
 /// Create a closed, standalone canonical v10 SQLite database at `path` with
 /// `schema_migrations` 1..=10 and default `catalog_meta`.

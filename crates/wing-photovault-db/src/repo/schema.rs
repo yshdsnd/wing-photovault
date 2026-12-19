@@ -275,8 +275,7 @@ fn detect_v10_schema_version(conn: &Connection) -> DbResult<Option<i64>> {
 /// Strictly validate that `conn` is a canonical Catalog database.
 ///
 /// Enforces all D1/D2 contract rules without executing any writes or DDL:
-/// 1. `PRAGMA user_version = 11` (explicitly guides v10 users to `wingpv-migrate`;
-///    rejects prototype `1001..=1003`, empty DBs, and unknown versions).
+/// 1. `PRAGMA user_version = 11` (rejects prototype `1001..=1003`, empty DBs, and unknown versions).
 /// 2. `schema_migrations` contains the single row `(11, 'v11_initial')` with integer `applied_at`.
 /// 3. `catalog_meta` contains `('schema_version', '11')` as text.
 /// 4. All 22 tables, columns, types, constraints, foreign keys, indexes, and triggers match
@@ -299,7 +298,7 @@ pub(crate) fn validate_schema(conn: &Connection) -> DbResult<()> {
             }
             if let Some(v10_ver) = detect_v10_schema_version(conn)? {
                 return Err(DbError::UnsupportedSchema(format!(
-                    "schema v10 database detected (schema_migrations v{v10_ver}); WING PhotoVault cannot open v10 directly. Stop v10 writers, take a closed v10 snapshot, and convert it to a new database file using the standalone 'wingpv-migrate' tool (keep v10 DB and config separate)"
+                    "schema v10 database detected (schema_migrations v{v10_ver}). Initialize a separate catalog and scan the media."
                 )));
             }
             return Err(DbError::UnsupportedSchema(
@@ -473,6 +472,18 @@ pub(crate) fn validate_schema(conn: &Connection) -> DbResult<()> {
         }
     }
 
+    // Every output of the retired converter carries this history, even if
+    // copied or restored without its original sidecars. Never adopt it as native.
+    let converted: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.source_migrations)",
+        [],
+        |r| r.get(0),
+    )?;
+    if converted {
+        return Err(DbError::UnsupportedSchema(
+            "legacy converted catalog. Initialize a separate catalog and scan the media.".into(),
+        ));
+    }
     let _ = read_and_validate_catalog_generation(conn)?;
 
     Ok(())

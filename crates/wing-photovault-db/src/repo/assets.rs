@@ -682,22 +682,13 @@ impl Database {
         source_asset_id: i64,
         target_asset_id: i64,
     ) -> DbResult<MergeAssetReport> {
-        Self::merge_staged_assets(&self.conn, source_asset_id, target_asset_id)
-    }
-
-    /// Shared by the product and the converter's private, already-open staging connection.
-    pub fn merge_staged_assets(
-        conn: &rusqlite::Connection,
-        source_asset_id: i64,
-        target_asset_id: i64,
-    ) -> DbResult<MergeAssetReport> {
         if source_asset_id == target_asset_id {
             return Err(DbError::InvalidInput(format!(
                 "cannot merge asset #{source_asset_id} into itself (cycle rejected)"
             )));
         }
 
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let report = Self::merge_in_tx(&tx, source_asset_id, target_asset_id)?;
         tx.commit()?;
         Ok(report)

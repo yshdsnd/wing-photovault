@@ -408,17 +408,6 @@ enum CatalogDestPlan {
     Placeholder { file_id: i64 },
 }
 
-impl Database {
-    /// Exercise the real allocator on a private verification copy. Never commit probe IDs.
-    pub fn probe_retention_ids(conn: &mut rusqlite::Connection) -> DbResult<(i64, i64)> {
-        let tx = conn.transaction()?;
-        let trash = next_retention_legacy_id_in_tx(&tx, RetentionKind::Trash)?;
-        let quarantine = next_retention_legacy_id_in_tx(&tx, RetentionKind::Quarantine)?;
-        tx.rollback()?;
-        Ok((trash, quarantine))
-    }
-}
-
 fn next_retention_legacy_id_in_tx(tx: &Transaction<'_>, kind: RetentionKind) -> DbResult<i64> {
     let meta_key = kind.seq_meta_key();
     let meta_raw: Option<String> = tx
