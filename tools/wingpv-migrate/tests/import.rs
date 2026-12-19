@@ -187,7 +187,7 @@ fn cli_progress_keeps_json_clean_and_honors_no_progress() {
     let (_dir, src, dst) = setup();
     let run = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_wingpv-migrate"))
-            .arg("--import")
+            .args(["--import", "--json"])
             .args(args)
             .arg(&src)
             .arg(&dst)
@@ -301,4 +301,71 @@ fn import_rejects_invalid_wal_and_aliases_without_writing() {
     assert!(import_catalog(&alias, &dst, false).is_err());
     assert_eq!(fs::read(dst).unwrap(), original);
     assert_eq!(fs::read(src).unwrap(), old);
+}
+
+#[test]
+fn summary_and_detailed_reports_are_separate() {
+    let (dir, src, dst) = setup();
+    let cwd = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_wingpv-migrate"))
+            .current_dir(cwd.path())
+            .args(["--import", "--no-progress"])
+            .args(args)
+            .arg(&src)
+            .arg(&dst)
+            .output()
+            .unwrap()
+    };
+    let reports = || {
+        fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("import-report-")
+                    && p.extension().unwrap() == "json"
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = fs::read(&dst).unwrap();
+    for args in [&["--dry-run"][..], &[]] {
+        let out = run(args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty());
+        let text = String::from_utf8(out.stdout).unwrap();
+        let dry = !args.is_empty();
+        assert!(text.contains(if dry {
+            "予行完了"
+        } else {
+            "インポート完了"
+        }));
+        assert_eq!(text.contains("wingpv scan"), !dry);
+        let paths = reports();
+        assert_eq!(paths.len(), if dry { 1 } else { 2 });
+        let path = paths
+            .iter()
+            .find(|p| text.contains(&p.display().to_string()))
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(report["dry_run"], dry);
+        assert!(text.contains(&format!("実在確認待ち）  {} 件", report["unconfirmed"])));
+        for label in [
+            "再スキャン対象",
+            "未完了の操作",
+            "ゴミ箱内のファイル",
+            "隔離中のファイル",
+            "処理時間",
+        ] {
+            assert!(text.contains(label));
+        }
+        if dry {
+            assert_eq!(fs::read(&dst).unwrap(), original);
+        }
+    }
+    assert!(!run(&[]).status.success());
+    assert_eq!(reports().len(), 2);
+    assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
 }

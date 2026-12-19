@@ -21,9 +21,11 @@ cargo clippy --locked --manifest-path tools/wingpv-migrate/Cargo.toml --all-targ
 ```sh
 wingpv -c fresh.toml db init
 wingpv-migrate --import --dry-run old.db fresh.db
-wingpv-migrate --import old.db fresh.db > import-report.json
+wingpv-migrate --import old.db fresh.db
 wingpv -c fresh.toml scan
 ```
+
+完了時に日本語で取り込み件数、再スキャン対象、未完了の操作、ゴミ箱と隔離中の件数、処理時間、詳細レポートの保存先を表示する。予行でも新 DB と同じディレクトリに `import-report-YYYYMMDD-HHMMSS.json` を保存する。同じ名前がある場合は連番を付ける。JSON の `dry_run` が `true` なら予行の結果。`--json` を付けると標準出力にも詳細 JSON を出し、日本語のサマリーを省略する。
 
 実行中は標準エラー出力に全6工程の進捗を表示する。時間がかかる工程では5秒ごとに経過秒数を更新し、完了時に実在確認待ちと保留の件数を表示する。予行でも同様に確認できる。`--no-progress` で進捗だけを非表示にできる。
 
