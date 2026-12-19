@@ -937,7 +937,7 @@ impl CommandRunner {
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
             let mut cmd = Command::new(&bin_path);
-            cmd.arg("--require-v11");
+            cmd.arg(crate::CLI_PROTOCOL_ARG);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -1590,7 +1590,7 @@ mod tests {
         .unwrap();
 
         let init_out = Command::new(&wingpv)
-            .arg("--require-v11")
+            .arg(crate::CLI_PROTOCOL_ARG)
             .args(["--config", &cfg_path.to_string_lossy(), "db", "init"])
             .output()
             .expect("spawn wingpv db init");
@@ -1665,6 +1665,7 @@ mod tests {
             for json in [false, true] {
                 let args = build_stats_args(&cfg_path, json, params);
                 let out = Command::new(&wingpv)
+                    .arg(crate::CLI_PROTOCOL_ARG)
                     .args(&args)
                     .output()
                     .expect("spawn wingpv stats");

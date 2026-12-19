@@ -1,4 +1,4 @@
-//! D10b: Schema v11 interrupted-operation recovery (`recover_journal`) and migration
+//! D10b: Catalog interrupted-operation recovery (`recover_journal`) and migration
 //! readiness gate (`check_migration_readiness`).
 //!
 //! Design contract: `docs/development/schema-v11.md` §D10a/b, `docs/development/benchmarks/b9-journal.md`,
@@ -24,21 +24,21 @@ use wing_photovault_core::model::HashAlgorithm;
 
 use crate::error::{DbError, DbResult};
 use crate::model::{JournalFilter, JournalOpType, JournalRow, JournalState};
-use crate::v11::assets::bump_v11_catalog_generation;
-use crate::v11::journal::{
+use crate::repo::assets::bump_catalog_generation;
+use crate::repo::journal::{
     transition_journal_state_in_tx, JournalConsistencyReport,
 };
-use crate::v11::retention::{
+use crate::repo::retention::{
     ensure_path_not_reserved_by_retained, ensure_physical_path_not_aliased_to_retained,
     RetentionKind,
 };
-use crate::v11::storage::{
+use crate::repo::storage::{
     ensure_path_contained_in_root, is_symlink_or_reparse, validate_safe_rel_path,
-    IdentityRequirement, V11StoragePolicy,
+    IdentityRequirement, StoragePolicy,
 };
-use crate::v11::time::now_utc_ns;
-use crate::v11::transfer::split_rel_path_parts;
-use crate::v11::{FileIdentity, V11Database};
+use crate::repo::time::now_utc_ns;
+use crate::repo::transfer::split_rel_path_parts;
+use crate::repo::{FileIdentity, CatalogStore};
 
 /// Outcome of inspecting a single physical path on a live-probed storage mount.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -141,7 +141,7 @@ impl OwnedTmpCandidate {
     }
 }
 
-/// Request parameters for `V11Database::recover_journal`.
+/// Request parameters for `CatalogStore::recover_journal`.
 #[derive(Debug, Clone)]
 pub struct RecoverRequest<'a> {
     pub host_id: &'a str,
@@ -233,7 +233,7 @@ fn extract_uncleaned_tmp_markers(error_message: &str) -> Vec<String> {
     out
 }
 
-fn collect_reference_mismatches(db: &V11Database) -> DbResult<Vec<JournalReferenceMismatch>> {
+fn collect_reference_mismatches(db: &CatalogStore) -> DbResult<Vec<JournalReferenceMismatch>> {
     let mut stmt = db.conn().prepare(
         "SELECT h.id,
                 h.host_id, p.host_id,
@@ -310,7 +310,7 @@ fn collect_reference_mismatches(db: &V11Database) -> DbResult<Vec<JournalReferen
 
 #[allow(clippy::too_many_arguments)]
 fn observe_storage_file(
-    db: &V11Database,
+    db: &CatalogStore,
     host_id: &str,
     identity_req: IdentityRequirement,
     storage_id: &str,
@@ -332,7 +332,7 @@ fn observe_storage_file(
     let assessment = match db.verify_live_for_operation(
         storage_id,
         host_id,
-        V11StoragePolicy::ReadSource,
+        StoragePolicy::ReadSource,
         identity_req,
         false,
         dry_run,
@@ -549,7 +549,7 @@ fn observe_external_ingest_source(
 }
 
 fn observe_entry_endpoints(
-    db: &V11Database,
+    db: &CatalogStore,
     host_id: &str,
     identity_req: IdentityRequirement,
     row: &JournalRow,
@@ -609,8 +609,8 @@ fn observe_entry_endpoints(
     (src_obs, src_root, dst_obs, dst_root)
 }
 
-/// Parse a v11 staging filename `.wingpv-tmp-{journal_id}-{uuid}` and return `journal_id`.
-fn parse_v11_tmp_filename(file_name: &str) -> Option<i64> {
+/// Parse a staging filename `.wingpv-tmp-{journal_id}-{uuid}` and return `journal_id`.
+fn parse_tmp_filename(file_name: &str) -> Option<i64> {
     let rest = file_name.strip_prefix(".wingpv-tmp-")?;
     let dash = rest.find('-')?;
     let id_str = &rest[..dash];
@@ -621,9 +621,9 @@ fn parse_v11_tmp_filename(file_name: &str) -> Option<i64> {
     id_str.parse::<i64>().ok()
 }
 
-/// Recursively discover v11 `.wingpv-tmp-{journal_id}-{uuid}` files under `root` without
+/// Recursively discover `.wingpv-tmp-{journal_id}-{uuid}` files under `root` without
 /// following symlinks or Windows reparse points.
-fn find_v11_tmp_files(root: &Path) -> Vec<(Option<i64>, PathBuf)> {
+fn find_tmp_files(root: &Path) -> Vec<(Option<i64>, PathBuf)> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -642,7 +642,7 @@ fn find_v11_tmp_files(root: &Path) -> Vec<(Option<i64>, PathBuf)> {
                 stack.push(path);
             } else if meta.is_file() {
                 if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    if let Some(jid) = parse_v11_tmp_filename(name) {
+                    if let Some(jid) = parse_tmp_filename(name) {
                         out.push((Some(jid), path));
                     }
                 }
@@ -748,7 +748,7 @@ fn verify_source_catalog_row(
 }
 
 fn dst_has_matching_catalog_file(
-    db: &V11Database,
+    db: &CatalogStore,
     dst_storage_id: &str,
     dst_rel_path: &str,
     expected_algo: Option<&str>,
@@ -777,7 +777,7 @@ fn dst_has_matching_catalog_file(
     Ok(found)
 }
 
-fn dst_has_retained_row(db: &V11Database, dst_storage_id: &str, dst_rel_path: &str) -> DbResult<bool> {
+fn dst_has_retained_row(db: &CatalogStore, dst_storage_id: &str, dst_rel_path: &str) -> DbResult<bool> {
     let found: bool = db.conn().query_row(
         "SELECT EXISTS(
             SELECT 1 FROM retained r
@@ -791,7 +791,7 @@ fn dst_has_retained_row(db: &V11Database, dst_storage_id: &str, dst_rel_path: &s
 }
 
 fn plan_entry_recovery(
-    db: &V11Database,
+    db: &CatalogStore,
     row: &JournalRow,
     src_obs: Option<&EntityObservation>,
     src_root: Option<&Path>,
@@ -1027,7 +1027,7 @@ fn parse_d9_recovery_meta(error_message: Option<&str>) -> Option<serde_json::Val
 /// `retention_history` row whose event ID, kind, storage/held path, and content digest
 /// match the journal entry and `d9_recovery` metadata.
 fn verify_d9_source_retained(
-    db: &V11Database,
+    db: &CatalogStore,
     row: &JournalRow,
     op: JournalOpType,
 ) -> DbResult<Result<(), String>> {
@@ -1609,7 +1609,7 @@ fn check_copy_commit_preconditions(
 }
 
 fn apply_finalize_move_commit(
-    db: &V11Database,
+    db: &CatalogStore,
     host_id: &str,
     identity_req: IdentityRequirement,
     row: &JournalRow,
@@ -1729,13 +1729,13 @@ fn apply_finalize_move_commit(
         }
     };
 
-    let _ = bump_v11_catalog_generation(&tx)?;
+    let _ = bump_catalog_generation(&tx)?;
     tx.commit()?;
     Ok((RecoverAction::FinalizedCommitted, "committed".to_string(), note))
 }
 
 fn apply_finalize_copy_commit(
-    db: &V11Database,
+    db: &CatalogStore,
     host_id: &str,
     identity_req: IdentityRequirement,
     row: &JournalRow,
@@ -1865,7 +1865,7 @@ fn apply_finalize_copy_commit(
         Some("recovered: finalized verified copy into catalog"),
         now,
     )?;
-    let _ = bump_v11_catalog_generation(&tx)?;
+    let _ = bump_catalog_generation(&tx)?;
     tx.commit()?;
     Ok((
         RecoverAction::FinalizedCommitted,
@@ -1875,7 +1875,7 @@ fn apply_finalize_copy_commit(
 }
 
 fn apply_terminal_transition(
-    db: &V11Database,
+    db: &CatalogStore,
     host_id: &str,
     identity_req: IdentityRequirement,
     row: &JournalRow,
@@ -1939,8 +1939,8 @@ fn apply_terminal_transition(
     Ok((action, target_state.as_str().to_string(), reason.to_string()))
 }
 
-impl V11Database {
-    /// Evaluate whether this v11 catalog has a clean, consistent journal suitable for
+impl CatalogStore {
+    /// Evaluate whether this catalog has a clean, consistent journal suitable for
     /// migration/cutover handoff (#73 / #74).
     ///
     /// - `ready` is `true` ONLY when there are 0 open operations, 0 pending rows,
@@ -2204,7 +2204,7 @@ impl V11Database {
                 continue;
             }
             let file_name = cand.rel_path.rsplit('/').next().unwrap_or("");
-            let is_known_tmp_name = parse_v11_tmp_filename(file_name).is_some()
+            let is_known_tmp_name = parse_tmp_filename(file_name).is_some()
                 || wing_photovault_core::copy::parse_wingpv_copy_tmp_filename(file_name).is_some();
             if !is_known_tmp_name {
                 retained_artifacts.push(RetainedArtifact {
@@ -2237,7 +2237,7 @@ impl V11Database {
             let assess = match self.verify_live_for_operation(
                 &cand.storage_id,
                 req.host_id,
-                V11StoragePolicy::ReadSource,
+                StoragePolicy::ReadSource,
                 req.identity_req,
                 false,
                 req.dry_run,
@@ -2315,14 +2315,14 @@ impl V11Database {
             });
         }
 
-        // Report discovered stray v11 `.wingpv-tmp-{journal_id}-{uuid}` and legacy
+        // Report discovered stray `.wingpv-tmp-{journal_id}-{uuid}` and legacy
         // `.wingpv-copy-{pid}-{seq}.tmp` files without blindly deleting them.
         if req.scan_tmp_files {
             for cfg in self.list_storage_configs()? {
                 let Ok(assess) = self.verify_live_for_operation(
                     &cfg.id,
                     req.host_id,
-                    V11StoragePolicy::ReadSource,
+                    StoragePolicy::ReadSource,
                     req.identity_req,
                     false,
                     req.dry_run,
@@ -2330,12 +2330,12 @@ impl V11Database {
                     continue;
                 };
                 if let Some(root) = assess.root_path {
-                    for (jid, path) in find_v11_tmp_files(&root) {
+                    for (jid, path) in find_tmp_files(&root) {
                         retained_artifacts.push(RetainedArtifact {
                             journal_id: jid,
                             storage_id: Some(cfg.id.clone()),
                             path: path.display().to_string(),
-                            reason: "discovered leftover v11 temporary file (.wingpv-tmp-*); preserved for review".to_string(),
+                            reason: "discovered leftover temporary file (.wingpv-tmp-*); preserved for review".to_string(),
                         });
                     }
                     for stray in find_wingpv_copy_tmp_files(&root) {
@@ -2415,10 +2415,10 @@ mod tests {
         }
     }
 
-    fn seed_env() -> (tempfile::TempDir, V11Database, PathBuf, PathBuf) {
+    fn seed_env() -> (tempfile::TempDir, CatalogStore, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("v11.db");
-        let db = V11Database::create_new(&db_path).unwrap();
+        let db_path = dir.path().join("catalog.db");
+        let db = CatalogStore::create_new(&db_path).unwrap();
         db.upsert_host("h1", "MainPC", "windows").unwrap();
 
         let src_root = dir.path().join("src_hot");
@@ -2440,7 +2440,7 @@ mod tests {
     }
 
     fn seed_file_record(
-        db: &V11Database,
+        db: &CatalogStore,
         storage_id: &str,
         rel_path: &str,
         bytes: &[u8],
@@ -2483,7 +2483,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn insert_open_journal(
-        db: &V11Database,
+        db: &CatalogStore,
         op_type: JournalOpType,
         state: JournalState,
         aid: Option<i64>,
@@ -2536,7 +2536,7 @@ mod tests {
         drop(db);
 
         // Reopen DB (simulating fresh process after crash without cleanup).
-        let db2 = V11Database::open(&dir.path().join("v11.db")).unwrap();
+        let db2 = CatalogStore::open(&dir.path().join("catalog.db")).unwrap();
         assert!(!db2.check_migration_readiness().unwrap().ready);
 
         // dry-run must NOT mutate DB or mount_probe.
@@ -2797,9 +2797,9 @@ mod tests {
             data.len() as i64,
         );
 
-        let db_path = dir.path().join("v11.db");
+        let db_path = dir.path().join("catalog.db");
         let hook = |entry_id: i64| {
-            let other = V11Database::open(&db_path).unwrap();
+            let other = CatalogStore::open(&db_path).unwrap();
             other
                 .update_journal_state(entry_id, JournalState::Failed, None, Some("concurrently finalized"))
                 .unwrap();
@@ -3229,9 +3229,9 @@ mod tests {
             data.len() as i64,
         );
 
-        let db_path = dir.path().join("v11.db");
+        let db_path = dir.path().join("catalog.db");
         let hook = |entry_id: i64| {
-            let other = V11Database::open(&db_path).unwrap();
+            let other = CatalogStore::open(&db_path).unwrap();
             other
                 .conn()
                 .execute(
@@ -3396,10 +3396,10 @@ mod tests {
             &hash,
             data.len() as i64,
         );
-        let db_path = dir.path().join("v11.db");
+        let db_path = dir.path().join("catalog.db");
         let hook_sup = move |id: i64| {
             if id == j_sup {
-                let other = V11Database::open(&db_path).unwrap();
+                let other = CatalogStore::open(&db_path).unwrap();
                 other
                     .conn()
                     .execute(
@@ -3534,18 +3534,18 @@ mod tests {
     }
 
     #[test]
-    fn review3_p2_scan_tmp_files_detects_v11_tmp_naming_and_protects_catalog_original() {
+    fn review3_p2_scan_tmp_files_detects_catalog_tmp_naming_and_protects_catalog_original() {
         let (_dir, db, src_root, dst_root) = seed_env();
         let data = b"ORIGINAL-FILE";
         let _ = seed_file_record(&db, "hot", "original.jpg", data);
         let orig_path = src_root.join("original.jpg");
         fs::write(&orig_path, data).unwrap();
 
-        // Create an actual v11 tmp file `.wingpv-tmp-42-<uuid>` under archive/sub
+        // Create an actual tmp file `.wingpv-tmp-42-<uuid>` under archive/sub
         let sub = dst_root.join("sub");
         fs::create_dir_all(&sub).unwrap();
-        let v11_tmp = sub.join(".wingpv-tmp-42-0193f1a2-b3c4-7000-8000-123456789abc");
-        fs::write(&v11_tmp, b"partial-v11-tmp").unwrap();
+        let catalog_tmp = sub.join(".wingpv-tmp-42-0193f1a2-b3c4-7000-8000-123456789abc");
+        fs::write(&catalog_tmp, b"partial-catalog-tmp").unwrap();
 
         // Even if an internal candidate points to `hot/original.jpg`, it MUST NOT be deleted!
         let cand = {
@@ -3561,7 +3561,7 @@ mod tests {
         let rep = db.recover_journal(&req).unwrap();
         assert_eq!(rep.tmp_removed_count, 0);
         assert_eq!(fs::read(&orig_path).unwrap(), data);
-        assert_eq!(fs::read(&v11_tmp).unwrap(), b"partial-v11-tmp");
+        assert_eq!(fs::read(&catalog_tmp).unwrap(), b"partial-catalog-tmp");
         assert!(rep
             .retained_artifacts
             .iter()
@@ -3570,7 +3570,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn insert_open_journal_with_msg(
-        db: &V11Database,
+        db: &CatalogStore,
         op_type: JournalOpType,
         state: JournalState,
         aid: Option<i64>,
@@ -3602,13 +3602,13 @@ mod tests {
     }
 
     fn seed_retained_via_d9(
-        db: &V11Database,
+        db: &CatalogStore,
         file_id: i64,
         kind: RetentionKind,
         held_rel_path: &str,
     ) -> i64 {
         let out = db
-            .put_to_retention(&crate::v11::PutToRetentionRequest {
+            .put_to_retention(&crate::repo::PutToRetentionRequest {
                 op_group_id: "grp-d9-seed",
                 host_id: "h1",
                 file_id,
@@ -3724,9 +3724,9 @@ mod tests {
         // Close DB (simulate crash without cleanup) and reopen via 2 separate connections.
         drop(db);
 
-        let db_path = dir.path().join("v11.db");
-        let conn1 = V11Database::open(&db_path).unwrap();
-        let conn2 = V11Database::open(&db_path).unwrap();
+        let db_path = dir.path().join("catalog.db");
+        let conn1 = CatalogStore::open(&db_path).unwrap();
+        let conn2 = CatalogStore::open(&db_path).unwrap();
 
         // Recover with limit=2 first (partial recovery), then finish with conn2.
         let mut req_part = RecoverRequest::new("h1");
@@ -3801,7 +3801,7 @@ mod tests {
         assert!(!rep.readiness_after.ready);
     }
 
-    fn assert_d9_held(db: &V11Database, jid: i64) {
+    fn assert_d9_held(db: &CatalogStore, jid: i64) {
         let journal = || {
             db.conn()
                 .query_row(
@@ -3834,7 +3834,7 @@ mod tests {
         }
     }
 
-    fn assert_d9_rollback(db: &V11Database, jid: i64) {
+    fn assert_d9_rollback(db: &CatalogStore, jid: i64) {
         let mut req = RecoverRequest::new("h1");
         req.dry_run = false;
         let rep = db.recover_journal(&req).unwrap();
@@ -4101,9 +4101,9 @@ mod tests {
             data.len() as i64,
         );
 
-        let db_path = dir.path().join("v11.db");
+        let db_path = dir.path().join("catalog.db");
         let hook = |entry_id: i64| {
-            let other = V11Database::open(&db_path).unwrap();
+            let other = CatalogStore::open(&db_path).unwrap();
             other
                 .conn()
                 .execute(
@@ -4148,7 +4148,7 @@ mod tests {
         // 1. New ingest must persist an absolute `src_rel_path` even when given a relative path.
         let scan_run_id = db.start_scan_run("hot", "ingest").unwrap();
         let out = db
-            .ingest_file_to_storage(&crate::v11::IngestFileRequest {
+            .ingest_file_to_storage(&crate::repo::IngestFileRequest {
                 op_group_id: "grp-ing-rel",
                 host_id: "h1",
                 dst_storage_id: "hot",
@@ -4226,12 +4226,12 @@ mod tests {
         );
         drop(db);
 
-        let db_path = dir.path().join("v11.db");
-        let conn1 = V11Database::open(&db_path).unwrap();
+        let db_path = dir.path().join("catalog.db");
+        let conn1 = CatalogStore::open(&db_path).unwrap();
         let conn2_action = std::cell::RefCell::new(None);
         let hook = |entry_id: i64| {
             if entry_id == jid {
-                let conn2 = V11Database::open(&db_path).unwrap();
+                let conn2 = CatalogStore::open(&db_path).unwrap();
                 let mut req2 = RecoverRequest::new("h1");
                 req2.dry_run = false;
                 let rep2 = conn2.recover_journal(&req2).unwrap();

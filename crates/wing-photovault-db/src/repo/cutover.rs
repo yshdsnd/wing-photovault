@@ -106,7 +106,7 @@ pub(super) fn require_permission(path: &Path, conn: &Connection, write: bool) ->
     let candidate = fs::canonicalize(path)?;
     let Some(src) = gate_source(&candidate)? else {
         // Conversion always preserves source_migrations. A lost gate must never
-        // make a converted candidate look like a native v11 database.
+        // make a converted candidate look like a native database.
         let converted: bool =
             conn.query_row("SELECT EXISTS(SELECT 1 FROM source_migrations)", [], |r| {
                 r.get(0)

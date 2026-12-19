@@ -1,4 +1,4 @@
-//! D8: Schema v11 host-scoped `backup`, `verify`, and `move` operations unified on
+//! D8: Catalog host-scoped `backup`, `verify`, and `move` operations unified on
 //! D3a live mount observation (`verify_live_for_operation`) and D10a journal tracking.
 //!
 //! Design contract: `docs/development/ROADMAP.md` §5-4 (D8 / Issue #70), `docs/development/schema-v11.md`,
@@ -25,25 +25,25 @@ use wing_photovault_core::platform::available_disk_bytes;
 
 use crate::error::{DbError, DbResult};
 use crate::model::{JournalEntryInput, JournalOpType, JournalState};
-use crate::v11::assets::bump_v11_catalog_generation;
-use crate::v11::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
-use crate::v11::retention::{
+use crate::repo::assets::bump_catalog_generation;
+use crate::repo::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
+use crate::repo::retention::{
     ensure_path_not_reserved_by_retained, ensure_physical_path_not_aliased_to_retained,
     rel_paths_case_eq,
 };
-use crate::v11::storage::{
-    ensure_path_contained_in_root, validate_safe_rel_path, IdentityRequirement, V11StoragePolicy,
+use crate::repo::storage::{
+    ensure_path_contained_in_root, validate_safe_rel_path, IdentityRequirement, StoragePolicy,
 };
-use crate::v11::time::now_utc_ns;
-use crate::v11::{FileIdentity, V11Database};
+use crate::repo::time::now_utc_ns;
+use crate::repo::{FileIdentity, CatalogStore};
 
 // ---------------------------------------------------------------------------
 // Public Types
 // ---------------------------------------------------------------------------
 
-/// Candidate file selected for v11 backup synchronization.
+/// Candidate file selected for backup synchronization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct V11BackupCandidateRow {
+pub struct BackupCandidateRow {
     pub file_id: i64,
     pub asset_id: Option<i64>,
     pub content_id: i64,
@@ -63,9 +63,9 @@ pub struct V11BackupCandidateRow {
     pub hash_hex: String,
 }
 
-/// Request for host-verified v11 backup of a single cataloged file to a managed backup storage.
+/// Request for host-verified backup of a single cataloged file to a managed backup storage.
 #[derive(Debug, Clone)]
-pub struct V11BackupFileRequest<'a> {
+pub struct BackupFileRequest<'a> {
     pub op_group_id: &'a str,
     pub host_id: &'a str,
     pub file_id: i64,
@@ -79,9 +79,9 @@ pub struct V11BackupFileRequest<'a> {
     pub dry_run: bool,
 }
 
-/// Result of a single v11 backup operation.
+/// Result of a single backup operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct V11BackupFileOutcome {
+pub struct BackupFileOutcome {
     pub dry_run: bool,
     pub already_present_identical: bool,
     pub dst_file_id: Option<i64>,
@@ -91,9 +91,9 @@ pub struct V11BackupFileOutcome {
     pub byte_size: u64,
 }
 
-/// Candidate file selected for v11 integrity verification.
+/// Candidate file selected for integrity verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct V11VerifyCandidateRow {
+pub struct StorageVerifyCandidateRow {
     pub file_id: i64,
     pub asset_id: Option<i64>,
     pub content_id: i64,
@@ -106,9 +106,9 @@ pub struct V11VerifyCandidateRow {
     pub last_verified_at: Option<i64>,
 }
 
-/// Request for host-verified v11 integrity verification on a storage.
+/// Request for host-verified integrity verification on a storage.
 #[derive(Debug, Clone)]
-pub struct V11VerifyStorageRequest<'a> {
+pub struct VerifyStorageRequest<'a> {
     pub host_id: &'a str,
     pub storage_id: &'a str,
     pub path_prefix: Option<&'a str>,
@@ -121,9 +121,9 @@ pub struct V11VerifyStorageRequest<'a> {
     pub dry_run: bool,
 }
 
-/// Per-file anomaly recorded during v11 verification (only when storage remained online & verified).
+/// Per-file anomaly recorded during verification (only when storage remained online & verified).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct V11VerifyAnomaly {
+pub struct VerifyAnomaly {
     pub file_id: i64,
     pub rel_path: String,
     pub kind: String, // "missing" | "corrupted"
@@ -133,20 +133,20 @@ pub struct V11VerifyAnomaly {
     pub actual_size: Option<u64>,
 }
 
-/// Summary report of v11 integrity verification.
+/// Summary report of integrity verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct V11VerifyReport {
+pub struct VerifyReport {
     pub dry_run: bool,
     pub checked: u64,
     pub verified_ok: u64,
     pub missing: u64,
     pub corrupted: u64,
-    pub anomalies: Vec<V11VerifyAnomaly>,
+    pub anomalies: Vec<VerifyAnomaly>,
 }
 
-/// Request for host-verified v11 tier move of a single cataloged file.
+/// Request for host-verified tier move of a single cataloged file.
 #[derive(Debug, Clone)]
-pub struct V11MoveFileRequest<'a> {
+pub struct MoveFileRequest<'a> {
     pub op_group_id: &'a str,
     pub host_id: &'a str,
     pub file_id: i64,
@@ -159,9 +159,9 @@ pub struct V11MoveFileRequest<'a> {
     pub dry_run: bool,
 }
 
-/// Result of a single v11 tier move operation.
+/// Result of a single tier move operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct V11MoveFileOutcome {
+pub struct MoveFileOutcome {
     pub dry_run: bool,
     pub asset_id: Option<i64>,
     pub resulting_file_id: i64,
@@ -672,10 +672,10 @@ struct TransferTestHooks<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// V11Database: Backup, Verify, Move
+// CatalogStore: Backup, Verify, Move
 // ---------------------------------------------------------------------------
 
-impl V11Database {
+impl CatalogStore {
     /// Re-verify live host mount & volume identity mid-operation and confirm neither the mounted
     /// `root_path` nor the expected `volume_id` changed since operation start.
     ///
@@ -685,7 +685,7 @@ impl V11Database {
         &self,
         expected: &ExpectedMount,
         host_id: &str,
-        policy: V11StoragePolicy,
+        policy: StoragePolicy,
         identity_req: IdentityRequirement,
         sealed: bool,
         dry_run: bool,
@@ -728,7 +728,7 @@ impl V11Database {
         &self,
         dst_expected: &ExpectedMount,
         host_id: &str,
-        policy: V11StoragePolicy,
+        policy: StoragePolicy,
         identity_req: IdentityRequirement,
         sealed: bool,
         tmp: &OwnedTmpFile,
@@ -771,7 +771,7 @@ impl V11Database {
     /// Select present files whose `content_id` does not yet exist on `dst_storage_id` or its
     /// logical `dst_domain`, deduplicated per `content_id` preferring `hot > warm > archive > inbox > backup`.
     #[allow(clippy::too_many_arguments)]
-    pub fn select_v11_backup_candidates(
+    pub fn select_storage_backup_candidates(
         &self,
         dst_storage_id: &str,
         dst_domain: &str,
@@ -779,7 +779,7 @@ impl V11Database {
         include_sidecars: bool,
         skip_exported: bool,
         limit: Option<usize>,
-    ) -> DbResult<Vec<V11BackupCandidateRow>> {
+    ) -> DbResult<Vec<BackupCandidateRow>> {
         let dst_sk = resolve_storage_key(&self.conn, dst_storage_id)?;
         let src_sk_filter = match src_storage_filter {
             Some(sid) => Some(resolve_storage_key(&self.conn, sid)?),
@@ -863,7 +863,7 @@ impl V11Database {
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
-            Ok(V11BackupCandidateRow {
+            Ok(BackupCandidateRow {
                 file_id: r.get(0)?,
                 asset_id: r.get(1)?,
                 content_id: r.get(2)?,
@@ -908,15 +908,15 @@ impl V11Database {
     /// - Enforces destination free-space requirement before creating directories or writing files.
     /// - Never overwrites differing content and never mutates or deletes the source file.
     /// - `dry_run = true` performs identical live checks with ZERO DB or filesystem writes.
-    pub fn backup_file(&self, req: &V11BackupFileRequest<'_>) -> DbResult<V11BackupFileOutcome> {
+    pub fn backup_file(&self, req: &BackupFileRequest<'_>) -> DbResult<BackupFileOutcome> {
         self.backup_file_inner(req, &TransferTestHooks::default())
     }
 
     fn backup_file_inner(
         &self,
-        req: &V11BackupFileRequest<'_>,
+        req: &BackupFileRequest<'_>,
         hooks: &TransferTestHooks<'_>,
-    ) -> DbResult<V11BackupFileOutcome> {
+    ) -> DbResult<BackupFileOutcome> {
         validate_safe_rel_path(req.dst_rel_path)?;
         let src = load_source_file_meta(&self.conn, req.file_id)?;
 
@@ -931,7 +931,7 @@ impl V11Database {
         let src_assess = self.verify_live_for_operation(
             &src.storage_id,
             req.host_id,
-            V11StoragePolicy::ReadSource,
+            StoragePolicy::ReadSource,
             req.identity_req,
             false,
             req.dry_run,
@@ -939,7 +939,7 @@ impl V11Database {
         let dst_assess = self.verify_live_for_operation(
             req.dst_storage_id,
             req.host_id,
-            V11StoragePolicy::BackupWrite,
+            StoragePolicy::BackupWrite,
             req.identity_req,
             req.dst_sealed,
             req.dry_run,
@@ -1037,7 +1037,7 @@ impl V11Database {
         }
 
         if req.dry_run {
-            return Ok(V11BackupFileOutcome {
+            return Ok(BackupFileOutcome {
                 dry_run: true,
                 already_present_identical: already_identical_on_disk,
                 dst_file_id: None,
@@ -1078,7 +1078,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &src_expected,
                 req.host_id,
-                V11StoragePolicy::ReadSource,
+                StoragePolicy::ReadSource,
                 req.identity_req,
                 false,
                 false,
@@ -1086,7 +1086,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &dst_expected,
                 req.host_id,
-                V11StoragePolicy::BackupWrite,
+                StoragePolicy::BackupWrite,
                 req.identity_req,
                 req.dst_sealed,
                 false,
@@ -1124,7 +1124,7 @@ impl V11Database {
                 self.reverify_expected_mount_live(
                     &dst_expected,
                     req.host_id,
-                    V11StoragePolicy::BackupWrite,
+                    StoragePolicy::BackupWrite,
                     req.identity_req,
                     req.dst_sealed,
                     false,
@@ -1149,7 +1149,7 @@ impl V11Database {
                 self.reverify_expected_mount_live(
                     &dst_expected,
                     req.host_id,
-                    V11StoragePolicy::BackupWrite,
+                    StoragePolicy::BackupWrite,
                     req.identity_req,
                     req.dst_sealed,
                     false,
@@ -1221,7 +1221,7 @@ impl V11Database {
                 self.reverify_expected_mount_live(
                     &dst_expected,
                     req.host_id,
-                    V11StoragePolicy::BackupWrite,
+                    StoragePolicy::BackupWrite,
                     req.identity_req,
                     req.dst_sealed,
                     false,
@@ -1259,7 +1259,7 @@ impl V11Database {
                 self.reverify_expected_mount_live(
                     &dst_expected,
                     req.host_id,
-                    V11StoragePolicy::BackupWrite,
+                    StoragePolicy::BackupWrite,
                     req.identity_req,
                     req.dst_sealed,
                     false,
@@ -1280,7 +1280,7 @@ impl V11Database {
                 if let Some(cleanup_note) = self.safe_cleanup_owned_tmp(
                     &dst_expected,
                     req.host_id,
-                    V11StoragePolicy::BackupWrite,
+                    StoragePolicy::BackupWrite,
                     req.identity_req,
                     req.dst_sealed,
                     tmp,
@@ -1381,13 +1381,13 @@ impl V11Database {
                 None,
                 now,
             )?;
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
             tx.commit()?;
             Ok(dst_file_id)
         })();
 
         match commit_res {
-            Ok(dst_file_id) => Ok(V11BackupFileOutcome {
+            Ok(dst_file_id) => Ok(BackupFileOutcome {
                 dry_run: false,
                 already_present_identical: already_identical_on_disk,
                 dst_file_id: Some(dst_file_id),
@@ -1414,13 +1414,13 @@ impl V11Database {
 
     /// Select present files with recorded hashes on `storage_id` for integrity verification,
     /// prioritized by never-verified first, then oldest `last_verified_at` (UTC ns).
-    pub fn select_v11_verify_candidates(
+    pub fn select_storage_verify_candidates(
         &self,
         storage_id: &str,
         path_prefix: Option<&str>,
         older_than_ns: Option<i64>,
         limit: Option<usize>,
-    ) -> DbResult<Vec<V11VerifyCandidateRow>> {
+    ) -> DbResult<Vec<StorageVerifyCandidateRow>> {
         let sk = resolve_storage_key(&self.conn, storage_id)?;
         let mut sql = String::from(
             "SELECT f.id, f.asset_id, f.content_id, s.id, f.rel_path,
@@ -1463,7 +1463,7 @@ impl V11Database {
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
-            Ok(V11VerifyCandidateRow {
+            Ok(StorageVerifyCandidateRow {
                 file_id: r.get(0)?,
                 asset_id: r.get(1)?,
                 content_id: r.get(2)?,
@@ -1493,16 +1493,16 @@ impl V11Database {
     /// - `dry_run = true` performs ZERO DB mutations (including `mount_probe` and `files`).
     pub fn verify_storage_files(
         &self,
-        req: &V11VerifyStorageRequest<'_>,
-    ) -> DbResult<V11VerifyReport> {
+        req: &VerifyStorageRequest<'_>,
+    ) -> DbResult<VerifyReport> {
         self.verify_storage_files_inner(req, None)
     }
 
     fn verify_storage_files_inner(
         &self,
-        req: &V11VerifyStorageRequest<'_>,
+        req: &VerifyStorageRequest<'_>,
         before_file_hook: Option<VerifyFileHook<'_>>,
-    ) -> DbResult<V11VerifyReport> {
+    ) -> DbResult<VerifyReport> {
         #[derive(Debug, Clone)]
         struct VerifyCandidateSnapshot {
             file_id: i64,
@@ -1518,8 +1518,8 @@ impl V11Database {
 
         enum VerifyItemOutcome {
             Ok(VerifyCandidateSnapshot),
-            Missing(VerifyCandidateSnapshot, V11VerifyAnomaly),
-            Corrupted(VerifyCandidateSnapshot, V11VerifyAnomaly),
+            Missing(VerifyCandidateSnapshot, VerifyAnomaly),
+            Corrupted(VerifyCandidateSnapshot, VerifyAnomaly),
         }
 
         fn is_candidate_unchanged(
@@ -1557,7 +1557,7 @@ impl V11Database {
         let assess = self.verify_live_for_operation(
             req.storage_id,
             req.host_id,
-            V11StoragePolicy::ReadSource,
+            StoragePolicy::ReadSource,
             req.identity_req,
             false,
             req.dry_run,
@@ -1647,7 +1647,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ReadSource,
+                StoragePolicy::ReadSource,
                 req.identity_req,
                 false,
                 req.dry_run,
@@ -1666,7 +1666,7 @@ impl V11Database {
                     self.reverify_expected_mount_live(
                         &expected_mount,
                         req.host_id,
-                        V11StoragePolicy::ReadSource,
+                        StoragePolicy::ReadSource,
                         req.identity_req,
                         false,
                         req.dry_run,
@@ -1680,14 +1680,14 @@ impl V11Database {
                 self.reverify_expected_mount_live(
                     &expected_mount,
                     req.host_id,
-                    V11StoragePolicy::ReadSource,
+                    StoragePolicy::ReadSource,
                     req.identity_req,
                     false,
                     req.dry_run,
                 )?;
                 outcomes.push(VerifyItemOutcome::Missing(
                     item.clone(),
-                    V11VerifyAnomaly {
+                    VerifyAnomaly {
                         file_id: item.file_id,
                         rel_path: item.rel_path.clone(),
                         kind: "missing".to_string(),
@@ -1706,7 +1706,7 @@ impl V11Database {
                     self.reverify_expected_mount_live(
                         &expected_mount,
                         req.host_id,
-                        V11StoragePolicy::ReadSource,
+                        StoragePolicy::ReadSource,
                         req.identity_req,
                         false,
                         req.dry_run,
@@ -1722,14 +1722,14 @@ impl V11Database {
                 self.reverify_expected_mount_live(
                     &expected_mount,
                     req.host_id,
-                    V11StoragePolicy::ReadSource,
+                    StoragePolicy::ReadSource,
                     req.identity_req,
                     false,
                     req.dry_run,
                 )?;
                 outcomes.push(VerifyItemOutcome::Corrupted(
                     item.clone(),
-                    V11VerifyAnomaly {
+                    VerifyAnomaly {
                         file_id: item.file_id,
                         rel_path: item.rel_path.clone(),
                         kind: "corrupted".to_string(),
@@ -1742,7 +1742,7 @@ impl V11Database {
             }
         }
 
-        let mut report = V11VerifyReport {
+        let mut report = VerifyReport {
             dry_run: req.dry_run,
             checked: 0,
             verified_ok: 0,
@@ -1896,7 +1896,7 @@ impl V11Database {
             }
         }
         if mutated_presence {
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
         }
         tx.commit()?;
 
@@ -1910,7 +1910,7 @@ impl V11Database {
     /// Safely move a single cataloged file between writable Hot/Warm/Archive storages (`TierMove`).
     ///
     /// - Enforces D3a live mount + volume identity verification on BOTH source and destination
-    ///   (`V11StoragePolicy::TierMove`) before starting, right before copying, after copying, and
+    ///   (`StoragePolicy::TierMove`) before starting, right before copying, after copying, and
     ///   right before removing the source file.
     /// - Refuses `read_only`, `external`, `backup`, `inbox`, `quarantine`, `retired`, offline, or
     ///   mismatched volumes.
@@ -1919,15 +1919,15 @@ impl V11Database {
     ///   and journaled (`Verified`), and both mounts remain online & verified.
     /// - Preserves `Asset ID`, `public_id`, `content_id`, ratings, and tags.
     /// - `dry_run = true` performs identical live checks with ZERO DB or filesystem writes.
-    pub fn move_file(&self, req: &V11MoveFileRequest<'_>) -> DbResult<V11MoveFileOutcome> {
+    pub fn move_file(&self, req: &MoveFileRequest<'_>) -> DbResult<MoveFileOutcome> {
         self.move_file_inner(req, &TransferTestHooks::default())
     }
 
     fn move_file_inner(
         &self,
-        req: &V11MoveFileRequest<'_>,
+        req: &MoveFileRequest<'_>,
         hooks: &TransferTestHooks<'_>,
-    ) -> DbResult<V11MoveFileOutcome> {
+    ) -> DbResult<MoveFileOutcome> {
         validate_safe_rel_path(req.dst_rel_path)?;
         let src = load_source_file_meta(&self.conn, req.file_id)?;
 
@@ -1961,7 +1961,7 @@ impl V11Database {
         let src_assess = self.verify_live_for_operation(
             &src.storage_id,
             req.host_id,
-            V11StoragePolicy::TierMove,
+            StoragePolicy::TierMove,
             req.identity_req,
             false,
             req.dry_run,
@@ -1969,7 +1969,7 @@ impl V11Database {
         let dst_assess = self.verify_live_for_operation(
             req.dst_storage_id,
             req.host_id,
-            V11StoragePolicy::TierMove,
+            StoragePolicy::TierMove,
             req.identity_req,
             false,
             req.dry_run,
@@ -2067,7 +2067,7 @@ impl V11Database {
         }
 
         if req.dry_run {
-            return Ok(V11MoveFileOutcome {
+            return Ok(MoveFileOutcome {
                 dry_run: true,
                 asset_id: src.asset_id,
                 resulting_file_id: src.file_id,
@@ -2108,7 +2108,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &src_expected,
                 req.host_id,
-                V11StoragePolicy::TierMove,
+                StoragePolicy::TierMove,
                 req.identity_req,
                 false,
                 false,
@@ -2116,7 +2116,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &dst_expected,
                 req.host_id,
-                V11StoragePolicy::TierMove,
+                StoragePolicy::TierMove,
                 req.identity_req,
                 false,
                 false,
@@ -2154,7 +2154,7 @@ impl V11Database {
                 self.reverify_expected_mount_live(
                     &dst_expected,
                     req.host_id,
-                    V11StoragePolicy::TierMove,
+                    StoragePolicy::TierMove,
                     req.identity_req,
                     false,
                     false,
@@ -2178,7 +2178,7 @@ impl V11Database {
                 self.reverify_expected_mount_live(
                     &dst_expected,
                     req.host_id,
-                    V11StoragePolicy::TierMove,
+                    StoragePolicy::TierMove,
                     req.identity_req,
                     false,
                     false,
@@ -2265,7 +2265,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &dst_expected,
                 req.host_id,
-                V11StoragePolicy::TierMove,
+                StoragePolicy::TierMove,
                 req.identity_req,
                 false,
                 false,
@@ -2288,7 +2288,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &dst_expected,
                 req.host_id,
-                V11StoragePolicy::TierMove,
+                StoragePolicy::TierMove,
                 req.identity_req,
                 false,
                 false,
@@ -2296,7 +2296,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &src_expected,
                 req.host_id,
-                V11StoragePolicy::TierMove,
+                StoragePolicy::TierMove,
                 req.identity_req,
                 false,
                 false,
@@ -2334,7 +2334,7 @@ impl V11Database {
                 if let Some(cleanup_note) = self.safe_cleanup_owned_tmp(
                     &dst_expected,
                     req.host_id,
-                    V11StoragePolicy::TierMove,
+                    StoragePolicy::TierMove,
                     req.identity_req,
                     false,
                     tmp,
@@ -2455,13 +2455,13 @@ impl V11Database {
                 }
             };
 
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
             tx.commit()?;
             Ok(resulting_file_id)
         })();
 
         match commit_res {
-            Ok(resulting_file_id) => Ok(V11MoveFileOutcome {
+            Ok(resulting_file_id) => Ok(MoveFileOutcome {
                 dry_run: false,
                 asset_id: src.asset_id,
                 resulting_file_id,
@@ -2540,7 +2540,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn seed_storage_with_marker(
-        db: &V11Database,
+        db: &CatalogStore,
         host_id: &str,
         id: &str,
         root: &Path,
@@ -2565,7 +2565,7 @@ mod tests {
     }
 
     fn seed_file_on_disk_and_db(
-        db: &V11Database,
+        db: &CatalogStore,
         storage_id: &str,
         root: &Path,
         rel_path: &str,
@@ -2621,7 +2621,7 @@ mod tests {
         let ro_root = dir.path().join("bak_readonly");
         let off_root = dir.path().join("bak_offline");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
 
         seed_storage_with_marker(
@@ -2671,14 +2671,14 @@ mod tests {
 
         // Candidate selection finds the unbacked file.
         let cands = db
-            .select_v11_backup_candidates("bak_1", "dom-bak_1", None, false, false, None)
+            .select_storage_backup_candidates("bak_1", "dom-bak_1", None, false, false, None)
             .unwrap();
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].file_id, fid);
 
         // 1. Offline destination -> Fail Closed!
         assert!(db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-off",
                 host_id: "pc-1",
                 file_id: fid,
@@ -2694,7 +2694,7 @@ mod tests {
 
         // 2. Read-only / external backup destination -> Fail Closed!
         assert!(db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-ro",
                 host_id: "pc-1",
                 file_id: fid,
@@ -2711,7 +2711,7 @@ mod tests {
 
         // 3. Sealed backup destination -> Fail Closed!
         assert!(db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-sealed",
                 host_id: "pc-1",
                 file_id: fid,
@@ -2728,7 +2728,7 @@ mod tests {
         // 4. Insufficient free space (both dry_run and real) -> Fail Closed BEFORE mkdir!
         for dry in [true, false] {
             let err = db
-                .backup_file(&V11BackupFileRequest {
+                .backup_file(&BackupFileRequest {
                     op_group_id: "bak-nospace",
                     host_id: "pc-1",
                     file_id: fid,
@@ -2749,7 +2749,7 @@ mod tests {
         // 5. Volume mismatch (wrong disk connected) -> Fail Closed!
         write_volume_id_marker(&bak_root, "vol-WRONG-DISK").unwrap();
         assert!(db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-mismatch",
                 host_id: "pc-1",
                 file_id: fid,
@@ -2773,7 +2773,7 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM mount_probe", [], |r| r.get(0))
             .unwrap();
         let dry = db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-dry",
                 host_id: "pc-1",
                 file_id: fid,
@@ -2798,7 +2798,7 @@ mod tests {
 
         // 7. Real backup succeeds, copies + verifies + journals + preserves source & Asset ID!
         let real = db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-real",
                 host_id: "pc-1",
                 file_id: fid,
@@ -2832,7 +2832,7 @@ mod tests {
 
         // Candidate selection now returns 0 (already backed up in dom-bak_1).
         let cands_after = db
-            .select_v11_backup_candidates("bak_1", "dom-bak_1", None, false, false, None)
+            .select_storage_backup_candidates("bak_1", "dom-bak_1", None, false, false, None)
             .unwrap();
         assert!(cands_after.is_empty());
     }
@@ -2841,7 +2841,7 @@ mod tests {
     fn d8_verify_normal_dry_run_offline_mismatch_and_mid_run_disconnect_never_marks_missing() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -2862,7 +2862,7 @@ mod tests {
         // 1. Volume mismatch -> Fail Closed, neither file marked missing/corrupted!
         write_volume_id_marker(&hot_root, "vol-WRONG").unwrap();
         assert!(db
-            .verify_storage_files(&V11VerifyStorageRequest {
+            .verify_storage_files(&VerifyStorageRequest {
                 host_id: "pc-1",
                 storage_id: "hot_1",
                 path_prefix: None,
@@ -2886,7 +2886,7 @@ mod tests {
             )
             .unwrap();
         let dry = db
-            .verify_storage_files(&V11VerifyStorageRequest {
+            .verify_storage_files(&VerifyStorageRequest {
                 host_id: "pc-1",
                 storage_id: "hot_1",
                 path_prefix: None,
@@ -2919,7 +2919,7 @@ mod tests {
         };
         let err = db
             .verify_storage_files_inner(
-                &V11VerifyStorageRequest {
+                &VerifyStorageRequest {
                     host_id: "pc-1",
                     storage_id: "hot_1",
                     path_prefix: None,
@@ -2941,7 +2941,7 @@ mod tests {
         fs::rename(&disconnected_root, &hot_root).unwrap();
         fs::write(hot_root.join("2026/b.jpg"), b"CORRUPTED!").unwrap();
         let rep = db
-            .verify_storage_files(&V11VerifyStorageRequest {
+            .verify_storage_files(&VerifyStorageRequest {
                 host_id: "pc-1",
                 storage_id: "hot_1",
                 path_prefix: None,
@@ -2974,7 +2974,7 @@ mod tests {
         let arch_root = dir.path().join("archive");
         let bak_root = dir.path().join("backup");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3025,7 +3025,7 @@ mod tests {
 
         // 1. TierMove refuses backup storage as destination!
         assert!(db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-bak",
                 host_id: "pc-1",
                 file_id: fid,
@@ -3040,7 +3040,7 @@ mod tests {
 
         // 2. Insufficient free space -> Fail Closed, source untouched!
         let err_space = db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-nospace",
                 host_id: "pc-1",
                 file_id: fid,
@@ -3062,7 +3062,7 @@ mod tests {
         };
         let err_verify = db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-corrupt",
                     host_id: "pc-1",
                     file_id: fid,
@@ -3097,7 +3097,7 @@ mod tests {
         };
         let err_swap = db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-swap",
                     host_id: "pc-1",
                     file_id: fid,
@@ -3130,7 +3130,7 @@ mod tests {
         // 5. dry_run = true -> ZERO DB and ZERO disk mutations!
         let gen_before = db.catalog_generation().unwrap();
         let dry = db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-dry",
                 host_id: "pc-1",
                 file_id: fid,
@@ -3149,7 +3149,7 @@ mod tests {
 
         // 6. Real move succeeds, removes source ONLY after verify, preserves Asset ID & public_id!
         let moved = db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-real",
                 host_id: "pc-1",
                 file_id: fid,
@@ -3199,7 +3199,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3242,7 +3242,7 @@ mod tests {
         };
         let err_disc = db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-disc",
                     host_id: "pc-1",
                     file_id: fid,
@@ -3277,7 +3277,7 @@ mod tests {
         };
         let err_toctou = db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-toctou",
                     host_id: "pc-1",
                     file_id: fid,
@@ -3313,7 +3313,7 @@ mod tests {
         };
         let err_src_edit = db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-src-edit",
                     host_id: "pc-1",
                     file_id: fid,
@@ -3351,7 +3351,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Host 1", "windows").unwrap();
         db.upsert_host("pc-2", "Host 2", "freebsd").unwrap();
 
@@ -3392,7 +3392,7 @@ mod tests {
 
         // All three operations succeed on pc-1 (verified via dry_run) but MUST fail closed on pc-2!
         assert!(db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "h2-bak",
                 host_id: "pc-2",
                 file_id: fid,
@@ -3406,7 +3406,7 @@ mod tests {
             })
             .is_err());
         assert!(db
-            .verify_storage_files(&V11VerifyStorageRequest {
+            .verify_storage_files(&VerifyStorageRequest {
                 host_id: "pc-2",
                 storage_id: "hot_1",
                 path_prefix: None,
@@ -3418,7 +3418,7 @@ mod tests {
             })
             .is_err());
         assert!(db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "h2-mv",
                 host_id: "pc-2",
                 file_id: fid,
@@ -3441,7 +3441,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3477,7 +3477,7 @@ mod tests {
         // 1. Same storage, case-only alias (`2026/X.JPG` -> `2026/x.jpg`) MUST be refused (dry_run & real)!
         for dry in [true, false] {
             let err = db
-                .move_file(&V11MoveFileRequest {
+                .move_file(&MoveFileRequest {
                     op_group_id: "mv-case-alias",
                     host_id: "pc-1",
                     file_id: fid,
@@ -3495,7 +3495,7 @@ mod tests {
 
         // 2. Different storage ID aliased to the SAME physical directory -> ALSO refused!
         let err_alias = db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-dir-alias",
                 host_id: "pc-1",
                 file_id: fid,
@@ -3534,7 +3534,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3578,7 +3578,7 @@ mod tests {
         // 1. Backup: concurrent arrival right before publish MUST NOT overwrite `concurrent-xyz-must-survive`!
         let err_bak = db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-pub-race",
                     host_id: "pc-1",
                     file_id: fid,
@@ -3619,7 +3619,7 @@ mod tests {
         // 2. Move: concurrent arrival right before publish MUST NOT overwrite dst NOR delete source!
         let err_mv = db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-pub-race",
                     host_id: "pc-1",
                     file_id: fid,
@@ -3656,7 +3656,7 @@ mod tests {
         let arch_root = dir.path().join("arch");
         let bak_root = dir.path().join("bak");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3700,7 +3700,7 @@ mod tests {
         // Move MUST fail BEFORE copying or deleting source (in both dry_run and real)!
         for dry in [true, false] {
             let err = db
-                .move_file(&V11MoveFileRequest {
+                .move_file(&MoveFileRequest {
                     op_group_id: "mv-db-conflict",
                     host_id: "pc-1",
                     file_id: src_fid,
@@ -3721,7 +3721,7 @@ mod tests {
         // Backup MUST also fail BEFORE copying!
         for dry in [true, false] {
             let err = db
-                .backup_file(&V11BackupFileRequest {
+                .backup_file(&BackupFileRequest {
                     op_group_id: "bak-db-conflict",
                     host_id: "pc-1",
                     file_id: src_fid,
@@ -3748,7 +3748,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let arch_root = dir.path().join("arch");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3797,7 +3797,7 @@ mod tests {
 
         let err = db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-postrm-fail",
                     host_id: "pc-1",
                     file_id: src_fid,
@@ -3846,7 +3846,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let bak_root = dir.path().join("bak");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3879,7 +3879,7 @@ mod tests {
         fs::hard_link(&src_path, &dst_path).unwrap();
         for dry in [true, false] {
             let err = db
-                .backup_file(&V11BackupFileRequest {
+                .backup_file(&BackupFileRequest {
                     op_group_id: "bak-hl-pre",
                     host_id: "pc-1",
                     file_id: fid,
@@ -3907,7 +3907,7 @@ mod tests {
         };
         let err_race = db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-hl-race",
                     host_id: "pc-1",
                     file_id: fid,
@@ -3934,7 +3934,7 @@ mod tests {
         // 3. Independent file with identical content -> MUST succeed and remain independent of source!
         fs::write(&dst_path, b"original-hl-data").unwrap();
         let ok = db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-independent-same",
                 host_id: "pc-1",
                 file_id: fid,
@@ -3962,7 +3962,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let bak_root = dir.path().join("bak");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -3995,7 +3995,7 @@ mod tests {
 
         let err = db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-postpub-verify",
                     host_id: "pc-1",
                     file_id: fid,
@@ -4040,7 +4040,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let bak_stashed = dir.path().join("bak_original_vol_stashed");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -4079,7 +4079,7 @@ mod tests {
 
         let err = db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-vol-swap",
                     host_id: "pc-1",
                     file_id: fid,
@@ -4142,7 +4142,7 @@ mod tests {
         let outside_file = dir.path().join("outside.jpg");
         fs::write(&outside_file, b"outside-precious-data").unwrap();
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         let sk_hot = seed_storage_with_marker(
             &db,
@@ -4225,7 +4225,7 @@ mod tests {
         let bad_fid = db.conn.last_insert_rowid();
 
         assert!(db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-outside",
                 host_id: "pc-1",
                 file_id: bad_fid,
@@ -4238,7 +4238,7 @@ mod tests {
             })
             .is_err());
         assert!(db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-outside",
                 host_id: "pc-1",
                 file_id: bad_fid,
@@ -4252,7 +4252,7 @@ mod tests {
             })
             .is_err());
         assert!(db
-            .verify_storage_files(&V11VerifyStorageRequest {
+            .verify_storage_files(&VerifyStorageRequest {
                 host_id: "pc-1",
                 storage_id: "hot_1",
                 path_prefix: None,
@@ -4306,7 +4306,7 @@ mod tests {
         // Move into `2026/x.jpg` AND nested `2026/sub/x.jpg` (before mkdir!) MUST be rejected!
         for target_rel in ["2026/x.jpg", "2026/sub/x.jpg"] {
             let err_mv = db
-                .move_file(&V11MoveFileRequest {
+                .move_file(&MoveFileRequest {
                     op_group_id: "mv-junction",
                     host_id: "pc-1",
                     file_id: good_fid,
@@ -4350,7 +4350,7 @@ mod tests {
         let arch_root = dir.path().join("arch");
         let arch_moved = dir.path().join("arch_moved");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -4403,7 +4403,7 @@ mod tests {
         let changes_before = db.conn.total_changes();
         let err_v_dry = db
             .verify_storage_files_inner(
-                &V11VerifyStorageRequest {
+                &VerifyStorageRequest {
                     host_id: "pc-1",
                     storage_id: "hot_1",
                     path_prefix: None,
@@ -4426,7 +4426,7 @@ mod tests {
 
         let err_v_real = db
             .verify_storage_files_inner(
-                &V11VerifyStorageRequest {
+                &VerifyStorageRequest {
                     host_id: "pc-1",
                     storage_id: "hot_1",
                     path_prefix: None,
@@ -4463,7 +4463,7 @@ mod tests {
         };
         let err_bak = db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-root-change",
                     host_id: "pc-1",
                     file_id: fid,
@@ -4499,7 +4499,7 @@ mod tests {
         };
         let err_mv = db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-root-change-before-rm",
                     host_id: "pc-1",
                     file_id: fid,
@@ -4540,7 +4540,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let arch_root = dir.path().join("arch");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -4572,7 +4572,7 @@ mod tests {
         let concurrent_hook = |idx: usize, _root: &Path| {
             if idx == 0 {
                 // Concurrently complete a Move preserving fid_move to arch_1.
-                db.move_file(&V11MoveFileRequest {
+                db.move_file(&MoveFileRequest {
                     op_group_id: "conc-mv",
                     host_id: "pc-1",
                     file_id: fid_move,
@@ -4616,7 +4616,7 @@ mod tests {
 
         let report = db
             .verify_storage_files_inner(
-                &V11VerifyStorageRequest {
+                &VerifyStorageRequest {
                     host_id: "pc-1",
                     storage_id: "hot_1",
                     path_prefix: None,
@@ -4663,7 +4663,7 @@ mod tests {
         let arch_root = dir.path().join("arch");
         let bak_root = dir.path().join("bak");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -4714,7 +4714,7 @@ mod tests {
         };
         let err_mv = db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-conc-fail",
                     host_id: "pc-1",
                     file_id: fid1,
@@ -4767,7 +4767,7 @@ mod tests {
             })
             .unwrap();
 
-        db.move_file(&V11MoveFileRequest {
+        db.move_file(&MoveFileRequest {
             op_group_id: "mv-retry-ok",
             host_id: "pc-1",
             file_id: fid1,
@@ -4800,7 +4800,7 @@ mod tests {
         };
         assert!(db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-fail-1",
                     host_id: "pc-1",
                     file_id: fid2,
@@ -4830,7 +4830,7 @@ mod tests {
             )
             .unwrap();
         assert!(db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-fail-2",
                 host_id: "pc-1",
                 file_id: fid2,
@@ -4848,7 +4848,7 @@ mod tests {
             .unwrap();
         let bak_fail_2 = db.list_failed_journal_ids_by_group("bak-fail-2").unwrap()[0];
 
-        db.backup_file(&V11BackupFileRequest {
+        db.backup_file(&BackupFileRequest {
             op_group_id: "bak-retry-ok",
             host_id: "pc-1",
             file_id: fid2,
@@ -4881,7 +4881,7 @@ mod tests {
         let arch_root = dir.path().join("arch");
         let arch_stashed = dir.path().join("arch_stashed");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -4931,7 +4931,7 @@ mod tests {
 
         assert!(db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-swap-preserve-tmp",
                     host_id: "pc-1",
                     file_id: fid,
@@ -4984,7 +4984,7 @@ mod tests {
 
         assert!(db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-swap-preserve-tmp",
                     host_id: "pc-1",
                     file_id: fid,
@@ -5021,7 +5021,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -5068,7 +5068,7 @@ mod tests {
             .unwrap();
 
         assert!(db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-copied-fail",
                 host_id: "pc-1",
                 file_id: fid,
@@ -5083,7 +5083,7 @@ mod tests {
             .is_err());
 
         assert!(db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-copied-fail",
                 host_id: "pc-1",
                 file_id: fid,
@@ -5124,7 +5124,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -5197,7 +5197,7 @@ mod tests {
         };
         assert!(db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-same-ctime",
                     host_id: "pc-1",
                     file_id: fid,
@@ -5241,7 +5241,7 @@ mod tests {
         };
         assert!(db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-same-ctime",
                     host_id: "pc-1",
                     file_id: fid,
@@ -5286,7 +5286,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -5339,7 +5339,7 @@ mod tests {
         };
         let err_bak = db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-pub-foreign",
                     host_id: "pc-1",
                     file_id: fid,
@@ -5382,7 +5382,7 @@ mod tests {
         };
         let err_mv = db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-pub-foreign",
                     host_id: "pc-1",
                     file_id: fid,
@@ -5434,7 +5434,7 @@ mod tests {
         let bak_root = dir.path().join("bak");
         let arch_root = dir.path().join("arch");
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage_with_marker(
             &db,
@@ -5476,7 +5476,7 @@ mod tests {
         //     and leave journal `failed` with 0 pending rows!
         let err_bak = db
             .backup_file_inner(
-                &V11BackupFileRequest {
+                &BackupFileRequest {
                     op_group_id: "bak-no-id",
                     host_id: "pc-1",
                     file_id: fid,
@@ -5521,7 +5521,7 @@ mod tests {
         // (b) Move: forced None FileIdentity -> same clean failure without panic, source preserved!
         let err_mv = db
             .move_file_inner(
-                &V11MoveFileRequest {
+                &MoveFileRequest {
                     op_group_id: "mv-no-id",
                     host_id: "pc-1",
                     file_id: fid,

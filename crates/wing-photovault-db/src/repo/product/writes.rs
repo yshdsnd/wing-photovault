@@ -53,7 +53,7 @@ impl Catalog {
         if let Some(jid) = journal_id {
             transition_journal_state_in_tx(&tx, jid, JournalState::Committed, None, None, now)?;
         }
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(file_id)
     }
@@ -76,7 +76,7 @@ impl Catalog {
         let qrec_id = super::retention::begin(
             self.host.as_deref(),
             &tx,
-            crate::v11::RetentionKind::Quarantine,
+            crate::repo::RetentionKind::Quarantine,
             quarantine_input,
             None,
             None,
@@ -147,7 +147,7 @@ impl Catalog {
             ],
         )?;
 
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(qrec_id)
     }
@@ -227,7 +227,7 @@ impl Catalog {
             params![resolve_note, now, storage_id, old_rel_path, journal_id],
         )?;
 
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -338,7 +338,7 @@ impl Catalog {
             )? as u64;
         }
         if deleted_files > 0 {
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
         }
         tx.commit()?;
         Ok(PruneMissingReport {
@@ -357,7 +357,7 @@ impl Catalog {
         if tx.execute("DELETE FROM files WHERE id=?1", [file_id])? != 1 {
             return Err(DbError::InvalidInput("delete source changed".into()));
         }
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok((0, 0))
     }
@@ -375,7 +375,7 @@ impl Catalog {
             [dst_storage_id],
             |r| r.get(0),
         )?;
-        crate::v11::retention::ensure_path_not_reserved_by_retained(
+        crate::repo::retention::ensure_path_not_reserved_by_retained(
             &tx,
             sk,
             dst_storage_id,
@@ -392,7 +392,7 @@ impl Catalog {
         {
             return Err(DbError::InvalidInput("move source changed".into()));
         }
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(())
     }

@@ -2,7 +2,7 @@
 //! old-ID resolution (`asset_redirects`).
 //!
 //! Design contract: `docs/development/schema-v11.md` §D4 / §D4・D11b, `docs/development/benchmarks/b1-asset-contents.md`,
-//! and `docs/development/schema-v11.sql`.
+//! and `crates/wing-photovault-db/src/schema.sql`.
 
 use std::collections::BTreeMap;
 
@@ -11,16 +11,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{DbError, DbResult};
-use crate::v11::metadata::{recompute_asset_metadata_in_tx, OffsetConflict};
-use crate::v11::schema::read_and_validate_catalog_generation;
-use crate::v11::time::{
+use crate::repo::metadata::{recompute_asset_metadata_in_tx, OffsetConflict};
+use crate::repo::schema::read_and_validate_catalog_generation;
+use crate::repo::time::{
     now_utc_ns, validate_capture_subsec, validate_offset_minutes, TimeFieldLocation,
 };
-use crate::v11::V11Database;
+use crate::repo::CatalogStore;
 
-/// Full row from v11 `assets` (also serialized losslessly into `asset_redirects.snapshot_json`).
+/// Full row from `assets` (also serialized losslessly into `asset_redirects.snapshot_json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct V11AssetRow {
+pub struct AssetRow {
     pub id: i64,
     pub public_id: String,
     pub legacy_protected: bool,
@@ -66,11 +66,11 @@ pub struct AssetRedirectRow {
 /// Resolution result for either a live asset or a permanently redirected merged alias.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedAsset {
-    pub asset: V11AssetRow,
+    pub asset: AssetRow,
     pub via_redirect: Option<AssetRedirectRow>,
 }
 
-/// Input for creating a new v11 `assets` row.
+/// Input for creating a new `assets` row.
 #[derive(Debug, Clone, Default)]
 pub struct CreateAssetInput {
     pub public_id: Option<String>,
@@ -122,7 +122,7 @@ pub struct MergeAssetReport {
     pub new_catalog_generation: i64,
 }
 
-pub(crate) fn bump_v11_catalog_generation(tx: &Transaction<'_>) -> DbResult<i64> {
+pub(crate) fn bump_catalog_generation(tx: &Transaction<'_>) -> DbResult<i64> {
     let cur = read_and_validate_catalog_generation(tx)?;
     let next = cur
         .checked_add(1)
@@ -143,8 +143,8 @@ const ASSET_SELECT_COLS: &str = "
     rating, pick_status, is_favorite, hot_pinned, created_at, updated_at
 ";
 
-fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<V11AssetRow> {
-    Ok(V11AssetRow {
+fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRow> {
+    Ok(AssetRow {
         id: r.get(0)?,
         public_id: r.get(1)?,
         legacy_protected: r.get::<_, i64>(2)? != 0,
@@ -179,7 +179,7 @@ fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<V11AssetRow> {
     })
 }
 
-fn fetch_live_asset(conn: &rusqlite::Connection, asset_id: i64) -> DbResult<Option<V11AssetRow>> {
+fn fetch_live_asset(conn: &rusqlite::Connection, asset_id: i64) -> DbResult<Option<AssetRow>> {
     conn.query_row(
         &format!("SELECT {ASSET_SELECT_COLS} FROM assets WHERE id = ?1"),
         params![asset_id],
@@ -192,7 +192,7 @@ fn fetch_live_asset(conn: &rusqlite::Connection, asset_id: i64) -> DbResult<Opti
 fn fetch_live_asset_by_public_id(
     conn: &rusqlite::Connection,
     public_id: &str,
-) -> DbResult<Option<V11AssetRow>> {
+) -> DbResult<Option<AssetRow>> {
     conn.query_row(
         &format!("SELECT {ASSET_SELECT_COLS} FROM assets WHERE public_id = ?1"),
         params![public_id],
@@ -211,7 +211,7 @@ fn row_to_redirect(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRedirectRow> 
     })
 }
 
-impl V11Database {
+impl CatalogStore {
     /// Create a new live Asset on the normal product write path with a required non-empty
     /// `public_id` (UUIDv7 by default).
     ///
@@ -222,7 +222,7 @@ impl V11Database {
     ///
     /// SQLite's `protect_alias` trigger automatically rejects reusing any `public_id` or `id`
     /// reserved in `asset_redirects`.
-    pub fn create_asset(&self, input: &CreateAssetInput) -> DbResult<V11AssetRow> {
+    pub fn create_asset(&self, input: &CreateAssetInput) -> DbResult<AssetRow> {
         let public_id = match &input.public_id {
             Some(pid) => {
                 if pid.is_empty() || pid.trim() != pid {
@@ -279,7 +279,7 @@ impl V11Database {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         let row = fetch_live_asset(&tx, id)?
             .ok_or_else(|| DbError::InvalidInput(format!("newly created asset #{id} not found")))?;
         tx.commit()?;
@@ -360,7 +360,7 @@ impl V11Database {
     }
 
     /// List live Assets ordered by `id ASC` (NEVER double-counts merged aliases).
-    pub fn list_live_assets(&self) -> DbResult<Vec<V11AssetRow>> {
+    pub fn list_live_assets(&self) -> DbResult<Vec<AssetRow>> {
         let mut stmt = self
             .conn
             .prepare(&format!("SELECT {ASSET_SELECT_COLS} FROM assets ORDER BY id ASC"))?;
@@ -509,7 +509,7 @@ impl V11Database {
             offset_conflicts.push(c);
         }
 
-        let new_gen = bump_v11_catalog_generation(&tx)?;
+        let new_gen = bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(MembershipChangeReport {
             content_id,
@@ -606,7 +606,7 @@ impl V11Database {
             params![target_asset_id, file_id],
         )?;
         let (_, _, offset_conflict) = recompute_asset_metadata_in_tx(&tx, target_asset_id, true)?;
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(offset_conflict)
     }
@@ -723,7 +723,7 @@ impl V11Database {
         };
 
         // 0. Refuse non-0/1 integer flag values on either source or target before conflict checks
-        //    or snapshot_json serialization (schema-v11.sql allows arbitrary INTEGER in is_favorite / hot_pinned).
+        //    or snapshot_json serialization (schema.sql allows arbitrary INTEGER in is_favorite / hot_pinned).
         validate_boolean_flag_columns(tx, source.id)?;
         validate_boolean_flag_columns(tx, target.id)?;
 
@@ -844,7 +844,7 @@ impl V11Database {
             }
         }
 
-        let new_gen = bump_v11_catalog_generation(tx)?;
+        let new_gen = bump_catalog_generation(tx)?;
         Ok(MergeAssetReport {
             source_asset_id: source.id,
             source_public_id: source.public_id,
@@ -920,7 +920,7 @@ fn validate_boolean_flag_columns(tx: &Transaction<'_>, asset_id: i64) -> DbResul
     Ok(())
 }
 
-fn validate_finite_real_fields(asset: &V11AssetRow) -> DbResult<()> {
+fn validate_finite_real_fields(asset: &AssetRow) -> DbResult<()> {
     let real_fields: [(&str, Option<f64>); 8] = [
         ("focal_length_mm", asset.focal_length_mm),
         ("focal_length_35mm", asset.focal_length_35mm),
@@ -998,7 +998,7 @@ fn unlink_content_in_tx(tx: &Transaction<'_>, content_id: i64) -> DbResult<Unlin
     // 4. Recompute representative and effective search columns for the affected Asset.
     let (_, _, conflict) = recompute_asset_metadata_in_tx(tx, old_asset_id, true)?;
     let offset_conflicts = conflict.into_iter().collect();
-    let new_gen = bump_v11_catalog_generation(tx)?;
+    let new_gen = bump_catalog_generation(tx)?;
     Ok(UnlinkContentReport {
         content_id,
         previous_asset_id: Some(old_asset_id),
@@ -1016,7 +1016,7 @@ mod tests {
     use wing_photovault_core::config::StorageConfig;
     use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier};
 
-    fn seed_storage(db: &V11Database, id: &str) -> i64 {
+    fn seed_storage(db: &CatalogStore, id: &str) -> i64 {
         let cfg = StorageConfig {
             id: id.to_string(),
             root: PathBuf::from(format!("/{id}")),
@@ -1036,7 +1036,7 @@ mod tests {
         db.upsert_storage_config(&cfg, false).unwrap()
     }
 
-    fn seed_content(db: &V11Database, hash_hex: &str) -> i64 {
+    fn seed_content(db: &CatalogStore, hash_hex: &str) -> i64 {
         db.conn()
             .execute(
                 "INSERT INTO contents (hash_algo, hash_hex, byte_size, media_kind, format, created_at)
@@ -1056,7 +1056,7 @@ mod tests {
     }
 
     fn seed_file(
-        db: &V11Database,
+        db: &CatalogStore,
         storage_key: i64,
         rel_path: &str,
         content_id: i64,
@@ -1076,7 +1076,7 @@ mod tests {
     }
 
     fn seed_retained(
-        db: &V11Database,
+        db: &CatalogStore,
         event_id: i64,
         storage_key: i64,
         held_path: &str,
@@ -1104,7 +1104,7 @@ mod tests {
 
     #[test]
     fn multi_copy_cascade_single_unlink_refused_full_unlink_and_remerge() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk1 = seed_storage(&db, "hot_1");
         let sk2 = seed_storage(&db, "backup_1");
         let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1180,7 +1180,7 @@ mod tests {
 
     #[test]
     fn merge_alias_chains_cycle_rejection_reissue_prevention_and_no_double_count_for_17_sources() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk1 = seed_storage(&db, "hot_1");
 
         // Create 1 final target + 17 source assets (matching B10-3 17 merged sources case).
@@ -1241,7 +1241,7 @@ mod tests {
             let redir = by_pub.via_redirect.unwrap();
             assert_eq!(redir.old_id, src.id);
             assert_eq!(redir.asset_id, target.id);
-            let snap: V11AssetRow = serde_json::from_str(&redir.snapshot_json).unwrap();
+            let snap: AssetRow = serde_json::from_str(&redir.snapshot_json).unwrap();
             assert_eq!(snap.id, src.id);
             assert_eq!(snap.public_id, src.public_id);
 
@@ -1279,7 +1279,7 @@ mod tests {
 
     #[test]
     fn merge_stops_on_rating_pick_favorite_pinned_override_and_pending_journal_conflicts() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let target = db
             .create_asset(&CreateAssetInput {
                 rating: 4,
@@ -1386,7 +1386,7 @@ mod tests {
 
     #[test]
     fn mid_transaction_failure_rolls_back_all_copies_unchanged() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk1 = seed_storage(&db, "hot_1");
         let sk2 = seed_storage(&db, "backup_1");
         let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1422,7 +1422,7 @@ mod tests {
 
     #[test]
     fn review_item1_pending_journal_blocks_move_unlink_and_file_only_merge_until_completed() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let a = db.create_asset(&CreateAssetInput::default()).unwrap();
         let b = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1528,7 +1528,7 @@ mod tests {
 
     #[test]
     fn review_item2_create_asset_enforces_d3b_subsec_and_offset_validation() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let gen_before = db.catalog_generation().unwrap();
 
         // Empty string, non-digits, whitespace, and >=10 digits MUST be rejected before INSERT.
@@ -1578,7 +1578,7 @@ mod tests {
 
     #[test]
     fn review_item3_merge_rejects_non_finite_real_values_before_snapshot() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let src = db.create_asset(&CreateAssetInput::default()).unwrap();
         let dst = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1629,7 +1629,7 @@ mod tests {
 
     #[test]
     fn rereview_merge_rejects_non_boolean_flag_values_on_source_or_target() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let src = db
             .create_asset(&CreateAssetInput {

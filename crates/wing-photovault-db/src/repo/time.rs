@@ -1,4 +1,4 @@
-//! D3b: Schema v11 management timestamp (UTC Unix nanoseconds `i64`) and capture
+//! D3b: Catalog management timestamp (UTC Unix nanoseconds `i64`) and capture
 //! timestamp (`captured_at` / `captured_subsec` local `TEXT` + signed `captured_offset_minutes`)
 //! conversion and validation rules.
 //!
@@ -11,10 +11,10 @@ use serde_json::Value;
 
 use crate::error::{DbError, DbResult};
 
-/// Minimum allowed signed UTC offset in minutes (`-23:59`, matching `docs/development/schema-v11.sql`).
+/// Minimum allowed signed UTC offset in minutes (`-23:59`, matching `crates/wing-photovault-db/src/schema.sql`).
 pub const OFFSET_MINUTES_MIN: i32 = -1439;
 
-/// Maximum allowed signed UTC offset in minutes (`+23:59`, matching `docs/development/schema-v11.sql`).
+/// Maximum allowed signed UTC offset in minutes (`+23:59`, matching `crates/wing-photovault-db/src/schema.sql`).
 pub const OFFSET_MINUTES_MAX: i32 = 1439;
 
 /// Maximum fractional sub-second digit length (nanosecond precision).
@@ -49,7 +49,7 @@ impl TimeFieldLocation {
     }
 }
 
-/// Camera-local capture timestamp components stored in v11 `assets` / `content_metadata`.
+/// Camera-local capture timestamp components stored in `assets` / `content_metadata`.
 ///
 /// - `captured_at` and `captured_subsec` remain local `TEXT` as recorded by the camera.
 /// - `captured_offset_minutes` is `None` when unknown/unrecorded and `Some(0)` for explicit UTC (`+00:00`).
@@ -143,7 +143,7 @@ impl CaptureTimestamp {
     }
 }
 
-/// Return current UTC timestamp as signed 64-bit Unix nanoseconds for direct v11 writes.
+/// Return current UTC timestamp as signed 64-bit Unix nanoseconds for direct writes.
 pub fn now_utc_ns() -> DbResult<i64> {
     Utc::now()
         .timestamp_nanos_opt()
@@ -356,7 +356,7 @@ fn subsec_digits_to_nanos(digits: &str) -> DbResult<u32> {
     Ok(ns)
 }
 
-/// Validate that `offset_minutes` is within `-1439..=1439` (`docs/development/schema-v11.sql` CHECK constraint).
+/// Validate that `offset_minutes` is within `-1439..=1439` (`crates/wing-photovault-db/src/schema.sql` CHECK constraint).
 pub fn validate_offset_minutes(
     offset_minutes: i32,
     loc: Option<&TimeFieldLocation>,
@@ -491,7 +491,7 @@ pub fn extract_matching_exif_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v11::V11Database;
+    use crate::repo::CatalogStore;
     use rusqlite::params;
     use serde_json::json;
 
@@ -768,8 +768,8 @@ mod tests {
     }
 
     #[test]
-    fn v11_sqlite_strict_roundtrip_for_timestamps_and_offset_check_constraints() {
-        let db = V11Database::create_in_memory().unwrap();
+    fn catalog_sqlite_strict_roundtrip_for_timestamps_and_offset_check_constraints() {
+        let db = CatalogStore::create_in_memory().unwrap();
         let created = parse_strict_v10_management_timestamp(
             "2026-12-13T10:20:30.123456789+00:00",
             &TimeFieldLocation::new("assets", "created_at", "1"),

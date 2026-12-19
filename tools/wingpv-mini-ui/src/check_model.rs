@@ -120,7 +120,7 @@ impl CheckFetcher {
             ];
 
             let mut cmd = Command::new(&bin_path);
-            cmd.arg("--require-v11");
+            cmd.arg(crate::CLI_PROTOCOL_ARG);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;

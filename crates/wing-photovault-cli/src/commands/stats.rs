@@ -764,7 +764,7 @@ pub(crate) fn cmd_stats(
         db.stats_filtered_uncached(&filter)
     })?;
 
-    // Pre-E1 v11 summaries could contain all gear buckets.
+    // Earlier summaries could contain all gear buckets.
     report.by_camera.truncate(30);
     report.by_lens.truncate(30);
     db.refresh_storage_observations(&mut report.by_storage, &cfg.host.id)?;
@@ -1523,6 +1523,3 @@ mod tests {
         assert!(photos_35.show_focal_35mm());
     }
 }
-
-
-

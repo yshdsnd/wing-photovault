@@ -42,7 +42,7 @@ impl Catalog {
 
         // Verify the snapshot before publishing it to dst_path (Fail Closed).
         let verify_res = (|| -> DbResult<()> {
-            let snap_db = V11Database::open_snapshot_read_only(&tmp_path)?;
+            let snap_db = CatalogStore::open_snapshot_read_only(&tmp_path)?;
             let mut issues = snap_db.integrity_check()?;
             issues.extend(snap_db.foreign_key_check()?);
             if !issues.is_empty() {
@@ -127,7 +127,7 @@ impl Catalog {
             "UPDATE files SET presence = ?1, updated_at = ?2 WHERE id = ?3",
             params![presence.as_str(), now, file_id],
         )?;
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -521,7 +521,7 @@ impl Catalog {
             }
 
             if a_total + c_total > 0 {
-                bump_v11_catalog_generation(&tx)?;
+                bump_catalog_generation(&tx)?;
             }
             tx.commit()?;
             (a_total, c_total)
@@ -769,7 +769,7 @@ impl Catalog {
                     }
                 }
             }
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
             tx.commit()?;
             asset_idx = chunk_end;
         }

@@ -193,7 +193,7 @@ fn localized_global_arg_help(arg_id: &str, lang: UiLang) -> Option<&'static str>
     match (arg_id, lang) {
         ("_version", UiLang::Ja) => Some("バージョンとビルド時の Git コミットハッシュを表示"),
         ("_version", UiLang::En) => Some("Print version and build git commit hash"),
-        ("require_v11", UiLang::Ja) => Some("Mini UI から v11 専用 CLI を指定する"),
+        ("mini_ui_protocol", UiLang::Ja) => Some("Mini UI の通信仕様を指定する"),
         ("config", UiLang::Ja) => Some("TOML 設定ファイルのパス"),
         ("config", UiLang::En) => Some("Path to TOML configuration file"),
         ("format", UiLang::Ja) => Some("出力形式（text / json / jsonl）"),

@@ -3,7 +3,6 @@
 pub mod error;
 pub mod model;
 pub mod repo;
-pub mod v11;
 
 pub use error::{DbError, DbResult};
 pub use model::{

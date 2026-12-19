@@ -1,9 +1,9 @@
-//! Product command adapter. All connections originate in the strict v11 lifecycle.
+//! Product command adapter. All connections originate in the catalog lifecycle.
 use super::stats::append_stats_asset_where;
 use super::*;
-use crate::v11::{
-    assets::bump_v11_catalog_generation, format_utc_ns, journal::transition_journal_state_in_tx,
-    now_utc_ns, V11Database,
+use crate::repo::{
+    assets::bump_catalog_generation, format_utc_ns, journal::transition_journal_state_in_tx,
+    now_utc_ns, CatalogStore,
 };
 mod catalog;
 mod reports;
@@ -12,12 +12,12 @@ mod selection;
 mod writes;
 
 pub struct Catalog {
-    pub(super) inner: V11Database,
+    pub(super) inner: CatalogStore,
     host: Option<String>,
 }
 
 impl std::ops::Deref for Catalog {
-    type Target = V11Database;
+    type Target = CatalogStore;
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
@@ -26,20 +26,20 @@ impl std::ops::Deref for Catalog {
 impl Catalog {
     pub fn bump_catalog_generation(&self) -> DbResult<i64> {
         let tx = self.inner.conn.unchecked_transaction()?;
-        let g = bump_v11_catalog_generation(&tx)?;
+        let g = bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(g)
     }
-    fn wrap(db: DbResult<V11Database>) -> DbResult<Self> {
+    fn wrap(db: DbResult<CatalogStore>) -> DbResult<Self> {
         let inner=db.map_err(|e|match e {
-            DbError::UnsupportedSchema(reason)=>DbError::UnsupportedSchema(format!("{reason}. Expected v11. For a closed v10 catalog use wingpv-migrate and wingpv-cutover with a new output.")),
+            DbError::UnsupportedSchema(reason)=>DbError::UnsupportedSchema(format!("{reason}. For a closed v10 catalog use wingpv-migrate and wingpv-cutover with a new output.")),
             e=>e,
         })?;
         Ok(Self { inner, host: None })
     }
     /// Snapshots do not inherit the identity-bound cutover gate.
     pub fn validate_restore_source(path: &Path) -> DbResult<()> {
-        let db = Self::wrap(V11Database::open_snapshot_read_only(path))?;
+        let db = Self::wrap(CatalogStore::open_snapshot_read_only(path))?;
         if db
             .inner
             .conn
@@ -59,19 +59,19 @@ impl Catalog {
         Ok(())
     }
     pub fn open(path: &Path) -> DbResult<Self> {
-        Self::wrap(V11Database::open(path))
+        Self::wrap(CatalogStore::open(path))
     }
     pub fn open_preview(path: &Path) -> DbResult<Self> {
-        Self::wrap(V11Database::open_preview(path))
+        Self::wrap(CatalogStore::open_preview(path))
     }
     pub fn open_read_only(path: &Path) -> DbResult<Self> {
-        Self::wrap(V11Database::open_product_read_only(path))
+        Self::wrap(CatalogStore::open_product_read_only(path))
     }
     pub fn open_in_memory() -> DbResult<Self> {
-        Self::wrap(V11Database::create_in_memory())
+        Self::wrap(CatalogStore::create_in_memory())
     }
     pub fn create_new(path: &Path) -> DbResult<Self> {
-        Self::wrap(V11Database::create_new(path))
+        Self::wrap(CatalogStore::create_new(path))
     }
     pub fn with_host(mut self, id: &str) -> Self {
         self.host = Some(id.into());

@@ -1,4 +1,4 @@
-//! Schema v11 database lifecycle: explicit initialization and strict generation guard.
+//! Catalog lifecycle: explicit initialization and strict generation guard.
 //!
 //! Product connections validate the catalog before dispatching any command.
 
@@ -15,19 +15,36 @@ pub mod storage;
 pub mod time;
 pub mod transfer;
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::Serialize;
+use uuid::Uuid;
+use wing_photovault_core::config::StorageConfig;
+use wing_photovault_core::metadata::{
+    is_full_frame_crop, resolve_focal_length_35mm, resolve_lens_alias, split_lens_extender,
+    Focal35Source,
+};
+use wing_photovault_core::model::{
+    ExtractedMetadata, HashAlgorithm, MediaKind, Presence, ScanManifestRecord, StorageStatus,
+};
 
 use crate::error::{DbError, DbResult};
-use crate::repo::{configure_connection, register_regexp_function};
+use crate::model::*;
+mod derivatives;
+mod scan_index;
+pub use scan_index::ScanIndex;
+mod product;
+pub use product::Catalog;
+mod stats;
 
 pub use assets::{
     AssetRedirectRow, CreateAssetInput, MembershipChangeReport, MergeAssetReport, ResolvedAsset,
-    UnlinkContentReport, V11AssetRow,
+    UnlinkContentReport, AssetRow,
 };
 pub use journal::{JournalConsistencyReport, JournalPendingRow};
 pub use metadata::{
@@ -46,11 +63,11 @@ pub use retention::{
     RetentionObservationReport, RetentionOutcome,
 };
 pub use scan::{IngestFileOutcome, IngestFileRequest, UpsertBatchReport};
-pub use schema::{SCHEMA_V11_SQL, V11_MIGRATION_NAME, V11_SCHEMA_VERSION};
+pub use schema::{SCHEMA_SQL, MIGRATION_NAME, SCHEMA_VERSION};
 pub use storage::{
     authorize_storage_operation, execute_fs_probe, IdentityMatchState, IdentityRequirement,
     LegacyLocationRow, MountAssessment, ProbeContext, ProbeObservation, ProbeRecordOutcome,
-    ProbeState, StorageMountRow, V11StorageConfigRow, V11StoragePolicy,
+    ProbeState, StorageMountRow, StorageConfigRow, StoragePolicy,
 };
 pub use time::{
     extract_matching_exif_offset, format_offset_minutes, format_utc_ns,
@@ -60,22 +77,338 @@ pub use time::{
     CaptureTimestamp, TimeFieldLocation, OFFSET_MINUTES_MAX, OFFSET_MINUTES_MIN,
 };
 pub use transfer::{
-    V11BackupCandidateRow, V11BackupFileOutcome, V11BackupFileRequest, V11MoveFileOutcome,
-    V11MoveFileRequest, V11VerifyAnomaly, V11VerifyCandidateRow, V11VerifyReport,
-    V11VerifyStorageRequest,
+    BackupCandidateRow, BackupFileOutcome, BackupFileRequest, MoveFileOutcome,
+    MoveFileRequest, VerifyAnomaly, StorageVerifyCandidateRow, VerifyReport,
+    VerifyStorageRequest,
 };
-use schema::{read_and_validate_catalog_generation, validate_v11_schema};
+use schema::{read_and_validate_catalog_generation, validate_schema};
 
-/// Exclusive Schema v11 database handle.
-///
-/// Unlike legacy v10 `Database::open`, creation (`create_new`) and opening an existing
-/// catalog (`open` / `open_read_only`) are strictly separated.
-pub struct V11Database {
+/// Compile a user-supplied `--path-regex` pattern with case-insensitive matching by default
+/// (override with `(?-i)`) and a bounded NFA/DFA size limit to protect against hostile patterns.
+pub fn compile_path_regex(pattern: &str) -> DbResult<regex::Regex> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::InvalidInput(
+            "--path-regex pattern must not be empty".to_string(),
+        ));
+    }
+    regex::RegexBuilder::new(trimmed)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| DbError::InvalidInput(format!("invalid --path-regex '{pattern}': {e}")))
+}
+
+/// Iterative O(N*M) glob matcher supporting `*` (0+ chars) and `?` (any 1 char).
+fn glob_match_chars(pat: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star_idx = Some(p);
+            match_idx = t;
+            p += 1;
+        } else if let Some(si) = star_idx {
+            p = si + 1;
+            match_idx += 1;
+            t = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+/// Boundary-aware case-insensitive path prefix + substring/glob (`*`, `?`) matcher
+/// for relative catalog paths.
+pub fn matches_rel_path_filter(
+    rel_path: &str,
+    path_prefix: Option<&str>,
+    path_contains: Option<&str>,
+) -> bool {
+    matches_rel_path_filter_with_regex(rel_path, path_prefix, path_contains, None)
+}
+
+/// Boundary-aware case-insensitive path prefix + substring/glob (`*`, `?`) + optional regex matcher
+/// for relative catalog paths.
+pub fn matches_rel_path_filter_with_regex(
+    rel_path: &str,
+    path_prefix: Option<&str>,
+    path_contains: Option<&str>,
+    path_regex: Option<&regex::Regex>,
+) -> bool {
+    let raw_norm = rel_path.replace('\\', "/");
+    let norm_path = raw_norm.to_ascii_lowercase();
+    if let Some(pfx) = path_prefix {
+        let clean = pfx
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_ascii_lowercase();
+        if !clean.is_empty() && norm_path != clean && !norm_path.starts_with(&format!("{clean}/")) {
+            return false;
+        }
+    }
+    if let Some(sub) = path_contains {
+        let norm_sub = sub.trim().replace('\\', "/").to_ascii_lowercase();
+        let anchored = norm_sub.starts_with('/');
+        let clean = norm_sub.trim_start_matches('/');
+        if !clean.is_empty() {
+            let ok = if clean.contains('*') || clean.contains('?') {
+                let mut glob = String::with_capacity(clean.len() + 2);
+                if !anchored && !clean.starts_with('*') {
+                    glob.push('*');
+                }
+                glob.push_str(clean);
+                if clean.ends_with('/') {
+                    glob.push('*');
+                }
+                let pat_chars: Vec<char> = glob.chars().collect();
+                let text_chars: Vec<char> = norm_path.chars().collect();
+                glob_match_chars(&pat_chars, &text_chars)
+            } else if anchored {
+                norm_path.starts_with(clean)
+            } else {
+                norm_path.contains(clean)
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    if let Some(re) = path_regex {
+        if !re.is_match(&raw_norm) {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_path_prefix(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .trim_end_matches('*')
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn escape_like_prefix_dir(normalized_prefix: &str) -> String {
+    let mut out = String::with_capacity(normalized_prefix.len() + 2);
+    for ch in normalized_prefix.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('/');
+    out.push('%');
+    out
+}
+
+fn escape_like_contains(needle: &str) -> String {
+    let norm = needle.trim().replace('\\', "/");
+    let anchored = norm.starts_with('/');
+    let trimmed = norm.trim_start_matches('/');
+    let has_wildcard = trimmed.contains('*') || trimmed.contains('?');
+    let mut out = String::with_capacity(trimmed.len() + 2);
+    if !anchored && !trimmed.starts_with('*') {
+        out.push('%');
+    }
+    for ch in trimmed.chars() {
+        match ch {
+            '*' => out.push('%'),
+            '?' => out.push('_'),
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    if !has_wildcard || trimmed.ends_with('/') {
+        out.push('%');
+    }
+    out
+}
+
+/// Convert a normalized root-anchored glob pattern (`*`, `?`) into a SQL `LIKE` pattern
+/// with `\` as the escape character.
+fn escape_like_glob_anchored(normalized_pattern: &str) -> String {
+    let mut out = String::with_capacity(normalized_pattern.len() + 2);
+    for ch in normalized_pattern.chars() {
+        match ch {
+            '*' => out.push('%'),
+            '?' => out.push('_'),
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Append SQL filters for:
+/// - `target_path`: `<storage>:<path>` target (exact file or directory prefix when no wildcards;
+///   root-anchored glob matching both file paths and directory subtrees when `*` or `?` is present).
+/// - `path_contains`: `--path` / `--path-contains` case-insensitive substring or glob (`*`, `?`).
+pub(crate) fn append_target_path_and_contains_sql(
+    sql: &mut String,
+    binds: &mut Vec<rusqlite::types::Value>,
+    col: &str,
+    target_path: Option<&str>,
+    path_contains: Option<&str>,
+) {
+    if let Some(pfx) = target_path {
+        let norm = pfx.replace('\\', "/").trim_matches('/').to_string();
+        if !norm.is_empty() {
+            if norm.contains('*') || norm.contains('?') {
+                let exact_glob = escape_like_glob_anchored(&norm);
+                let dir_glob = format!("{exact_glob}/%");
+                sql.push_str(&format!(
+                    " AND (LOWER({col}) LIKE LOWER(?) ESCAPE '\\' OR LOWER({col}) LIKE LOWER(?) ESCAPE '\\')"
+                ));
+                binds.push(exact_glob.into());
+                binds.push(dir_glob.into());
+            } else {
+                sql.push_str(&format!(
+                    " AND (LOWER({col}) = LOWER(?) OR LOWER({col}) LIKE LOWER(?) ESCAPE '\\')"
+                ));
+                binds.push(norm.clone().into());
+                binds.push(escape_like_prefix_dir(&norm).into());
+            }
+        }
+    }
+    if let Some(sub) = path_contains {
+        let trimmed = sub.trim();
+        if !trimmed.is_empty() {
+            sql.push_str(&format!(" AND LOWER({col}) LIKE LOWER(?) ESCAPE '\\'"));
+            binds.push(escape_like_contains(trimmed).into());
+        }
+    }
+}
+
+fn dir_key(rel_path: &str) -> String {
+    let dir = match rel_path.rfind('/') {
+        Some(idx) => &rel_path[..idx],
+        None => "",
+    };
+    if cfg!(windows) {
+        dir.to_ascii_lowercase()
+    } else {
+        dir.to_string()
+    }
+}
+
+fn opt_eq_ci_if_both(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.trim().eq_ignore_ascii_case(y.trim()),
+        _ => true,
+    }
+}
+
+/// Normalize camera serial numbers by stripping leading `'0'`s so e.g. `"0310112080"` (CR2)
+/// and `"310112080"` (Lightroom/DPP exported JPEG) match cleanly.
+fn opt_serial_eq_if_both(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let nx = x.trim().trim_start_matches('0');
+            let ny = y.trim().trim_start_matches('0');
+            nx == ny
+        }
+        _ => true,
+    }
+}
+
+fn normalize_subsec(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let stripped = s.trim_end_matches('0');
+    if stripped.is_empty() {
+        Some("0".to_string())
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn opt_subsec_eq_if_both(a: &Option<String>, b: &Option<String>) -> bool {
+    match (
+        normalize_subsec(a.as_deref()),
+        normalize_subsec(b.as_deref()),
+    ) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
+pub(crate) fn configure_connection(conn: &Connection) -> DbResult<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
+}
+
+/// Register SQLite `REGEXP` scalar function (`expr REGEXP pattern` -> `regexp(pattern, expr)`),
+/// compiling each constant regex once per statement via SQLite auxiliary data.
+pub(crate) fn register_regexp_function(conn: &Connection) -> DbResult<()> {
+    use rusqlite::functions::FunctionFlags;
+
+    conn.create_scalar_function(
+        "regexp",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        move |ctx| {
+            let re = ctx.get_or_create_aux(0, |vr| -> rusqlite::Result<regex::Regex> {
+                let pat = vr.as_str()?;
+                regex::RegexBuilder::new(pat)
+                    .case_insensitive(true)
+                    .size_limit(1 << 20)
+                    .build()
+                    .map_err(|e| {
+                        rusqlite::Error::UserFunctionError(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("invalid regex '{pat}': {e}"),
+                        )))
+                    })
+            })?;
+            let is_match = match ctx.get_raw(1).as_str_or_null()? {
+                Some(text) => re.is_match(text),
+                None => false,
+            };
+            Ok(is_match)
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod product_tests;
+
+
+/// Catalog connection with separate creation and open paths.
+pub struct CatalogStore {
     pub(crate) conn: Connection,
 }
 
-impl V11Database {
-    /// Explicitly initialize a brand-new Schema v11 database at an unused `path`.
+impl CatalogStore {
+    /// Explicitly initialize a brand-new catalog at an unused `path`.
     ///
     /// Fails closed if `path` already exists (including an existing 0-byte empty file)
     /// or if orphaned `-wal`/`-shm`/`-journal` sidecars exist for `path`.
@@ -93,12 +426,12 @@ impl V11Database {
         if path.try_exists()? {
             return Err(DbError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                format!("v11 database path already exists: '{}'", path.display()),
+                format!("database path already exists: '{}'", path.display()),
             )));
         }
         if has_any_sidecar(path)? {
             return Err(DbError::InvalidInput(format!(
-                "refusing to initialize v11 database at '{}': SQLite sidecar (-wal/-shm/-journal) already exists",
+                "refusing to initialize database at '{}': SQLite sidecar (-wal/-shm/-journal) already exists",
                 path.display()
             )));
         }
@@ -111,8 +444,8 @@ impl V11Database {
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             configure_connection(&conn)?;
-            conn.execute_batch(SCHEMA_V11_SQL)?;
-            validate_v11_schema(&conn)?;
+            conn.execute_batch(SCHEMA_SQL)?;
+            validate_schema(&conn)?;
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
             Ok(())
         })();
@@ -137,7 +470,7 @@ impl V11Database {
         // Remove our owned staging link (destination `path` now holds the initialized DB).
         if let Err(cleanup_msg) = cleanup_owned_staging_file(&tmp_path, &tmp_identity) {
             return Err(DbError::InvalidInput(format!(
-                "v11 database initialized at '{}', but staging cleanup could not complete: {cleanup_msg}",
+                "database initialized at '{}', but staging cleanup could not complete: {cleanup_msg}",
                 path.display()
             )));
         }
@@ -145,12 +478,12 @@ impl V11Database {
         Self::open(path)
     }
 
-    /// Create an in-memory Schema v11 database for unit tests.
+    /// Create an in-memory catalog for unit tests.
     pub fn create_in_memory() -> DbResult<Self> {
         let conn = Connection::open_in_memory()?;
         configure_connection(&conn)?;
-        conn.execute_batch(SCHEMA_V11_SQL)?;
-        validate_v11_schema(&conn)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        validate_schema(&conn)?;
         register_regexp_function(&conn)?;
         Ok(Self { conn })
     }
@@ -166,7 +499,7 @@ impl V11Database {
         Ok(())
     }
 
-    /// Open an existing Schema v11 database in read-write mode.
+    /// Open an existing catalog in read-write mode.
     ///
     /// Never creates a missing file and never auto-initializes an empty or broken file.
     /// Validates the schema read-only before opening RW (using `immutable=1` for standalone
@@ -181,28 +514,28 @@ impl V11Database {
         )?;
         // Re-validate on the opened handle before mutating any connection PRAGMAs
         // to defend against file replacement between preflight and open.
-        validate_v11_schema(&conn)?;
+        validate_schema(&conn)?;
         cutover::require_write_permission(path, &conn)?;
         configure_connection(&conn)?;
         register_regexp_function(&conn)?;
         Ok(Self { conn })
     }
 
-    /// Open an existing Schema v11 database in live read-only mode (`PRAGMA query_only = ON`).
+    /// Open an existing catalog in live read-only mode (`PRAGMA query_only = ON`).
     ///
     /// Performs a read-only preflight check first so rejected standalone databases (v10,
     /// 1001..=1003, empty, corrupt, schema mismatch) and invalid/truncated WAL+SHM pairs
     /// are rejected before SQLite can mutate or create sidecars.
     ///
     /// Unlike `open_snapshot_read_only`, this connection does NOT set `immutable=1`, so
-    /// subsequent commits from concurrent `V11Database::open()` writers become visible on
+    /// subsequent commits from concurrent `CatalogStore::open()` writers become visible on
     /// the next read transaction.
     pub fn open_read_only(path: &Path) -> DbResult<Self> {
         let _ = open_validated_read_only_conn(path)?;
 
         let conn = open_ro_query_only(path)?;
         // Re-validate on the opened handle to defend against file replacement after preflight.
-        validate_v11_schema(&conn)?;
+        validate_schema(&conn)?;
         register_regexp_function(&conn)?;
         Ok(Self { conn })
     }
@@ -223,7 +556,7 @@ impl V11Database {
         let live = cutover::require_permission(path, &open_validated_read_only_conn(path)?, false)?;
         let db = if live {
             let conn = open_ro_query_only(path)?;
-            validate_v11_schema(&conn)?;
+            validate_schema(&conn)?;
             register_regexp_function(&conn)?;
             Self { conn }
         } else {
@@ -235,7 +568,7 @@ impl V11Database {
         Ok(db)
     }
 
-    /// Open a closed, standalone Schema v11 snapshot strictly read-only with `immutable=1`.
+    /// Open a closed, standalone catalog snapshot strictly read-only with `immutable=1`.
     ///
     /// Use this ONLY when the target file is guaranteed to have no concurrent writers
     /// (e.g. a closed backup snapshot or dedicated copy). Guarantees zero `-wal`/`-shm`
@@ -311,7 +644,7 @@ fn ensure_existing_regular_file(path: &Path) -> DbResult<()> {
             path.display()
         ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(DbError::InvalidInput(format!(
-            "v11 database does not exist: '{}' (use explicit v11 initialization to create a new catalog)",
+            "database does not exist: '{}' (use explicit initialization to create a new catalog)",
             path.display()
         ))),
         Err(e) => Err(e.into()),
@@ -419,7 +752,7 @@ fn create_exclusive_staging_file(target_path: &Path) -> DbResult<(PathBuf, Optio
 
     for attempt in 0u32..16 {
         let candidate = parent.join(format!(
-            ".{base_name}.wingpv-v11-init-{pid}-{nanos}-{attempt}.tmp"
+            ".{base_name}.wingpv-init-{pid}-{nanos}-{attempt}.tmp"
         ));
         match OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(file) => {
@@ -668,7 +1001,7 @@ fn open_strict_standalone_validated_conn(path: &Path) -> DbResult<Connection> {
         }
     }
     let conn = open_standalone_immutable_conn(path)?;
-    validate_v11_schema(&conn)?;
+    validate_schema(&conn)?;
     Ok(conn)
 }
 
@@ -710,7 +1043,7 @@ fn open_standalone_immutable_conn(path: &Path) -> DbResult<Connection> {
     }
 }
 
-/// Open an existing SQLite file strictly read-only and validate it as Schema v11 without
+/// Open an existing SQLite file strictly read-only and validate it against the catalog schema without
 /// mutating input bytes or creating/expanding `-wal`/`-shm`/`-journal` sidecar files.
 ///
 /// - Standalone files (no sidecars) are inspected with `immutable=1`, guaranteeing zero sidecars.
@@ -731,7 +1064,7 @@ fn open_validated_read_only_conn(path: &Path) -> DbResult<Connection> {
         }
     };
 
-    validate_v11_schema(&ro_conn)?;
+    validate_schema(&ro_conn)?;
     Ok(ro_conn)
 }
 
@@ -752,24 +1085,24 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn checkpoint_and_close_v11(db: V11Database) {
+    fn checkpoint_and_close_catalog(db: CatalogStore) {
         db.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .unwrap();
         drop(db);
     }
 
-    fn make_standalone_v11(path: &Path) {
-        let db = V11Database::create_new(path).unwrap();
-        checkpoint_and_close_v11(db);
+    fn make_standalone_catalog(path: &Path) {
+        let db = CatalogStore::create_new(path).unwrap();
+        checkpoint_and_close_catalog(db);
         assert!(
             !has_any_sidecar(path).unwrap(),
-            "expected standalone v11 fixture: {}",
+            "expected standalone fixture: {}",
             path.display()
         );
     }
 
-    fn mutate_v11_fixture(path: &Path, sql: &str) {
+    fn mutate_catalog_fixture(path: &Path, sql: &str) {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
         conn.execute_batch(sql).unwrap();
@@ -779,16 +1112,16 @@ mod tests {
         assert!(!has_any_sidecar(path).unwrap());
     }
 
-    fn assert_v11_rejected_and_immutable(path: &Path, expected_substr: &str) {
+    fn assert_catalog_rejected_and_immutable(path: &Path, expected_substr: &str) {
         assert!(!has_any_sidecar(path).unwrap());
         let bytes_before = fs::read(path).unwrap();
 
         for (label, res) in [
-            ("validate_candidate", V11Database::validate_candidate(path)),
-            ("open", V11Database::open(path).map(|_| ())),
+            ("validate_candidate", CatalogStore::validate_candidate(path)),
+            ("open", CatalogStore::open(path).map(|_| ())),
             (
                 "open_read_only",
-                V11Database::open_read_only(path).map(|_| ()),
+                CatalogStore::open_read_only(path).map(|_| ()),
             ),
         ] {
             match res {
@@ -819,20 +1152,20 @@ mod tests {
     }
 
     #[test]
-    fn v11_create_new_reopen_rw_ro_and_validate_candidate_succeed() {
+    fn catalog_create_new_reopen_rw_ro_and_validate_candidate_succeed() {
         let dir = tempdir().unwrap();
-        let db_path = dir.path().join("wing-photovault-v11.db");
+        let db_path = dir.path().join("wing-photovault-catalog.db");
 
         // Non-existent path must fail open/open_read_only/validate_candidate and never create a file.
-        assert!(V11Database::open(&db_path).is_err());
-        assert!(V11Database::open_read_only(&db_path).is_err());
-        assert!(V11Database::validate_candidate(&db_path).is_err());
+        assert!(CatalogStore::open(&db_path).is_err());
+        assert!(CatalogStore::open_read_only(&db_path).is_err());
+        assert!(CatalogStore::validate_candidate(&db_path).is_err());
         assert!(!db_path.exists());
 
-        // Explicit creation initializes canonical v11 with FK enabled and 22 tables.
+        // Explicit creation initializes canonical with FK enabled and 22 tables.
         {
-            let db = V11Database::create_new(&db_path).unwrap();
-            assert_eq!(db.schema_version().unwrap(), V11_SCHEMA_VERSION);
+            let db = CatalogStore::create_new(&db_path).unwrap();
+            assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
             assert_eq!(db.catalog_generation().unwrap(), 1);
             assert!(db.integrity_check().unwrap().is_empty());
             assert!(db.foreign_key_check().unwrap().is_empty());
@@ -850,31 +1183,31 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(table_count, 22);
-            checkpoint_and_close_v11(db);
+            checkpoint_and_close_catalog(db);
         }
 
         // Reconnect in validate_candidate, RO, and RW modes.
-        V11Database::validate_candidate(&db_path).unwrap();
+        CatalogStore::validate_candidate(&db_path).unwrap();
         {
-            let ro = V11Database::open_read_only(&db_path).unwrap();
-            assert_eq!(ro.schema_version().unwrap(), V11_SCHEMA_VERSION);
+            let ro = CatalogStore::open_read_only(&db_path).unwrap();
+            assert_eq!(ro.schema_version().unwrap(), SCHEMA_VERSION);
             assert_eq!(ro.catalog_generation().unwrap(), 1);
         }
         {
-            let rw = V11Database::open(&db_path).unwrap();
-            assert_eq!(rw.schema_version().unwrap(), V11_SCHEMA_VERSION);
+            let rw = CatalogStore::open(&db_path).unwrap();
+            assert_eq!(rw.schema_version().unwrap(), SCHEMA_VERSION);
             let fk_on: i64 = rw
                 .conn()
                 .pragma_query_value(None, "foreign_keys", |r| r.get(0))
                 .unwrap();
             assert_eq!(fk_on, 1);
-            checkpoint_and_close_v11(rw);
+            checkpoint_and_close_catalog(rw);
         }
 
-        // create_new must refuse overwriting an existing v11 DB and leave bytes untouched.
+        // create_new must refuse overwriting an existing DB and leave bytes untouched.
         let bytes_before = fs::read(&db_path).unwrap();
         assert!(matches!(
-            V11Database::create_new(&db_path),
+            CatalogStore::create_new(&db_path),
             Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists
         ));
         assert_eq!(fs::read(&db_path).unwrap(), bytes_before);
@@ -883,7 +1216,7 @@ mod tests {
         let empty_path = dir.path().join("existing-empty.db");
         fs::write(&empty_path, b"").unwrap();
         assert!(matches!(
-            V11Database::create_new(&empty_path),
+            CatalogStore::create_new(&empty_path),
             Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists
         ));
         assert!(fs::read(&empty_path).unwrap().is_empty());
@@ -892,18 +1225,18 @@ mod tests {
         let orphan_path = dir.path().join("orphan.db");
         fs::write(dir.path().join("orphan.db-wal"), b"stale").unwrap();
         assert!(matches!(
-            V11Database::create_new(&orphan_path),
+            CatalogStore::create_new(&orphan_path),
             Err(DbError::InvalidInput(_))
         ));
         assert!(!orphan_path.exists());
 
         // In-memory creation also works.
-        let mem = V11Database::create_in_memory().unwrap();
-        assert_eq!(mem.schema_version().unwrap(), V11_SCHEMA_VERSION);
+        let mem = CatalogStore::create_in_memory().unwrap();
+        assert_eq!(mem.schema_version().unwrap(), SCHEMA_VERSION);
     }
 
     #[test]
-    fn v11_rejects_v10_with_migration_guidance_and_keeps_input_immutable() {
+    fn catalog_rejects_v10_with_migration_guidance_and_keeps_input_immutable() {
         let dir = tempdir().unwrap();
         for mode in ["WAL", "DELETE"] {
             let path = dir.path().join(format!("legacy-{mode}.db"));
@@ -913,7 +1246,7 @@ mod tests {
             conn.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);
                                 INSERT INTO schema_migrations VALUES (10);").unwrap();
             drop(conn);
-            assert_v11_rejected_and_immutable(p, "wingpv-migrate");
+            assert_catalog_rejected_and_immutable(p, "wingpv-migrate");
             let before = std::fs::read(p).unwrap();
             for result in [
                 crate::Database::open(p).map(drop),
@@ -924,27 +1257,27 @@ mod tests {
                 assert_eq!(std::fs::read(p).unwrap(), before);
             }
             // Also verify the error mentions v10.
-            let msg = V11Database::validate_candidate(p).unwrap_err().to_string();
+            let msg = CatalogStore::validate_candidate(p).unwrap_err().to_string();
             assert!(msg.contains("schema v10"), "unexpected v10 message: {msg}");
         }
     }
 
     #[test]
-    fn v11_rejects_empty_corrupt_1003_unknown_and_inconsistent_dbs_immutably() {
+    fn catalog_rejects_empty_corrupt_1003_unknown_and_inconsistent_dbs_immutably() {
         let dir = tempdir().unwrap();
 
         // 1. Existing 0-byte empty file must never be auto-initialized.
         let empty = dir.path().join("empty.db");
         fs::write(&empty, b"").unwrap();
-        assert_v11_rejected_and_immutable(&empty, "empty or uninitialized");
+        assert_catalog_rejected_and_immutable(&empty, "empty or uninitialized");
 
         // 2. Corrupted / non-SQLite file fails closed without mutating or creating sidecars.
         let corrupt = dir.path().join("corrupt.db");
         let garbage = b"not a valid sqlite database file at all";
         fs::write(&corrupt, garbage).unwrap();
-        assert!(V11Database::validate_candidate(&corrupt).is_err());
-        assert!(V11Database::open(&corrupt).is_err());
-        assert!(V11Database::open_read_only(&corrupt).is_err());
+        assert!(CatalogStore::validate_candidate(&corrupt).is_err());
+        assert!(CatalogStore::open(&corrupt).is_err());
+        assert!(CatalogStore::open_read_only(&corrupt).is_err());
         assert_eq!(fs::read(&corrupt).unwrap(), garbage);
         assert!(!has_any_sidecar(&corrupt).unwrap());
 
@@ -970,7 +1303,7 @@ mod tests {
                         .unwrap();
                 }
                 drop(conn);
-                assert_v11_rejected_and_immutable(&p, &format!("user_version={uv}"));
+                assert_catalog_rejected_and_immutable(&p, &format!("user_version={uv}"));
             }
         }
         for uv in [9, 10, 12, 99, -1] {
@@ -979,7 +1312,7 @@ mod tests {
             conn.execute_batch(&format!("CREATE TABLE t(x INTEGER); PRAGMA user_version = {uv};"))
                 .unwrap();
             drop(conn);
-            assert_v11_rejected_and_immutable(&p, &format!("user_version={uv}"));
+            assert_catalog_rejected_and_immutable(&p, &format!("user_version={uv}"));
         }
 
         // 4. Conflicting 3 generation indicators.
@@ -996,7 +1329,7 @@ mod tests {
             ),
             (
                 "wrong_migration_name",
-                "UPDATE schema_migrations SET name = 'v11_other';",
+                "UPDATE schema_migrations SET name = 'catalog_other';",
                 "inconsistent schema_migrations row",
             ),
             (
@@ -1010,24 +1343,24 @@ mod tests {
                 "inconsistent catalog_meta schema_version",
             ),
             (
-                "uv_zero_with_v11_tables",
+                "uv_zero_with_catalog_tables",
                 "PRAGMA user_version = 0;",
-                "user_version=0 is not a v11 catalog",
+                "user_version=0 is not a supported catalog",
             ),
         ];
         for (name, sql, expected) in cases_indicators {
             let p = dir.path().join(format!("ind_{name}.db"));
-            make_standalone_v11(&p);
-            mutate_v11_fixture(&p, sql);
-            assert_v11_rejected_and_immutable(&p, expected);
+            make_standalone_catalog(&p);
+            mutate_catalog_fixture(&p, sql);
+            assert_catalog_rejected_and_immutable(&p, expected);
         }
 
-        // 5. Structural DDL / PRAGMA mismatches against docs/development/schema-v11.sql.
+        // 5. Structural DDL / PRAGMA mismatches against crates/wing-photovault-db/src/schema.sql.
         let cases_structural: &[(&str, &str, &str)] = &[
             (
                 "missing_table",
                 "DROP TABLE journal_pending;",
-                "missing required v11 table 'journal_pending'",
+                "missing required table 'journal_pending'",
             ),
             (
                 "extra_table",
@@ -1042,7 +1375,7 @@ mod tests {
             (
                 "missing_index",
                 "DROP INDEX journal_open;",
-                "missing required v11 index 'journal_open'",
+                "missing required index 'journal_open'",
             ),
             (
                 "extra_index",
@@ -1052,7 +1385,7 @@ mod tests {
             (
                 "missing_trigger",
                 "DROP TRIGGER keep_alias;",
-                "missing required v11 trigger 'keep_alias'",
+                "missing required trigger 'keep_alias'",
             ),
             (
                 "non_strict_table",
@@ -1061,22 +1394,22 @@ mod tests {
                      storage_key INTEGER PRIMARY KEY REFERENCES storage_config(storage_key),
                      root_path TEXT NOT NULL, status TEXT NOT NULL, last_seen_at INTEGER
                  );",
-                "table DDL/constraint mismatch in v11 table 'legacy_location'",
+                "table DDL/constraint mismatch in table 'legacy_location'",
             ),
         ];
         for (name, sql, expected) in cases_structural {
             let p = dir.path().join(format!("ddl_{name}.db"));
-            make_standalone_v11(&p);
-            mutate_v11_fixture(&p, sql);
-            assert_v11_rejected_and_immutable(&p, expected);
+            make_standalone_catalog(&p);
+            mutate_catalog_fixture(&p, sql);
+            assert_catalog_rejected_and_immutable(&p, expected);
         }
     }
 
     #[test]
-    fn v11_respects_active_wal_for_valid_and_invalid_committed_state() {
+    fn catalog_respects_active_wal_for_valid_and_invalid_committed_state() {
         let dir = tempdir().unwrap();
-        let db_path = dir.path().join("active-wal-v11.db");
-        make_standalone_v11(&db_path);
+        let db_path = dir.path().join("active-wal-catalog.db");
+        make_standalone_catalog(&db_path);
 
         // Hold a reader open so subsequent writes stay in -wal without checkpointing.
         let writer = Connection::open(&db_path).unwrap();
@@ -1095,15 +1428,15 @@ mod tests {
                 [],
             )
             .unwrap();
-        let wal_path = dir.path().join("active-wal-v11.db-wal");
+        let wal_path = dir.path().join("active-wal-catalog.db-wal");
         assert!(wal_path.exists(), "WAL should exist while reader holds tx");
 
         assert!(matches!(
-            V11Database::validate_candidate(&db_path),
+            CatalogStore::validate_candidate(&db_path),
             Err(DbError::InvalidInput(ref m)) if m.contains("WAL sidecars")
         ));
         {
-            let ro = V11Database::open_read_only(&db_path).unwrap();
+            let ro = CatalogStore::open_read_only(&db_path).unwrap();
             let count: i64 = ro
                 .conn()
                 .query_row("SELECT COUNT(*) FROM hosts WHERE id = 'h1'", [], |r| {
@@ -1123,15 +1456,15 @@ mod tests {
         let wal_before = fs::read(&wal_path).unwrap();
 
         assert!(matches!(
-            V11Database::validate_candidate(&db_path),
+            CatalogStore::validate_candidate(&db_path),
             Err(DbError::InvalidInput(ref m)) if m.contains("WAL sidecars")
         ));
         assert!(matches!(
-            V11Database::open(&db_path),
+            CatalogStore::open(&db_path),
             Err(DbError::UnsupportedSchema(ref m)) if m.contains("schema_version")
         ));
         assert!(matches!(
-            V11Database::open_read_only(&db_path),
+            CatalogStore::open_read_only(&db_path),
             Err(DbError::UnsupportedSchema(ref m)) if m.contains("schema_version")
         ));
         assert_eq!(fs::read(&db_path).unwrap(), main_before);
@@ -1153,21 +1486,21 @@ mod tests {
 
     #[test]
     fn review_item1_open_read_only_and_orphaned_wal_create_no_sidecars() {
-        // Case A: Closed WAL-mode v11 DB inspected via validate_candidate() and
+        // Case A: Closed WAL-mode DB inspected via validate_candidate() and
         // open_snapshot_read_only() must NEVER create -wal/-shm either while open or after closing.
         let dir_a = tempdir().unwrap();
-        let db_a = dir_a.path().join("closed-wal-v11.db");
-        make_standalone_v11(&db_a);
+        let db_a = dir_a.path().join("closed-wal-catalog.db");
+        make_standalone_catalog(&db_a);
         let entries_before_a = list_dir_names(dir_a.path());
         let bytes_before_a = fs::read(&db_a).unwrap();
 
-        V11Database::validate_candidate(&db_a).unwrap();
+        CatalogStore::validate_candidate(&db_a).unwrap();
         assert_eq!(list_dir_names(dir_a.path()), entries_before_a);
         assert_eq!(fs::read(&db_a).unwrap(), bytes_before_a);
 
         {
-            let snap_ro = V11Database::open_snapshot_read_only(&db_a).unwrap();
-            assert_eq!(snap_ro.schema_version().unwrap(), V11_SCHEMA_VERSION);
+            let snap_ro = CatalogStore::open_snapshot_read_only(&db_a).unwrap();
+            assert_eq!(snap_ro.schema_version().unwrap(), SCHEMA_VERSION);
             assert_eq!(snap_ro.catalog_generation().unwrap(), 1);
             // Crucial: check directory contents WHILE `snap_ro` is open!
             assert_eq!(
@@ -1180,13 +1513,13 @@ mod tests {
         assert_eq!(list_dir_names(dir_a.path()), entries_before_a);
         assert_eq!(fs::read(&db_a).unwrap(), bytes_before_a);
 
-        // Case B: Invalid v11 DB (missing schema_version) + empty orphaned `-wal` (no `-shm`):
+        // Case B: Invalid DB (missing schema_version) + empty orphaned `-wal` (no `-shm`):
         // validate_candidate / open_read_only / open must reject BEFORE opening SQLite
         // and must NOT create `-shm` or modify existing files.
         let dir_b = tempdir().unwrap();
         let db_b = dir_b.path().join("orphan-wal.db");
-        make_standalone_v11(&db_b);
-        mutate_v11_fixture(&db_b, "DELETE FROM catalog_meta WHERE key = 'schema_version';");
+        make_standalone_catalog(&db_b);
+        mutate_catalog_fixture(&db_b, "DELETE FROM catalog_meta WHERE key = 'schema_version';");
         let wal_b = dir_b.path().join("orphan-wal.db-wal");
         fs::write(&wal_b, b"").unwrap();
 
@@ -1195,15 +1528,15 @@ mod tests {
         let wal_bytes_before_b = fs::read(&wal_b).unwrap();
 
         assert!(matches!(
-            V11Database::validate_candidate(&db_b),
+            CatalogStore::validate_candidate(&db_b),
             Err(DbError::InvalidInput(ref m)) if m.contains("orphaned '-wal'")
         ));
         assert!(matches!(
-            V11Database::open_read_only(&db_b),
+            CatalogStore::open_read_only(&db_b),
             Err(DbError::InvalidInput(ref m)) if m.contains("orphaned '-wal'")
         ));
         assert!(matches!(
-            V11Database::open(&db_b),
+            CatalogStore::open(&db_b),
             Err(DbError::InvalidInput(ref m)) if m.contains("orphaned '-wal'")
         ));
         assert_eq!(
@@ -1220,7 +1553,7 @@ mod tests {
         fs::write(&shm_b, b"").unwrap();
         let entries_shm = list_dir_names(dir_b.path());
         assert!(matches!(
-            V11Database::validate_candidate(&db_b),
+            CatalogStore::validate_candidate(&db_b),
             Err(DbError::InvalidInput(ref m)) if m.contains("orphaned '-shm'")
         ));
         assert_eq!(list_dir_names(dir_b.path()), entries_shm);
@@ -1230,7 +1563,7 @@ mod tests {
         fs::write(&journal_b, b"").unwrap();
         let entries_journal = list_dir_names(dir_b.path());
         assert!(matches!(
-            V11Database::validate_candidate(&db_b),
+            CatalogStore::validate_candidate(&db_b),
             Err(DbError::InvalidInput(ref m)) if m.contains("-journal")
         ));
         assert_eq!(list_dir_names(dir_b.path()), entries_journal);
@@ -1242,21 +1575,21 @@ mod tests {
 
         // `sqliteXextra` view must NOT be treated as an internal `sqlite_*` object.
         let p_view = dir.path().join("sqliteXextra_view.db");
-        make_standalone_v11(&p_view);
-        mutate_v11_fixture(&p_view, "CREATE VIEW sqliteXextra AS SELECT 1;");
-        assert_v11_rejected_and_immutable(&p_view, "unexpected view(s)");
+        make_standalone_catalog(&p_view);
+        mutate_catalog_fixture(&p_view, "CREATE VIEW sqliteXextra AS SELECT 1;");
+        assert_catalog_rejected_and_immutable(&p_view, "unexpected view(s)");
 
         // Same check for a table whose name matches `sqlite_%` via LIKE wildcard `_`.
         let p_tbl = dir.path().join("sqliteXextra_table.db");
-        make_standalone_v11(&p_tbl);
-        mutate_v11_fixture(&p_tbl, "CREATE TABLE sqliteXextra(id INTEGER PRIMARY KEY) STRICT;");
-        assert_v11_rejected_and_immutable(&p_tbl, "unexpected table 'sqliteXextra'");
+        make_standalone_catalog(&p_tbl);
+        mutate_catalog_fixture(&p_tbl, "CREATE TABLE sqliteXextra(id INTEGER PRIMARY KEY) STRICT;");
+        assert_catalog_rejected_and_immutable(&p_tbl, "unexpected table 'sqliteXextra'");
     }
 
     #[test]
     fn review_item3_catalog_generation_rejects_corrupt_missing_zero_negative_and_overflow() {
-        // 1. Direct method validation on an in-memory v11 DB.
-        let db = V11Database::create_in_memory().unwrap();
+        // 1. Direct method validation on an in-memory DB.
+        let db = CatalogStore::create_in_memory().unwrap();
         assert_eq!(db.catalog_generation().unwrap(), 1);
 
         for (raw, expected) in [("42", 42i64), ("9223372036854775807", i64::MAX)] {
@@ -1333,9 +1666,9 @@ mod tests {
             ),
         ] {
             let p = dir.path().join(format!("gen_{label}.db"));
-            make_standalone_v11(&p);
-            mutate_v11_fixture(&p, sql);
-            assert_v11_rejected_and_immutable(&p, expected_substr);
+            make_standalone_catalog(&p);
+            mutate_catalog_fixture(&p, sql);
+            assert_catalog_rejected_and_immutable(&p, expected_substr);
         }
     }
 
@@ -1381,11 +1714,11 @@ mod tests {
     #[test]
     fn rereview_a_open_read_only_sees_subsequent_commits_and_enforces_query_only() {
         let dir = tempdir().unwrap();
-        let db_path = dir.path().join("live-ro-v11.db");
-        make_standalone_v11(&db_path);
+        let db_path = dir.path().join("live-ro-catalog.db");
+        make_standalone_catalog(&db_path);
 
         // 1. Open live read-only connection when no sidecars exist yet.
-        let ro = V11Database::open_read_only(&db_path).unwrap();
+        let ro = CatalogStore::open_read_only(&db_path).unwrap();
         assert_eq!(ro.catalog_generation().unwrap(), 1);
 
         // 2. Live read-only connection must refuse writes (dry-run / query_only purity).
@@ -1399,7 +1732,7 @@ mod tests {
         );
 
         // 3. Another RW connection commits catalog_generation 1 -> 2.
-        let rw = V11Database::open(&db_path).unwrap();
+        let rw = CatalogStore::open(&db_path).unwrap();
         rw.conn()
             .execute(
                 "UPDATE catalog_meta SET value = '2' WHERE key = 'catalog_generation'",
@@ -1409,13 +1742,13 @@ mod tests {
 
         // 4. Existing `ro` connection (no held read tx) MUST observe the committed update.
         assert_eq!(ro.catalog_generation().unwrap(), 2);
-        let ro2 = V11Database::open_read_only(&db_path).unwrap();
+        let ro2 = CatalogStore::open_read_only(&db_path).unwrap();
         assert_eq!(ro2.catalog_generation().unwrap(), 2);
 
         // 5. While active WAL sidecars exist, `open_snapshot_read_only` refuses (immutable is
         //    reserved for closed standalone snapshots only).
         assert!(matches!(
-            V11Database::open_snapshot_read_only(&db_path),
+            CatalogStore::open_snapshot_read_only(&db_path),
             Err(DbError::InvalidInput(ref m)) if m.contains("WAL sidecars")
         ));
 
@@ -1436,9 +1769,9 @@ mod tests {
             let sub = dir.path().join(label);
             fs::create_dir_all(&sub).unwrap();
             let db_path = sub.join("catalog.db");
-            make_standalone_v11(&db_path);
+            make_standalone_catalog(&db_path);
             if corrupt_schema {
-                mutate_v11_fixture(
+                mutate_catalog_fixture(
                     &db_path,
                     "DELETE FROM catalog_meta WHERE key = 'schema_version';",
                 );
@@ -1455,19 +1788,19 @@ mod tests {
             let shm_before = fs::read(&shm_path).unwrap();
 
             assert!(matches!(
-                V11Database::validate_candidate(&db_path),
+                CatalogStore::validate_candidate(&db_path),
                 Err(DbError::InvalidInput(ref m)) if m.contains("'-shm'")
             ));
             assert!(matches!(
-                V11Database::open_read_only(&db_path),
+                CatalogStore::open_read_only(&db_path),
                 Err(DbError::InvalidInput(ref m)) if m.contains("'-shm'")
             ));
             assert!(matches!(
-                V11Database::open(&db_path),
+                CatalogStore::open(&db_path),
                 Err(DbError::InvalidInput(ref m)) if m.contains("'-shm'")
             ));
             assert!(matches!(
-                V11Database::open_snapshot_read_only(&db_path),
+                CatalogStore::open_snapshot_read_only(&db_path),
                 Err(DbError::InvalidInput(ref m)) if m.contains("'-shm'")
             ));
 
@@ -1486,7 +1819,7 @@ mod tests {
     fn rereview2_truncated_or_copied_wal_shm_rejected_without_mutating_shm() {
         let dir = tempdir().unwrap();
         let src_db = dir.path().join("src.db");
-        make_standalone_v11(&src_db);
+        make_standalone_catalog(&src_db);
 
         // Hold an active connection that commits `DELETE FROM catalog_meta WHERE key='schema_version'`
         // into WAL without checkpointing.
@@ -1513,7 +1846,7 @@ mod tests {
 
         // Live source DB is rejected by live `open_read_only` due to deleted schema_version in WAL.
         assert!(matches!(
-            V11Database::open_read_only(&src_db),
+            CatalogStore::open_read_only(&src_db),
             Err(DbError::UnsupportedSchema(ref m)) if m.contains("schema_version")
         ));
 
@@ -1545,7 +1878,7 @@ mod tests {
             let entries_before = list_dir_names(&sub);
 
             // 1) `validate_candidate` MUST reject all 3 cases AND leave db, -wal, -shm 100% unchanged!
-            let res = V11Database::validate_candidate(&copy_db);
+            let res = CatalogStore::validate_candidate(&copy_db);
             assert!(
                 res.is_err(),
                 "validate_candidate unexpectedly succeeded for {label}"
@@ -1563,11 +1896,11 @@ mod tests {
             //    BEFORE calling SQLite, leaving db, -wal, and -shm 100% unchanged!
             if is_truncated {
                 assert!(matches!(
-                    V11Database::open_read_only(&copy_db),
+                    CatalogStore::open_read_only(&copy_db),
                     Err(DbError::InvalidInput(ref m)) if m.contains("truncated")
                 ));
                 assert!(matches!(
-                    V11Database::open(&copy_db),
+                    CatalogStore::open(&copy_db),
                     Err(DbError::InvalidInput(ref m)) if m.contains("truncated")
                 ));
                 assert_eq!(list_dir_names(&sub), entries_before);

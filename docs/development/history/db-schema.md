@@ -4,7 +4,7 @@
 
 > 開発版の独立ツール wingpv-migrate と wingpv-cutover の操作、照合範囲、書込再開条件は [D11b の切替・復帰手順](d11b-cutover.md) を参照。
 
-> 次期仕様は [v11の変換対応表と不変条件](../schema-v11.md)・[全表の参照DDL](../schema-v11.sql) を参照。以下はD0保全版の仕様。
+> 次期仕様は [v11の変換対応表と不変条件](../schema-v11.md)・[全表の参照DDL](../../../crates/wing-photovault-db/src/schema.sql) を参照。以下はD0保全版の仕様。
 
 - Version: 0.2.0-draft
 - Engine: SQLite 3（WAL モード、`rusqlite` bundled、**各ホストのローカル SSD 上に配置**）

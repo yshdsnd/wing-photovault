@@ -475,7 +475,7 @@ pub(crate) fn cmd_recover(
 
     let mut held = false;
     if opts.reconcile_incomplete {
-        use wing_photovault_db::v11::recover::{RecoverAction, RecoverRequest};
+        use wing_photovault_db::repo::recover::{RecoverAction, RecoverRequest};
         let mut req = RecoverRequest::new(&cfg.host.id);
         req.dry_run = opts.dry_run;
         req.scan_tmp_files = false;

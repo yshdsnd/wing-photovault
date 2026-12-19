@@ -542,10 +542,10 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             continue;
         }
         if !truncated_by_max_files.load(Ordering::Acquire) {
-            use wing_photovault_db::v11::{IdentityRequirement, V11StoragePolicy};
+            use wing_photovault_db::repo::{IdentityRequirement, StoragePolicy};
             anyhow::ensure!(std::fs::read(config_path)? == config_bytes, "configuration changed during scan");
             let live = db.verify_live_for_operation(
-                &storage.id, &cfg.host.id, V11StoragePolicy::ReadSource,
+                &storage.id, &cfg.host.id, StoragePolicy::ReadSource,
                 IdentityRequirement::AllowUnregistered, storage.sealed, false,
             )?;
             anyhow::ensure!(live.root_path.as_ref() == Some(&storage.root), "mount changed during scan");

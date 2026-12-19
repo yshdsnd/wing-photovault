@@ -1,4 +1,4 @@
-//! D6: Schema v11 search (`find` / `find_page`), standard summaries (`status` / `coverage` / `stats`),
+//! D6: Catalog search (`find` / `find_page`), standard summaries (`status` / `coverage` / `stats`),
 //! generation-checked `summary_cache` (direct `i64` UTC nanosecond writes, no temp triggers),
 //! and Asset curation updates (`set_asset_hot_pinned`, rating, pick_status, favorite).
 //!
@@ -16,10 +16,10 @@ use crate::model::{
     StatusReport, StorageCoverageReport, StorageCoverageSegment, StorageCoverageStorage,
     StorageStatsRow,
 };
-use crate::v11::assets::bump_v11_catalog_generation;
-use crate::v11::schema::read_and_validate_catalog_generation;
-use crate::v11::time::{format_utc_ns, now_utc_ns, parse_rfc3339_utc_input};
-use crate::v11::V11Database;
+use crate::repo::assets::bump_catalog_generation;
+use crate::repo::schema::read_and_validate_catalog_generation;
+use crate::repo::time::{format_utc_ns, now_utc_ns, parse_rfc3339_utc_input};
+use crate::repo::CatalogStore;
 
 const FIND_PROBE_ASSETS: i64 = 2048;
 
@@ -63,7 +63,7 @@ fn overlay_host_observations(
     rows: &mut [StorageStatsRow],
     live_meta: &[(i64, StorageStatsRow)],
 ) {
-    // Older v11 cache entries were written in priority order. Keep the v10
+    // Older cache entries were written in priority order. Keep the v10
     // status/stats contract on cache hits too, without rewriting the cache.
     rows.sort_by(|a, b| a.storage_id.cmp(&b.storage_id));
     let by_id: HashMap<&str, &StorageStatsRow> = live_meta
@@ -89,18 +89,18 @@ fn resolve_storage_key_opt(conn: &rusqlite::Connection, storage_id: &str) -> DbR
     .map_err(Into::into)
 }
 
-impl V11Database {
+impl CatalogStore {
     /// Return all matching rows for `filter` (convenience wrapper around `find_page`).
     pub fn find(&self, filter: &FindFilter) -> DbResult<Vec<FindRow>> {
         Ok(self.find_page(filter)?.items)
     }
 
-    /// Keyset-paginated search over v11 `files`, ordered by
+    /// Keyset-paginated search over `files`, ordered by
     /// `COALESCE(a.captured_at, '') DESC, f.id ASC` (or `f.created_at DESC, f.id DESC` /
     /// `f.updated_at DESC, f.id DESC` when `cursor.is_none()` and `added_since`/`updated_since` is set).
     ///
     /// Resolves public `storage_id`s via `storage_config` and compares `added_since`/`updated_since`
-    /// directly against v11 `i64` UTC nanosecond timestamps (no temp views or temp triggers).
+    /// directly against `i64` UTC nanosecond timestamps (no temp views or temp triggers).
     pub fn find_page(&self, filter: &FindFilter) -> DbResult<FindPage> {
         if filter.limit.is_some_and(|n| (1..=1000).contains(&n)) {
             let browse = FindFilter {
@@ -191,7 +191,7 @@ impl V11Database {
     }
 
     fn query_find_page(&self, filter: &FindFilter, plan: FindPlan<'_>) -> DbResult<FindPage> {
-        // Resolve public storage IDs -> internal v11 storage_key upfront.
+        // Resolve public storage IDs -> internal storage_key upfront.
         let resolved_storage_key = match &filter.storage_id {
             Some(label) => match resolve_storage_key_opt(&self.conn, label)? {
                 Some(k) => Some(k),
@@ -675,7 +675,7 @@ impl V11Database {
     /// single-pass scan over `files` and `contents`, writing `summary_cache.computed_at` directly
     /// as `i64` UTC nanoseconds.
     ///
-    /// Intentional v11 observation difference from v10:
+    /// Intentional observation difference from v10:
     /// - Storage `root_path`, `status`, and `last_seen_at` are host-scoped via `storage_mounts`
     ///   and `mount_probe` (`retired = 1` -> `"retired"`, no probe -> `"unobserved"`).
     /// - Never falls back to `legacy_location.root_path`.
@@ -1379,7 +1379,7 @@ impl V11Database {
             }
         }
         if updated > 0 {
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
         }
         tx.commit()?;
         Ok(updated)
@@ -1404,7 +1404,7 @@ impl V11Database {
                 "unknown live asset #{asset_id}"
             )));
         }
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -1428,7 +1428,7 @@ impl V11Database {
                 "unknown live asset #{asset_id}"
             )));
         }
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -1447,7 +1447,7 @@ impl V11Database {
                 "unknown live asset #{asset_id}"
             )));
         }
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -1578,12 +1578,12 @@ fn finish_coverage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v11::assets::CreateAssetInput;
-    use crate::v11::metadata::{MetadataField, MetadataValue};
+    use crate::repo::assets::CreateAssetInput;
+    use crate::repo::metadata::{MetadataField, MetadataValue};
     use wing_photovault_core::model::ExtractedMetadata;
 
     fn seed_storage(
-        db: &V11Database,
+        db: &CatalogStore,
         id: &str,
         tier: &str,
         priority: i32,
@@ -1602,7 +1602,7 @@ mod tests {
 
     #[test]
     fn status_and_stats_keep_v10_id_order_even_with_an_old_cache() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         seed_storage(&db, "z", "hot", 100, None);
         seed_storage(&db, "a", "warm", 1, None);
         let mut status = db.status(None).unwrap();
@@ -1620,7 +1620,7 @@ mod tests {
 
     #[test]
     fn equipment_reports_keep_top_thirty_after_grouping() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.conn().execute_batch(
             "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<35)
              INSERT INTO assets(public_id,camera_model,lens_model,created_at,updated_at)
@@ -1637,7 +1637,7 @@ mod tests {
     }
 
     fn seed_content_and_file(
-        db: &V11Database,
+        db: &CatalogStore,
         sk: i64,
         hash_hex: &str,
         rel_path: &str,
@@ -1668,7 +1668,7 @@ mod tests {
 
     #[test]
     fn b10_5_six_find_conditions_keyset_cursors_standard_3_summaries_and_100_pin_updates() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk_hot = seed_storage(&db, "hot_1", "hot", 100, Some("local-pc"));
         let sk_bak1 = seed_storage(&db, "bak_1", "backup", 10, Some("nas-a"));
         let sk_bak2 = seed_storage(&db, "bak_2", "backup", 5, Some("usb-b"));
@@ -1887,7 +1887,7 @@ mod tests {
 
     #[test]
     fn cache_invalidates_on_override_and_membership_change_and_host_observation_is_explicit() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1", "hot", 100, Some("pc-1"));
         let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
         let a2 = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1926,7 +1926,7 @@ mod tests {
         db.set_asset_pick_status(a1.id, "picked").unwrap();
         db.set_asset_favorite(a1.id, true).unwrap();
 
-        // 4. Intentional v11 host-scoped observation status: unobserved by default,
+        // 4. Intentional host-scoped observation status: unobserved by default,
         //    never falling back to legacy_location.root_path, and live mount_probe updates
         //    reflect immediately even when summary_cache is warm.
         db.refresh_standard_summaries(None).unwrap();
@@ -1968,7 +1968,7 @@ mod tests {
 
     #[test]
     fn review_p1_added_since_and_updated_since_keyset_pagination_matches_unbounded_with_equal_timestamps() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1", "hot", 100, Some("pc-1"));
 
         // 3 files with NULL captured_at and identical created_at/updated_at = 1000 ns,
@@ -2051,7 +2051,7 @@ mod tests {
         use wing_photovault_core::config::StorageConfig;
         use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier};
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let cfg_a = StorageConfig {
             id: "hot_a".into(),
             root: PathBuf::from("C:/Photos/A"),

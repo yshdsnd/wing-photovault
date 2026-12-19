@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+const CLI_PROTOCOL_ARG: &str = "--mini-ui-protocol=1";
+
 mod check_model;
 mod config_model;
 mod runner;

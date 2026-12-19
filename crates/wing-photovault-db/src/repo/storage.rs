@@ -1,4 +1,4 @@
-//! D3a: Schema v11 internal integer `storage_key`, host-scoped mount observation
+//! D3a: Catalog internal integer `storage_key`, host-scoped mount observation
 //! (`mount_probe`), volume identity registration/re-registration, and Fail-Closed
 //! operation-scoped authorization.
 //!
@@ -14,12 +14,12 @@ use wing_photovault_core::config::StorageConfig;
 use wing_photovault_core::volume::{read_volume_id_marker, verify_volume_identity, VolumeCheck};
 
 use crate::error::{DbError, DbResult};
-use crate::v11::assets::bump_v11_catalog_generation;
-use crate::v11::V11Database;
+use crate::repo::assets::bump_catalog_generation;
+use crate::repo::CatalogStore;
 
 /// Row from `storage_config`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct V11StorageConfigRow {
+pub struct StorageConfigRow {
     pub storage_key: i64,
     pub id: String,
     pub media_type: String,
@@ -152,7 +152,7 @@ pub enum IdentityMatchState {
 /// Combined host-scoped mount assessment for authorization and reporting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MountAssessment {
-    pub storage: V11StorageConfigRow,
+    pub storage: StorageConfigRow,
     pub host_id: String,
     pub root_path: Option<PathBuf>,
     pub probe_id: Option<String>,
@@ -162,7 +162,7 @@ pub struct MountAssessment {
 
 /// Operation-scoped storage access policy (Fail Closed), mirroring CLI C2 `StoragePolicy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum V11StoragePolicy {
+pub enum StoragePolicy {
     /// Read-only source (restore source, verify source, backup read).
     /// Permits `read_only`, `external`, `backup`, `sealed`, and `retired` while still
     /// requiring online + valid identity + current `probe_id`.
@@ -330,7 +330,7 @@ pub fn execute_fs_probe(ctx: &ProbeContext) -> DbResult<ProbeObservation> {
 pub fn authorize_storage_operation(
     assessment: &MountAssessment,
     expected_probe_id: &str,
-    policy: V11StoragePolicy,
+    policy: StoragePolicy,
     identity_req: IdentityRequirement,
     sealed: bool,
 ) -> DbResult<()> {
@@ -343,8 +343,8 @@ pub fn authorize_storage_operation(
     let allows_mutation = is_managed_access && is_known_writable_backup_mode && !st.retired;
 
     match policy {
-        V11StoragePolicy::ReadSource => {}
-        V11StoragePolicy::ManagedWrite => {
+        StoragePolicy::ReadSource => {}
+        StoragePolicy::ManagedWrite => {
             let allowed_tier = matches!(
                 st.tier.as_str(),
                 "inbox" | "hot" | "warm" | "archive" | "quarantine"
@@ -356,7 +356,7 @@ pub fn authorize_storage_operation(
                 )));
             }
         }
-        V11StoragePolicy::MutableStorage => {
+        StoragePolicy::MutableStorage => {
             let allowed_tier = matches!(
                 st.tier.as_str(),
                 "inbox" | "hot" | "warm" | "archive" | "backup" | "quarantine"
@@ -368,7 +368,7 @@ pub fn authorize_storage_operation(
                 )));
             }
         }
-        V11StoragePolicy::TierMove => {
+        StoragePolicy::TierMove => {
             let allowed_tier = matches!(st.tier.as_str(), "hot" | "warm" | "archive");
             if !allows_mutation || !allowed_tier {
                 return Err(DbError::InvalidInput(format!(
@@ -377,7 +377,7 @@ pub fn authorize_storage_operation(
                 )));
             }
         }
-        V11StoragePolicy::ArchiveEvict => {
+        StoragePolicy::ArchiveEvict => {
             if st.tier != "archive" || !allows_mutation {
                 return Err(DbError::InvalidInput(format!(
                     "refusing archive eviction on storage '{}' (tier={}, access_mode={}, backup_mode={}, retired={}; Fail Closed)",
@@ -385,7 +385,7 @@ pub fn authorize_storage_operation(
                 )));
             }
         }
-        V11StoragePolicy::ConflictTarget => {
+        StoragePolicy::ConflictTarget => {
             let allowed_tier = matches!(
                 st.tier.as_str(),
                 "inbox" | "hot" | "warm" | "archive" | "quarantine"
@@ -397,7 +397,7 @@ pub fn authorize_storage_operation(
                 )));
             }
         }
-        V11StoragePolicy::BackupWrite => {
+        StoragePolicy::BackupWrite => {
             if sealed {
                 return Err(DbError::InvalidInput(format!(
                     "refusing backup write to sealed storage '{}' (Fail Closed)",
@@ -461,7 +461,7 @@ pub fn authorize_storage_operation(
     }
 }
 
-impl V11Database {
+impl CatalogStore {
     /// Insert or update a host record in `hosts` using UTC nanosecond timestamps.
     pub fn upsert_host(&self, host_id: &str, name: &str, os: &str) -> DbResult<()> {
         let host_id = validate_exact_identifier("host_id", host_id)?;
@@ -505,7 +505,7 @@ impl V11Database {
     }
 
     /// Fetch `storage_config` by public `id`.
-    pub fn get_storage_config(&self, storage_id: &str) -> DbResult<Option<V11StorageConfigRow>> {
+    pub fn get_storage_config(&self, storage_id: &str) -> DbResult<Option<StorageConfigRow>> {
         self.conn
             .query_row(
                 "SELECT storage_key, id, media_type, tier, volume_id, created_at, updated_at,
@@ -519,7 +519,7 @@ impl V11Database {
     }
 
     /// Fetch `storage_config` by internal `storage_key`.
-    pub fn get_storage_config_by_key(&self, storage_key: i64) -> DbResult<Option<V11StorageConfigRow>> {
+    pub fn get_storage_config_by_key(&self, storage_key: i64) -> DbResult<Option<StorageConfigRow>> {
         self.conn
             .query_row(
                 "SELECT storage_key, id, media_type, tier, volume_id, created_at, updated_at,
@@ -533,7 +533,7 @@ impl V11Database {
     }
 
     /// List all configured storages ordered by `storage_key ASC`.
-    pub fn list_storage_configs(&self) -> DbResult<Vec<V11StorageConfigRow>> {
+    pub fn list_storage_configs(&self) -> DbResult<Vec<StorageConfigRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT storage_key, id, media_type, tier, volume_id, created_at, updated_at,
                     access_mode, backup_mode, failure_domain, priority, backup_domain, retired
@@ -660,7 +660,7 @@ impl V11Database {
             tx.last_insert_rowid()
         };
 
-        bump_v11_catalog_generation(&tx)?;
+        bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(storage_key)
     }
@@ -685,7 +685,7 @@ impl V11Database {
         )?;
         if next_retired != prev_retired {
             bump_storage_probe_epoch(&tx)?;
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
         }
         tx.commit()?;
         Ok(key)
@@ -1201,7 +1201,7 @@ impl V11Database {
         &self,
         storage_id: &str,
         host_id: &str,
-        policy: V11StoragePolicy,
+        policy: StoragePolicy,
         identity_req: IdentityRequirement,
         sealed: bool,
         dry_run: bool,
@@ -1213,8 +1213,8 @@ impl V11Database {
     }
 }
 
-fn row_to_storage_config(r: &rusqlite::Row<'_>) -> rusqlite::Result<V11StorageConfigRow> {
-    Ok(V11StorageConfigRow {
+fn row_to_storage_config(r: &rusqlite::Row<'_>) -> rusqlite::Result<StorageConfigRow> {
+    Ok(StorageConfigRow {
         storage_key: r.get(0)?,
         id: r.get(1)?,
         media_type: r.get(2)?,
@@ -1389,7 +1389,7 @@ mod tests {
         fs::create_dir_all(&host_a_root).unwrap();
         // host_b_root intentionally NOT created yet (offline).
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-win", "Windows PC", "windows").unwrap();
         db.upsert_host("nas-eagle", "Eagle NAS", "freebsd").unwrap();
 
@@ -1477,7 +1477,7 @@ mod tests {
     #[test]
     fn staged_migration_of_eight_unregistered_storages_registration_and_reregistration() {
         let dir = tempdir().unwrap();
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("h1", "Main PC", "windows").unwrap();
         db.upsert_host("h2", "Backup PC", "windows").unwrap();
 
@@ -1508,7 +1508,7 @@ mod tests {
                 .verify_live_for_operation(
                     id,
                     "h1",
-                    V11StoragePolicy::ManagedWrite,
+                    StoragePolicy::ManagedWrite,
                     IdentityRequirement::AllowUnregistered,
                     false,
                     false,
@@ -1522,7 +1522,7 @@ mod tests {
                 .verify_live_for_operation(
                     id,
                     "h1",
-                    V11StoragePolicy::ManagedWrite,
+                    StoragePolicy::ManagedWrite,
                     IdentityRequirement::RequireVerified,
                     false,
                     false,
@@ -1564,7 +1564,7 @@ mod tests {
                 .verify_live_for_operation(
                     id,
                     "h1",
-                    V11StoragePolicy::ManagedWrite,
+                    StoragePolicy::ManagedWrite,
                     IdentityRequirement::RequireVerified,
                     false,
                     false,
@@ -1625,7 +1625,7 @@ mod tests {
             .verify_live_for_operation(
                 s1_id,
                 "h1",
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 IdentityRequirement::AllowUnregistered,
                 false,
                 false,
@@ -1638,7 +1638,7 @@ mod tests {
             .verify_live_for_operation(
                 s1_id,
                 "h1",
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 IdentityRequirement::RequireVerified,
                 false,
                 false,
@@ -1665,7 +1665,7 @@ mod tests {
             fs::write(r.join(VOLUME_ID_FILENAME), "VOL-X\n").unwrap();
         }
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("h1", "Host 1", "windows").unwrap();
         db.upsert_host("h2", "Host 2", "linux").unwrap();
         let cfg = mk_storage(
@@ -1693,7 +1693,7 @@ mod tests {
         assert!(authorize_storage_operation(
             &p1,
             "stale-probe-id",
-            V11StoragePolicy::ManagedWrite,
+            StoragePolicy::ManagedWrite,
             IdentityRequirement::RequireVerified,
             false,
         )
@@ -1751,7 +1751,7 @@ mod tests {
         let root = dir.path().join("drive");
         fs::create_dir_all(&root).unwrap();
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "hot_1",
@@ -1780,7 +1780,7 @@ mod tests {
                 .verify_live_for_operation(
                     "hot_1",
                     "h1",
-                    V11StoragePolicy::ManagedWrite,
+                    StoragePolicy::ManagedWrite,
                     req,
                     false,
                     false,
@@ -1802,7 +1802,7 @@ mod tests {
             .verify_live_for_operation(
                 "hot_1",
                 "h1",
-                V11StoragePolicy::ReadSource,
+                StoragePolicy::ReadSource,
                 IdentityRequirement::AllowUnregistered,
                 false,
                 false,
@@ -1817,7 +1817,7 @@ mod tests {
             .verify_live_for_operation(
                 "hot_1",
                 "h1",
-                V11StoragePolicy::ReadSource,
+                StoragePolicy::ReadSource,
                 IdentityRequirement::AllowUnregistered,
                 false,
                 false,
@@ -1828,7 +1828,7 @@ mod tests {
     #[test]
     fn operation_scoped_policy_matrix_protects_read_only_external_retired_sealed_and_backup() {
         let dir = tempdir().unwrap();
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
 
         let specs = [
@@ -1893,7 +1893,7 @@ mod tests {
             db.upsert_storage_mount(id, "h1", &root).unwrap();
         }
 
-        let check = |id: &str, policy: V11StoragePolicy, sealed: bool| {
+        let check = |id: &str, policy: StoragePolicy, sealed: bool| {
             db.verify_live_for_operation(
                 id,
                 "h1",
@@ -1907,17 +1907,17 @@ mod tests {
 
         // ReadSource is allowed on all verified online storages (including read_only/external/retired/sealed).
         for (id, _, _, _, _) in specs {
-            assert!(check(id, V11StoragePolicy::ReadSource, true), "ReadSource failed for {id}");
+            assert!(check(id, StoragePolicy::ReadSource, true), "ReadSource failed for {id}");
         }
 
         // read_only, external, and retired MUST reject EVERY mutating policy.
         let mutating = [
-            V11StoragePolicy::ManagedWrite,
-            V11StoragePolicy::MutableStorage,
-            V11StoragePolicy::TierMove,
-            V11StoragePolicy::ArchiveEvict,
-            V11StoragePolicy::ConflictTarget,
-            V11StoragePolicy::BackupWrite,
+            StoragePolicy::ManagedWrite,
+            StoragePolicy::MutableStorage,
+            StoragePolicy::TierMove,
+            StoragePolicy::ArchiveEvict,
+            StoragePolicy::ConflictTarget,
+            StoragePolicy::BackupWrite,
         ];
         for protected_id in ["hot_readonly", "backup_external", "hot_retired"] {
             for policy in mutating {
@@ -1929,37 +1929,37 @@ mod tests {
         }
 
         // hot_managed: ManagedWrite/MutableStorage/TierMove/ConflictTarget OK; ArchiveEvict/BackupWrite refused.
-        assert!(check("hot_managed", V11StoragePolicy::ManagedWrite, false));
-        assert!(check("hot_managed", V11StoragePolicy::MutableStorage, false));
-        assert!(check("hot_managed", V11StoragePolicy::TierMove, false));
-        assert!(check("hot_managed", V11StoragePolicy::ConflictTarget, false));
-        assert!(!check("hot_managed", V11StoragePolicy::ArchiveEvict, false));
-        assert!(!check("hot_managed", V11StoragePolicy::BackupWrite, false));
+        assert!(check("hot_managed", StoragePolicy::ManagedWrite, false));
+        assert!(check("hot_managed", StoragePolicy::MutableStorage, false));
+        assert!(check("hot_managed", StoragePolicy::TierMove, false));
+        assert!(check("hot_managed", StoragePolicy::ConflictTarget, false));
+        assert!(!check("hot_managed", StoragePolicy::ArchiveEvict, false));
+        assert!(!check("hot_managed", StoragePolicy::BackupWrite, false));
 
         // archive_managed: ArchiveEvict OK.
-        assert!(check("archive_managed", V11StoragePolicy::ArchiveEvict, false));
+        assert!(check("archive_managed", StoragePolicy::ArchiveEvict, false));
 
         // quarantine_managed: MutableStorage OK; TierMove refused.
-        assert!(check("quarantine_managed", V11StoragePolicy::MutableStorage, false));
-        assert!(!check("quarantine_managed", V11StoragePolicy::TierMove, false));
+        assert!(check("quarantine_managed", StoragePolicy::MutableStorage, false));
+        assert!(!check("quarantine_managed", StoragePolicy::TierMove, false));
 
         // backup_managed: BackupWrite OK when not sealed, refused when sealed; ManagedWrite/ConflictTarget refused.
-        assert!(check("backup_managed", V11StoragePolicy::BackupWrite, false));
-        assert!(!check("backup_managed", V11StoragePolicy::BackupWrite, true));
-        assert!(!check("backup_managed", V11StoragePolicy::ManagedWrite, false));
-        assert!(!check("backup_managed", V11StoragePolicy::ConflictTarget, false));
+        assert!(check("backup_managed", StoragePolicy::BackupWrite, false));
+        assert!(!check("backup_managed", StoragePolicy::BackupWrite, true));
+        assert!(!check("backup_managed", StoragePolicy::ManagedWrite, false));
+        assert!(!check("backup_managed", StoragePolicy::ConflictTarget, false));
     }
 
     #[test]
     fn dry_run_probe_and_verify_perform_zero_db_writes() {
         let dir = tempdir().unwrap();
-        let db_path = dir.path().join("dryrun-v11.db");
+        let db_path = dir.path().join("dryrun-catalog.db");
         let root = dir.path().join("hot");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join(VOLUME_ID_FILENAME), "VID-DRY\n").unwrap();
 
         {
-            let db = V11Database::create_new(&db_path).unwrap();
+            let db = CatalogStore::create_new(&db_path).unwrap();
             db.upsert_host("h1", "PC", "windows").unwrap();
             let cfg = mk_storage(
                 "hot_dry",
@@ -1977,12 +1977,12 @@ mod tests {
         }
 
         // Open strictly read-only (PRAGMA query_only = ON) — any write attempt would fail!
-        let ro = V11Database::open_read_only(&db_path).unwrap();
+        let ro = CatalogStore::open_read_only(&db_path).unwrap();
         let assessment = ro
             .verify_live_for_operation(
                 "hot_dry",
                 "h1",
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 IdentityRequirement::RequireVerified,
                 false,
                 true,
@@ -2011,7 +2011,7 @@ mod tests {
         fs::create_dir_all(&root_a).unwrap();
         fs::create_dir_all(&root_b).unwrap();
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         assert!(db.upsert_host(" h1 ", "Spaced PC", "windows").is_err());
 
@@ -2066,7 +2066,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join(VOLUME_ID_FILENAME), "VID-S\n").unwrap();
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "s1",
@@ -2080,12 +2080,12 @@ mod tests {
         db.upsert_storage_mount("s1", "h1", &root).unwrap();
 
         let mutating = [
-            V11StoragePolicy::ManagedWrite,
-            V11StoragePolicy::MutableStorage,
-            V11StoragePolicy::TierMove,
-            V11StoragePolicy::ArchiveEvict,
-            V11StoragePolicy::ConflictTarget,
-            V11StoragePolicy::BackupWrite,
+            StoragePolicy::ManagedWrite,
+            StoragePolicy::MutableStorage,
+            StoragePolicy::TierMove,
+            StoragePolicy::ArchiveEvict,
+            StoragePolicy::ConflictTarget,
+            StoragePolicy::BackupWrite,
         ];
 
         // 1. Unknown tier, backup_mode, or access_mode must be rejected by ALL mutating policies.
@@ -2120,10 +2120,10 @@ mod tests {
             )
             .unwrap();
         for allowed in [
-            V11StoragePolicy::ReadSource,
-            V11StoragePolicy::ManagedWrite,
-            V11StoragePolicy::MutableStorage,
-            V11StoragePolicy::ConflictTarget,
+            StoragePolicy::ReadSource,
+            StoragePolicy::ManagedWrite,
+            StoragePolicy::MutableStorage,
+            StoragePolicy::ConflictTarget,
         ] {
             db.verify_live_for_operation(
                 "s1",
@@ -2136,9 +2136,9 @@ mod tests {
             .unwrap();
         }
         for denied in [
-            V11StoragePolicy::TierMove,
-            V11StoragePolicy::ArchiveEvict,
-            V11StoragePolicy::BackupWrite,
+            StoragePolicy::TierMove,
+            StoragePolicy::ArchiveEvict,
+            StoragePolicy::BackupWrite,
         ] {
             assert!(
                 db.verify_live_for_operation(
@@ -2162,7 +2162,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "hot_1",
@@ -2220,7 +2220,7 @@ mod tests {
         fs::write(root_a.join(VOLUME_ID_FILENAME), "VID-A\n").unwrap();
         fs::write(root_b.join(VOLUME_ID_FILENAME), "VID-B\n").unwrap();
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "s_race",
@@ -2269,7 +2269,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "hot_skew",
@@ -2353,7 +2353,7 @@ mod tests {
     #[test]
     fn rereview2_aba_retire_and_path_roundtrip_discard_stale_probe_across_two_connections() {
         let dir = tempdir().unwrap();
-        let db_path = dir.path().join("aba-v11.db");
+        let db_path = dir.path().join("aba-catalog.db");
         let root_a = dir.path().join("mount_a");
         let root_b = dir.path().join("mount_b");
         fs::create_dir_all(&root_a).unwrap();
@@ -2361,7 +2361,7 @@ mod tests {
         fs::write(root_a.join(VOLUME_ID_FILENAME), "vol-a\n").unwrap();
         fs::write(root_b.join(VOLUME_ID_FILENAME), "vol-b\n").unwrap();
 
-        let conn_a = V11Database::create_new(&db_path).unwrap();
+        let conn_a = CatalogStore::create_new(&db_path).unwrap();
         conn_a.upsert_host("h1", "PC", "windows").unwrap();
         let cfg = mk_storage(
             "hot_aba",
@@ -2374,7 +2374,7 @@ mod tests {
         conn_a.upsert_storage_config(&cfg, false).unwrap();
         conn_a.upsert_storage_mount("hot_aba", "h1", &root_a).unwrap();
 
-        let conn_b = V11Database::open(&db_path).unwrap();
+        let conn_b = CatalogStore::open(&db_path).unwrap();
 
         // --- Case 1: Retire round-trip (true -> false) ABA ---
         let ctx_a1 = conn_a.begin_mount_probe("hot_aba", "h1").unwrap();

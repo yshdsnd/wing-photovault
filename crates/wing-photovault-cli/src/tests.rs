@@ -1364,7 +1364,7 @@ backup_mode = "managed"
     let db = Database::open_read_only(&db_path).unwrap();
     let st = db.status().unwrap();
     assert_eq!(st.total_present_files, 1);
-    // v11 preserves logical ownership after the last physical copy is discarded.
+    // The catalog preserves logical ownership after the last physical copy is discarded.
     assert_eq!(st.total_assets, 2);
     assert_eq!(st.total_contents, 2);
     let j_put = db
@@ -6305,14 +6305,14 @@ volume_id = "EXPECTED-Q"
 }
 
 #[test]
-fn d0_v11_preservation_and_unsupported_schema_rejection() {
+fn d0_catalog_preservation_and_unsupported_schema_rejection() {
     use crate::commands::status::cmd_status;
 
     let dir = tempdir().unwrap();
     let hot_root = dir.path().join("hot");
     std::fs::create_dir_all(&hot_root).unwrap();
-    let v11_db = dir.path().join("wing-photovault.db");
-    let snap_db = dir.path().join("backups").join("v11-snapshot.db");
+    let catalog_db = dir.path().join("wing-photovault.db");
+    let snap_db = dir.path().join("backups").join("catalog-snapshot.db");
     let cfg_path = dir.path().join("wing-photovault.toml");
 
     let write_cfg = |db_target: &Path| {
@@ -6340,8 +6340,8 @@ tier = "hot"
         .unwrap();
     };
 
-    // 1. v11 dedicated copy: init -> backup snapshot -> status -> restore dry-run & apply
-    write_cfg(&v11_db);
+    // 1. Dedicated copy: init -> backup snapshot -> status -> restore dry-run & apply
+    write_cfg(&catalog_db);
     cmd_init(&cfg_path, false, OutputFormat::Json).unwrap();
     cmd_db_backup(
         &cfg_path,
@@ -6359,7 +6359,7 @@ tier = "hot"
     cmd_status(&cfg_path, true, OutputFormat::Json).unwrap();
 
     // Restore dry-run then apply into a fresh copy target
-    let restored_db = dir.path().join("restored-v11.db");
+    let restored_db = dir.path().join("restored-catalog.db");
     write_cfg(&restored_db);
     cmd_db_restore(
         &cfg_path,

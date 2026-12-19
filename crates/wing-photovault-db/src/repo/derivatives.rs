@@ -1170,7 +1170,7 @@ fn plan_derivatives(
     Ok(report)
 }
 
-fn plan_unlink_v11(
+fn plan_unlink(
     conn: &Connection,
     file_id: i64,
     all_copies: bool,
@@ -1293,7 +1293,7 @@ impl Catalog {
         plan_derivatives(&self.inner.conn, DERIVATIVE_FILES, opts)
     }
     pub fn plan_unlink_derivative(&self, id: i64, all: bool) -> DbResult<UnlinkDerivativePlan> {
-        plan_unlink_v11(&self.inner.conn, id, all)
+        plan_unlink(&self.inner.conn, id, all)
     }
     pub fn unlink_derivative_file_with_scope(
         &mut self,
@@ -1304,13 +1304,13 @@ impl Catalog {
             .inner
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let plan = plan_unlink_v11(&tx, id, all)?;
+        let plan = plan_unlink(&tx, id, all)?;
         let cid = plan
             .content_id
             .ok_or_else(|| DbError::InvalidInput("missing derivative content".into()))?;
         tx.execute(
             "INSERT INTO assets(public_id,created_at,updated_at) VALUES(?1,?2,?2)",
-            params![Uuid::now_v7().to_string(), crate::v11::now_utc_ns()?],
+            params![Uuid::now_v7().to_string(), crate::repo::now_utc_ns()?],
         )?;
         let new_asset_id = tx.last_insert_rowid();
         tx.execute(
@@ -1328,9 +1328,9 @@ impl Catalog {
             tx.execute(&format!("UPDATE {table} SET {role}=CASE WHEN storage_key IN(SELECT storage_key FROM storage_config WHERE tier='backup') THEN 'backup' ELSE 'original' END WHERE {role}='exported' AND content_id=?1 AND asset_id=?2"),params![cid,new_asset_id])?;
         }
         for aid in [new_asset_id, plan.old_asset_id] {
-            crate::v11::metadata::recompute_asset_metadata_in_tx(&tx, aid, true)?;
+            crate::repo::metadata::recompute_asset_metadata_in_tx(&tx, aid, true)?;
         }
-        crate::v11::assets::bump_v11_catalog_generation(&tx)?;
+        crate::repo::assets::bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(UnlinkDerivativeResult {
             file_id: id,
@@ -1356,7 +1356,7 @@ impl Catalog {
         for m in &report.matches {
             tx.execute("UPDATE files SET role='exported' WHERE asset_id=?1 AND role NOT IN ('sidecar','deleted','trashed','quarantined')",[m.derivative_asset_id])?;
             tx.execute("UPDATE retained SET restore_role='exported' WHERE asset_id=?1 AND restore_role<>'sidecar'",[m.derivative_asset_id])?;
-            crate::v11::V11Database::merge_in_tx(&tx, m.derivative_asset_id, m.target_asset_id)?;
+            crate::repo::CatalogStore::merge_in_tx(&tx, m.derivative_asset_id, m.target_asset_id)?;
         }
         tx.commit()?;
         Ok(report)
