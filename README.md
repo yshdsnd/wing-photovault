@@ -25,6 +25,10 @@
 
 ## 現在のステータス
 
+**v11 開発版**　Windows のローカル媒体で新規 DB から利用できます。旧 DB と設定を保全し、別の設定で `setup` → `db init` → `scan` を実行します。旧 DB の変換は不要です。再走査では評価・お気に入り・固定を再取得できません。一般配布は実機確認まで保留しています。
+
+[日常操作・バックアップ・復元・旧退避先の確認と判定結果](docs/e7-readiness.md)
+
 **開発中（Work in Progress）** です。CLI (`wingpv`) を中心に主要機能の実装・実データ検証を進めていますが、仕様・コマンド体系・UI は開発を進めながら見直し・調整を行っています。
 
 実装状況は [docs/STATUS.md](docs/STATUS.md)、導入ガイドは [docs/ARCHITECTURE_AND_GUIDE.md](docs/ARCHITECTURE_AND_GUIDE.md)、CLI v2 リファレンスは [docs/CLI-v2-reference.md](docs/CLI-v2-reference.md)、仕様の詳細は [docs/WING-PhotoVault-spec.md](docs/WING-PhotoVault-spec.md) を参照してください。
