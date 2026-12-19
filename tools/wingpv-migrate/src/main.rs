@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
@@ -68,15 +70,38 @@ struct JsonErrorOutput {
     progress_log: Vec<ProgressEvent>,
 }
 
+fn run_import(cli: &Cli) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use wing_photovault_migrate::import::{import_catalog, import_with_progress};
+    if cli.no_progress {
+        return import_catalog(&cli.src, &cli.dst, cli.dry_run);
+    }
+    // A single SQLite statement or source fingerprint can take minutes.
+    // Channel closure stops the timer immediately on success or failure.
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<String>();
+        scope.spawn(move || {
+            let start = Instant::now();
+            let mut current = String::new();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(message) => current = message,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                eprintln!("{current}  (経過 {} 秒)", start.elapsed().as_secs());
+            }
+        });
+        import_with_progress(&cli.src, &cli.dst, cli.dry_run, move |message| {
+            let _ = tx.send(message);
+        })
+    })
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
     if cli.import {
-        return match wing_photovault_migrate::import::import_catalog(
-            &cli.src,
-            &cli.dst,
-            cli.dry_run,
-        ) {
+        return match run_import(&cli) {
             Ok(report) => {
                 println!("{report}");
                 ExitCode::SUCCESS

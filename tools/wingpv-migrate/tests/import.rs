@@ -180,3 +180,42 @@ fn a_stat_match_is_not_evidence_for_deleting_another_copy() {
     assert_eq!(count(&db), 2);
     assert!(db.has_verified_file_at("b_nas", path, None).unwrap());
 }
+
+#[test]
+fn cli_progress_keeps_json_clean_and_honors_no_progress() {
+    let (_dir, src, dst) = setup();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_wingpv-migrate"))
+            .arg("--import")
+            .args(args)
+            .arg(&src)
+            .arg(&dst)
+            .output()
+            .unwrap()
+    };
+    for args in [&["--dry-run"][..], &["--dry-run", "--no-progress"], &[]] {
+        let out = run(args);
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["dry_run"], args.contains(&"--dry-run"));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        if args.contains(&"--no-progress") {
+            assert!(stderr.is_empty());
+        } else {
+            for step in 1..=6 {
+                assert!(stderr.contains(&format!("[{step}/6]")));
+            }
+            assert!(stderr.contains(if args.is_empty() {
+                "インポート完了"
+            } else {
+                "予行完了"
+            }));
+            assert!(stderr.contains(&format!("実在確認待ち {} 件", report["unconfirmed"])));
+        }
+    }
+    let failed = run(&[]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert!(stderr.contains("Import failed"));
+    assert!(!stderr.contains("完了"));
+}

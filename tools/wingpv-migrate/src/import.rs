@@ -17,6 +17,16 @@ fn rows(db: &Connection, sql: &str) -> Result<Vec<Value>> {
 }
 
 pub fn import_catalog(src: &Path, dst: &Path, dry_run: bool) -> Result<Value> {
+    import_with_progress(src, dst, dry_run, |_| {})
+}
+
+pub fn import_with_progress(
+    src: &Path,
+    dst: &Path,
+    dry_run: bool,
+    mut progress: impl FnMut(String),
+) -> Result<Value> {
+    progress("[1/6] 入出力ファイルを確認中".into());
     let stage = MigrationStage::ValidateSource;
     if same_file::is_same_file(src, dst)? {
         return Err("source and destination must be distinct".into());
@@ -31,6 +41,7 @@ pub fn import_catalog(src: &Path, dst: &Path, dry_run: bool) -> Result<Value> {
     if snapshot::sidecar_path(dst, ".cutover-gate").try_exists()? {
         return Err("import requires an independent db init catalog".into());
     }
+    progress("[2/6] 新旧DBの形式と整合性を検査中".into());
     Database::validate_candidate(dst)?;
     let work = tempfile::tempdir()?;
     let source = src.canonicalize()?;
@@ -64,8 +75,15 @@ pub fn import_catalog(src: &Path, dst: &Path, dry_run: bool) -> Result<Value> {
     if occupied {
         return Err("destination must be an empty db init catalog".into());
     }
+    progress("[3/6] 取り込み対象と保留項目を抽出中".into());
     tx.execute_batch(include_str!("import_plan.sql"))?;
+    let candidates: i64 =
+        tx.query_row("SELECT count(*) FROM plan WHERE reason IS NULL", [], |r| {
+            r.get(0)
+        })?;
+    progress(format!("[4/6] ファイル {candidates} 件のデータを登録中"));
     tx.execute_batch(include_str!("import_data.sql"))?;
+    progress("[5/6] 登録結果を検査しレポートを作成中".into());
     if tx.prepare("PRAGMA main.foreign_key_check")?.exists([])? {
         return Err("import would leave invalid references".into());
     }
@@ -84,7 +102,18 @@ pub fn import_catalog(src: &Path, dst: &Path, dry_run: bool) -> Result<Value> {
         "retained":rows(&tx,"SELECT json_object('kind','trash','storage',orig_storage_id,'path',trash_path) FROM old.trash_records WHERE status='trashed'
             UNION ALL SELECT json_object('kind','quarantine','storage',orig_storage_id,'path',quarantine_path) FROM old.quarantine_records WHERE status='quarantined'")?
     });
+    progress("[6/6] 旧DBが変更されていないことを確認中".into());
     snapshot::verify_source_unchanged(src, &original, stage)?;
     tx.commit()?;
+    let label = if dry_run {
+        "予行完了"
+    } else {
+        "インポート完了"
+    };
+    progress(format!(
+        "{label}  実在確認待ち {} 件 / 保留 {} 件",
+        report["unconfirmed"],
+        report["rescan"].as_array().unwrap().len()
+    ));
     Ok(report)
 }
