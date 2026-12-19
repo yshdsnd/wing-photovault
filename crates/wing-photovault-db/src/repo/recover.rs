@@ -38,7 +38,7 @@ use crate::repo::storage::{
 };
 use crate::repo::time::now_utc_ns;
 use crate::repo::transfer::split_rel_path_parts;
-use crate::repo::{FileIdentity, CatalogStore};
+use crate::database::{Database, FileIdentity};
 
 /// Outcome of inspecting a single physical path on a live-probed storage mount.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -141,7 +141,7 @@ impl OwnedTmpCandidate {
     }
 }
 
-/// Request parameters for `CatalogStore::recover_journal`.
+/// Request parameters for `Database::recover_journal`.
 #[derive(Debug, Clone)]
 pub struct RecoverRequest<'a> {
     pub host_id: &'a str,
@@ -233,7 +233,7 @@ fn extract_uncleaned_tmp_markers(error_message: &str) -> Vec<String> {
     out
 }
 
-fn collect_reference_mismatches(db: &CatalogStore) -> DbResult<Vec<JournalReferenceMismatch>> {
+fn collect_reference_mismatches(db: &Database) -> DbResult<Vec<JournalReferenceMismatch>> {
     let mut stmt = db.conn().prepare(
         "SELECT h.id,
                 h.host_id, p.host_id,
@@ -310,7 +310,7 @@ fn collect_reference_mismatches(db: &CatalogStore) -> DbResult<Vec<JournalRefere
 
 #[allow(clippy::too_many_arguments)]
 fn observe_storage_file(
-    db: &CatalogStore,
+    db: &Database,
     host_id: &str,
     identity_req: IdentityRequirement,
     storage_id: &str,
@@ -549,7 +549,7 @@ fn observe_external_ingest_source(
 }
 
 fn observe_entry_endpoints(
-    db: &CatalogStore,
+    db: &Database,
     host_id: &str,
     identity_req: IdentityRequirement,
     row: &JournalRow,
@@ -748,7 +748,7 @@ fn verify_source_catalog_row(
 }
 
 fn dst_has_matching_catalog_file(
-    db: &CatalogStore,
+    db: &Database,
     dst_storage_id: &str,
     dst_rel_path: &str,
     expected_algo: Option<&str>,
@@ -777,7 +777,7 @@ fn dst_has_matching_catalog_file(
     Ok(found)
 }
 
-fn dst_has_retained_row(db: &CatalogStore, dst_storage_id: &str, dst_rel_path: &str) -> DbResult<bool> {
+fn dst_has_retained_row(db: &Database, dst_storage_id: &str, dst_rel_path: &str) -> DbResult<bool> {
     let found: bool = db.conn().query_row(
         "SELECT EXISTS(
             SELECT 1 FROM retained r
@@ -791,7 +791,7 @@ fn dst_has_retained_row(db: &CatalogStore, dst_storage_id: &str, dst_rel_path: &
 }
 
 fn plan_entry_recovery(
-    db: &CatalogStore,
+    db: &Database,
     row: &JournalRow,
     src_obs: Option<&EntityObservation>,
     src_root: Option<&Path>,
@@ -1027,7 +1027,7 @@ fn parse_d9_recovery_meta(error_message: Option<&str>) -> Option<serde_json::Val
 /// `retention_history` row whose event ID, kind, storage/held path, and content digest
 /// match the journal entry and `d9_recovery` metadata.
 fn verify_d9_source_retained(
-    db: &CatalogStore,
+    db: &Database,
     row: &JournalRow,
     op: JournalOpType,
 ) -> DbResult<Result<(), String>> {
@@ -1609,7 +1609,7 @@ fn check_copy_commit_preconditions(
 }
 
 fn apply_finalize_move_commit(
-    db: &CatalogStore,
+    db: &Database,
     host_id: &str,
     identity_req: IdentityRequirement,
     row: &JournalRow,
@@ -1735,7 +1735,7 @@ fn apply_finalize_move_commit(
 }
 
 fn apply_finalize_copy_commit(
-    db: &CatalogStore,
+    db: &Database,
     host_id: &str,
     identity_req: IdentityRequirement,
     row: &JournalRow,
@@ -1875,7 +1875,7 @@ fn apply_finalize_copy_commit(
 }
 
 fn apply_terminal_transition(
-    db: &CatalogStore,
+    db: &Database,
     host_id: &str,
     identity_req: IdentityRequirement,
     row: &JournalRow,
@@ -1939,7 +1939,7 @@ fn apply_terminal_transition(
     Ok((action, target_state.as_str().to_string(), reason.to_string()))
 }
 
-impl CatalogStore {
+impl Database {
     /// Evaluate whether this catalog has a clean, consistent journal suitable for
     /// migration/cutover handoff (#73 / #74).
     ///
@@ -2415,10 +2415,10 @@ mod tests {
         }
     }
 
-    fn seed_env() -> (tempfile::TempDir, CatalogStore, PathBuf, PathBuf) {
+    fn seed_env() -> (tempfile::TempDir, Database, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("catalog.db");
-        let db = CatalogStore::create_new(&db_path).unwrap();
+        let db = Database::create_new(&db_path).unwrap();
         db.upsert_host("h1", "MainPC", "windows").unwrap();
 
         let src_root = dir.path().join("src_hot");
@@ -2440,7 +2440,7 @@ mod tests {
     }
 
     fn seed_file_record(
-        db: &CatalogStore,
+        db: &Database,
         storage_id: &str,
         rel_path: &str,
         bytes: &[u8],
@@ -2483,7 +2483,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn insert_open_journal(
-        db: &CatalogStore,
+        db: &Database,
         op_type: JournalOpType,
         state: JournalState,
         aid: Option<i64>,
@@ -2536,7 +2536,7 @@ mod tests {
         drop(db);
 
         // Reopen DB (simulating fresh process after crash without cleanup).
-        let db2 = CatalogStore::open(&dir.path().join("catalog.db")).unwrap();
+        let db2 = Database::open(&dir.path().join("catalog.db")).unwrap();
         assert!(!db2.check_migration_readiness().unwrap().ready);
 
         // dry-run must NOT mutate DB or mount_probe.
@@ -2799,7 +2799,7 @@ mod tests {
 
         let db_path = dir.path().join("catalog.db");
         let hook = |entry_id: i64| {
-            let other = CatalogStore::open(&db_path).unwrap();
+            let other = Database::open(&db_path).unwrap();
             other
                 .update_journal_state(entry_id, JournalState::Failed, None, Some("concurrently finalized"))
                 .unwrap();
@@ -3231,7 +3231,7 @@ mod tests {
 
         let db_path = dir.path().join("catalog.db");
         let hook = |entry_id: i64| {
-            let other = CatalogStore::open(&db_path).unwrap();
+            let other = Database::open(&db_path).unwrap();
             other
                 .conn()
                 .execute(
@@ -3399,7 +3399,7 @@ mod tests {
         let db_path = dir.path().join("catalog.db");
         let hook_sup = move |id: i64| {
             if id == j_sup {
-                let other = CatalogStore::open(&db_path).unwrap();
+                let other = Database::open(&db_path).unwrap();
                 other
                     .conn()
                     .execute(
@@ -3570,7 +3570,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn insert_open_journal_with_msg(
-        db: &CatalogStore,
+        db: &Database,
         op_type: JournalOpType,
         state: JournalState,
         aid: Option<i64>,
@@ -3602,7 +3602,7 @@ mod tests {
     }
 
     fn seed_retained_via_d9(
-        db: &CatalogStore,
+        db: &Database,
         file_id: i64,
         kind: RetentionKind,
         held_rel_path: &str,
@@ -3725,8 +3725,8 @@ mod tests {
         drop(db);
 
         let db_path = dir.path().join("catalog.db");
-        let conn1 = CatalogStore::open(&db_path).unwrap();
-        let conn2 = CatalogStore::open(&db_path).unwrap();
+        let conn1 = Database::open(&db_path).unwrap();
+        let conn2 = Database::open(&db_path).unwrap();
 
         // Recover with limit=2 first (partial recovery), then finish with conn2.
         let mut req_part = RecoverRequest::new("h1");
@@ -3801,7 +3801,7 @@ mod tests {
         assert!(!rep.readiness_after.ready);
     }
 
-    fn assert_d9_held(db: &CatalogStore, jid: i64) {
+    fn assert_d9_held(db: &Database, jid: i64) {
         let journal = || {
             db.conn()
                 .query_row(
@@ -3834,7 +3834,7 @@ mod tests {
         }
     }
 
-    fn assert_d9_rollback(db: &CatalogStore, jid: i64) {
+    fn assert_d9_rollback(db: &Database, jid: i64) {
         let mut req = RecoverRequest::new("h1");
         req.dry_run = false;
         let rep = db.recover_journal(&req).unwrap();
@@ -4103,7 +4103,7 @@ mod tests {
 
         let db_path = dir.path().join("catalog.db");
         let hook = |entry_id: i64| {
-            let other = CatalogStore::open(&db_path).unwrap();
+            let other = Database::open(&db_path).unwrap();
             other
                 .conn()
                 .execute(
@@ -4227,11 +4227,11 @@ mod tests {
         drop(db);
 
         let db_path = dir.path().join("catalog.db");
-        let conn1 = CatalogStore::open(&db_path).unwrap();
+        let conn1 = Database::open(&db_path).unwrap();
         let conn2_action = std::cell::RefCell::new(None);
         let hook = |entry_id: i64| {
             if entry_id == jid {
-                let conn2 = CatalogStore::open(&db_path).unwrap();
+                let conn2 = Database::open(&db_path).unwrap();
                 let mut req2 = RecoverRequest::new("h1");
                 req2.dry_run = false;
                 let rep2 = conn2.recover_journal(&req2).unwrap();

@@ -30,11 +30,11 @@ impl ScanIndex {
     }
 }
 
-impl Catalog {
+impl Database {
     pub fn load_scan_index(&self, storage_id: &str) -> DbResult<ScanIndex> {
         // Read in rowid order within this storage, then sort the offsets
         // in place. Ordering by path in SQLite can cause random table reads.
-        let mut stmt = self.inner.conn.prepare(
+        let mut stmt = self.conn.prepare(
             "SELECT id, rel_path, byte_size, mtime_ns, content_id IS NOT NULL
              FROM files
              WHERE storage_key = (SELECT storage_key FROM storage_config WHERE id=?1) AND presence = 'present'

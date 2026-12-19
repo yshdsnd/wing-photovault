@@ -91,7 +91,7 @@ root='{}'
 
 #[test]
 fn cutover_phase_controls_read_and_write_across_connections() {
-    use wing_photovault_db::repo::cutover::{identity, Phase, Record};
+    use wing_photovault_db::cutover::{identity, Phase, Record};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let src = root.join("old");
@@ -130,8 +130,14 @@ fn cutover_phase_controls_read_and_write_across_connections() {
                 [data, digest],
             )
             .unwrap();
-        let reader = Database::open_read_only(&dst);
-        assert_eq!(reader.is_ok(), record.active() == dst);
+        for reader in [Database::open_read_only(&dst), Database::open_preview(&dst)] {
+            assert_eq!(reader.is_ok(), record.active() == dst);
+            if let Ok(db) = reader {
+                let generation = db.catalog_generation().unwrap();
+                assert!(db.bump_catalog_generation().is_err());
+                assert_eq!(db.catalog_generation().unwrap(), generation);
+            }
+        }
         if !record.writable() {
             for ext in ["next-wal","next-shm","next-journal"] {
                 assert!(!root.join(ext).exists());

@@ -1,6 +1,6 @@
 //! The selector is written only by the independent cutover tool.
 //! Products consume the committed phase and never infer it from catalog contents.
-use super::{sidecar_path, FileIdentity};
+use crate::database::{sidecar_path, FileIdentity};
 use crate::error::{DbError, DbResult};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -97,12 +97,12 @@ fn gate_source(candidate: &Path) -> DbResult<Option<PathBuf>> {
     Ok(Some(src))
 }
 
-pub(super) fn require_write_permission(path: &Path, conn: &Connection) -> DbResult<()> {
+pub(crate) fn require_write_permission(path: &Path, conn: &Connection) -> DbResult<()> {
     require_permission(path, conn, true).map(drop)
 }
 
 /// Returns whether a live connection is allowed. Otherwise use a closed snapshot.
-pub(super) fn require_permission(path: &Path, conn: &Connection, write: bool) -> DbResult<bool> {
+pub(crate) fn require_permission(path: &Path, conn: &Connection, write: bool) -> DbResult<bool> {
     let candidate = fs::canonicalize(path)?;
     let Some(src) = gate_source(&candidate)? else {
         // Conversion always preserves source_migrations. A lost gate must never

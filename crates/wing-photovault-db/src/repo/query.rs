@@ -19,7 +19,7 @@ use crate::model::{
 use crate::repo::assets::bump_catalog_generation;
 use crate::repo::schema::read_and_validate_catalog_generation;
 use crate::repo::time::{format_utc_ns, now_utc_ns, parse_rfc3339_utc_input};
-use crate::repo::CatalogStore;
+use crate::Database;
 
 const FIND_PROBE_ASSETS: i64 = 2048;
 
@@ -89,7 +89,7 @@ fn resolve_storage_key_opt(conn: &rusqlite::Connection, storage_id: &str) -> DbR
     .map_err(Into::into)
 }
 
-impl CatalogStore {
+impl Database {
     /// Return all matching rows for `filter` (convenience wrapper around `find_page`).
     pub fn find(&self, filter: &FindFilter) -> DbResult<Vec<FindRow>> {
         Ok(self.find_page(filter)?.items)
@@ -675,14 +675,13 @@ impl CatalogStore {
     /// single-pass scan over `files` and `contents`, writing `summary_cache.computed_at` directly
     /// as `i64` UTC nanoseconds.
     ///
-    /// Intentional observation difference from v10:
     /// - Storage `root_path`, `status`, and `last_seen_at` are host-scoped via `storage_mounts`
     ///   and `mount_probe` (`retired = 1` -> `"retired"`, no probe -> `"unobserved"`).
     /// - Never falls back to `legacy_location.root_path`.
     pub fn refresh_standard_summaries(
         &self,
-        host_id: Option<&str>,
     ) -> DbResult<(StatusReport, StorageCoverageReport, StatsReport)> {
+        let host_id = self.host.as_deref();
         let (gen, reports) = {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
             let gen = read_and_validate_catalog_generation(&tx)?;
@@ -703,7 +702,8 @@ impl CatalogStore {
         Ok(reports)
     }
 
-    pub fn status(&self, host_id: Option<&str>) -> DbResult<StatusReport> {
+    pub fn status(&self) -> DbResult<StatusReport> {
+        let host_id = self.host.as_deref();
         if let Some(mut cached) = self.read_summary_cache::<StatusReport>("status")? {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
             let live = self.load_storage_stats_in_tx(&tx, host_id, false)?;
@@ -722,7 +722,8 @@ impl CatalogStore {
         self.storage_coverage_matrix_uncached_in_tx(&tx)
     }
 
-    pub fn stats(&self, host_id: Option<&str>) -> DbResult<StatsReport> {
+    pub fn stats(&self) -> DbResult<StatsReport> {
+        let host_id = self.host.as_deref();
         if let Some(mut cached) = self.read_summary_cache::<StatsReport>("stats:default")? {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
             let live = self.load_storage_stats_in_tx(&tx, host_id, false)?;
@@ -735,13 +736,10 @@ impl CatalogStore {
         self.stats_filtered_uncached_in_tx(&tx, &StatsFilter::default(), host_id)
     }
 
-    pub fn stats_filtered(
-        &self,
-        filter: &StatsFilter,
-        host_id: Option<&str>,
-    ) -> DbResult<StatsReport> {
+    pub fn stats_filtered(&self, filter: &StatsFilter) -> DbResult<StatsReport> {
+        let host_id = self.host.as_deref();
         if filter.is_default() {
-            return self.stats(host_id);
+            return self.stats();
         }
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
         self.stats_filtered_uncached_in_tx(&tx, filter, host_id)
@@ -1583,7 +1581,7 @@ mod tests {
     use wing_photovault_core::model::ExtractedMetadata;
 
     fn seed_storage(
-        db: &CatalogStore,
+        db: &Database,
         id: &str,
         tier: &str,
         priority: i32,
@@ -1602,11 +1600,11 @@ mod tests {
 
     #[test]
     fn status_and_stats_keep_v10_id_order_even_with_an_old_cache() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         seed_storage(&db, "z", "hot", 100, None);
         seed_storage(&db, "a", "warm", 1, None);
-        let mut status = db.status(None).unwrap();
-        let mut stats = db.stats(None).unwrap();
+        let mut status = db.status().unwrap();
+        let mut stats = db.stats().unwrap();
         assert_eq!(status.storages[0].storage_id, "a");
         assert_eq!(stats.by_storage[0].storage_id, "a");
         status.storages.reverse();
@@ -1614,13 +1612,13 @@ mod tests {
         let gen = db.catalog_generation().unwrap();
         assert!(db.write_summary_cache("status", gen, &status).unwrap());
         assert!(db.write_summary_cache("stats:default", gen, &stats).unwrap());
-        assert_eq!(db.status(None).unwrap().storages[0].storage_id, "a");
-        assert_eq!(db.stats(None).unwrap().by_storage[0].storage_id, "a");
+        assert_eq!(db.status().unwrap().storages[0].storage_id, "a");
+        assert_eq!(db.stats().unwrap().by_storage[0].storage_id, "a");
     }
 
     #[test]
     fn equipment_reports_keep_top_thirty_after_grouping() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         db.conn().execute_batch(
             "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<35)
              INSERT INTO assets(public_id,camera_model,lens_model,created_at,updated_at)
@@ -1628,7 +1626,7 @@ mod tests {
         ).unwrap();
         for split_extenders in [false, true] {
             let filter = StatsFilter { split_extenders, ..Default::default() };
-            let stats = db.stats_filtered(&filter, None).unwrap();
+            let stats = db.stats_filtered(&filter).unwrap();
             assert_eq!(stats.by_camera.len(), 30);
             assert_eq!(stats.by_lens.len(), 30);
             assert_eq!(stats.by_camera[0].label, "camera35");
@@ -1637,7 +1635,7 @@ mod tests {
     }
 
     fn seed_content_and_file(
-        db: &CatalogStore,
+        db: &Database,
         sk: i64,
         hash_hex: &str,
         rel_path: &str,
@@ -1668,7 +1666,7 @@ mod tests {
 
     #[test]
     fn b10_5_six_find_conditions_keyset_cursors_standard_3_summaries_and_100_pin_updates() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk_hot = seed_storage(&db, "hot_1", "hot", 100, Some("local-pc"));
         let sk_bak1 = seed_storage(&db, "bak_1", "backup", 10, Some("nas-a"));
         let sk_bak2 = seed_storage(&db, "bak_2", "backup", 5, Some("usb-b"));
@@ -1822,7 +1820,7 @@ mod tests {
         assert!(st_page.items.iter().all(|r| r.storage_id == "bak_2"));
 
         // Standard 3 summaries + cache verification (NO temp triggers; computed_at MUST be SQLite INTEGER).
-        let (st_rep, cov_rep, stats_rep) = db.refresh_standard_summaries(None).unwrap();
+        let (st_rep, cov_rep, stats_rep) = db.refresh_standard_summaries().unwrap();
         assert_eq!(st_rep.schema_version, 11);
         assert_eq!(st_rep.total_assets, 120);
         assert_eq!(st_rep.total_contents, 120);
@@ -1835,7 +1833,7 @@ mod tests {
 
         // Cached reads match refreshed reports identically.
         assert_eq!(
-            serde_json::to_value(db.status(None).unwrap()).unwrap(),
+            serde_json::to_value(db.status().unwrap()).unwrap(),
             serde_json::to_value(&st_rep).unwrap()
         );
         assert_eq!(
@@ -1843,7 +1841,7 @@ mod tests {
             serde_json::to_value(&cov_rep).unwrap()
         );
         assert_eq!(
-            serde_json::to_value(db.stats(None).unwrap()).unwrap(),
+            serde_json::to_value(db.stats().unwrap()).unwrap(),
             serde_json::to_value(&stats_rep).unwrap()
         );
 
@@ -1887,13 +1885,13 @@ mod tests {
 
     #[test]
     fn cache_invalidates_on_override_and_membership_change_and_host_observation_is_explicit() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1", "hot", 100, Some("pc-1"));
         let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
         let a2 = db.create_asset(&CreateAssetInput::default()).unwrap();
         let (c1, _) = seed_content_and_file(&db, sk, "inv1111", "2026/inv.jpg", a1.id, "jpg", 500);
 
-        db.refresh_standard_summaries(None).unwrap();
+        db.refresh_standard_summaries().unwrap();
         assert!(db.read_summary_cache::<StatsReport>("stats:default").unwrap().is_some());
 
         // 1. Metadata override invalidates summary_cache and updates stats camera bucket.
@@ -1904,20 +1902,20 @@ mod tests {
         )
         .unwrap();
         assert!(db.read_summary_cache::<StatsReport>("stats:default").unwrap().is_none());
-        let stats_after_override = db.stats(None).unwrap();
+        let stats_after_override = db.stats().unwrap();
         assert!(stats_after_override
             .by_camera
             .iter()
             .any(|b| b.label == "Leica M11" && b.count == 1));
 
         // 2. Refresh cache again, then move content c1 -> a2: cache invalidates!
-        db.refresh_standard_summaries(None).unwrap();
+        db.refresh_standard_summaries().unwrap();
         assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_some());
         db.assign_content_to_asset(c1, a2.id).unwrap();
         assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_none());
 
         // 3. Rating / pick_status / favorite validation & invalidation.
-        db.refresh_standard_summaries(None).unwrap();
+        db.refresh_standard_summaries().unwrap();
         assert!(db.set_asset_rating(a1.id, 6).is_err());
         assert!(db.set_asset_pick_status(a1.id, "starred").is_err());
         assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_some());
@@ -1929,8 +1927,9 @@ mod tests {
         // 4. Intentional host-scoped observation status: unobserved by default,
         //    never falling back to legacy_location.root_path, and live mount_probe updates
         //    reflect immediately even when summary_cache is warm.
-        db.refresh_standard_summaries(None).unwrap();
-        let status_unobs = db.status(Some("host-a")).unwrap();
+        db.refresh_standard_summaries().unwrap();
+        let db = db.with_host("host-a");
+        let status_unobs = db.status().unwrap();
         assert_eq!(status_unobs.storages[0].status, "unobserved");
         assert_eq!(status_unobs.storages[0].root_path, "");
         assert_eq!(status_unobs.storages[0].last_seen_at, None);
@@ -1957,18 +1956,20 @@ mod tests {
             )
             .unwrap();
         // Warm cache still hits while reporting host-a's live observation!
-        let status_host_a = db.status(Some("host-a")).unwrap();
+        let db = db.with_host("host-a");
+        let status_host_a = db.status().unwrap();
         assert_eq!(status_host_a.storages[0].status, "online");
         assert_eq!(status_host_a.storages[0].root_path, "D:/Photos");
         assert!(status_host_a.storages[0].last_seen_at.is_some());
-        let status_host_b = db.status(Some("host-b")).unwrap();
+        let db = db.with_host("host-b");
+        let status_host_b = db.status().unwrap();
         assert_eq!(status_host_b.storages[0].status, "unobserved");
         assert_eq!(status_host_b.storages[0].root_path, "");
     }
 
     #[test]
     fn review_p1_added_since_and_updated_since_keyset_pagination_matches_unbounded_with_equal_timestamps() {
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1", "hot", 100, Some("pc-1"));
 
         // 3 files with NULL captured_at and identical created_at/updated_at = 1000 ns,
@@ -2051,7 +2052,7 @@ mod tests {
         use wing_photovault_core::config::StorageConfig;
         use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier};
 
-        let db = CatalogStore::create_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
         let cfg_a = StorageConfig {
             id: "hot_a".into(),
             root: PathBuf::from("C:/Photos/A"),
@@ -2073,10 +2074,10 @@ mod tests {
         seed_content_and_file(&db, sk_a, "p2hash1", "2026/a.jpg", a.id, "jpg", 500);
 
         // Warm all 3 standard summaries.
-        db.refresh_standard_summaries(None).unwrap();
-        assert_eq!(db.status(None).unwrap().storages.len(), 1);
+        db.refresh_standard_summaries().unwrap();
+        assert_eq!(db.status().unwrap().storages.len(), 1);
         assert_eq!(db.storage_coverage_matrix().unwrap().storages.len(), 1);
-        assert_eq!(db.stats(None).unwrap().by_storage.len(), 1);
+        assert_eq!(db.stats().unwrap().by_storage.len(), 1);
 
         // 1. Adding storage B via upsert_storage_config MUST invalidate summary_cache!
         let mut cfg_b = cfg_a.clone();
@@ -2084,13 +2085,13 @@ mod tests {
         cfg_b.root = PathBuf::from("C:/Photos/B");
         db.upsert_storage_config(&cfg_b, false).unwrap();
         assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_none());
-        assert_eq!(db.status(None).unwrap().storages.len(), 2);
+        assert_eq!(db.status().unwrap().storages.len(), 2);
         assert_eq!(db.storage_coverage_matrix().unwrap().storages.len(), 2);
-        assert_eq!(db.stats(None).unwrap().by_storage.len(), 2);
+        assert_eq!(db.stats().unwrap().by_storage.len(), 2);
 
         // 2. Warm again, then change B's tier to Backup via upsert_storage_config:
         //    all 3 summaries MUST invalidate and match fresh recomputation!
-        db.refresh_standard_summaries(None).unwrap();
+        db.refresh_standard_summaries().unwrap();
         cfg_b.tier = StorageTier::Backup;
         cfg_b.backup_mode = BackupMode::Managed;
         cfg_b.failure_domain = Some("nas".into());
@@ -2098,11 +2099,11 @@ mod tests {
         assert!(db.read_summary_cache::<StorageCoverageReport>("coverage").unwrap().is_none());
 
         let (st_now, cov_now, stats_now) = (
-            db.status(None).unwrap(),
+            db.status().unwrap(),
             db.storage_coverage_matrix().unwrap(),
-            db.stats(None).unwrap(),
+            db.stats().unwrap(),
         );
-        let refreshed = db.refresh_standard_summaries(None).unwrap();
+        let refreshed = db.refresh_standard_summaries().unwrap();
         assert_eq!(
             serde_json::to_value((&st_now, &cov_now, &stats_now)).unwrap(),
             serde_json::to_value(&refreshed).unwrap()

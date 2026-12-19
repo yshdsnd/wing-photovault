@@ -101,7 +101,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
     let config_bytes = std::fs::read(config_path)?;
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
-    let mut db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
     db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
     let allowed_exts = cfg.normalized_extensions();
 
@@ -155,7 +155,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             VolumeCheck::Unconstrained { detected } => {
                 if let Some(vid) = detected {
                     db.upsert_storage(storage, &cfg.host.id, StorageStatus::Online)?;
-                    db.set_storage_volume_id(&storage.id, &vid)?;
+                    db.register_storage_volume_id(&storage.id, &vid)?;
                 }
             }
             VolumeCheck::MissingMarker { expected } => {
@@ -452,10 +452,9 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                             processed_since_cooldown += 1;
 
                             if batch_inputs.len() >= batch_size {
-                                let (added, updated) =
-                                    db.upsert_scanned_batch(&batch_inputs, scan_run_id)?;
-                                summary.files_added += added;
-                                summary.files_updated += updated;
+                                let report = db.upsert_scanned_batch(&batch_inputs, scan_run_id)?;
+                                summary.files_added += report.added;
+                                summary.files_updated += report.updated;
                                 batch_inputs.clear();
                             }
                         }
@@ -481,10 +480,9 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
 
                     if cooldown_enabled && processed_since_cooldown >= cooldown_every {
                         if !batch_inputs.is_empty() {
-                            let (added, updated) =
-                                db.upsert_scanned_batch(&batch_inputs, scan_run_id)?;
-                            summary.files_added += added;
-                            summary.files_updated += updated;
+                            let report = db.upsert_scanned_batch(&batch_inputs, scan_run_id)?;
+                            summary.files_added += report.added;
+                            summary.files_updated += report.updated;
                             batch_inputs.clear();
                         }
                         if !unchanged_batch.is_empty() {
@@ -518,9 +516,9 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                     db.touch_unchanged_files(&unchanged_batch, scan_run_id)?;
                 }
                 if !batch_inputs.is_empty() {
-                    let (added, updated) = db.upsert_scanned_batch(&batch_inputs, scan_run_id)?;
-                    summary.files_added += added;
-                    summary.files_updated += updated;
+                    let report = db.upsert_scanned_batch(&batch_inputs, scan_run_id)?;
+                    summary.files_added += report.added;
+                    summary.files_updated += report.updated;
                 }
                 Ok(())
             })();
@@ -542,7 +540,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             continue;
         }
         if !truncated_by_max_files.load(Ordering::Acquire) {
-            use wing_photovault_db::repo::{IdentityRequirement, StoragePolicy};
+            use wing_photovault_db::{IdentityRequirement, StoragePolicy};
             anyhow::ensure!(std::fs::read(config_path)? == config_bytes, "configuration changed during scan");
             let live = db.verify_live_for_operation(
                 &storage.id, &cfg.host.id, StoragePolicy::ReadSource,

@@ -209,7 +209,7 @@ pub(crate) fn cmd_import_manifest(
 
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
-    let mut db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
     db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
 
     let (mut reader, total_bytes): (Box<dyn BufRead>, u64) = if input_path == Path::new("-") {
@@ -336,9 +336,9 @@ pub(crate) fn cmd_import_manifest(
         entry.push(input);
         if entry.len() >= batch_size {
             let to_flush = std::mem::take(entry);
-            let (added, updated) = db.upsert_scanned_batch(&to_flush, run_id)?;
-            total_added += added;
-            total_updated += updated;
+            let report = db.upsert_scanned_batch(&to_flush, run_id)?;
+            total_added += report.added;
+            total_updated += report.updated;
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let rate = (total_read as f64 / elapsed) as u64;
             pb.set_position(bytes_read.min(total_bytes));
@@ -355,9 +355,9 @@ pub(crate) fn cmd_import_manifest(
     for (storage_id, items) in batches {
         let run_id = *scan_runs.get(&storage_id).unwrap();
         if !items.is_empty() {
-            let (added, updated) = db.upsert_scanned_batch(&items, run_id)?;
-            total_added += added;
-            total_updated += updated;
+            let report = db.upsert_scanned_batch(&items, run_id)?;
+            total_added += report.added;
+            total_updated += report.updated;
         }
         pb.set_message(format!(
             "pairing RAW+JPEG & sidecars for [{storage_id}] ({total_read} recs)..."
@@ -430,5 +430,3 @@ pub(crate) fn cmd_import_manifest(
     }
     Ok(())
 }
-
-

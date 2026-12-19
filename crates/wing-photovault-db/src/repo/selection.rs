@@ -1,6 +1,6 @@
 use super::*;
 
-impl Catalog {
+impl Database {
     #[allow(clippy::too_many_arguments)]
     pub fn select_sync_backup_candidates_filtered(
         &self,
@@ -86,7 +86,7 @@ impl Catalog {
               END ASC, f.id ASC",
         );
 
-        let mut stmt = self.inner.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
             let mk_str: String = r.get(12)?;
             let media_kind = match mk_str.as_str() {
@@ -199,7 +199,7 @@ impl Catalog {
             }
         }
 
-        let mut stmt = self.inner.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
             let mk_str: String = r.get(12)?;
             let media_kind = match mk_str.as_str() {
@@ -297,7 +297,7 @@ impl Catalog {
             }
         }
 
-        let mut stmt = self.inner.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
             let algo_str: String = r.get(7)?;
             let hash_algo = match algo_str.as_str() {
@@ -329,7 +329,7 @@ impl Catalog {
             return Ok(0);
         }
         let now = now_utc_ns()?;
-        let tx = self.inner.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         let mut updated = 0u64;
         {
             let mut stmt = tx.prepare_cached(
@@ -362,7 +362,7 @@ impl Catalog {
             })
             .filter(|p| !p.is_empty());
 
-        let mut stmt = self.inner.conn.prepare(
+        let mut stmt = self.conn.prepare(
             "WITH conflict_paths AS (
                  SELECT rel_path
                  FROM files
@@ -464,7 +464,7 @@ impl Catalog {
             })
             .filter(|p| !p.is_empty());
 
-        let mut stmt = self.inner.conn.prepare(
+        let mut stmt = self.conn.prepare(
             "WITH conflict_paths AS (
                  SELECT rel_path
                  FROM files
@@ -556,7 +556,7 @@ impl Catalog {
         storage_id: &str,
         rel_path: &str,
     ) -> DbResult<Option<ConflictFileDetail>> {
-        self.inner.conn
+        self.conn
             .query_row(
                 "SELECT f.id, f.asset_id, f.content_id, (SELECT id FROM storage_config WHERE storage_key=f.storage_key), f.rel_path,
                         f.role, f.presence, f.byte_size, f.mtime_ns,
@@ -595,7 +595,7 @@ impl Catalog {
         &self,
         content_id: i64,
     ) -> DbResult<Vec<BackupCopyLocation>> {
-        let mut stmt = self.inner.conn.prepare(
+        let mut stmt = self.conn.prepare(
             "SELECT f.id, (SELECT id FROM storage_config WHERE storage_key=f.storage_key), f.rel_path, f.byte_size
              FROM files f
              JOIN storage_config s ON s.storage_key = f.storage_key
@@ -657,7 +657,6 @@ impl Catalog {
         for &fid in file_ids {
             let sql = format!("{base_select} WHERE f.id = ?1");
             if let Some(row) = self
-                .inner
                 .conn
                 .query_row(&sql, params![fid], map_row)
                 .optional()?
@@ -678,7 +677,7 @@ impl Catalog {
                 binds.push(st.to_string().into());
             }
             sql.push_str(" ORDER BY (SELECT id FROM storage_config WHERE storage_key=f.storage_key) ASC, f.rel_path ASC");
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(binds), map_row)?;
             for row in rows {
                 let r = row?;
@@ -693,7 +692,7 @@ impl Catalog {
             let sql = format!(
                 "{base_select} WHERE (SELECT id FROM storage_config WHERE storage_key=f.storage_key) = ?1 AND (f.rel_path = ?2 OR LOWER(f.rel_path) = LOWER(?2))"
             );
-            let mut stmt = self.inner.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(params![st, norm_rel], map_row)?;
             for row in rows {
                 let r = row?;
@@ -778,7 +777,7 @@ impl Catalog {
 
         sql.push_str(" ORDER BY COALESCE(a.captured_at, '9999') ASC, f.rel_path ASC, f.id ASC");
 
-        let mut stmt = self.inner.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
             let rel_path: String = r.get(4)?;
             let folder = extract_event_folder(&rel_path);
@@ -817,7 +816,7 @@ impl Catalog {
         let mut seen_file_ids: HashSet<i64> = HashSet::new();
         let mut results: Vec<CopyCandidateRow> = Vec::new();
 
-        let mut query_by_file_id = self.inner.conn.prepare(
+        let mut query_by_file_id = self.conn.prepare(
             "SELECT f.id, f.asset_id, f.content_id, (SELECT id FROM storage_config WHERE storage_key=f.storage_key), s.tier,
                     f.rel_path, f.role, COALESCE(c.format, f.ext), f.byte_size,
                     COALESCE(c.hash_algo, 'blake3'), c.hash_hex
@@ -826,7 +825,7 @@ impl Catalog {
              LEFT JOIN contents c ON c.id = f.content_id
              WHERE f.id = ?1 AND f.presence = 'present'",
         )?;
-        let mut query_by_asset_id = self.inner.conn.prepare(
+        let mut query_by_asset_id = self.conn.prepare(
             "SELECT f.id, f.asset_id, f.content_id, (SELECT id FROM storage_config WHERE storage_key=f.storage_key), s.tier,
                     f.rel_path, f.role, COALESCE(c.format, f.ext), f.byte_size,
                     COALESCE(c.hash_algo, 'blake3'), c.hash_hex

@@ -4,7 +4,7 @@
 
 ## 接続と呼出先
 
-CLI の Database は repo/product の Catalog。以下の「読取」は open_product_read_only または単独照会用の open_preview、「更新」は V11Database::open を指す。通常起動は既存ファイルに限定する。判定指標は user_version、schema_migrations、catalog_meta.schema_version。必須 DDL も照合する。v10 は wingpv-migrate を案内して停止し、試作 1003、未知世代、指標不一致、空・破損 DB も拒否する。
+CLI は `wing_photovault_db::Database` を使う。以下の「読取」は `Database::open_read_only` またはプレビュー用の `Database::open_preview`、「更新」は `Database::open` を指す。接続と初期化は [database.rs](../../../crates/wing-photovault-db/src/database.rs) に集約している。通常起動は既存ファイルに限定する。判定指標は user_version、schema_migrations、catalog_meta.schema_version。必須 DDL も照合する。v10 は wingpv-migrate を案内して停止し、試作 1003、未知世代、指標不一致、空・破損 DB も拒否する。
 
 変換後の候補には [切替記録](d11b-cutover.md) が必要。設定の db_path を候補へ明示的に向ける。Prepared と RolledBack は候補を拒否し、ReadOnly と Checked は独立した閉じた候補を immutable で開く。Writable で初めて更新できる。記録の参照先・実体識別・ゲートを照合する。旧設定から候補への自動転送は行わない。
 
@@ -21,7 +21,7 @@ CLI の Database は repo/product の Catalog。以下の「読取」は open_pr
 | benchmark | ディレクトリ検査は DB 不使用。--db-scale は専用一時 DB に create_new | wingpv --format json benchmark --db-scale 20 |
 | Mini UI の設定、通常実行、プレビュー、バックグラウンド check | 設定編集は TOML のみ。runner と check_model が --mini-ui-protocol=1 付きで CLI を起動。実行中の設定保存を止め、設定内容や実行ファイルのパス変更時に確認を無効化。古い check 応答は破棄 | Mini UI の stats_args_parse_and_execute、verifies_two_step_preview_key、d12 の CLI 入口 |
 
-通常依存は cargo tree -e normal で各パッケージを確認する。CLI から core と db、Mini UI と Agent から core を使う。旧 Database と migrations はテストまたは旧比較用の明示的な legacy-benchmarks feature だけでコンパイルする。旧 B 系の該当 example は --features legacy-benchmarks を付け、製品のビルドでは指定しない。独立ツールの検査と製品の接続許可は分離する。
+通常依存は cargo tree -e normal で各パッケージを確認する。CLI から core と db、Mini UI と Agent から core を使う。独立ツールの検査と製品の接続許可は分離する。
 
 ## 検証と制約
 

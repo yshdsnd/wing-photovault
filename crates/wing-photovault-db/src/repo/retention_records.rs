@@ -96,7 +96,7 @@ fn finish(tx: Transaction<'_>, journal: Option<i64>) -> DbResult<()> {
     Ok(())
 }
 
-impl Catalog {
+impl Database {
     fn display_held_path(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
         // A migrated absolute path is historical evidence, not a mount.
         // Only the non-mutating list commands may display it without a mount.
@@ -108,7 +108,7 @@ impl Catalog {
     }
 
     fn held_path(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
-        let root:String=self.inner.conn.query_row("SELECT m.root_path FROM storage_mounts m JOIN storage_config s USING(storage_key) WHERE s.id=?1 AND (?2 IS NULL OR m.host_id=?2) GROUP BY m.storage_key HAVING count(*)=1",params![r.get::<_,String>(4)?,self.host],|row|row.get(0))?;
+        let root:String=self.conn.query_row("SELECT m.root_path FROM storage_mounts m JOIN storage_config s USING(storage_key) WHERE s.id=?1 AND (?2 IS NULL OR m.host_id=?2) GROUP BY m.storage_key HAVING count(*)=1",params![r.get::<_,String>(4)?,self.host],|row|row.get(0))?;
         let held: String = r.get(7)?;
         if Path::new(&held).is_absolute() {
             return Ok(held);
@@ -118,13 +118,12 @@ impl Catalog {
         Ok(Path::new(&root).join(held).to_string_lossy().into_owned())
     }
     fn history(&self, kind: Kind, id: i64) -> DbResult<RetentionHistoryRow> {
-        self.inner
-            .get_retention_history_by_legacy_id(kind, id)?
+        self.get_retention_history_by_legacy_id(kind, id)?
             .filter(|h| h.outcome.is_none())
             .ok_or_else(missing)
     }
     pub fn commit_quarantine_record(&mut self, input: &QuarantineRecordInput) -> DbResult<i64> {
-        let tx = self.inner.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         let id = begin(
             self.host.as_deref(),
             &tx,
@@ -161,7 +160,7 @@ impl Catalog {
         let prior = previous
             .map(|id| self.history(Kind::Quarantine, id))
             .transpose()?;
-        let tx = self.inner.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         let input = QuarantineRecordInput {
             file_id: x.file_id,
             asset_id: x.asset_id,
@@ -207,7 +206,7 @@ impl Catalog {
         journal: Option<i64>,
     ) -> DbResult<i64> {
         let h = self.history(Kind::Trash, id)?;
-        let tx = self.inner.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         close_retention_event_in_tx(&tx, h.event_id, Outcome::Quarantined, now_utc_ns()?)?;
         let x = QuarantineRecordInput {
             file_id: h.source_file.ok_or_else(missing)?,
@@ -237,7 +236,7 @@ impl Catalog {
         journal: Option<i64>,
     ) -> DbResult<(u64, u64)> {
         let h = self.history(Kind::Trash, id)?;
-        let tx = self.inner.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         close_retention_event_in_tx(&tx, h.event_id, Outcome::Deleted, now_utc_ns()?)?;
         tx.execute("UPDATE files SET role='deleted' WHERE id=?1 AND content_id=?2 AND role='trashed' AND presence='missing'",params![h.source_file,h.source_content])?;
         finish(tx, journal)?;
@@ -267,11 +266,8 @@ impl Catalog {
         journal: Option<i64>,
     ) -> DbResult<Option<i64>> {
         let h = self.history(kind, id)?;
-        let active = self
-            .inner
-            .get_active_retention(h.event_id)?
-            .ok_or_else(missing)?;
-        let tx = self.inner.conn.transaction()?;
+        let active = self.get_active_retention(h.event_id)?.ok_or_else(missing)?;
+        let tx = self.conn.transaction()?;
         let now = now_utc_ns()?;
         let fid = apply_restore_files_update(
             &tx,
@@ -293,9 +289,9 @@ impl Catalog {
     }
 }
 
-impl Catalog {
+impl Database {
     pub fn get_quarantine_record(&self, record_id: i64) -> DbResult<Option<QuarantineRecordRow>> {
-        self.inner.conn
+        self.conn
             .query_row(
                 "SELECT legacy_id,source_file,source_asset,source_content,storage,original_path,original_role,held_path,hash_algo,hash_hex,bytes,reason,coalesce(outcome,'quarantined'),entered,restored FROM retention_history WHERE kind='quarantine' AND legacy_id=?1",
                 params![record_id],
@@ -324,7 +320,7 @@ impl Catalog {
     }
 
     pub fn get_trash_record(&self, record_id: i64) -> DbResult<Option<TrashRecordRow>> {
-        self.inner.conn
+        self.conn
             .query_row(
                 "SELECT legacy_id,source_file,source_asset,source_content,storage,original_path,original_role,held_path,hash_algo,hash_hex,bytes,reason,last_copy,coalesce(outcome,'trashed'),entered,expires,restored,deleted FROM retention_history WHERE kind='trash' AND legacy_id=?1",
                 params![record_id],
@@ -401,7 +397,7 @@ impl Catalog {
                 binds.push((lim as i64).into());
             }
         }
-        let mut stmt = self.inner.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
             Ok(TrashRecordRow {
                 id: r.get(0)?,
@@ -471,7 +467,7 @@ impl Catalog {
                 binds.push((lim as i64).into());
             }
         }
-        let mut stmt = self.inner.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
             Ok(QuarantineRecordRow {
                 id: r.get(0)?,
@@ -503,7 +499,7 @@ impl Catalog {
     }
 
     pub fn trash_summary(&self, now_rfc3339: &str) -> DbResult<TrashSummary> {
-        self.inner.conn
+        self.conn
             .query_row(
                 "SELECT
                     COUNT(*),
@@ -635,5 +631,59 @@ fn apply_restore_files_update(
             )?;
             Ok(Some(tx.last_insert_rowid()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_quarantine_protects_missing_rows_and_display_does_not_grant_access() {
+        let mut db = Database::open_in_memory().unwrap().with_host("unmounted");
+        db.conn.execute_batch(
+            "INSERT INTO storage_config(storage_key,id,media_type,tier,created_at,updated_at,retired)
+             VALUES (1,'hot','ssd','hot',1,1,0);
+             INSERT INTO files(id,storage_key,rel_path,file_name,file_stem,ext,byte_size,mtime_ns,
+                               role,presence,created_at,updated_at)
+             VALUES (1,1,'a.jpg','a.jpg','a','.jpg',5,1,'deleted','missing',1,1),
+                    (2,1,'b.jpg','b.jpg','b','.jpg',5,1,'original','missing',1,1);"
+        ).unwrap();
+        let absolute = std::env::temp_dir().join("held.jpg");
+        for (kind, outcome) in [("quarantine", "trashed"), ("trash", "deleted")] {
+            db.conn.execute(
+                "INSERT INTO retention_history(kind,legacy_id,source_file,source_content,storage,original_path,
+                    original_role,held_path,last_copy,hash_algo,hash_hex,bytes,reason,entered,outcome)
+                 VALUES (?1,1,1,1,'hot','a.jpg','original',?2,0,'blake3','abc',5,'test',1,?3)",
+                params![kind,absolute.to_string_lossy(),outcome]
+            ).unwrap();
+        }
+        assert_eq!(
+            db.list_quarantine_for_display(false, None).unwrap()[0].quarantine_path,
+            absolute.to_string_lossy()
+        );
+        assert!(db.list_quarantine_records(false, None).is_err());
+        assert!(db.list_trash_records(false, false, "", None).is_err());
+        assert_eq!(
+            db.list_trash_for_display(false, false, "", None)
+                .unwrap()
+                .len(),
+            1
+        );
+        for dry_run in [true, false] {
+            let report = db
+                .prune_missing(&PruneMissingFilter::default(), dry_run)
+                .unwrap();
+            assert_eq!((report.matched_files, report.skipped_quarantined), (1, 1));
+            assert_eq!(report.deleted_files, u64::from(!dry_run));
+        }
+        assert!(db
+            .get_file_role_and_presence("hot", "a.jpg")
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_file_role_and_presence("hot", "b.jpg")
+            .unwrap()
+            .is_none());
     }
 }
