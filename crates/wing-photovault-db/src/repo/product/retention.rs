@@ -1,5 +1,5 @@
 use super::*;
-use crate::v11::{
+use crate::repo::{
     parse_rfc3339_utc_input,
     retention::{
         close_retention_event_in_tx, ensure_path_not_reserved_by_retained,
@@ -91,7 +91,7 @@ fn finish(tx: Transaction<'_>, journal: Option<i64>) -> DbResult<()> {
             now_utc_ns()?,
         )?;
     }
-    bump_v11_catalog_generation(&tx)?;
+    bump_catalog_generation(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -113,7 +113,7 @@ impl Catalog {
         if Path::new(&held).is_absolute() {
             return Ok(held);
         }
-        crate::v11::storage::validate_safe_rel_path(&held)
+        crate::repo::storage::validate_safe_rel_path(&held)
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         Ok(Path::new(&root).join(held).to_string_lossy().into_owned())
     }

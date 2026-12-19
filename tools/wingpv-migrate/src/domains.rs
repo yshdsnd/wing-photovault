@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use wing_photovault_db::v11::metadata::{CaptureOverrideValue, MetadataField, MetadataValue};
-use wing_photovault_db::v11::time::{
+use wing_photovault_db::repo::metadata::{CaptureOverrideValue, MetadataField, MetadataValue};
+use wing_photovault_db::repo::time::{
     extract_matching_exif_offset, format_utc_ns, is_valid_capture_timestamp,
     parse_optional_v10_management_timestamp, parse_strict_v10_management_timestamp,
     TimeFieldLocation,

@@ -1,8 +1,8 @@
-//! D10a: Schema v11 operation history (`journal_history`), live pending references
+//! D10a: Catalog operation history (`journal_history`), live pending references
 //! (`journal_pending`), and partial-index (`journal_open`) consistency verification.
 //!
 //! Design contract: `docs/development/schema-v11.md` §D10a/b, `docs/development/benchmarks/b9-journal.md`,
-//! and `docs/development/schema-v11.sql`.
+//! and `crates/wing-photovault-db/src/schema.sql`.
 
 use std::collections::BTreeSet;
 
@@ -11,8 +11,8 @@ use serde::Serialize;
 
 use crate::error::{DbError, DbResult};
 use crate::model::{JournalEntryInput, JournalFilter, JournalRow, JournalState};
-use crate::v11::time::{format_utc_ns, now_utc_ns};
-use crate::v11::V11Database;
+use crate::repo::time::{format_utc_ns, now_utc_ns};
+use crate::repo::CatalogStore;
 
 /// Live pending reference row in `journal_pending`.
 ///
@@ -435,7 +435,7 @@ pub(crate) fn transition_journal_state_in_tx(
     Ok(())
 }
 
-impl V11Database {
+impl CatalogStore {
     /// Insert a new journal entry into `journal_history` and, if its initial state is open
     /// (`planned`, `copied`, `verified`), atomically insert the matching live FK row into
     /// `journal_pending` with the same `id` and resolved `storage_key`s.
@@ -626,9 +626,9 @@ impl V11Database {
 mod tests {
     use super::*;
     use crate::model::JournalOpType;
-    use crate::v11::assets::CreateAssetInput;
+    use crate::repo::assets::CreateAssetInput;
 
-    fn seed_host(db: &V11Database, id: &str) {
+    fn seed_host(db: &CatalogStore, id: &str) {
         db.conn()
             .execute(
                 "INSERT INTO hosts (id, name, os, created_at, updated_at)
@@ -638,7 +638,7 @@ mod tests {
             .unwrap();
     }
 
-    fn seed_storage(db: &V11Database, id: &str, tier: &str) -> i64 {
+    fn seed_storage(db: &CatalogStore, id: &str, tier: &str) -> i64 {
         db.conn()
             .execute(
                 "INSERT INTO storage_config (id, media_type, tier, created_at, updated_at, retired)
@@ -649,7 +649,7 @@ mod tests {
         db.conn().last_insert_rowid()
     }
 
-    fn seed_file(db: &V11Database, sk: i64, hash_hex: &str, rel_path: &str, asset_id: i64) -> i64 {
+    fn seed_file(db: &CatalogStore, sk: i64, hash_hex: &str, rel_path: &str, asset_id: i64) -> i64 {
         db.conn()
             .execute(
                 "INSERT INTO contents (hash_algo, hash_hex, byte_size, media_kind, format, created_at)
@@ -703,7 +703,7 @@ mod tests {
 
     #[test]
     fn zero_and_multi_pending_transitions_match_partial_index_bidirectionally() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot");
         let sk_bak = seed_storage(&db, "bak_1", "backup");
@@ -805,7 +805,7 @@ mod tests {
 
     #[test]
     fn guards_double_resume_pending_fk_deletion_and_unknown_storage() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot");
         seed_storage(&db, "bak_1", "backup");
@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn review_p1_resolve_prior_failed_requires_matching_op_type_algo_and_content_hash() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot");
         seed_storage(&db, "bak_1", "backup");
@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn review_p2_terminal_transition_fails_closed_if_pending_row_missing_and_allows_failed_resolution() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         seed_host(&db, "pc-1");
         let sk_hot = seed_storage(&db, "hot_1", "hot");
         seed_storage(&db, "bak_1", "backup");

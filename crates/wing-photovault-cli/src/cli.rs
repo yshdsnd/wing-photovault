@@ -20,8 +20,8 @@ pub(crate) enum OutputFormat {
 )]
 pub(crate) struct Cli {
     /// Mini UI passes this marker to prevent an older CLI from accepting the request.
-    #[arg(long = "require-v11", hide = true, global = true)]
-    pub(crate) require_v11: bool,
+    #[arg(long = "mini-ui-protocol", value_parser = ["1"], hide = true, global = true)]
+    pub(crate) mini_ui_protocol: Option<String>,
 
     /// Path to TOML configuration file (default: WINGPV_CONFIG -> ./wing-photovault.toml -> OS standard app dir)
     #[arg(short = 'c', long, global = true)]
@@ -1178,4 +1178,3 @@ pub(crate) struct FindArgs {
     #[arg(short = 'n', long)]
     pub(crate) dry_run: bool,
 }
-

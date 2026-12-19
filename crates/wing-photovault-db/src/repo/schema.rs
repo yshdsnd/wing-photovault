@@ -5,14 +5,14 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{DbError, DbResult};
 
-/// Canonical Schema v11 version number.
-pub const V11_SCHEMA_VERSION: i64 = 11;
+/// Canonical Catalog version number.
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// Canonical single migration name recorded in `schema_migrations`.
-pub const V11_MIGRATION_NAME: &str = "v11_initial";
+pub const MIGRATION_NAME: &str = "v11_initial";
 
-/// Canonical Schema v11 DDL (single source of truth shared with `docs/development/schema-v11.sql`).
-pub const SCHEMA_V11_SQL: &str = include_str!("../../../../docs/development/schema-v11.sql");
+/// Canonical Catalog DDL (single source of truth shared with `crates/wing-photovault-db/src/schema.sql`).
+pub const SCHEMA_SQL: &str = include_str!("../schema.sql");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ColumnSig {
@@ -212,14 +212,14 @@ fn snapshot_schema(conn: &Connection) -> DbResult<SchemaSnapshot> {
     })
 }
 
-fn expected_v11_schema() -> &'static SchemaSnapshot {
+fn expected_schema() -> &'static SchemaSnapshot {
     static EXPECTED: OnceLock<SchemaSnapshot> = OnceLock::new();
     EXPECTED.get_or_init(|| {
         let conn = Connection::open_in_memory()
-            .expect("failed to open in-memory SQLite for v11 reference DDL");
-        conn.execute_batch(SCHEMA_V11_SQL)
-            .expect("canonical docs/development/schema-v11.sql must execute cleanly");
-        snapshot_schema(&conn).expect("failed to snapshot canonical v11 schema")
+            .expect("failed to open in-memory SQLite for reference DDL");
+        conn.execute_batch(SCHEMA_SQL)
+            .expect("canonical crates/wing-photovault-db/src/schema.sql must execute cleanly");
+        snapshot_schema(&conn).expect("failed to snapshot canonical schema")
     })
 }
 
@@ -272,7 +272,7 @@ fn detect_v10_schema_version(conn: &Connection) -> DbResult<Option<i64>> {
     }
 }
 
-/// Strictly validate that `conn` is a canonical Schema v11 database.
+/// Strictly validate that `conn` is a canonical Catalog database.
 ///
 /// Enforces all D1/D2 contract rules without executing any writes or DDL:
 /// 1. `PRAGMA user_version = 11` (explicitly guides v10 users to `wingpv-migrate`;
@@ -280,11 +280,11 @@ fn detect_v10_schema_version(conn: &Connection) -> DbResult<Option<i64>> {
 /// 2. `schema_migrations` contains the single row `(11, 'v11_initial')` with integer `applied_at`.
 /// 3. `catalog_meta` contains `('schema_version', '11')` as text.
 /// 4. All 22 tables, columns, types, constraints, foreign keys, indexes, and triggers match
-///    `docs/development/schema-v11.sql`, with no unexpected tables, views, indexes, or triggers.
-pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
+///    `crates/wing-photovault-db/src/schema.sql`, with no unexpected tables, views, indexes, or triggers.
+pub(crate) fn validate_schema(conn: &Connection) -> DbResult<()> {
     let user_version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match user_version {
-        V11_SCHEMA_VERSION => {}
+        SCHEMA_VERSION => {}
         0 => {
             let user_objects: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_schema
@@ -294,38 +294,38 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
             )?;
             if user_objects == 0 {
                 return Err(DbError::UnsupportedSchema(
-                    "database is empty or uninitialized; v11 does not auto-initialize existing files (use explicit v11 initialization on a new unused path)".to_string(),
+                    "database is empty or uninitialized; WING PhotoVault does not auto-initialize existing files (use explicit initialization on a new unused path)".to_string(),
                 ));
             }
             if let Some(v10_ver) = detect_v10_schema_version(conn)? {
                 return Err(DbError::UnsupportedSchema(format!(
-                    "schema v10 database detected (schema_migrations v{v10_ver}); WING PhotoVault v11 cannot open v10 directly. Stop v10 writers, take a closed v10 snapshot, and convert it to a new v11 database file using the standalone 'wingpv-migrate' tool (keep v10 DB and config separate)"
+                    "schema v10 database detected (schema_migrations v{v10_ver}); WING PhotoVault cannot open v10 directly. Stop v10 writers, take a closed v10 snapshot, and convert it to a new database file using the standalone 'wingpv-migrate' tool (keep v10 DB and config separate)"
                 )));
             }
             return Err(DbError::UnsupportedSchema(
-                "unsupported database schema (user_version=0 is not a v11 catalog)".to_string(),
+                "unsupported database schema (user_version=0 is not a supported catalog)".to_string(),
             ));
         }
         1001..=1003 => {
             return Err(DbError::UnsupportedSchema(format!(
-                "prototype schema format (user_version={user_version}) is for benchmark/prototype use only and is not supported by WING PhotoVault v11"
+                "prototype schema format (user_version={user_version}) is for benchmark/prototype use only and is not supported by WING PhotoVault"
             )));
         }
         other => {
             return Err(DbError::UnsupportedSchema(format!(
-                "unsupported schema user_version={other} (expected {V11_SCHEMA_VERSION})"
+                "unsupported schema user_version={other} (expected {SCHEMA_VERSION})"
             )));
         }
     }
 
-    // Compare structural schema against canonical `docs/development/schema-v11.sql` first so missing
+    // Compare structural schema against canonical `crates/wing-photovault-db/src/schema.sql` first so missing
     // tables/columns are reported cleanly as UnsupportedSchema rather than raw SQLite errors.
     let actual = snapshot_schema(conn)?;
-    let expected = expected_v11_schema();
+    let expected = expected_schema();
 
     if !actual.views.is_empty() {
         return Err(DbError::UnsupportedSchema(format!(
-            "unexpected view(s) in v11 database: {}",
+            "unexpected view(s) in database: {}",
             actual.views.join(", ")
         )));
     }
@@ -333,14 +333,14 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
     for name in expected.tables.keys() {
         if !actual.tables.contains_key(name) {
             return Err(DbError::UnsupportedSchema(format!(
-                "missing required v11 table '{name}'"
+                "missing required table '{name}'"
             )));
         }
     }
     for name in actual.tables.keys() {
         if !expected.tables.contains_key(name) {
             return Err(DbError::UnsupportedSchema(format!(
-                "unexpected table '{name}' in v11 database"
+                "unexpected table '{name}' in database"
             )));
         }
     }
@@ -348,17 +348,17 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
         let act_tbl = &actual.tables[name];
         if act_tbl.columns != exp_tbl.columns {
             return Err(DbError::UnsupportedSchema(format!(
-                "column definition mismatch in v11 table '{name}'"
+                "column definition mismatch in table '{name}'"
             )));
         }
         if act_tbl.foreign_keys != exp_tbl.foreign_keys {
             return Err(DbError::UnsupportedSchema(format!(
-                "foreign key mismatch in v11 table '{name}'"
+                "foreign key mismatch in table '{name}'"
             )));
         }
         if act_tbl.normalized_sql != exp_tbl.normalized_sql {
             return Err(DbError::UnsupportedSchema(format!(
-                "table DDL/constraint mismatch in v11 table '{name}'"
+                "table DDL/constraint mismatch in table '{name}'"
             )));
         }
     }
@@ -366,14 +366,14 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
     for name in expected.indexes.keys() {
         if !actual.indexes.contains_key(name) {
             return Err(DbError::UnsupportedSchema(format!(
-                "missing required v11 index '{name}'"
+                "missing required index '{name}'"
             )));
         }
     }
     for name in actual.indexes.keys() {
         if !expected.indexes.contains_key(name) {
             return Err(DbError::UnsupportedSchema(format!(
-                "unexpected index '{name}' in v11 database"
+                "unexpected index '{name}' in database"
             )));
         }
     }
@@ -381,7 +381,7 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
         let act_idx = &actual.indexes[name];
         if act_idx != exp_idx {
             return Err(DbError::UnsupportedSchema(format!(
-                "index definition mismatch for v11 index '{name}'"
+                "index definition mismatch for index '{name}'"
             )));
         }
     }
@@ -389,21 +389,21 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
     for name in expected.triggers.keys() {
         if !actual.triggers.contains_key(name) {
             return Err(DbError::UnsupportedSchema(format!(
-                "missing required v11 trigger '{name}'"
+                "missing required trigger '{name}'"
             )));
         }
     }
     for name in actual.triggers.keys() {
         if !expected.triggers.contains_key(name) {
             return Err(DbError::UnsupportedSchema(format!(
-                "unexpected trigger '{name}' in v11 database"
+                "unexpected trigger '{name}' in database"
             )));
         }
     }
     for (name, exp_trg) in &expected.triggers {
         if &actual.triggers[name] != exp_trg {
             return Err(DbError::UnsupportedSchema(format!(
-                "trigger definition mismatch for v11 trigger '{name}'"
+                "trigger definition mismatch for trigger '{name}'"
             )));
         }
     }
@@ -439,13 +439,13 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
         }
         let (ver_ty, ver, name_ty, name, applied_ty) = &entries[0];
         if ver_ty != "integer"
-            || *ver != V11_SCHEMA_VERSION
+            || *ver != SCHEMA_VERSION
             || name_ty != "text"
-            || name != V11_MIGRATION_NAME
+            || name != MIGRATION_NAME
             || applied_ty != "integer"
         {
             return Err(DbError::UnsupportedSchema(format!(
-                "inconsistent schema_migrations row: expected ({V11_SCHEMA_VERSION}, '{V11_MIGRATION_NAME}', integer), got ({ver}, '{name}', {applied_ty})"
+                "inconsistent schema_migrations row: expected ({SCHEMA_VERSION}, '{MIGRATION_NAME}', integer), got ({ver}, '{name}', {applied_ty})"
             )));
         }
     }

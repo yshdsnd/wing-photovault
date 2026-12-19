@@ -12,12 +12,12 @@ use serde_json::{Map, Value};
 use wing_photovault_core::model::ExtractedMetadata;
 
 use crate::error::{DbError, DbResult};
-use crate::v11::assets::bump_v11_catalog_generation;
-use crate::v11::time::{
+use crate::repo::assets::bump_catalog_generation;
+use crate::repo::time::{
     is_valid_capture_timestamp, now_utc_ns, validate_capture_subsec, validate_offset_minutes,
     TimeFieldLocation,
 };
-use crate::v11::V11Database;
+use crate::repo::CatalogStore;
 
 /// Allowlisted `metadata_overrides.field` values (`docs/development/schema-v11.md` §代表値と補正).
 ///
@@ -944,7 +944,7 @@ pub(crate) fn recompute_asset_metadata_in_tx(
     Ok((chosen_content_id, newly_protected, offset_conflict))
 }
 
-impl V11Database {
+impl CatalogStore {
     /// Insert or re-extract `content_metadata` for `content_id` (preserving `raw_json`),
     /// then recompute ONLY the single Asset owning `content_id` (if assigned) and bump
     /// `catalog_generation` in the same transaction.
@@ -1049,7 +1049,7 @@ impl V11Database {
             Some(asset_id) => {
                 let (chosen_content_id, legacy_fields_protected, offset_conflict) =
                     recompute_asset_metadata_in_tx(&tx, asset_id, true)?;
-                let new_gen = bump_v11_catalog_generation(&tx)?;
+                let new_gen = bump_catalog_generation(&tx)?;
                 Some(RecomputeAssetReport {
                     asset_id,
                     chosen_content_id,
@@ -1071,7 +1071,7 @@ impl V11Database {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let (chosen_content_id, legacy_fields_protected, offset_conflict) =
             recompute_asset_metadata_in_tx(&tx, asset_id, true)?;
-        let new_gen = bump_v11_catalog_generation(&tx)?;
+        let new_gen = bump_catalog_generation(&tx)?;
         tx.commit()?;
         Ok(RecomputeAssetReport {
             asset_id,
@@ -1169,7 +1169,7 @@ impl V11Database {
         let (chosen_content_id, mut more_protected, offset_conflict) =
             recompute_asset_metadata_in_tx(&tx, asset_id, true)?;
         protected_fields.append(&mut more_protected);
-        let new_gen = bump_v11_catalog_generation(&tx)?;
+        let new_gen = bump_catalog_generation(&tx)?;
         tx.commit()?;
 
         Ok(RecomputeAssetReport {
@@ -1198,7 +1198,7 @@ impl V11Database {
         )?;
         let (chosen_content_id, legacy_fields_protected, offset_conflict) =
             recompute_asset_metadata_in_tx(&tx, asset_id, false)?;
-        let new_gen = bump_v11_catalog_generation(&tx)?;
+        let new_gen = bump_catalog_generation(&tx)?;
         tx.commit()?;
 
         Ok(RecomputeAssetReport {
@@ -1228,7 +1228,7 @@ impl V11Database {
         )?;
         let (chosen_content_id, legacy_fields_protected, offset_conflict) =
             recompute_asset_metadata_in_tx(&tx, asset_id, false)?;
-        let new_gen = bump_v11_catalog_generation(&tx)?;
+        let new_gen = bump_catalog_generation(&tx)?;
         tx.commit()?;
 
         Ok(RecomputeAssetReport {
@@ -1244,9 +1244,9 @@ impl V11Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v11::assets::CreateAssetInput;
+    use crate::repo::assets::CreateAssetInput;
 
-    fn seed_storage(db: &V11Database, id: &str) -> i64 {
+    fn seed_storage(db: &CatalogStore, id: &str) -> i64 {
         db.conn()
             .execute(
                 "INSERT INTO storage_config (id, media_type, tier, created_at, updated_at, retired)
@@ -1258,7 +1258,7 @@ mod tests {
     }
 
     fn seed_content_only(
-        db: &V11Database,
+        db: &CatalogStore,
         hash_hex: &str,
         media_kind: &str,
         format: &str,
@@ -1274,7 +1274,7 @@ mod tests {
     }
 
     fn seed_file_with_role(
-        db: &V11Database,
+        db: &CatalogStore,
         storage_key: i64,
         rel_path: &str,
         content_id: i64,
@@ -1295,7 +1295,7 @@ mod tests {
 
     #[test]
     fn representative_selection_handles_1s_diff_subsec_mismatch_offset_conflict_and_thm_exclusion() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let a = db.create_asset(&CreateAssetInput::default()).unwrap();
 
@@ -1421,7 +1421,7 @@ mod tests {
 
     #[test]
     fn overrides_distinguish_explicit_null_preserve_raw_json_and_enforce_legacy_protection_lifecycle() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
 
         // Simulate a migrated Asset (D11 state): c1 is assigned with matching initial EXIF,
@@ -1548,7 +1548,7 @@ mod tests {
 
     #[test]
     fn representative_disappearance_and_only_affected_asset_recomputed_with_strict_field_validation() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
         let a2 = db.create_asset(&CreateAssetInput::default()).unwrap();
@@ -1624,7 +1624,7 @@ mod tests {
 
     #[test]
     fn review_item1_same_value_and_null_user_override_preserve_legacy_protection_until_explicit_clear() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
 
         // Migrated Asset: camera_model = Some("A"), lens_model = None, legacy_protected = 1, no legacy rows yet.
@@ -1697,7 +1697,7 @@ mod tests {
 
     #[test]
     fn review_item3_membership_changes_report_offset_conflicts_without_extra_recompute() {
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         let sk = seed_storage(&db, "hot_1");
         let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
         let a2 = db.create_asset(&CreateAssetInput::default()).unwrap();

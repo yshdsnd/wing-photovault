@@ -19,7 +19,7 @@ CLI の Database は repo/product の Catalog。以下の「読取」は open_pr
 | journal、recover | 一覧と計画は読取、確定は更新。v11/journal と recover_journal。照合不能は保留、再起動後の所有不明 tmp は保存 | recover_holds_unverified、two_connections_racing_same_journal_id |
 | manifest export、emit、Agent | export は読取。emit と wingpv-agent は DB 接続なし。出力ファイルは排他作成。JSONL は stdout、進捗は stderr | jsonl_progress_and_retry_preserve_output、nas_export_and_windows_import |
 | benchmark | ディレクトリ検査は DB 不使用。--db-scale は専用一時 DB に create_new | wingpv --format json benchmark --db-scale 20 |
-| Mini UI の設定、通常実行、プレビュー、バックグラウンド check | 設定編集は TOML のみ。runner と check_model が --require-v11 付きで CLI を起動。実行中の設定保存を止め、設定内容や実行ファイルのパス変更時に確認を無効化。古い check 応答は破棄 | Mini UI の stats_args_parse_and_execute、verifies_two_step_preview_key、d12 の CLI 入口 |
+| Mini UI の設定、通常実行、プレビュー、バックグラウンド check | 設定編集は TOML のみ。runner と check_model が --mini-ui-protocol=1 付きで CLI を起動。実行中の設定保存を止め、設定内容や実行ファイルのパス変更時に確認を無効化。古い check 応答は破棄 | Mini UI の stats_args_parse_and_execute、verifies_two_step_preview_key、d12 の CLI 入口 |
 
 通常依存は cargo tree -e normal で各パッケージを確認する。CLI から core と db、Mini UI と Agent から core を使う。旧 Database と migrations はテストまたは旧比較用の明示的な legacy-benchmarks feature だけでコンパイルする。旧 B 系の該当 example は --features legacy-benchmarks を付け、製品のビルドでは指定しない。独立ツールの検査と製品の接続許可は分離する。
 

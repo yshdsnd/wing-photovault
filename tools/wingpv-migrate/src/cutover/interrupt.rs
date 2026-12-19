@@ -1,6 +1,6 @@
 use super::*;
 use std::process::Command;
-use wing_photovault_db::v11::V11Database;
+use wing_photovault_db::repo::CatalogStore;
 use wing_photovault_migrate::{fixtures::*, migrate_v10_to_v11, MigrationHooks, MigrationOptions};
 
 #[test]
@@ -49,7 +49,7 @@ fn crash_boundaries() {
         if interrupted_prepare {
             stop("prepare", "before-install");
             assert!(!selector.exists());
-            assert!(V11Database::open(&dst).is_err());
+            assert!(CatalogStore::open(&dst).is_err());
             continue;
         }
         for (action, point, expected) in [
@@ -77,7 +77,7 @@ fn crash_boundaries() {
                 .canonicalize()
                 .unwrap()
             );
-            assert_eq!(V11Database::open(&dst).is_ok(), expected == Phase::Writable);
+            assert_eq!(CatalogStore::open(&dst).is_ok(), expected == Phase::Writable);
         }
     }
 }

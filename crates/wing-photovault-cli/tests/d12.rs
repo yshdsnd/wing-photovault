@@ -3,7 +3,7 @@ use wing_photovault_db::Database;
 
 fn run(config: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_wingpv"))
-        .arg("--require-v11")
+        .arg("--mini-ui-protocol=1")
         .arg("--config")
         .arg(config)
         .args(["--format", "json"])
@@ -36,6 +36,18 @@ root='{}'
         ),
     )
     .unwrap();
+    // Protocol mismatches must stop in argument parsing before db init.
+    for marker in ["--mini-ui-protocol=2", "--require-v11"] {
+        let rejected = Command::new(env!("CARGO_BIN_EXE_wingpv"))
+            .arg(marker)
+            .arg("--config")
+            .arg(&cfg)
+            .args(["db", "init"])
+            .output()
+            .unwrap();
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert!(!db.exists());
+    }
     let status = run(&cfg, &["db", "status"]);
     assert!(!status.status.success() && !db.exists());
     let init = run(&cfg, &["db", "init"]);
@@ -79,7 +91,7 @@ root='{}'
 
 #[test]
 fn cutover_phase_controls_read_and_write_across_connections() {
-    use wing_photovault_db::v11::cutover::{identity, Phase, Record};
+    use wing_photovault_db::repo::cutover::{identity, Phase, Record};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let src = root.join("old");

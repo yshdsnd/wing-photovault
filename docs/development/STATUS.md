@@ -21,7 +21,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Mini UI は独立したパッケージ。実 CLI を呼び出すテストがあるため、先に CLI をビルドする。
+Mini UI は独立したパッケージ。CLI の起動時には通常実行・プレビュー・バックグラウンド確認のいずれも `--mini-ui-protocol=1` を渡す。CLI がこのオプションや値に対応していなければ引数解析で停止する。実 CLI を呼び出すテストがあるため、先に CLI をビルドする。
 
 ```sh
 cargo build --bin wingpv

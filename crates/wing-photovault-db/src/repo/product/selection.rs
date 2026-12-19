@@ -284,7 +284,7 @@ impl Catalog {
         }
         if let Some(cutoff) = older_than_iso {
             sql.push_str(" AND (f.last_verified_at IS NULL OR f.last_verified_at < ?)");
-            binds.push(crate::v11::parse_rfc3339_utc_input(cutoff)?.into());
+            binds.push(crate::repo::parse_rfc3339_utc_input(cutoff)?.into());
         }
         sql.push_str(
             " ORDER BY CASE WHEN f.last_verified_at IS NULL THEN 0 ELSE 1 END,

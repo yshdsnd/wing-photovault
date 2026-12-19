@@ -1,6 +1,6 @@
 use super::*;
 use rusqlite::types::ValueRef;
-use wing_photovault_db::v11::V11Database;
+use wing_photovault_db::repo::CatalogStore;
 use wing_photovault_migrate::snapshot::{capture_source_snapshot, open_immutable_read_only};
 use wing_photovault_migrate::{migrate_v10_to_v11, MigrationHooks, MigrationOptions};
 
@@ -89,7 +89,7 @@ fn high_water(src: &Connection, table: &str) -> rusqlite::Result<i64> {
 // Exercise SQLite's allocator on a disposable copy, including deleted IDs.
 fn probe_ids(path: &Path, src: &Connection) -> Result<()> {
     let mut c = Connection::open(path)?;
-    let (trash, quarantine) = V11Database::probe_retention_ids(&mut c)?;
+    let (trash, quarantine) = CatalogStore::probe_retention_ids(&mut c)?;
     for (table, next) in [("trash_records", trash), ("quarantine_records", quarantine)] {
         if next <= high_water(src, table)? {
             return Err(format!("{table}: legacy id reused").into());
@@ -136,7 +136,7 @@ pub(super) fn verify(src: &Path, dst: &Path, merges: &[(i64, i64)]) -> Result<(i
     let mut options = MigrationOptions::new(&snapshot.snapshot_path, &reference);
     options.merges = merges.to_vec();
     migrate_v10_to_v11(&options, &mut MigrationHooks::default())?;
-    let target = V11Database::open_snapshot_read_only(dst)?;
+    let target = CatalogStore::open_snapshot_read_only(dst)?;
     if !target.integrity_check()?.is_empty() || !target.foreign_key_check()?.is_empty() {
         return Err("v11 integrity or foreign key failure".into());
     }
@@ -163,8 +163,8 @@ pub(super) fn verify(src: &Path, dst: &Path, merges: &[(i64, i64)]) -> Result<(i
         return Err(format!("journal not ready: {:?}", readiness.blocking_reasons).into());
     }
     checkpoint("reading");
-    let expected = V11Database::open_snapshot_read_only(&reference)?;
-    let summaries = |db: &V11Database| -> Result<serde_json::Value> {
+    let expected = CatalogStore::open_snapshot_read_only(&reference)?;
+    let summaries = |db: &CatalogStore| -> Result<serde_json::Value> {
         Ok(serde_json::to_value((
             db.status(None)?,
             db.stats(None)?,

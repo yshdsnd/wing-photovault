@@ -1,4 +1,4 @@
-//! D9: Schema v11 separated retention entities (`retained`) and immutable retention history
+//! D9: Catalog separated retention entities (`retained`) and immutable retention history
 //! (`retention_history`), with live-verified observation, safe quarantine-to-trash transition,
 //! last-copy-protected deletion, and conflict-safe explicit-choice restoration.
 //!
@@ -31,21 +31,21 @@ use wing_photovault_core::model::HashAlgorithm;
 
 use crate::error::{DbError, DbResult};
 use crate::model::{JournalEntryInput, JournalOpType, JournalState};
-use crate::v11::assets::bump_v11_catalog_generation;
-use crate::v11::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
-use crate::v11::metadata::recompute_asset_metadata_in_tx;
-use crate::v11::storage::{
+use crate::repo::assets::bump_catalog_generation;
+use crate::repo::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
+use crate::repo::metadata::recompute_asset_metadata_in_tx;
+use crate::repo::storage::{
     ensure_path_contained_in_root, validate_safe_rel_path, IdentityMatchState,
-    IdentityRequirement, V11StoragePolicy,
+    IdentityRequirement, StoragePolicy,
 };
-use crate::v11::time::now_utc_ns;
-use crate::v11::transfer::{
+use crate::repo::time::now_utc_ns;
+use crate::repo::transfer::{
     check_free_space, hash_file_with_algo, is_same_physical_file, make_tmp_rel_path,
     parse_hash_algo, publish_tmp_exclusively, record_commit_error_preserving_verified_pending,
     resolve_storage_key, split_rel_path_parts, stream_copy_to_tmp, ExpectedMount, OwnedTmpFile,
     PublishOutcome,
 };
-use crate::v11::V11Database;
+use crate::repo::CatalogStore;
 
 // ---------------------------------------------------------------------------
 // Public Types
@@ -408,7 +408,7 @@ enum CatalogDestPlan {
     Placeholder { file_id: i64 },
 }
 
-impl V11Database {
+impl CatalogStore {
     /// Exercise the real allocator on a private verification copy. Never commit probe IDs.
     pub fn probe_retention_ids(conn: &mut rusqlite::Connection) -> DbResult<(i64, i64)> {
         let tx = conn.transaction()?;
@@ -989,10 +989,10 @@ fn row_to_active(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActiveRetentionRow> 
 }
 
 // ---------------------------------------------------------------------------
-// V11Database: Retention History, Active Entities, Observation, & Safe Restore
+// CatalogStore: Retention History, Active Entities, Observation, & Safe Restore
 // ---------------------------------------------------------------------------
 
-impl V11Database {
+impl CatalogStore {
     /// Fetch a `retention_history` row by `event_id`.
     pub fn get_retention_history(&self, event_id: i64) -> DbResult<Option<RetentionHistoryRow>> {
         self.conn
@@ -1146,7 +1146,7 @@ impl V11Database {
         let (status, new_obs) = self.probe_retained_entity_live(
             &active,
             host_id,
-            V11StoragePolicy::ReadSource,
+            StoragePolicy::ReadSource,
             identity_req,
             probe_dry_run,
         )?;
@@ -1179,7 +1179,7 @@ impl V11Database {
         &self,
         active: &ActiveRetentionRow,
         host_id: &str,
-        policy: V11StoragePolicy,
+        policy: StoragePolicy,
         identity_req: IdentityRequirement,
         dry_run: bool,
     ) -> DbResult<(RetentionEntityStatus, Option<RetentionObservation>)> {
@@ -1310,7 +1310,7 @@ impl V11Database {
                     .reverify_expected_mount_live(
                         &expected_mount,
                         host_id,
-                        V11StoragePolicy::ReadSource,
+                        StoragePolicy::ReadSource,
                         identity_req,
                         false,
                         dry_run,
@@ -1333,7 +1333,7 @@ impl V11Database {
                 .reverify_expected_mount_live(
                     &expected_mount,
                     host_id,
-                    V11StoragePolicy::ReadSource,
+                    StoragePolicy::ReadSource,
                     identity_req,
                     false,
                     dry_run,
@@ -1360,7 +1360,7 @@ impl V11Database {
                     .reverify_expected_mount_live(
                         &expected_mount,
                         host_id,
-                        V11StoragePolicy::ReadSource,
+                        StoragePolicy::ReadSource,
                         identity_req,
                         false,
                         dry_run,
@@ -1383,7 +1383,7 @@ impl V11Database {
                 .reverify_expected_mount_live(
                     &expected_mount,
                     host_id,
-                    V11StoragePolicy::ReadSource,
+                    StoragePolicy::ReadSource,
                     identity_req,
                     false,
                     dry_run,
@@ -1468,7 +1468,7 @@ impl V11Database {
             let Ok(assess) = self.verify_live_for_operation(
                 &storage_id,
                 host_id,
-                V11StoragePolicy::ReadSource,
+                StoragePolicy::ReadSource,
                 identity_req,
                 false,
                 dry_run,
@@ -1500,7 +1500,7 @@ impl V11Database {
                 .reverify_expected_mount_live(
                     &expected_mount,
                     host_id,
-                    V11StoragePolicy::ReadSource,
+                    StoragePolicy::ReadSource,
                     identity_req,
                     false,
                     dry_run,
@@ -1534,7 +1534,7 @@ impl V11Database {
         self.reverify_expected_mount_live(
             &copy.expected_mount,
             host_id,
-            V11StoragePolicy::ReadSource,
+            StoragePolicy::ReadSource,
             identity_req,
             false,
             false,
@@ -1698,7 +1698,7 @@ impl V11Database {
         let assess = self.verify_live_for_operation(
             &src_storage_id,
             req.host_id,
-            V11StoragePolicy::ManagedWrite,
+            StoragePolicy::ManagedWrite,
             req.identity_req,
             false,
             req.dry_run,
@@ -1816,7 +1816,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -1850,7 +1850,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -1872,7 +1872,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -1921,7 +1921,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -1940,7 +1940,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -1975,7 +1975,7 @@ impl V11Database {
                 if let Some(note) = self.safe_cleanup_owned_tmp(
                     &expected_mount,
                     req.host_id,
-                    V11StoragePolicy::ManagedWrite,
+                    StoragePolicy::ManagedWrite,
                     req.identity_req,
                     false,
                     tmp,
@@ -2076,7 +2076,7 @@ impl V11Database {
             if let Some(cur_aid) = resolve_current_asset_for_content(&tx, content_id)? {
                 let _ = recompute_asset_metadata_in_tx(&tx, cur_aid, true)?;
             }
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
             tx.commit()?;
             Ok((event_id, legacy_id))
         })();
@@ -2173,7 +2173,7 @@ impl V11Database {
         let (entity_status, _) = self.probe_retained_entity_live(
             &active,
             req.host_id,
-            V11StoragePolicy::ManagedWrite,
+            StoragePolicy::ManagedWrite,
             req.identity_req,
             req.dry_run,
         )?;
@@ -2191,7 +2191,7 @@ impl V11Database {
         let assess = self.verify_live_for_operation(
             &active.storage_id,
             req.host_id,
-            V11StoragePolicy::ManagedWrite,
+            StoragePolicy::ManagedWrite,
             req.identity_req,
             false,
             req.dry_run,
@@ -2296,7 +2296,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -2331,7 +2331,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -2353,7 +2353,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -2389,7 +2389,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -2408,7 +2408,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -2442,7 +2442,7 @@ impl V11Database {
                 if let Some(note) = self.safe_cleanup_owned_tmp(
                     &expected_mount,
                     req.host_id,
-                    V11StoragePolicy::ManagedWrite,
+                    StoragePolicy::ManagedWrite,
                     req.identity_req,
                     false,
                     tmp,
@@ -2574,7 +2574,7 @@ impl V11Database {
                 }
             }
 
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
             tx.commit()?;
             Ok((new_event_id, new_legacy_id))
         })();
@@ -2654,7 +2654,7 @@ impl V11Database {
         let (entity_status, _) = self.probe_retained_entity_live(
             &active,
             req.host_id,
-            V11StoragePolicy::ManagedWrite,
+            StoragePolicy::ManagedWrite,
             req.identity_req,
             req.dry_run,
         )?;
@@ -2668,7 +2668,7 @@ impl V11Database {
         let assess = self.verify_live_for_operation(
             &active.storage_id,
             req.host_id,
-            V11StoragePolicy::ManagedWrite,
+            StoragePolicy::ManagedWrite,
             req.identity_req,
             false,
             req.dry_run,
@@ -2751,7 +2751,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -2792,7 +2792,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &expected_mount,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -2888,7 +2888,7 @@ impl V11Database {
             if let Some(cur_aid) = resolve_current_asset_for_content(&tx, active.content_id)? {
                 let _ = recompute_asset_metadata_in_tx(&tx, cur_aid, true)?;
             }
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
             tx.commit()?;
             Ok(())
         })();
@@ -3062,7 +3062,7 @@ impl V11Database {
         let (entity_status, _) = self.probe_retained_entity_live(
             &active,
             req.host_id,
-            V11StoragePolicy::ManagedWrite,
+            StoragePolicy::ManagedWrite,
             req.identity_req,
             req.dry_run,
         )?;
@@ -3076,7 +3076,7 @@ impl V11Database {
         let held_assess = self.verify_live_for_operation(
             &active.storage_id,
             req.host_id,
-            V11StoragePolicy::ManagedWrite,
+            StoragePolicy::ManagedWrite,
             req.identity_req,
             false,
             req.dry_run,
@@ -3126,7 +3126,7 @@ impl V11Database {
         let dst_assess = self.verify_live_for_operation(
             &dst_storage_id,
             req.host_id,
-            V11StoragePolicy::ManagedWrite,
+            StoragePolicy::ManagedWrite,
             req.identity_req,
             false,
             req.dry_run,
@@ -3233,7 +3233,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &held_expected,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -3241,7 +3241,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &dst_expected,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -3292,7 +3292,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &dst_expected,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -3315,7 +3315,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &dst_expected,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -3366,7 +3366,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &held_expected,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -3374,7 +3374,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &dst_expected,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -3395,7 +3395,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &held_expected,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -3403,7 +3403,7 @@ impl V11Database {
             self.reverify_expected_mount_live(
                 &dst_expected,
                 req.host_id,
-                V11StoragePolicy::ManagedWrite,
+                StoragePolicy::ManagedWrite,
                 req.identity_req,
                 false,
                 false,
@@ -3440,7 +3440,7 @@ impl V11Database {
                 if let Some(note) = self.safe_cleanup_owned_tmp(
                     &dst_expected,
                     req.host_id,
-                    V11StoragePolicy::ManagedWrite,
+                    StoragePolicy::ManagedWrite,
                     req.identity_req,
                     false,
                     tmp,
@@ -3632,7 +3632,7 @@ impl V11Database {
             if let Some(aid) = tx_asset_id {
                 let _ = recompute_asset_metadata_in_tx(&tx, aid, true)?;
             }
-            bump_v11_catalog_generation(&tx)?;
+            bump_catalog_generation(&tx)?;
             tx.commit()?;
             Ok((restored_file_id, tx_asset_id))
         })();
@@ -3690,7 +3690,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn seed_storage(
-        db: &V11Database,
+        db: &CatalogStore,
         host_id: &str,
         id: &str,
         root: &Path,
@@ -3722,7 +3722,7 @@ mod tests {
     }
 
     fn seed_file(
-        db: &V11Database,
+        db: &CatalogStore,
         storage_id: &str,
         root: &Path,
         rel_path: &str,
@@ -3801,7 +3801,7 @@ mod tests {
     fn d9_1_history_and_entity_separation_same_legacy_id_and_quarantine_to_trash() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -3957,7 +3957,7 @@ mod tests {
     fn d9_2_source_file_id_and_path_reuse_plus_merged_asset_membership() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -4136,7 +4136,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
         let hot_stashed = dir.path().join("hot_stashed");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -4329,7 +4329,7 @@ mod tests {
     fn d9_4_restore_conflicts_require_explicit_choice_cancel_alternate_and_post_choice_race() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         let sk_hot = seed_storage(
             &db,
@@ -4568,7 +4568,7 @@ mod tests {
         let outside_file = dir.path().join("outside.jpg");
         fs::write(&outside_file, b"outside-do-not-touch").unwrap();
 
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -4761,7 +4761,7 @@ mod tests {
     fn d9_6_interruptions_preserve_last_copy_and_success_recomputes_asset_chosen_and_stats() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5000,7 +5000,7 @@ mod tests {
         let hot_root = dir.path().join("hot");
         let warm_root = dir.path().join("warm");
         let warm_stashed = dir.path().join("warm_stashed");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5171,7 +5171,7 @@ mod tests {
     fn review_p0_2_quarantine_to_trash_aborts_if_source_tampered_before_removal() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5251,7 +5251,7 @@ mod tests {
     fn review_p1_3_files_and_retained_never_double_allocate_same_path() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5355,7 +5355,7 @@ mod tests {
     {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5494,7 +5494,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
         let warm_root = dir.path().join("warm");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5619,7 +5619,7 @@ mod tests {
     fn review_p2_6_observe_retained_entity_all_four_flag_combinations() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5684,7 +5684,7 @@ mod tests {
     fn review_p1_7_post_removal_db_commit_failure_across_all_four_operations_for_d10b() {
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         seed_storage(
             &db,
@@ -5697,7 +5697,7 @@ mod tests {
             "vol-hot-1",
         );
 
-        let install_commit_block = |db: &V11Database| {
+        let install_commit_block = |db: &CatalogStore| {
             db.conn
                 .execute_batch(
                     "CREATE TRIGGER fail_committed_only BEFORE UPDATE ON journal_history
@@ -5707,7 +5707,7 @@ mod tests {
                 )
                 .unwrap();
         };
-        let drop_commit_block = |db: &V11Database| {
+        let drop_commit_block = |db: &CatalogStore| {
             db.conn
                 .execute_batch("DROP TRIGGER IF EXISTS fail_committed_only;")
                 .unwrap();
@@ -5876,13 +5876,13 @@ mod tests {
     #[test]
     fn rereview_p1_scan_move_backup_ingest_reject_retained_paths_and_shadowed_held_files_protected()
     {
-        use crate::v11::{V11BackupFileRequest, V11MoveFileRequest};
+        use crate::repo::{BackupFileRequest, MoveFileRequest};
 
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
         let warm_root = dir.path().join("warm");
         let bak_root = dir.path().join("bak");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         let sk_hot = seed_storage(
             &db,
@@ -5970,7 +5970,7 @@ mod tests {
         //    MUST be rejected (dry_run & real), preserving `other.jpg`!
         for dry in [true, false] {
             let err_mv = db
-                .move_file(&V11MoveFileRequest {
+                .move_file(&MoveFileRequest {
                     op_group_id: "mv-into-held-present",
                     host_id: "pc-1",
                     file_id: fid_other,
@@ -5992,7 +5992,7 @@ mod tests {
         let stashed_held = dir.path().join("stashed_held_a.jpg");
         fs::rename(hot_root.join("held/a.jpg"), &stashed_held).unwrap();
         let err_mv_missing = db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-into-held-missing",
                 host_id: "pc-1",
                 file_id: fid_other,
@@ -6035,7 +6035,7 @@ mod tests {
             )
             .unwrap();
         let err_bak = db
-            .backup_file(&V11BackupFileRequest {
+            .backup_file(&BackupFileRequest {
                 op_group_id: "bak-into-held",
                 host_id: "pc-1",
                 file_id: fid_other,
@@ -6132,12 +6132,12 @@ mod tests {
 
     #[test]
     fn rereview2_p1_non_ascii_case_folding_and_double_registered_source_guards() {
-        use crate::v11::V11MoveFileRequest;
+        use crate::repo::MoveFileRequest;
 
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
         let warm_root = dir.path().join("warm");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         let sk_hot = seed_storage(
             &db,
@@ -6214,7 +6214,7 @@ mod tests {
 
         // 1b. Move same-content `other.jpg` into `held/é.jpg` (physical held file present) -> rejected!
         let err_mv1 = db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-nonascii-present",
                 host_id: "pc-1",
                 file_id: fid_other,
@@ -6234,7 +6234,7 @@ mod tests {
         let stashed = dir.path().join("stashed_nonascii.jpg");
         fs::rename(hot_root.join("held/\u{00C9}.jpg"), &stashed).unwrap();
         let err_mv2 = db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-nonascii-missing",
                 host_id: "pc-1",
                 file_id: fid_other,
@@ -6267,7 +6267,7 @@ mod tests {
 
         for dry in [true, false] {
             let err_mv_src = db
-                .move_file(&V11MoveFileRequest {
+                .move_file(&MoveFileRequest {
                     op_group_id: "mv-from-reserved-src",
                     host_id: "pc-1",
                     file_id: dup_src_fid,
@@ -6351,12 +6351,12 @@ mod tests {
 
     #[test]
     fn rereview3_p1_greek_final_sigma_and_physical_alias_rejected_in_scan_move_restore() {
-        use crate::v11::V11MoveFileRequest;
+        use crate::repo::MoveFileRequest;
 
         let dir = tempdir().unwrap();
         let hot_root = dir.path().join("hot");
         let warm_root = dir.path().join("warm");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "Main PC", "windows").unwrap();
         let sk_hot = seed_storage(
             &db,
@@ -6445,7 +6445,7 @@ mod tests {
 
         // 2. Move of same-content `other.jpg` into `ασ/a.jpg` (physical held file present) -> rejected!
         let err_mv1 = db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-sigma-present",
                 host_id: "pc-1",
                 file_id: fid_other,
@@ -6465,7 +6465,7 @@ mod tests {
         let stashed = dir.path().join("stashed_sigma.jpg");
         fs::rename(hot_root.join(upper_held), &stashed).unwrap();
         let err_mv2 = db
-            .move_file(&V11MoveFileRequest {
+            .move_file(&MoveFileRequest {
                 op_group_id: "mv-sigma-missing",
                 host_id: "pc-1",
                 file_id: fid_other,
@@ -6527,7 +6527,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path().join("hot");
         let warm = dir.path().join("warm");
-        let db = V11Database::create_in_memory().unwrap();
+        let db = CatalogStore::create_in_memory().unwrap();
         db.upsert_host("pc-1", "PC", "windows").unwrap();
         let sk = seed_storage(
             &db,
@@ -6605,7 +6605,7 @@ mod tests {
             dst_rel_path: other.into(),
         };
         let move_to = |dry_run| {
-            db.move_file(&crate::v11::V11MoveFileRequest {
+            db.move_file(&crate::repo::MoveFileRequest {
                 op_group_id: "move",
                 host_id: "pc-1",
                 file_id: fid,
