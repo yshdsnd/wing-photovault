@@ -387,7 +387,7 @@ fn validate_wal_integrity(
 }
 
 /// Open a closed standalone SQLite snapshot strictly read-only with `immutable=1`.
-pub fn open_immutable_read_only(path: &Path, stage: MigrationStage) -> MigrationResult<Connection> {
+pub(crate) fn immutable_uri(path: &Path, stage: MigrationStage) -> MigrationResult<String> {
     let raw = path.to_str().ok_or_else(|| {
         MigrationError::new(
             stage,
@@ -406,7 +406,11 @@ pub fn open_immutable_read_only(path: &Path, stage: MigrationStage) -> Migration
         .replace('%', "%25")
         .replace('?', "%3F")
         .replace('#', "%23");
-    let uri = format!("file:{escaped}?immutable=1");
+    Ok(format!("file:{escaped}?mode=ro&immutable=1"))
+}
+
+pub fn open_immutable_read_only(path: &Path, stage: MigrationStage) -> MigrationResult<Connection> {
+    let uri = immutable_uri(path, stage)?;
     let conn = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY

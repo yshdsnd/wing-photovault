@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
@@ -24,16 +26,20 @@ enum OutputFormat {
 #[command(
     name = "wingpv-migrate",
     version,
-    about = "Standalone one-way WING PhotoVault Schema v10 -> v11 migration tool"
+    about = "Import a closed catalog into a freshly initialized database with --import"
 )]
 struct Cli {
     /// Path to the closed or consistent-copy v10 SQLite catalog (never modified).
     src: PathBuf,
 
-    /// Path for the brand-new Schema v11 output catalog (must not already exist).
+    /// Empty db init catalog for --import, otherwise an unused conversion output path.
     dst: PathBuf,
 
-    /// Validate, convert, and verify in private staging without publishing the output file.
+    /// Reuse scan data in an empty initialized database. Emits a JSON report.
+    #[arg(long, conflicts_with_all = ["merge", "min_free_bytes"])]
+    import: bool,
+
+    /// Run against a private copy without publishing any changes.
     #[arg(short = 'n', long)]
     dry_run: bool,
 
@@ -64,8 +70,48 @@ struct JsonErrorOutput {
     progress_log: Vec<ProgressEvent>,
 }
 
+fn run_import(cli: &Cli) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use wing_photovault_migrate::import::{import_catalog, import_with_progress};
+    if cli.no_progress {
+        return import_catalog(&cli.src, &cli.dst, cli.dry_run);
+    }
+    // A single SQLite statement or source fingerprint can take minutes.
+    // Channel closure stops the timer immediately on success or failure.
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<String>();
+        scope.spawn(move || {
+            let start = Instant::now();
+            let mut current = String::new();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(message) => current = message,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                eprintln!("{current}  (経過 {} 秒)", start.elapsed().as_secs());
+            }
+        });
+        import_with_progress(&cli.src, &cli.dst, cli.dry_run, move |message| {
+            let _ = tx.send(message);
+        })
+    })
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    if cli.import {
+        return match run_import(&cli) {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Import failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let mut options = MigrationOptions::new(cli.src, cli.dst);
     options.dry_run = cli.dry_run;
@@ -93,25 +139,31 @@ fn main() -> ExitCode {
     match migrate_v10_to_v11(&options, &mut hooks) {
         Ok(report) => {
             match cli.format {
-                OutputFormat::Json => {
-                    match serde_json::to_string_pretty(&report) {
-                        Ok(json) => println!("{json}"),
-                        Err(e) => {
-                            eprintln!("error: failed to serialize JSON report: {e}");
-                            return ExitCode::from(1);
-                        }
+                OutputFormat::Json => match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(e) => {
+                        eprintln!("error: failed to serialize JSON report: {e}");
+                        return ExitCode::from(1);
                     }
-                }
+                },
                 OutputFormat::Text => {
                     println!("wingpv-migrate: OK (dry_run={})", report.dry_run);
                     println!("  source: {}", report.src_path.display());
-                    println!("  output: {} (published={})", report.dst_path.display(), report.output_published);
-                    if let (Some(bytes), Some(hash)) = (&report.output_bytes, &report.output_blake3) {
+                    println!(
+                        "  output: {} (published={})",
+                        report.dst_path.display(),
+                        report.output_published
+                    );
+                    if let (Some(bytes), Some(hash)) = (&report.output_bytes, &report.output_blake3)
+                    {
                         println!("  output_bytes: {bytes}");
                         println!("  output_blake3: {hash}");
                     }
                     println!("  wal_frames_applied: {}", report.wal_frames_applied);
-                    println!("  switch_eligible: {} ({})", report.switch_eligible, report.switch_eligibility_reason);
+                    println!(
+                        "  switch_eligible: {} ({})",
+                        report.switch_eligible, report.switch_eligibility_reason
+                    );
                     for d in &report.domains {
                         println!(
                             "  domain {}: rows={}, verified={}, status={:?}",

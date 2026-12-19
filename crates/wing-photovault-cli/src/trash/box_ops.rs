@@ -81,10 +81,7 @@ pub(crate) fn cmd_quarantine_to_trash(
         // content_id with 0 other copies, but is NOT a last-copy photo if the healthy replacement
         // is confirmed present at the original path.
         let replaced_at_orig_path = rec.reason.starts_with("resolve-conflict: replaced from ")
-            && db
-                .get_file_conflict_detail(&rec.orig_storage_id, &rec.orig_rel_path)?
-                .map(|d| d.presence == "present")
-                .unwrap_or(false);
+            && db.has_verified_file_at(&rec.orig_storage_id, &rec.orig_rel_path, None)?;
         let is_last_copy = present_copies == 0 && !replaced_at_orig_path;
         if is_last_copy {
             last_copy_count += 1;

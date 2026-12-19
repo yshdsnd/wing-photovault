@@ -864,7 +864,7 @@ impl Database {
             "UPDATE files
              SET presence = 'missing', updated_at = ?1
              WHERE storage_key = ?2
-               AND presence = 'present'
+               AND presence IN ('present','unconfirmed')
                AND role NOT IN ('deleted', 'trashed', 'quarantined')
                AND (last_seen_scan_id IS NULL OR last_seen_scan_id < ?3)",
             params![now, sk, scan_run_id],
