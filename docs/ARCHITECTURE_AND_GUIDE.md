@@ -1,5 +1,7 @@
 # WING PhotoVault — アーキテクチャ & 導入ガイド
 
+> **v11 を新規導入する場合**　[新規 DB からの開始・復旧手順](e7-readiness.md) を先に確認してください。旧版とは設定と DB を分け、初回走査前に旧 trash・quarantine と専用退避先を確認します。
+
 > **対象読者**: 数万〜数十万枚（数 TB 規模）の RAW / JPEG 写真を PC・外付け HDD・複数台の NAS にまたがって管理したい写真家・個人ユーザー
 > **ステータス**: CLI v2（Phase 4.5 完了時点の実装に基づく）。全コマンド・全オプションの詳細は [CLI-v2-reference.md](CLI-v2-reference.md) を参照してください。
 
