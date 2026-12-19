@@ -5,7 +5,7 @@
 .DESCRIPTION
   Bundles:
     - wingpv.exe (compiled CLI binary)
-    - User-facing docs only (docs/AI_OPERATOR_GUIDE.md, ARCHITECTURE_AND_GUIDE.md, CLI-v2-reference.md)
+    - User-facing guides and the vault instructions template
     - Codex mission sheet template (templates/BLIND_TEST_MISSION.md)
     - Host operator guide (BLIND_TEST_GUIDE.md)
     - Remote setup & verification scripts (tools/blind-test-init.ps1, tools/blind-test-verify.ps1)
@@ -124,13 +124,18 @@ try {
     # User-facing docs ONLY
     $userDocs = @(
         "docs\AI_OPERATOR_GUIDE.md",
-        "docs\ARCHITECTURE_AND_GUIDE.md",
-        "docs\CLI-v2-reference.md"
+        "docs\GUIDE.md",
+        "docs\CLI.md",
+        "docs\RECOVERY.md",
+        "docs\nas-local-scan-freebsd.md",
+        "docs\templates\USER_VAULT_AGENTS.md"
     )
     foreach ($relDoc in $userDocs) {
         $src = Join-Path $RepoRoot $relDoc
         if (Test-Path -LiteralPath $src) {
-            Copy-Item -LiteralPath $src -Destination (Join-Path $StageDir "docs") -Force
+            $destDoc = Join-Path $StageDir $relDoc
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $destDoc) -Force
+            Copy-Item -LiteralPath $src -Destination $destDoc -Force
             Write-Host "  + $relDoc"
         } else {
             Write-Warning "Missing user doc (skipped): $src"
@@ -138,10 +143,10 @@ try {
     }
 
     # Host guide, host-only answer key, editable env config, & mission template
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\BLIND_TEST_GUIDE.md") -Destination (Join-Path $StageDir "BLIND_TEST_GUIDE.md") -Force
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\BLIND_TEST_ANSWER_KEY.md") -Destination (Join-Path $StageDir "BLIND_TEST_ANSWER_KEY.md") -Force
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\templates\test-env.psd1") -Destination (Join-Path $StageDir "test-env.psd1") -Force
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\templates\BLIND_TEST_MISSION.md") -Destination (Join-Path $StageDir "templates\BLIND_TEST_MISSION.md") -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\development\testing\BLIND_TEST_GUIDE.md") -Destination (Join-Path $StageDir "BLIND_TEST_GUIDE.md") -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\development\testing\BLIND_TEST_ANSWER_KEY.md") -Destination (Join-Path $StageDir "BLIND_TEST_ANSWER_KEY.md") -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\development\testing\templates\test-env.psd1") -Destination (Join-Path $StageDir "test-env.psd1") -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\development\testing\templates\BLIND_TEST_MISSION.md") -Destination (Join-Path $StageDir "templates\BLIND_TEST_MISSION.md") -Force
     Write-Host "  + BLIND_TEST_GUIDE.md"
     Write-Host "  + BLIND_TEST_ANSWER_KEY.md (host-only)"
     Write-Host "  + test-env.psd1 (edit drive/SMB paths here BEFORE running init)"

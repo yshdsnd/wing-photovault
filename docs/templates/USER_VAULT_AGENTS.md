@@ -30,7 +30,7 @@
 - **Confirmation Policy / 確認ルール**:
   - Read-only commands (`check`, `db status`, `stats`, `find`, `duplicates`, `conflict`, `derivatives`, `journal`, `missing`, `quarantine`): Run immediately without asking.
   - `import` & `backup`: Run `-n` (`--dry-run`) first; show counts & total size before executing.
-  - `delete`, `move`, `conflict --resolve`, `duplicates --quarantine`, `quarantine --restore`: **Always** run `-n` (`--dry-run`) first and wait for explicit confirmation.
+  - `trash --put`, `trash --delete`, `trash --clean`, `move`, `conflict --resolve`, `duplicates --quarantine`, `quarantine --restore`: **Always** run `-n` (`--dry-run`) first and wait for explicit confirmation.
 - **After Import / 取り込み後の提案**:
   - After a successful `import` into `<pc_hot>`, check `find --unbacked` and offer to run `backup --to <nas_backup_eagle>`.
 - **Never / 禁止事項**:

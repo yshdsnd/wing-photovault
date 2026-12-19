@@ -2,7 +2,7 @@
 //! (`mount_probe`), volume identity registration/re-registration, and Fail-Closed
 //! operation-scoped authorization.
 //!
-//! Design contract: `docs/schema-v11.md` §D3a・D8 and `docs/benchmarks/b8-storage.md`.
+//! Design contract: `docs/development/schema-v11.md` §D3a・D8 and `docs/development/benchmarks/b8-storage.md`.
 
 use std::path::{Path, PathBuf};
 

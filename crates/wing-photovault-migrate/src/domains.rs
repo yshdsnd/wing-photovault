@@ -1605,7 +1605,7 @@ impl MigrationDomain for D6CurationCacheDomain {
     }
 
     fn convert(&self, _ctx: &mut ConvertContext<'_>) -> MigrationResult<(u64, Vec<String>)> {
-        // summary_cache is deliberately discarded on migration per docs/schema-v11.md.
+        // summary_cache is deliberately discarded on migration per docs/development/schema-v11.md.
         Ok((
             0,
             vec!["summary_cache discarded (regenerated on demand in v11)".to_string()],

@@ -1,7 +1,7 @@
 //! D8: Schema v11 host-scoped `backup`, `verify`, and `move` operations unified on
 //! D3a live mount observation (`verify_live_for_operation`) and D10a journal tracking.
 //!
-//! Design contract: `docs/ROADMAP.md` §5-4 (D8 / Issue #70), `docs/schema-v11.md`,
+//! Design contract: `docs/development/ROADMAP.md` §5-4 (D8 / Issue #70), `docs/development/schema-v11.md`,
 //! and `GEMINI.md` safety invariants:
 //! - Always verify live host mount & volume identity BEFORE and RIGHT BEFORE critical steps.
 //! - Never lose originals: copy -> flush -> verify (size + hash) -> journal -> commit -> remove.

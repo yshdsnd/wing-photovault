@@ -1,7 +1,7 @@
 //! D10b: Schema v11 interrupted-operation recovery (`recover_journal`) and migration
 //! readiness gate (`check_migration_readiness`).
 //!
-//! Design contract: `docs/schema-v11.md` §D10a/b, `docs/benchmarks/b9-journal.md`,
+//! Design contract: `docs/development/schema-v11.md` §D10a/b, `docs/development/benchmarks/b9-journal.md`,
 //! Issue #72 (D10b), and `GEMINI.md` safety invariants:
 //! - Never judge file identity by size alone; always verify actual content hash + catalog state.
 //! - Never hide `journal_history` / `journal_pending` inconsistencies by forcing terminal states.

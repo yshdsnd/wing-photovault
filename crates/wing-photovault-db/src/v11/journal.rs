@@ -1,8 +1,8 @@
 //! D10a: Schema v11 operation history (`journal_history`), live pending references
 //! (`journal_pending`), and partial-index (`journal_open`) consistency verification.
 //!
-//! Design contract: `docs/schema-v11.md` §D10a/b, `docs/benchmarks/b9-journal.md`,
-//! and `docs/schema-v11.sql`.
+//! Design contract: `docs/development/schema-v11.md` §D10a/b, `docs/development/benchmarks/b9-journal.md`,
+//! and `docs/development/schema-v11.sql`.
 
 use std::collections::BTreeSet;
 

@@ -1,8 +1,8 @@
 //! D4: Content 0/1 Asset membership (`asset_contents`) and permanent public ID /
 //! old-ID resolution (`asset_redirects`).
 //!
-//! Design contract: `docs/schema-v11.md` §D4 / §D4・D11b, `docs/benchmarks/b1-asset-contents.md`,
-//! and `docs/schema-v11.sql`.
+//! Design contract: `docs/development/schema-v11.md` §D4 / §D4・D11b, `docs/development/benchmarks/b1-asset-contents.md`,
+//! and `docs/development/schema-v11.sql`.
 
 use std::collections::BTreeMap;
 
