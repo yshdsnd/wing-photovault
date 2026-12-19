@@ -28,25 +28,24 @@ Windows、release、v10-preserved（c74e140）、develop/v11（7583e41）。[B4 
 
 ## 合成データでの製品比較
 
-保全版と新版を別ツリーでビルドする。両方の CLI と新版の移行・切替ツールを使う。Node.js 24 で実行した。
+保全版と新版を別ツリーでビルドする。比較には両方の CLI だけを使う。Node.js 24 で実行した。
 
 ```powershell
 git worktree add --detach ../e1-v10 v10-preserved
 cargo build --release --manifest-path ../e1-v10/Cargo.toml -p wing-photovault-cli
 cargo build --release -p wing-photovault-cli --bins
-cargo build --release --manifest-path tools/wingpv-migrate/Cargo.toml
-node tools/e1-compare.mjs ../e1-v10/target/release/wingpv.exe target/release tools/wingpv-migrate/target/release
+node tools/e1-compare.mjs ../e1-v10/target/release/wingpv.exe target/release
 ```
 
-試験先は毎回新しい一時ディレクトリ。hot、warm、managed backup の複製を使い、旧 CLI でのみ最初の 13 件を登録してから移行する。独立に初回スキャンすると並列処理で採番順が異なるため、同じ入力 DB から ID とページを比較する。切替後の書込再開はこの合成 DB に限定。結果 OK。以下の「成功」は終了コードと JSON の解析成功を指し、値を比較した項目は明記した。
+試験先は毎回新しい一時ディレクトリ。両 CLI がそれぞれ新規 DB を作成し、同じ内容の合成ファイル 13 件を独立にスキャンする。以下の「成功」は終了コードと JSON の解析成功を指し、値を比較した項目は明記した。
 
 | 入口 | 確認内容と結果 |
 |---|---|
 | setup | 対話 UI のため自動比較対象外。分離した TOML を生成。実画面での設定変更は E4 |
-| db init、status、check | 新規・既存、読取段階での更新拒否、世代 10/11、ストレージ ID 順・件数・容量を確認。check 成功 |
-| db backup、restore | 予行と実行。旧版の復元成功。変換済みスナップショットは [D12](../history/d12-product.md) の許可継承禁止により新版で拒否。復元手段は E6 |
+| db init、status、check | 新規作成、世代 10/11、ストレージ ID 順・件数・容量を確認。check 成功 |
+| db backup、restore | 両 CLI で新規 DB のバックアップと復元の予行・実行に成功 |
 | db normalize-lenses、missing | 正規化予行、欠落一覧・削除予行成功。実画像での補正値は E3 |
-| find | 7 件＋6 件で 13 ID、重複なし。ホスト別 full_path 以外の全フィールド、順序、終端 NULL、JSONL、対象 0 件一致 |
+| find | 7 件＋6 件で 13 ID、重複なし。採番・公開 ID・絶対パスを除き相対パス順で比較。終端 NULL、JSONL、対象 0 件も一致 |
 | stats、storage、gear、photos | 各 JSON 成功。標準集計のストレージ順を v10 の ID 順に修正。バックアップ網羅率の表示優先順は別契約 |
 | import、scan、backup、verify、move | カードからの取込、再走査、バックアップ、照合、別媒体への移動。各予行対応操作は予行後に実行、移動先の内容を確認 |
 | derivatives、duplicates、conflict、quarantine | 一覧・派生候補の JSON 成功。実画像でのリンクの妥当性は E3。競合解消・退避の更新は workspace の e2e_comprehensive で別途検査 |

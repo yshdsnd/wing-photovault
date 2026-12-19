@@ -1007,17 +1007,13 @@ name = "wing-photovault-migrate"
 version = "0.2.0"
 dependencies = [
  "blake3",
- "chrono",
  "clap",
  "rusqlite",
- "rustix",
  "same-file",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "winapi-util",
- "wing-photovault-core",
  "wing-photovault-db",
 ]
 

@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use rusqlite::Connection;
 
-use crate::error::{MigrationError, MigrationErrorKind, MigrationResult, MigrationStage};
+use crate::{ImportError, ImportResult};
 
 /// Canonical v10 migration history (versions 1..=10).
 pub const CANONICAL_V10_MIGRATIONS: &[(i64, &str)] = &[
@@ -24,13 +24,8 @@ pub const CANONICAL_V10_MIGRATIONS: &[(i64, &str)] = &[
 
 /// Terminal states in v10 `operation_journal`. Any other state (including unknown states)
 /// is treated as an unfinished operation and blocks migration.
-pub const TERMINAL_JOURNAL_STATES: &[&str] = &[
-    "committed",
-    "failed",
-    "rolled_back",
-    "resolved",
-    "ignored",
-];
+pub const TERMINAL_JOURNAL_STATES: &[&str] =
+    &["committed", "failed", "rolled_back", "resolved", "ignored"];
 
 /// Canonical v10 DDL used ONLY in-memory to build the reference schema snapshot and
 /// synthetic test fixtures. Never applied to user input databases.
@@ -519,204 +514,147 @@ fn expected_v10_schema() -> &'static V10SchemaSig {
 /// - prototype `1001..=1003`, `v11` (`user_version=11`), or any unknown `user_version != 0`
 /// - missing/incomplete/extra `schema_migrations` history (must be exact `1..=10`)
 /// - unexpected tables, columns, foreign keys, views, triggers, or missing indexes
-pub(crate) fn validate_import_source(conn: &Connection) -> MigrationResult<()> {
-    let stage = MigrationStage::ValidateSource;
-    let map_sqlite = |e: rusqlite::Error| MigrationError::new(stage, MigrationErrorKind::Sqlite(e));
-
+pub(crate) fn validate_import_source(conn: &Connection) -> ImportResult<()> {
     // 1. Integrity check first to catch corrupt SQLite pages cleanly.
     let mut integrity_issues = Vec::new();
     {
-        let mut stmt = conn.prepare("PRAGMA integrity_check").map_err(map_sqlite)?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(map_sqlite)?;
+        let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for r in rows {
-            let msg = r.map_err(map_sqlite)?;
+            let msg = r?;
             if !msg.eq_ignore_ascii_case("ok") {
                 integrity_issues.push(msg);
             }
         }
     }
     if !integrity_issues.is_empty() {
-        return Err(MigrationError::new(
-            stage,
-            MigrationErrorKind::UnsupportedSourceSchema(format!(
-                "source SQLite integrity_check failed: {}",
-                integrity_issues.join("; ")
-            )),
-        ));
+        return Err(ImportError::UnsupportedSourceSchema(format!(
+            "source SQLite integrity_check failed: {}",
+            integrity_issues.join("; ")
+        )));
     }
 
     // 2. Generation guard via PRAGMA user_version.
-    let user_version: i64 = conn
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(map_sqlite)?;
+    let user_version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match user_version {
         0 => {}
         11 => {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnsupportedSourceSchema(
+            return Err(ImportError::UnsupportedSourceSchema(
                     "source database is already Schema v11 (user_version=11); wingpv-migrate only accepts canonical v10 catalogs".to_string(),
-                ),
             ));
         }
         1001..=1003 => {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnsupportedSourceSchema(format!(
+            return Err(ImportError::UnsupportedSourceSchema(format!(
                     "prototype format user_version={user_version} is not a valid migration source (only canonical v10 is accepted)"
-                )),
-            ));
+                )));
         }
         other => {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnsupportedSourceSchema(format!(
-                    "unknown source user_version={other} (expected 0 for canonical v10)"
-                )),
-            ));
+            return Err(ImportError::UnsupportedSourceSchema(format!(
+                "unknown source user_version={other} (expected 0 for canonical v10)"
+            )));
         }
     }
 
     // 3. Reject empty / uninitialized DBs.
-    let user_objects: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_schema
+    let user_objects: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema
              WHERE type IN ('table', 'view') AND LOWER(name) NOT GLOB 'sqlite_*'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(map_sqlite)?;
+        [],
+        |r| r.get(0),
+    )?;
     if user_objects == 0 {
-        return Err(MigrationError::new(
-            stage,
-            MigrationErrorKind::UnsupportedSourceSchema(
-                "source database is empty or uninitialized (expected canonical v10)".to_string(),
-            ),
+        return Err(ImportError::UnsupportedSourceSchema(
+            "source database is empty or uninitialized (expected canonical v10)".to_string(),
         ));
     }
 
     // 4. Verify exact canonical v10 schema structure (tables, columns, indexes, views, triggers).
-    let actual = snapshot_v10_schema(conn).map_err(map_sqlite)?;
+    let actual = snapshot_v10_schema(conn)?;
     let expected = expected_v10_schema();
 
     if !actual.views.is_empty() {
-        return Err(MigrationError::new(
-            stage,
-            MigrationErrorKind::UnsupportedSourceSchema(format!(
-                "unexpected view(s) in v10 source: {:?}",
-                actual.views
-            )),
-        ));
+        return Err(ImportError::UnsupportedSourceSchema(format!(
+            "unexpected view(s) in v10 source: {:?}",
+            actual.views
+        )));
     }
     if !actual.triggers.is_empty() {
-        return Err(MigrationError::new(
-            stage,
-            MigrationErrorKind::UnsupportedSourceSchema(format!(
-                "unexpected trigger(s) in v10 source: {:?}",
-                actual.triggers
-            )),
-        ));
+        return Err(ImportError::UnsupportedSourceSchema(format!(
+            "unexpected trigger(s) in v10 source: {:?}",
+            actual.triggers
+        )));
     }
 
     for name in actual.tables.keys() {
         if !expected.tables.contains_key(name) {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnsupportedSourceSchema(format!(
-                    "unexpected table '{name}' in v10 source (unrecognized schema extension)"
-                )),
-            ));
+            return Err(ImportError::UnsupportedSourceSchema(format!(
+                "unexpected table '{name}' in v10 source (unrecognized schema extension)"
+            )));
         }
     }
     for (name, exp_cols) in &expected.tables {
         let Some(act_cols) = actual.tables.get(name) else {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnsupportedSourceSchema(format!(
-                    "missing required v10 table '{name}'"
-                )),
-            ));
+            return Err(ImportError::UnsupportedSourceSchema(format!(
+                "missing required v10 table '{name}'"
+            )));
         };
         if actual.foreign_keys.get(name) != expected.foreign_keys.get(name) {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnsupportedSourceSchema(format!(
-                    "table '{name}' foreign keys do not match canonical v10 schema"
-                )),
-            ));
+            return Err(ImportError::UnsupportedSourceSchema(format!(
+                "table '{name}' foreign keys do not match canonical v10 schema"
+            )));
         }
         if act_cols != exp_cols {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnsupportedSourceSchema(format!(
-                    "table '{name}' columns do not match canonical v10 schema"
-                )),
-            ));
+            return Err(ImportError::UnsupportedSourceSchema(format!(
+                "table '{name}' columns do not match canonical v10 schema"
+            )));
         }
     }
     for (table_name, exp_autos) in &expected.auto_indexes {
         if actual.auto_indexes.get(table_name) != Some(exp_autos) {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnsupportedSourceSchema(format!(
+            return Err(ImportError::UnsupportedSourceSchema(format!(
                     "table '{table_name}' UNIQUE/PRIMARY KEY auto-indexes do not match canonical v10 schema"
-                )),
-            ));
+                )));
         }
     }
     for (idx_name, exp_sig) in &expected.indexes {
         match actual.indexes.get(idx_name) {
             None => {
-                return Err(MigrationError::new(
-                    stage,
-                    MigrationErrorKind::UnsupportedSourceSchema(format!(
-                        "missing required v10 index '{idx_name}'"
-                    )),
-                ));
+                return Err(ImportError::UnsupportedSourceSchema(format!(
+                    "missing required v10 index '{idx_name}'"
+                )));
             }
             Some(act_sig) if act_sig != exp_sig => {
-                return Err(MigrationError::new(
-                    stage,
-                    MigrationErrorKind::UnsupportedSourceSchema(format!(
+                return Err(ImportError::UnsupportedSourceSchema(format!(
                         "index '{idx_name}' definition (table/unique/partial/order/collation) does not match canonical v10 schema"
-                    )),
-                ));
+                    )));
             }
             Some(_) => {}
         }
     }
     for idx_name in actual.indexes.keys() {
         if !expected.indexes.contains_key(idx_name) {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnsupportedSourceSchema(format!(
-                    "unexpected index '{idx_name}' in v10 source"
-                )),
-            ));
+            return Err(ImportError::UnsupportedSourceSchema(format!(
+                "unexpected index '{idx_name}' in v10 source"
+            )));
         }
     }
 
     // 5. Verify exact canonical schema_migrations history 1..=10.
     let mut migrations: Vec<(i64, String)> = Vec::new();
     {
-        let mut stmt = conn
-            .prepare("SELECT typeof(version), version, name FROM schema_migrations ORDER BY version ASC")
-            .map_err(map_sqlite)?;
-        let mut rows = stmt.query([]).map_err(map_sqlite)?;
-        while let Some(r) = rows.next().map_err(map_sqlite)? {
-            let ty: String = r.get(0).map_err(map_sqlite)?;
+        let mut stmt = conn.prepare(
+            "SELECT typeof(version), version, name FROM schema_migrations ORDER BY version ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let ty: String = r.get(0)?;
             if ty != "integer" {
-                return Err(MigrationError::new(
-                    stage,
-                    MigrationErrorKind::UnsupportedSourceSchema(format!(
-                        "schema_migrations.version has non-integer storage type '{ty}'"
-                    )),
-                ));
+                return Err(ImportError::UnsupportedSourceSchema(format!(
+                    "schema_migrations.version has non-integer storage type '{ty}'"
+                )));
             }
-            let ver: i64 = r.get(1).map_err(map_sqlite)?;
-            let name: String = r.get(2).map_err(map_sqlite)?;
+            let ver: i64 = r.get(1)?;
+            let name: String = r.get(2)?;
             migrations.push((ver, name));
         }
     }
@@ -725,77 +663,11 @@ pub(crate) fn validate_import_source(conn: &Connection) -> MigrationResult<()> {
         .map(|(v, n)| (*v, (*n).to_string()))
         .collect();
     if migrations != expected_migs {
-        return Err(MigrationError::new(
-            stage,
-            MigrationErrorKind::UnsupportedSourceSchema(format!(
-                "schema_migrations history does not match canonical v10 (1..=10): found {} row(s) {:?}",
-                migrations.len(),
-                migrations.iter().map(|(v, _)| *v).collect::<Vec<_>>()
-            )),
-        ));
-    }
-
-    Ok(())
-}
-
-/// Full conversion additionally requires consistent references and no unfinished operations.
-pub fn validate_v10_source(conn: &Connection) -> MigrationResult<()> {
-    validate_import_source(conn)?;
-    let stage = MigrationStage::ValidateSource;
-    let map_sqlite = |e| MigrationError::new(stage, MigrationErrorKind::Sqlite(e));
-    // 6. Verify foreign_key_check == 0 violations.
-    {
-        let mut stmt = conn.prepare("PRAGMA foreign_key_check").map_err(map_sqlite)?;
-        let mut rows = stmt.query([]).map_err(map_sqlite)?;
-        if let Some(row) = rows.next().map_err(map_sqlite)? {
-            let table: String = row.get(0).map_err(map_sqlite)?;
-            let rowid: Option<i64> = row.get(1).map_err(map_sqlite)?;
-            let parent: String = row.get(2).map_err(map_sqlite)?;
-            let fkid: i64 = row.get(3).map_err(map_sqlite)?;
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::ConversionFailure {
-                    location: crate::error::RowLocation::new(
-                        table,
-                        format!("fk#{fkid}"),
-                        rowid
-                            .map(|id| id.to_string())
-                            .unwrap_or_else(|| "unknown".to_string()),
-                    ),
-                    reason: format!("broken foreign key reference to parent table '{parent}'"),
-                },
-            ));
-        }
-    }
-
-    // 7. Reject unfinished operations in operation_journal (including unknown states).
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, state FROM operation_journal
-                 WHERE state NOT IN ('committed', 'failed', 'rolled_back', 'resolved', 'ignored')
-                 ORDER BY id ASC",
-            )
-            .map_err(map_sqlite)?;
-        let mut rows = stmt.query([]).map_err(map_sqlite)?;
-        let mut count = 0i64;
-        let mut first: Option<(i64, String)> = None;
-        while let Some(r) = rows.next().map_err(map_sqlite)? {
-            count += 1;
-            if first.is_none() {
-                first = Some((r.get(0).map_err(map_sqlite)?, r.get(1).map_err(map_sqlite)?));
-            }
-        }
-        if let Some((first_id, first_state)) = first {
-            return Err(MigrationError::new(
-                stage,
-                MigrationErrorKind::UnfinishedOperations {
-                    count,
-                    first_id,
-                    first_state,
-                },
-            ));
-        }
+        return Err(ImportError::UnsupportedSourceSchema(format!(
+            "schema_migrations history does not match canonical v10 (1..=10): found {} row(s) {:?}",
+            migrations.len(),
+            migrations.iter().map(|(v, _)| *v).collect::<Vec<_>>()
+        )));
     }
 
     Ok(())

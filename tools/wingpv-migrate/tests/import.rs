@@ -1,7 +1,8 @@
 use rusqlite::Connection;
 use std::{fs, path::PathBuf};
 use wing_photovault_db::Database;
-use wing_photovault_migrate::{fixtures, import::import_catalog};
+mod fixtures;
+use wing_photovault_migrate::import::import_catalog;
 
 fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -218,4 +219,37 @@ fn cli_progress_keeps_json_clean_and_honors_no_progress() {
     let stderr = String::from_utf8(failed.stderr).unwrap();
     assert!(stderr.contains("Import failed"));
     assert!(!stderr.contains("完了"));
+}
+
+#[test]
+fn retired_conversion_invocation_cannot_publish_or_update_a_database() {
+    let (dir, src, dst) = setup();
+    let unused = dir.path().join("unused.db");
+    let original = fs::read(&dst).unwrap();
+    for path in [&unused, &dst] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_wingpv-migrate"))
+            .arg(&src)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+    assert!(!unused.exists());
+    assert_eq!(fs::read(dst).unwrap(), original);
+}
+
+#[test]
+fn import_rejects_sidecars_and_aliases_without_writing() {
+    let (dir, src, dst) = setup();
+    let original = fs::read(&dst).unwrap();
+    let old = fs::read(&src).unwrap();
+    let wal = dir.path().join("old.db-wal");
+    fs::write(&wal, b"closed copy required").unwrap();
+    assert!(import_catalog(&src, &dst, false).is_err());
+    assert_eq!(fs::read(wal).unwrap(), b"closed copy required");
+    let alias = dir.path().join("alias.db");
+    fs::hard_link(&src, &alias).unwrap();
+    assert!(import_catalog(&alias, &dst, false).is_err());
+    assert_eq!(fs::read(dst).unwrap(), original);
+    assert_eq!(fs::read(src).unwrap(), old);
 }

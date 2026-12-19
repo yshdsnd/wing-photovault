@@ -36,6 +36,6 @@ wingpv -c fresh.toml scan
 | `pending` | 未完了・失敗した操作。自動で再実行しない |
 | `retained` | 旧 trash・quarantine の記録上の所在。実在確認、移動、削除は行わない |
 
-すでにデータがある DB への追記はできない。取り込みに失敗したら別の新規 DB でやり直すか、旧 DB を使わずにスキャンする。この手順に `wingpv-cutover` は不要。
+すでにデータがある DB への追記はできない。取り込みに失敗したら別の新規 DB でやり直すか、旧 DB を使わずにスキャンする。旧変換で作成した試験 DB は切替の状態にかかわらず利用できない。元の DB は保管したまま、別のパスに新しい DB を作成する。
 
 合成データの再現試験はリポジトリのルートで `node tools/wingpv-migrate/tests/import-scan.mjs 旧CLIのパス 現行CLIのパス wingpv-migrateのパス` を実行する。

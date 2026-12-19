@@ -1,5 +1,5 @@
 //! Optional scan acceleration. No paths read from a catalog are opened.
-use crate::{snapshot, v10, MigrationStage};
+use crate::{snapshot, v10};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -27,25 +27,21 @@ pub fn import_with_progress(
     mut progress: impl FnMut(String),
 ) -> Result<Value> {
     progress("[1/6] 入出力ファイルを確認中".into());
-    let stage = MigrationStage::ValidateSource;
     if same_file::is_same_file(src, dst)? {
         return Err("source and destination must be distinct".into());
     }
     // Reject links and live databases before SQLite can touch a sidecar.
-    let original = snapshot::fingerprint_source(src, stage)?;
-    for fp in [&original, &snapshot::fingerprint_source(dst, stage)?] {
+    let original = snapshot::fingerprint_source(src)?;
+    for fp in [&original, &snapshot::fingerprint_source(dst)?] {
         if fp.wal.exists || fp.shm.exists || fp.journal.exists {
             return Err("close both databases and use standalone copies without sidecars".into());
         }
-    }
-    if snapshot::sidecar_path(dst, ".cutover-gate").try_exists()? {
-        return Err("import requires an independent db init catalog".into());
     }
     progress("[2/6] 新旧DBの形式と整合性を検査中".into());
     Database::validate_candidate(dst)?;
     let work = tempfile::tempdir()?;
     let source = src.canonicalize()?;
-    let input = snapshot::open_immutable_read_only(&source, stage)?;
+    let input = snapshot::open_immutable_read_only(&source)?;
     v10::validate_import_source(&input)?;
     drop(input);
 
@@ -63,7 +59,7 @@ pub fn import_with_progress(
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;")?;
     db.execute(
         "ATTACH DATABASE ?1 AS old",
-        [snapshot::immutable_uri(&source, stage)?],
+        [snapshot::immutable_uri(&source)?],
     )?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let occupied: bool = tx.query_row(
@@ -103,7 +99,7 @@ pub fn import_with_progress(
             UNION ALL SELECT json_object('kind','quarantine','storage',orig_storage_id,'path',quarantine_path) FROM old.quarantine_records WHERE status='quarantined'")?
     });
     progress("[6/6] 旧DBが変更されていないことを確認中".into());
-    snapshot::verify_source_unchanged(src, &original, stage)?;
+    snapshot::verify_source_unchanged(src, &original)?;
     tx.commit()?;
     let label = if dry_run {
         "予行完了"

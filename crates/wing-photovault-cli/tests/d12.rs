@@ -59,7 +59,10 @@ root='{}'
     // Close the live status reader and checkpoint before testing standalone previews.
     drop(Database::open(&db).unwrap());
     let base = fs::read(&db).unwrap();
-    for args in [&["db", "backup", "-n"][..], &["db", "normalize-lenses", "-n"]] {
+    for args in [
+        &["db", "backup", "-n"][..],
+        &["db", "normalize-lenses", "-n"],
+    ] {
         let out = run(&cfg, args);
         assert!(out.status.success(), "{out:?}");
         let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -90,59 +93,59 @@ root='{}'
 }
 
 #[test]
-fn cutover_phase_controls_read_and_write_across_connections() {
-    use wing_photovault_db::cutover::{identity, Phase, Record};
+fn converted_catalog_is_rejected_even_without_external_markers() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let src = root.join("old");
-    let dst = root.join("next");
-    Database::create_new(&dst).unwrap();
-    fs::write(
-        root.join("next.cutover-gate"),
-        serde_json::to_vec(&src).unwrap(),
-    )
-    .unwrap();
-    let selector = rusqlite::Connection::open(root.join("old.cutover")).unwrap();
-    selector
-        .execute_batch("CREATE TABLE selector(id INTEGER PRIMARY KEY,data TEXT,digest TEXT)")
+    let db = tmp.path().join("converted.db");
+    drop(Database::create_new(&db).unwrap());
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO source_migrations VALUES(1,'v1_initial_schema','2025-01-01')",
+            [],
+        )
         .unwrap();
-    for phase in [
-        Phase::Prepared,
-        Phase::ReadOnly,
-        Phase::Checked,
-        Phase::RolledBack,
-        Phase::Writable,
-    ] {
-        let record = Record {
-            phase,
-            src: src.clone(),
-            dst: dst.clone(),
-            candidate_identity: identity(&dst).unwrap(),
-            generations: (1, 1),
-            evidence: String::new(),
-            merges: vec![],
-        };
-        let data = serde_json::to_string(&record).unwrap();
-        let digest = blake3::hash(data.as_bytes()).to_string();
-        selector
-            .execute(
-                "INSERT OR REPLACE INTO selector VALUES(1,?1,?2)",
-                [data, digest],
-            )
-            .unwrap();
-        for reader in [Database::open_read_only(&dst), Database::open_preview(&dst)] {
-            assert_eq!(reader.is_ok(), record.active() == dst);
-            if let Ok(db) = reader {
-                let generation = db.catalog_generation().unwrap();
-                assert!(db.bump_catalog_generation().is_err());
-                assert_eq!(db.catalog_generation().unwrap(), generation);
+    let copy = tmp.path().join("snapshot.db");
+    fs::copy(&db, &copy).unwrap();
+    for path in [&db, &copy] {
+        let before = fs::read(path).unwrap();
+        for result in [
+            Database::open(path).map(drop),
+            Database::open_preview(path).map(drop),
+            Database::open_read_only(path).map(drop),
+            Database::open_snapshot_read_only(path).map(drop),
+            Database::validate_restore_source(path),
+        ] {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("legacy converted catalog"));
+            assert_eq!(fs::read(path).unwrap(), before);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                assert!(!tmp
+                    .path()
+                    .join(format!(
+                        "{}{suffix}",
+                        path.file_name().unwrap().to_string_lossy()
+                    ))
+                    .exists());
             }
         }
-        if !record.writable() {
-            for ext in ["next-wal","next-shm","next-journal"] {
-                assert!(!root.join(ext).exists());
-            }
-        }
-        assert_eq!(Database::open(&dst).is_ok(), record.writable());
     }
+}
+
+#[test]
+fn native_readers_cannot_update_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.db");
+    drop(Database::create_new(&path).unwrap());
+    for open in [Database::open_preview, Database::open_read_only] {
+        let db = open(&path).unwrap();
+        let generation = db.catalog_generation().unwrap();
+        assert!(db.bump_catalog_generation().is_err());
+        assert_eq!(db.catalog_generation().unwrap(), generation);
+    }
+    Database::open(&path)
+        .unwrap()
+        .bump_catalog_generation()
+        .unwrap();
 }

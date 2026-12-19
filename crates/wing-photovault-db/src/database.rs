@@ -1,6 +1,6 @@
 //! Catalog lifecycle and connection policy.
 use crate::repo::schema::{read_and_validate_catalog_generation, validate_schema};
-use crate::repo::{cutover, storage, SCHEMA_SQL};
+use crate::repo::{storage, SCHEMA_SQL};
 use crate::{DbError, DbResult};
 use chrono::Utc;
 use rusqlite::{Connection, OpenFlags};
@@ -59,19 +59,8 @@ pub struct Database {
 }
 
 impl Database {
-    /// Snapshots do not inherit the identity-bound cutover gate.
     pub fn validate_restore_source(path: &Path) -> DbResult<()> {
         let db = Self::open_snapshot_read_only(path)?;
-        if db
-            .conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM source_migrations)", [], |r| {
-                r.get::<_, bool>(0)
-            })?
-        {
-            return Err(DbError::InvalidInput(
-                "converted snapshot requires independent cutover authorization".into(),
-            ));
-        }
         let mut errors = db.integrity_check()?;
         errors.extend(db.foreign_key_check()?);
         if !errors.is_empty() {
@@ -184,7 +173,7 @@ impl Database {
     /// files and strict WAL/SHM consistency checks for active WAL sessions), and re-validates
     /// on the opened file handle before applying any connection PRAGMA (`journal_mode = WAL`, etc.).
     pub fn open(path: &Path) -> DbResult<Self> {
-        cutover::require_write_permission(path, &open_validated_read_only_conn(path)?)?;
+        drop(open_validated_read_only_conn(path)?);
 
         let conn = Connection::open_with_flags(
             path,
@@ -193,7 +182,6 @@ impl Database {
         // Re-validate on the opened handle before mutating any connection PRAGMAs
         // to defend against file replacement between preflight and open.
         validate_schema(&conn)?;
-        cutover::require_write_permission(path, &conn)?;
         configure_connection(&conn)?;
         register_regexp_function(&conn)?;
         Ok(Self { conn, host: None })
@@ -203,28 +191,17 @@ impl Database {
     /// must not acquire new -wal/-shm files simply because it was previewed.
     pub fn open_preview(path: &Path) -> DbResult<Self> {
         let conn = open_validated_read_only_conn(path)?;
-        if !cutover::require_permission(path, &conn, false)? {
-            return Self::open_snapshot_read_only(path);
-        }
         register_regexp_function(&conn)?;
         Ok(Self { conn, host: None })
     }
 
-    /// Product reads must honor the selector even when no write is requested.
+    /// Open a live read-only connection after checking the existing catalog.
     pub fn open_read_only(path: &Path) -> DbResult<Self> {
-        let live = cutover::require_permission(path, &open_validated_read_only_conn(path)?, false)?;
-        let db = if live {
-            let conn = open_ro_query_only(path)?;
-            validate_schema(&conn)?;
-            register_regexp_function(&conn)?;
-            Self { conn, host: None }
-        } else {
-            Self::open_snapshot_read_only(path)?
-        };
-        if live != cutover::require_permission(path, &db.conn, false)? {
-            return Err(DbError::InvalidInput("cutover changed during open".into()));
-        }
-        Ok(db)
+        drop(open_validated_read_only_conn(path)?);
+        let conn = open_ro_query_only(path)?;
+        validate_schema(&conn)?;
+        register_regexp_function(&conn)?;
+        Ok(Self { conn, host: None })
     }
 
     /// Open a closed, standalone catalog snapshot strictly read-only with `immutable=1`.
@@ -525,7 +502,7 @@ fn inspect_sidecars(path: &Path) -> DbResult<SidecarState> {
     }
 }
 
-pub(crate) fn sidecar_path(path: &Path, ext: &str) -> PathBuf {
+fn sidecar_path(path: &Path, ext: &str) -> PathBuf {
     let mut side = path.as_os_str().to_owned();
     side.push(ext);
     PathBuf::from(side)
@@ -903,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_rejects_v10_with_migration_guidance_and_keeps_input_immutable() {
+    fn catalog_rejects_v10_and_keeps_input_immutable() {
         let dir = tempdir().unwrap();
         for mode in ["WAL", "DELETE"] {
             let path = dir.path().join(format!("legacy-{mode}.db"));
@@ -916,13 +893,13 @@ mod tests {
             )
             .unwrap();
             drop(conn);
-            assert_catalog_rejected_and_immutable(p, "wingpv-migrate");
+            assert_catalog_rejected_and_immutable(p, "schema v10");
             let before = std::fs::read(p).unwrap();
             for result in [
                 Database::open_preview(p).map(drop),
                 Database::validate_restore_source(p),
             ] {
-                assert!(result.unwrap_err().to_string().contains("wingpv-migrate"));
+                assert!(result.unwrap_err().to_string().contains("schema v10"));
                 assert_eq!(std::fs::read(p).unwrap(), before);
             }
             // Also verify the error mentions v10.

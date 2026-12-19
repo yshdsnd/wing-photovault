@@ -436,7 +436,7 @@ pub(crate) fn cmd_db_restore(
         }
     }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    for suffix in ["-wal","-shm","-journal",".cutover",".cutover-gate"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut side=target_db.as_os_str().to_owned();
         side.push(suffix);
         anyhow::ensure!(!std::path::Path::new(&side).try_exists()?, "restore target has sidecar {suffix}");
@@ -572,5 +572,3 @@ pub(crate) fn cmd_db_restore(
     }
     Ok(())
 }
-
-
