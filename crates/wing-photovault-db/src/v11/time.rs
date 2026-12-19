@@ -2,8 +2,8 @@
 //! timestamp (`captured_at` / `captured_subsec` local `TEXT` + signed `captured_offset_minutes`)
 //! conversion and validation rules.
 //!
-//! Design contract: `docs/schema-v11.md` §管理日時 / §D3b, `docs/benchmarks/b6-timestamps.md`,
-//! and `docs/benchmarks/b2-exif.md`.
+//! Design contract: `docs/development/schema-v11.md` §管理日時 / §D3b, `docs/development/benchmarks/b6-timestamps.md`,
+//! and `docs/development/benchmarks/b2-exif.md`.
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use serde::Serialize;
@@ -11,10 +11,10 @@ use serde_json::Value;
 
 use crate::error::{DbError, DbResult};
 
-/// Minimum allowed signed UTC offset in minutes (`-23:59`, matching `docs/schema-v11.sql`).
+/// Minimum allowed signed UTC offset in minutes (`-23:59`, matching `docs/development/schema-v11.sql`).
 pub const OFFSET_MINUTES_MIN: i32 = -1439;
 
-/// Maximum allowed signed UTC offset in minutes (`+23:59`, matching `docs/schema-v11.sql`).
+/// Maximum allowed signed UTC offset in minutes (`+23:59`, matching `docs/development/schema-v11.sql`).
 pub const OFFSET_MINUTES_MAX: i32 = 1439;
 
 /// Maximum fractional sub-second digit length (nanosecond precision).
@@ -356,7 +356,7 @@ fn subsec_digits_to_nanos(digits: &str) -> DbResult<u32> {
     Ok(ns)
 }
 
-/// Validate that `offset_minutes` is within `-1439..=1439` (`docs/schema-v11.sql` CHECK constraint).
+/// Validate that `offset_minutes` is within `-1439..=1439` (`docs/development/schema-v11.sql` CHECK constraint).
 pub fn validate_offset_minutes(
     offset_minutes: i32,
     loc: Option<&TimeFieldLocation>,

@@ -2,7 +2,7 @@
 //! (`retention_history`), with live-verified observation, safe quarantine-to-trash transition,
 //! last-copy-protected deletion, and conflict-safe explicit-choice restoration.
 //!
-//! Design contract: `docs/schema-v11.md` §退避履歴・D9, `docs/benchmarks/b7-retention.md`,
+//! Design contract: `docs/development/schema-v11.md` §退避履歴・D9, `docs/development/benchmarks/b7-retention.md`,
 //! Issue #71, and Issue #59.
 //!
 //! Non-negotiable safety invariants:

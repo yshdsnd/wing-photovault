@@ -90,13 +90,18 @@ Copy-Item -Path $ResolvedBin -Destination (Join-Path $ResolvedTarget "wingpv.exe
 
 $userDocs = @(
     "docs\AI_OPERATOR_GUIDE.md",
-    "docs\ARCHITECTURE_AND_GUIDE.md",
-    "docs\CLI-v2-reference.md"
+    "docs\GUIDE.md",
+    "docs\CLI.md",
+    "docs\RECOVERY.md",
+    "docs\nas-local-scan-freebsd.md",
+    "docs\templates\USER_VAULT_AGENTS.md"
 )
 foreach ($relDoc in $userDocs) {
     $srcDoc = Join-Path $RepoRoot $relDoc
     if (Test-Path $srcDoc) {
-        Copy-Item -Path $srcDoc -Destination (Join-Path $ResolvedTarget "docs") -Force
+        $destDoc = Join-Path $ResolvedTarget $relDoc
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $destDoc) -Force
+        Copy-Item -LiteralPath $srcDoc -Destination $destDoc -Force
         Write-Host "  copied $relDoc"
     } else {
         Write-Warning "Doc not found (skipped): $srcDoc"
@@ -105,7 +110,7 @@ foreach ($relDoc in $userDocs) {
 
 # 5. Copy mission sheet
 Write-Host "[4/4] Installing BLIND_TEST_MISSION.md..." -ForegroundColor Yellow
-$missionSrc = Join-Path $RepoRoot "docs\templates\BLIND_TEST_MISSION.md"
+$missionSrc = Join-Path $RepoRoot "docs\development\testing\templates\BLIND_TEST_MISSION.md"
 $missionDst = Join-Path $ResolvedTarget "BLIND_TEST_MISSION.md"
 if (-not (Test-Path $missionSrc)) {
     throw "Mission sheet template not found: $missionSrc"

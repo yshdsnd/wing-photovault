@@ -11,8 +11,8 @@ pub const V11_SCHEMA_VERSION: i64 = 11;
 /// Canonical single migration name recorded in `schema_migrations`.
 pub const V11_MIGRATION_NAME: &str = "v11_initial";
 
-/// Canonical Schema v11 DDL (single source of truth shared with `docs/schema-v11.sql`).
-pub const SCHEMA_V11_SQL: &str = include_str!("../../../../docs/schema-v11.sql");
+/// Canonical Schema v11 DDL (single source of truth shared with `docs/development/schema-v11.sql`).
+pub const SCHEMA_V11_SQL: &str = include_str!("../../../../docs/development/schema-v11.sql");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ColumnSig {
@@ -218,7 +218,7 @@ fn expected_v11_schema() -> &'static SchemaSnapshot {
         let conn = Connection::open_in_memory()
             .expect("failed to open in-memory SQLite for v11 reference DDL");
         conn.execute_batch(SCHEMA_V11_SQL)
-            .expect("canonical docs/schema-v11.sql must execute cleanly");
+            .expect("canonical docs/development/schema-v11.sql must execute cleanly");
         snapshot_schema(&conn).expect("failed to snapshot canonical v11 schema")
     })
 }
@@ -280,7 +280,7 @@ fn detect_v10_schema_version(conn: &Connection) -> DbResult<Option<i64>> {
 /// 2. `schema_migrations` contains the single row `(11, 'v11_initial')` with integer `applied_at`.
 /// 3. `catalog_meta` contains `('schema_version', '11')` as text.
 /// 4. All 22 tables, columns, types, constraints, foreign keys, indexes, and triggers match
-///    `docs/schema-v11.sql`, with no unexpected tables, views, indexes, or triggers.
+///    `docs/development/schema-v11.sql`, with no unexpected tables, views, indexes, or triggers.
 pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
     let user_version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match user_version {
@@ -318,7 +318,7 @@ pub(crate) fn validate_v11_schema(conn: &Connection) -> DbResult<()> {
         }
     }
 
-    // Compare structural schema against canonical `docs/schema-v11.sql` first so missing
+    // Compare structural schema against canonical `docs/development/schema-v11.sql` first so missing
     // tables/columns are reported cleanly as UnsupportedSchema rather than raw SQLite errors.
     let actual = snapshot_schema(conn)?;
     let expected = expected_v11_schema();

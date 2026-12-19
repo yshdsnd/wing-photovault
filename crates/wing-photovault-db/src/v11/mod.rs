@@ -1051,7 +1051,7 @@ mod tests {
             assert_v11_rejected_and_immutable(&p, expected);
         }
 
-        // 5. Structural DDL / PRAGMA mismatches against docs/schema-v11.sql.
+        // 5. Structural DDL / PRAGMA mismatches against docs/development/schema-v11.sql.
         let cases_structural: &[(&str, &str, &str)] = &[
             (
                 "missing_table",

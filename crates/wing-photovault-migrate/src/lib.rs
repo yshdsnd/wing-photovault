@@ -3,7 +3,7 @@
 //! Standalone Schema v10 -> v11 one-way migration engine (`wingpv-migrate`) and
 //! reusable conversion/verification test harness (D11a / Issue #73).
 //!
-//! Architecture boundaries (`docs/adr/0012-v11-cutover.md`, `docs/schema-v11.md`):
+//! Architecture boundaries (`docs/development/adr/0012-v11-cutover.md`, `docs/development/schema-v11.md`):
 //! - Product crates (`wing-photovault-core`, `wing-photovault-db`, `wing-photovault-cli`,
 //!   `wing-photovault-agent`) NEVER depend on `wing-photovault-migrate`.
 //! - All v10 schema reading and validation is isolated in `crate::v10`.

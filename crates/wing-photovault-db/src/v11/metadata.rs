@@ -1,7 +1,7 @@
 //! D5: Original EXIF (`content_metadata`), deterministic representative selection (`chosen`),
 //! user/legacy overrides (`metadata_overrides`), and migration protection (`assets.legacy_protected`).
 //!
-//! Design contract: `docs/schema-v11.md` §代表値と補正 / §D5・D6, `docs/benchmarks/b2-exif.md`,
+//! Design contract: `docs/development/schema-v11.md` §代表値と補正 / §D5・D6, `docs/development/benchmarks/b2-exif.md`,
 //! and `crates/wing-photovault-db/examples/support/representatives.rs`.
 
 use std::cmp::Ordering;
@@ -20,7 +20,7 @@ use crate::v11::time::{
 };
 use crate::v11::V11Database;
 
-/// Allowlisted `metadata_overrides.field` values (`docs/schema-v11.md` §代表値と補正).
+/// Allowlisted `metadata_overrides.field` values (`docs/development/schema-v11.md` §代表値と補正).
 ///
 /// Limited strictly to `capture` (the 3-key capture timestamp tuple) plus the 19 EXIF
 /// columns of `assets`.

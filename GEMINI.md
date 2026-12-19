@@ -10,9 +10,9 @@ This file is the canonical source of project-wide development rules, invariants,
   - Core: **WING PhotoVault Core** (`WING-Core`)
 - **Crates**: `wing-photovault-core`, `wing-photovault-db`, `wing-photovault-cli`
 - **Canonical Documentation**:
-  - Specification ("What"): `docs/WING-PhotoVault-spec.md`
-  - Database Schema: `docs/db-schema.md`
-  - Architecture Decision Records ("Why"): `docs/adr/README.md` (`docs/adr/0001-*.md` ...)
+  - Specification ("What"): `docs/development/WING-PhotoVault-spec.md`
+  - Database Schema: `docs/development/schema-v11.md`
+  - Architecture Decision Records ("Why"): `docs/development/adr/README.md` (`docs/development/adr/0001-*.md` ...)
 - **Tone & Claims**: This is a personal free OSS project. Never add enterprise SLA, warranty, or commercial support claims to docs or README.
 
 ## 2. Core Safety Invariants (Non-Negotiable)
@@ -52,7 +52,7 @@ Every change in Core, DB, CLI, and future UI/API must uphold these invariants:
 ## 5. Documentation, ADR & Verification Workflow
 
 - **Undecided items stay Proposed**: Never mark unverified or undecided design choices as `Accepted` in ADRs or specs.
-- **Sync docs with code**: When changing schema, CLI contracts, or invariants, update `docs/db-schema.md`, `docs/WING-PhotoVault-spec.md`, and relevant ADRs accordingly.
+- **Sync docs with code**: When changing schema, CLI contracts, or invariants, update `docs/development/schema-v11.md`, `docs/development/WING-PhotoVault-spec.md`, and relevant ADRs accordingly.
 - **Branch & PR workflow**: Never commit or push directly to `main` (protected by GitHub Ruleset). Always work on a topic branch (`feat/...`, `fix/...`, `docs/...`, `refactor/...`) and merge via Pull Request after all checks pass.
 - **Before committing / opening a PR**:
   - Run `cargo test --workspace` and verify all tests pass (including invariant tests).
