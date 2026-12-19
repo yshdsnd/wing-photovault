@@ -26,7 +26,7 @@ pub(crate) fn diagnose_failed_journal_entry(
     if let (Some(dst_st), Some(dst_rel)) =
         (row.dst_storage_id.as_deref(), row.dst_rel_path.as_deref())
     {
-        if db.has_present_file_at(dst_st, dst_rel, row.expected_hash.as_deref())? {
+        if db.has_verified_file_at(dst_st, dst_rel, row.expected_hash.as_deref())? {
             return Ok(FailedJournalDiagnosis {
                 auto_resolvable: true,
                 auto_resolve_reason: Some(

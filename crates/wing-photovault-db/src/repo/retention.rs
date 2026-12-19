@@ -757,7 +757,7 @@ fn count_other_present_copies(
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM files
          WHERE content_id = ?1
-           AND presence = 'present'
+           AND presence = 'present' AND last_verified_at IS NOT NULL
            AND role NOT IN ('deleted', 'trashed', 'quarantined')
            AND (?2 IS NULL OR id != ?2)",
         params![content_id, exclude_file_id],

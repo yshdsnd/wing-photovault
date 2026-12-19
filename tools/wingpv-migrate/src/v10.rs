@@ -511,8 +511,7 @@ fn expected_v10_schema() -> &'static V10SchemaSig {
     })
 }
 
-/// Strictly validate that `conn` (opened on a private read-only snapshot) is a healthy,
-/// canonical Schema v10 database ready for migration.
+/// Check the structure of the closed source before reading any candidate rows.
 ///
 /// Rejects:
 /// - empty or uninitialized databases
@@ -520,9 +519,7 @@ fn expected_v10_schema() -> &'static V10SchemaSig {
 /// - prototype `1001..=1003`, `v11` (`user_version=11`), or any unknown `user_version != 0`
 /// - missing/incomplete/extra `schema_migrations` history (must be exact `1..=10`)
 /// - unexpected tables, columns, foreign keys, views, triggers, or missing indexes
-/// - any `PRAGMA foreign_key_check` violation
-/// - any unfinished operation in `operation_journal`
-pub fn validate_v10_source(conn: &Connection) -> MigrationResult<()> {
+pub(crate) fn validate_import_source(conn: &Connection) -> MigrationResult<()> {
     let stage = MigrationStage::ValidateSource;
     let map_sqlite = |e: rusqlite::Error| MigrationError::new(stage, MigrationErrorKind::Sqlite(e));
 
@@ -738,6 +735,14 @@ pub fn validate_v10_source(conn: &Connection) -> MigrationResult<()> {
         ));
     }
 
+    Ok(())
+}
+
+/// Full conversion additionally requires consistent references and no unfinished operations.
+pub fn validate_v10_source(conn: &Connection) -> MigrationResult<()> {
+    validate_import_source(conn)?;
+    let stage = MigrationStage::ValidateSource;
+    let map_sqlite = |e| MigrationError::new(stage, MigrationErrorKind::Sqlite(e));
     // 6. Verify foreign_key_check == 0 violations.
     {
         let mut stmt = conn.prepare("PRAGMA foreign_key_check").map_err(map_sqlite)?;

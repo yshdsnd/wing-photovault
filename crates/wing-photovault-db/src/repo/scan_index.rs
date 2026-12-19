@@ -32,12 +32,14 @@ impl ScanIndex {
 
 impl Database {
     pub fn load_scan_index(&self, storage_id: &str) -> DbResult<ScanIndex> {
+        // Unconfirmed signatures are only hints. The walker must observe the path,
+        // size and mtime before touch_unchanged_files can mark a copy present.
         // Read in rowid order within this storage, then sort the offsets
         // in place. Ordering by path in SQLite can cause random table reads.
         let mut stmt = self.conn.prepare(
             "SELECT id, rel_path, byte_size, mtime_ns, content_id IS NOT NULL
              FROM files
-             WHERE storage_key = (SELECT storage_key FROM storage_config WHERE id=?1) AND presence = 'present'
+             WHERE storage_key = (SELECT storage_key FROM storage_config WHERE id=?1) AND presence IN ('present','unconfirmed')
                AND role NOT IN ('deleted', 'trashed', 'quarantined')",
         )?;
         let mut rows = stmt.query([storage_id])?;

@@ -633,7 +633,7 @@ impl Database {
                                   f.role, f.presence, f.byte_size, c.hash_algo, c.hash_hex,
                                   CASE
                                       WHEN f.content_id IS NULL THEN 1
-                                      ELSE (SELECT COUNT(*) FROM files fc WHERE fc.content_id = f.content_id AND fc.presence = 'present')
+                                      ELSE (SELECT COUNT(*) FROM files fc WHERE fc.content_id = f.content_id AND fc.presence = 'present' AND (fc.id=f.id OR fc.last_verified_at IS NOT NULL))
                                   END AS total_copies
                            FROM files f
                            LEFT JOIN contents c ON c.id = f.content_id";
@@ -729,7 +729,7 @@ impl Database {
                             FROM files fb
                             JOIN storage_config sb ON sb.storage_key = fb.storage_key
                             WHERE fb.content_id = f.content_id
-                              AND fb.presence = 'present'
+                              AND fb.presence = 'present' AND fb.last_verified_at IS NOT NULL
                               AND sb.tier = 'backup'
                         ) THEN 1
                         ELSE 0

@@ -8,6 +8,32 @@ cargo test --locked --manifest-path tools/wingpv-migrate/Cargo.toml
 cargo clippy --locked --manifest-path tools/wingpv-migrate/Cargo.toml --all-targets -- -D warnings
 ```
 
-既定の出力先は `tools/wingpv-migrate/target/release/`。移行には `wingpv-migrate`、切替には `wingpv-cutover` を使う。検証にはアプリを終了してから作成した DB のコピーを使う。
+既定の出力先は `tools/wingpv-migrate/target/release/`。
 
-詳細は [移行の仕様](../../docs/development/history/d11a-migration-matrix.md) と [切替手順](../../docs/development/history/d11b-cutover.md) を参照。
+## 新しいカタログの初回スキャンを短縮する
+
+インポートは任意。省略する場合は `db init` の後にそのまま `scan` を実行する。
+
+1. 旧アプリを終了し、書き込みが完了した旧 DB の独立したコピーを用意する。WAL などの付随ファイルが残っていたら手で消さず、閉じた状態のバックアップを取り直す。
+2. 新しい設定ファイルの `db_path` に未使用のパスを指定する。以下では `fresh.db` を使用する。媒体 ID は旧設定に合わせる。媒体の照合には両方に登録済みのボリューム ID、未登録ならルートパスを使う。
+3. CLI と Mini UI が同時に DB を開かない状態で実行する。予行では新 DB の一時コピーを使う。実行結果の JSON には個人のパスが含まれるため、ローカルで保管する。
+
+```sh
+wingpv -c fresh.toml db init
+wingpv-migrate --import --dry-run old-copy.db fresh.db
+wingpv-migrate --import old-copy.db fresh.db > import-report.json
+wingpv -c fresh.toml scan
+```
+
+通常の増分スキャンでパス、サイズ、更新時刻が一致したファイルはハッシュと EXIF を再利用する。変更・新規・保留ファイルは通常どおり読み取る。同じサイズ・更新時刻のまま内容を置き換えた可能性がある媒体では `wingpv -c fresh.toml scan 媒体ID --full` を使う。実在確認だけでは別コピーの削除を許可する根拠にしない。必要なコピーは `verify` で内容を検証する。
+
+| JSON の項目 | 確認する内容 |
+|---|---|
+| `unconfirmed` | 実在確認待ちのファイル件数。評価・選別・お気に入り・固定は対応が分かるアセットに引き継ぐ。旧公開 ID は引き継がない |
+| `scan` / `rescan` | 媒体・理由別の件数と保留パス。媒体の不一致、複数の親候補、ハッシュ不備などを確認する |
+| `pending` | 未完了・失敗した操作。自動で再実行しない |
+| `retained` | 旧 trash・quarantine の記録上の所在。実在確認、移動、削除は行わない |
+
+すでにデータがある DB への追記はできない。取り込みに失敗したら別の新規 DB でやり直すか、旧 DB を使わずにスキャンする。この手順に `wingpv-cutover` は不要。
+
+合成データの再現試験はリポジトリのルートで `node tools/wingpv-migrate/tests/import-scan.mjs 旧CLIのパス 現行CLIのパス wingpv-migrateのパス` を実行する。

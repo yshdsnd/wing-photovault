@@ -7,14 +7,15 @@
 //! - Product crates (`wing-photovault-core`, `wing-photovault-db`, `wing-photovault-cli`,
 //!   `wing-photovault-agent`) NEVER depend on `wing-photovault-migrate`.
 //! - All v10 schema reading and validation is isolated in `crate::v10`.
-//! - Input databases are NEVER opened by SQLite directly and NEVER mutated.
-//! - Output databases are written exclusively to an unused path via private staging + `hard_link`.
+//! - Import attaches a closed source copy with mode=ro and immutable=1. Conversion uses private staging.
+//! - Import writes an empty initialized catalog in one transaction. Conversion publishes a new file.
 //! - Incomplete or unverified outputs are NEVER marked switch-eligible.
 
 pub mod domains;
 pub mod engine;
 pub mod error;
 pub mod fixtures;
+pub mod import;
 pub mod output;
 pub mod snapshot;
 pub mod v10;

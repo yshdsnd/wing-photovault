@@ -80,7 +80,7 @@ impl Database {
             .map_err(Into::into)
     }
 
-    pub fn has_present_file_at(
+    pub fn has_verified_file_at(
         &self,
         storage_id: &str,
         rel_path: &str,
@@ -94,7 +94,7 @@ impl Database {
                      JOIN contents c ON c.id = f.content_id
                      WHERE (SELECT id FROM storage_config WHERE storage_key=f.storage_key) = ?1
                        AND f.rel_path = ?2
-                       AND f.presence = 'present'
+                       AND f.presence = 'present' AND f.last_verified_at IS NOT NULL
                        AND c.hash_hex = ?3
                      LIMIT 1",
                     params![storage_id, rel_path, hash],
@@ -108,7 +108,7 @@ impl Database {
                      FROM files
                      WHERE (SELECT id FROM storage_config WHERE storage_key=files.storage_key) = ?1
                        AND rel_path = ?2
-                       AND presence = 'present'
+                       AND presence = 'present' AND last_verified_at IS NOT NULL
                      LIMIT 1",
                     params![storage_id, rel_path],
                     |r| r.get(0),
@@ -140,7 +140,7 @@ impl Database {
              FROM files
              WHERE content_id = ?1
                AND id != ?2
-               AND presence = 'present'
+               AND presence = 'present' AND last_verified_at IS NOT NULL
              ORDER BY (SELECT id FROM storage_config WHERE storage_key=files.storage_key) ASC, rel_path ASC",
         )?;
         let rows = stmt.query_map(params![content_id, exclude_file_id], |r| {
@@ -246,6 +246,7 @@ impl Database {
         Ok(out)
     }
 
+    // A size/mtime match alone is not evidence for discarding another copy.
     pub fn count_present_copies_by_content_ids(
         &self,
         content_ids: &[i64],
@@ -259,7 +260,7 @@ impl Database {
             let sql = format!(
                 "SELECT content_id, COUNT(*)
                  FROM files
-                 WHERE presence = 'present'
+                 WHERE presence = 'present' AND last_verified_at IS NOT NULL
                    AND content_id IN ({placeholders})
                  GROUP BY content_id"
             );
@@ -283,12 +284,12 @@ impl Database {
     ) -> DbResult<u64> {
         let count: i64 = match exclude_file_id {
             Some(fid) => self.conn.query_row(
-                "SELECT COUNT(*) FROM files WHERE content_id = ?1 AND presence = 'present' AND id != ?2",
+                "SELECT COUNT(*) FROM files WHERE content_id = ?1 AND presence = 'present' AND last_verified_at IS NOT NULL AND id != ?2",
                 params![content_id, fid],
                 |r| r.get(0),
             )?,
             None => self.conn.query_row(
-                "SELECT COUNT(*) FROM files WHERE content_id = ?1 AND presence = 'present'",
+                "SELECT COUNT(*) FROM files WHERE content_id = ?1 AND presence = 'present' AND last_verified_at IS NOT NULL",
                 params![content_id],
                 |r| r.get(0),
             )?,
@@ -794,7 +795,7 @@ impl Database {
                  CROSS JOIN files f
                  WHERE c.hash_algo IN ('blake3', 'sha256')
                    AND c.hash_hex = ?2
-                   AND f.presence = 'present'
+                   AND f.presence = 'present' AND f.last_verified_at IS NOT NULL
                    AND f.content_id = c.id
                    AND (SELECT id FROM storage_config WHERE storage_key=f.storage_key) = ?1
                  LIMIT 1",
