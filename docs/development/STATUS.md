@@ -1,10 +1,12 @@
 # 開発状況
 
-## 次の作業
+## リリース前の確認
 
-[実機での手動確認 #113](https://github.com/yshdsnd/wing-photovault/issues/113) を実施し、USB と NAS の切断、Mini UI の設定切替と中断を確認する。動画と THM の実写素材での検証も残っている。
+[実機での手動確認 #113](https://github.com/yshdsnd/wing-photovault/issues/113) は一旦保留し、リリース前に USB と NAS の切断、Mini UI の設定切替と中断を確認する。動画と THM の実写素材での検証も残っている。
 
 ## 検証範囲
+
+実運用で基本動作を確認した。[旧 DB の取り込みと8媒体の差分スキャン](benchmarks/production-import.md) は合計約8分5秒。
 
 [0.3.0 の回帰試験](history/r7-regression.md) で本体の独立ビルドと合成データでの日常操作を確認した。
 
@@ -14,7 +16,7 @@ Windows のローカル媒体で静止画の登録・検索・整理・バック
 
 <a id="d-git"></a>
 
-- 最新の `develop/v11` から作業ブランチを切り、同じ開発ブランチ宛てに PR を作る。直接 push しない。
+- 統合までは `develop/v11`、統合後は `main` を起点に作業ブランチを切り、同じブランチ宛てに PR を作る。直接 push しない。
 - [AGENTS.md](../../AGENTS.md)・[GEMINI.md](../../GEMINI.md) に従う。実データを使った試験では専用コピーに限定し、写真や個人情報を公開しない。
 - PR には変更の理由、確認した正常系と拒否系、未検証の範囲を記す。統合後に関連 Issue を確認する。
 

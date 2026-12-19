@@ -1,6 +1,6 @@
 # 移行ツール
 
-一度限りのカタログ移行に使う開発用ツール。本体のワークスペースから独立しているため、リポジトリのルートで次のコマンドを実行する。
+カタログを刷新するときに初回スキャンを短縮する開発用ツール。本体のワークスペースから独立しているため、リポジトリのルートで次のコマンドを実行する。
 
 ```sh
 cargo build --release --locked --manifest-path tools/wingpv-migrate/Cargo.toml
@@ -9,6 +9,14 @@ cargo clippy --locked --manifest-path tools/wingpv-migrate/Cargo.toml --all-targ
 ```
 
 既定の出力先は `tools/wingpv-migrate/target/release/`。
+
+## 今後の保守方針
+
+次の DB 刷新時にも `tools/wingpv-migrate` と `wingpv-migrate --import <旧DB> <新DB>` の入口を残す。[実運用での記録](../../docs/development/benchmarks/production-import.md) では約121万件の走査を含めて10分以内に収まった。
+
+- 本体は現行形式だけを扱う。毎回の移行は一度限りとし、次回は対象となる新旧形式に合わせて読み取り・対応付け・登録処理を差し替える。過去の全世代をサポートし続ける必要はない。
+- 旧 DB と付随ファイルを保護し、一時コピーから新規 DB に再利用できる情報だけを取り込む。写真などの実ファイルは変更・削除しない。取り込めない分は通常のスキャンで補う。
+- 予行、進捗、日本語のサマリー、詳細 JSON を維持する。ゴミ箱・隔離の所在はレポートで追跡できるようにする。
 
 ## 新しいカタログの初回スキャンを短縮する
 
