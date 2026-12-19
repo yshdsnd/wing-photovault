@@ -74,6 +74,12 @@ pub(crate) struct SyncBackupReport {
     pub(crate) items: Vec<SyncBackupItemResult>,
 }
 
+impl SyncBackupReport {
+    fn has_failures(&self) -> bool {
+        self.errors > 0 || self.conflicts > 0 || self.skipped_source_offline > 0
+    }
+}
+
 pub(crate) fn cmd_sync_backup(
     config_path: &Path,
     opts: SyncBackupOpts<'_>,
@@ -100,9 +106,9 @@ pub(crate) fn cmd_sync_backup(
     ensure_storage_online(dst_storage, "destination backup")?;
 
     let mut db = if opts.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db
     };
@@ -275,17 +281,17 @@ pub(crate) fn cmd_sync_backup(
                          total_db_added: &mut u64,
                          total_db_updated: &mut u64|
      -> Result<()> {
-        if !pending_journals.is_empty() {
-            db.insert_journal_entries_batch(pending_journals)?;
+        if !pending_journals.is_empty() || !pending_db_inputs.is_empty() {
+            let rid = scan_run_id.context("backup batch requires a scan run")?;
+            let batch = db.upsert_scanned_batch_with_journal(
+                pending_db_inputs,
+                rid,
+                pending_journals,
+            )?;
+            *total_db_added += batch.added;
+            *total_db_updated += batch.updated;
             pending_journals.clear();
-        }
-        if let Some(rid) = scan_run_id {
-            if !pending_db_inputs.is_empty() {
-                let (a, u) = db.upsert_scanned_batch(pending_db_inputs, rid)?;
-                *total_db_added += a;
-                *total_db_updated += u;
-                pending_db_inputs.clear();
-            }
+            pending_db_inputs.clear();
         }
         Ok(())
     };
@@ -511,11 +517,18 @@ pub(crate) fn cmd_sync_backup(
                     scan_run_id: rid,
                     storage_id: dst_storage.id.clone(),
                     mode: "sync-backup".to_string(),
-                    status: "completed".to_string(),
+                    status: if report.has_failures() || report.stopped_min_free_gb {
+                        "failed"
+                    } else {
+                        "completed"
+                    }
+                    .into(),
                     files_scanned: report.candidates,
                     files_added: total_db_added,
                     files_updated: total_db_updated,
-                    files_skipped: report.skipped_identical + report.skipped_source_offline,
+                    files_skipped: report.skipped_identical
+                        + report.skipped_source_offline
+                        + report.skipped_min_free_gb,
                     files_missing: 0,
                     bytes_hashed: report.bytes_copied,
                     error_count: report.errors + report.conflicts,
@@ -754,6 +767,7 @@ pub(crate) fn cmd_backup(
     let _ = args.yes;
     let emit_per_target = !matches!(format, OutputFormat::Json);
     let mut reports: Vec<SyncBackupReport> = Vec::new();
+    let mut incomplete = false;
     for dom in &domain_order {
         let shards = &by_domain[dom];
         for (idx, st) in shards.iter().enumerate() {
@@ -785,6 +799,8 @@ pub(crate) fn cmd_backup(
             )?;
             let hit_min_free = rep.stopped_min_free_gb;
             let remaining_skipped = rep.skipped_min_free_gb;
+            // A full shard is recoverable when another shard can take over.
+            incomplete |= rep.has_failures() || (hit_min_free && idx + 1 == shards.len());
             reports.push(rep);
             if !hit_min_free {
                 break;
@@ -814,6 +830,7 @@ pub(crate) fn cmd_backup(
         };
         println!("{}", serde_json::to_string_pretty(&out)?);
     }
+    anyhow::ensure!(args.dry_run || !incomplete, "backup incomplete");
 
     Ok(())
 }
@@ -913,7 +930,7 @@ pub(crate) fn cmd_backup_restore(
         if online_backups.is_empty() {
             anyhow::bail!("no online backup storage available for `--restore` (Fail Closed)");
         }
-        let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+        let db_ro = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
         let mut found: Option<(&StorageConfig, Vec<wing_photovault_db::SyncBackupCandidateRow>)> =
             None;
         for b in online_backups {
@@ -956,7 +973,7 @@ pub(crate) fn cmd_backup_restore(
                 backup_st.root.display()
             );
         }
-        let db_ro = Database::open_read_only(&cfg.general.db_path)?;
+        let db_ro = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
         let cands = db_ro.select_backup_restore_candidates_filtered(
             &backup_st.id,
             path_prefix.as_deref(),
@@ -1002,9 +1019,9 @@ pub(crate) fn cmd_backup_restore(
     ensure_storage_online(dst_st, "destination")?;
 
     let mut db = if args.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db
     };
@@ -1239,6 +1256,10 @@ pub(crate) fn cmd_backup_restore(
         }
     }
 
+    anyhow::ensure!(
+        args.dry_run || (report.conflicts == 0 && report.errors == 0),
+        "backup restore incomplete"
+    );
     Ok(())
 }
 

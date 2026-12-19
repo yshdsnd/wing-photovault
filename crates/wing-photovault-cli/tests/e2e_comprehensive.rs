@@ -415,21 +415,21 @@ fn e2e_adversarial_pr_a_validation_verify_target_and_stats_parity() {
         "expected future-tense preview wording in db restore -n, got:\n{restore_dry}"
     );
 
-    // M14: `journal --cleanup-tmp -n` must show `would_remove 1` in summary line
+    // M14: `journal --cleanup-tmp -n` must show `would_remove 0` in summary line
     let stale_tmp = vault.ssd_hot.join(".wingpv-copy-99999-1.tmp");
     fs::write(&stale_tmp, b"tmp").unwrap();
     let tmp_dry = vault.run_ok_text(&["journal", "ssd_hot", "--cleanup-tmp", "--min-age-mins", "0", "-n"]);
     assert!(
-        tmp_dry.contains("would_remove 1"),
-        "expected would_remove 1 in cleanup-tmp -n summary, got:\n{tmp_dry}"
+        tmp_dry.contains("would_remove 0"),
+        "expected would_remove 0 in cleanup-tmp -n summary, got:\n{tmp_dry}"
     );
     assert!(stale_tmp.exists(), "dry-run must not delete .tmp file");
     let tmp_apply = vault.run_ok_text(&["journal", "ssd_hot", "--cleanup-tmp", "--min-age-mins", "0"]);
     assert!(
-        tmp_apply.contains("removed 1"),
-        "expected removed 1 in cleanup-tmp apply summary, got:\n{tmp_apply}"
+        tmp_apply.contains("removed 0"),
+        "expected removed 0 in cleanup-tmp apply summary, got:\n{tmp_apply}"
     );
-    assert!(!stale_tmp.exists(), "apply must delete stale .tmp file");
+    assert!(stale_tmp.exists(), "a filename does not prove ownership");
 }
 
 #[test]
@@ -595,4 +595,156 @@ fn e2e_issue21_quarantine_restore_exit_codes_across_formats() {
     ]);
     assert_eq!(ok_json["restored"], 1);
     assert_eq!(ok_json["errors"], 0);
+}
+
+#[test]
+fn e5_backup_and_restore_report_incomplete_without_overwriting() {
+    let vault = TestVault::new("e5_conflict");
+    vault.write_file("ssd_hot", "ok.jpg", b"healthy");
+    let original = vault.write_file("ssd_hot", "occupied.jpg", b"original");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    let occupied = vault.write_file("nas_backup", "occupied.jpg", b"unrelated");
+    let output = vault.run(&["--format", "json", "backup", "--to", "nas_backup", "--yes"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["targets"][0]["copied"], 1);
+    assert!(!output.status.success());
+    assert_eq!(fs::read(original).unwrap(), b"original");
+    assert_eq!(fs::read(occupied).unwrap(), b"unrelated");
+
+    let other = vault.write_file("ssd_warm", "ok.jpg", b"keep me");
+    let restore = vault.run(&[
+        "--format",
+        "json",
+        "backup",
+        "--restore",
+        "nas_backup:/ok.jpg",
+        "--to",
+        "ssd_warm",
+        "--yes",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&restore.stdout).unwrap();
+    assert_eq!(report["restored"], 0);
+    assert!(!restore.status.success());
+    assert_eq!(fs::read(other).unwrap(), b"keep me");
+}
+
+#[test]
+fn e5_capacity_stop_fails_apply_but_allows_preview_and_retry() {
+    let vault = TestVault::new("e5_capacity");
+    vault.write_file("ssd_hot", "pending.jpg", b"pending");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    let cfg = fs::read_to_string(&vault.config_path).unwrap();
+    let limited = cfg.replace(
+        "id = \"nas_backup\"",
+        "id = \"nas_backup\"\nmin_free_gb = 999999",
+    );
+    fs::write(&vault.config_path, limited).unwrap();
+    let preview = vault.run_json(&["backup", "--to", "nas_backup", "-n"]);
+    assert_eq!(preview["targets"][0]["stopped_min_free_gb"], true);
+    let out = vault.run(&["backup", "--to", "nas_backup", "--yes"]);
+    assert!(!out.status.success());
+    assert!(!vault.nas_backup.join("pending.jpg").exists());
+    fs::write(&vault.config_path, cfg).unwrap();
+    vault.run_ok_text(&["backup", "--to", "nas_backup", "--yes"]);
+    assert_eq!(
+        fs::read(vault.nas_backup.join("pending.jpg")).unwrap(),
+        b"pending"
+    );
+}
+
+#[test]
+fn e5_sqlite_full_does_not_commit_history_before_backup_registration() {
+    let vault = TestVault::new("e5_sqlite_full");
+    let original = vault.write_file("ssd_hot", "full.jpg", b"protected");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    let db = rusqlite::Connection::open(&vault.db_path).unwrap();
+    // Exhaust the fixture's AUTOINCREMENT range to produce SQLITE_FULL without filling a disk.
+    let seq: i64 = db
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='files'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE sqlite_sequence SET seq=? WHERE name='files'",
+        [i64::MAX],
+    )
+    .unwrap();
+    let committed = || -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM journal_history WHERE state='committed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let before = committed();
+    let output = vault.run(&["backup", "--to", "nas_backup", "--yes"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("database is full"));
+    assert_eq!(committed(), before);
+    assert_eq!(fs::read(original).unwrap(), b"protected");
+    assert_eq!(
+        fs::read(vault.nas_backup.join("full.jpg")).unwrap(),
+        b"protected"
+    );
+
+    db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='files'", [seq])
+        .unwrap();
+    for _ in 0..2 {
+        vault.run_ok_text(&["backup", "--to", "nas_backup", "--yes"]);
+        assert_eq!(committed(), before + 1);
+        vault.assert_all_storages_match_db();
+    }
+}
+
+#[test]
+fn e6_restore_preview_preserves_closed_wal_target_and_allows_apply() {
+    let vault = TestVault::new("e6_restore_preview");
+    let snap = vault.root_dir.join("snapshot.db");
+    let config = vault.root_dir.join("saved.toml");
+    let original = vault.write_file("ssd_hot", "original.jpg", b"first");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    vault.run_ok_text(&["db", "backup", snap.to_str().unwrap()]);
+    fs::copy(&vault.config_path, &config).unwrap();
+
+    let extra = vault.write_file("ssd_hot", "extra.jpg", b"second");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    let before = fs::read(&vault.db_path).unwrap();
+    let saved = fs::read(&config).unwrap();
+    let mut modified = saved.clone();
+    modified.extend_from_slice(b"\n# after snapshot\n");
+    fs::write(&vault.config_path, &modified).unwrap();
+
+    let restore = [
+        "db",
+        "restore",
+        snap.to_str().unwrap(),
+        "--config-from",
+        config.to_str().unwrap(),
+    ];
+    let assert_closed = || {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut side = vault.db_path.as_os_str().to_owned();
+            side.push(suffix);
+            assert!(!std::path::Path::new(&side).exists(), "unexpected {suffix}");
+        }
+    };
+    assert_closed();
+    let mut preview = restore.to_vec();
+    preview.push("-n");
+    vault.run_ok_text(&preview);
+    assert_closed();
+    assert_eq!(fs::read(&vault.db_path).unwrap(), before);
+    assert_eq!(fs::read(&vault.config_path).unwrap(), modified);
+
+    vault.run_ok_text(&restore);
+    assert_closed();
+    assert_eq!(fs::read(&vault.config_path).unwrap(), saved);
+    assert_eq!(vault.run_json(&["find"]).as_array().unwrap().len(), 1);
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    assert_eq!(vault.run_json(&["find"]).as_array().unwrap().len(), 2);
+    assert_eq!(fs::read(original).unwrap(), b"first");
+    assert_eq!(fs::read(extra).unwrap(), b"second");
 }

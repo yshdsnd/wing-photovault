@@ -87,6 +87,7 @@ backup_mode = "external"
     // 1. Dry-run before DB exists must fail closed and NOT create a DB file
     assert!(cmd_normalize_lenses(&cfg_path, true, OutputFormat::Json).is_err());
     assert!(!db_path.exists());
+    Database::create_new(&db_path).unwrap();
 
     // 2. Write manifest with two raw lens names (one aliased now, one aliased later)
     let rec1 = ScanManifestRecord {
@@ -193,7 +194,7 @@ backup_mode = "external"
 
 #[test]
 fn stats_text_formatting_toggles_percentages_cleanly_and_handles_zero_totals() {
-    use wing_photovault_db::repo::BucketCount;
+    use wing_photovault_db::BucketCount;
     use wing_photovault_db::StatsReport;
 
     let report = StatsReport {
@@ -436,6 +437,7 @@ fn check_report_and_default_import_target_work() {
     std::fs::create_dir_all(&bak_root).unwrap();
 
     let db_path = dir.path().join("check_test.db");
+    Database::create_new(&db_path).unwrap();
     let cfg = Config {
         host: wing_photovault_core::config::HostConfig {
             id: "ikaros".into(),
@@ -508,7 +510,7 @@ fn check_report_and_default_import_target_work() {
     assert_eq!(chosen.id, "ssd_hot_j");
 
     // Populate 1 unbacked file in DB and verify `build_check_report`
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("ikaros", "Ikaros", "windows").unwrap();
     for s in &cfg.storages {
         db.upsert_storage(s, "ikaros", StorageStatus::Online).unwrap();
@@ -609,7 +611,7 @@ fn all_subcommands_and_options_have_japanese_translations() {
 }
 
 #[test]
-fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
+fn recover_holds_unverified_entries_and_preserves_unowned_tmp() {
     let dir = tempfile::tempdir().unwrap();
     let hot_root = dir.path().join("hot");
     let ro_root = dir.path().join("ro_nas");
@@ -617,6 +619,7 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
     std::fs::create_dir_all(&ro_root).unwrap();
 
     let db_path = dir.path().join("test.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let cfg = Config {
         host: wing_photovault_core::config::HostConfig {
@@ -665,7 +668,7 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
     };
     wing_photovault_core::config_edit::save_config_safely(&cfg_path, None, &cfg).unwrap();
 
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("test-host", "Test Host", "windows").unwrap();
     for s in &cfg.storages {
         db.upsert_storage(s, "test-host", StorageStatus::Online)
@@ -758,7 +761,7 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
         true,
         OutputFormat::Json,
     )
-    .unwrap();
+    .unwrap_err();
     let db = Database::open_read_only(&db_path).unwrap();
     assert_eq!(
         db.list_journal_entries(&JournalFilter {
@@ -775,7 +778,7 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
     assert!(hot_tmp.exists());
     assert!(ro_tmp.exists());
 
-    // 2. Apply recovery: reconciles both journal entries, removes managed tmp, preserves real photo & read_only tmp
+    // 2. Apply recovery: inconclusive evidence keeps both entries pending and preserves files
     cmd_recover(
         &cfg_path,
         RecoverOpts {
@@ -793,9 +796,9 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
         true,
         OutputFormat::Json,
     )
-    .unwrap();
+    .unwrap_err();
     let db = Database::open_read_only(&db_path).unwrap();
-    assert!(db
+    assert_eq!(db
         .list_journal_entries(&JournalFilter {
             op_type: None,
             state: None,
@@ -803,7 +806,7 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
             limit: None,
         })
         .unwrap()
-        .is_empty());
+        .len(), 2);
     let rolled = db
         .list_journal_entries(&JournalFilter {
             op_type: None,
@@ -812,9 +815,9 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
             limit: None,
         })
         .unwrap();
-    assert_eq!(rolled.len(), 2);
+    assert!(rolled.is_empty());
     assert!(hot_photo.exists());
-    assert!(!hot_tmp.exists());
+    assert!(hot_tmp.exists());
     assert!(ro_tmp.exists()); // read_only / external backup MUST stay untouched
     drop(db);
 
@@ -932,7 +935,7 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
     )
     .unwrap();
     assert_eq!(parsed, vec![(1, true), (3, false), (4, false), (5, false)]);
-    assert!(db
+    assert_eq!(db
         .list_journal_entries(&JournalFilter {
             op_type: None,
             state: None,
@@ -940,7 +943,7 @@ fn recover_reconciles_incomplete_journal_and_protects_read_only_tmp() {
             limit: None,
         })
         .unwrap()
-        .is_empty());
+        .len(), 2);
 }
 
 #[test]
@@ -952,6 +955,7 @@ fn db_backup_mirror_and_restore_work_with_read_only_protection() {
     std::fs::create_dir_all(&ro_root).unwrap();
 
     let db_path = dir.path().join("prod.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let cfg = Config {
         host: wing_photovault_core::config::HostConfig {
@@ -1000,7 +1004,7 @@ fn db_backup_mirror_and_restore_work_with_read_only_protection() {
     };
     wing_photovault_core::config_edit::save_config_safely(&cfg_path, None, &cfg).unwrap();
 
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("ikaros", "Ikaros", "windows").unwrap();
     for s in &cfg.storages {
         db.upsert_storage(s, "ikaros", StorageStatus::Online)
@@ -1119,6 +1123,7 @@ fn delete_protects_backups_enforces_last_copy_guard_and_cleans_orphans() {
     std::fs::create_dir_all(&hot_root).unwrap();
     std::fs::create_dir_all(&bak_root).unwrap();
     let db_path = dir.path().join("test.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
 
     let toml = format!(
@@ -1158,7 +1163,7 @@ backup_mode = "managed"
     std::fs::write(&p_bak_dup, b"backed-up-bytes").unwrap();
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("test-host", "Test Host", "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, "test-host", StorageStatus::Online).unwrap();
@@ -1359,8 +1364,9 @@ backup_mode = "managed"
     let db = Database::open_read_only(&db_path).unwrap();
     let st = db.status().unwrap();
     assert_eq!(st.total_present_files, 1);
-    assert_eq!(st.total_assets, 1);
-    assert_eq!(st.total_contents, 1);
+    // The catalog preserves logical ownership after the last physical copy is discarded.
+    assert_eq!(st.total_assets, 2);
+    assert_eq!(st.total_contents, 2);
     let j_put = db
         .list_journal_entries(&JournalFilter {
             op_type: Some("trash_put".into()),
@@ -1399,6 +1405,7 @@ fn move_preserves_asset_id_protects_unbacked_and_pinned_and_supports_free_gb() {
     std::fs::create_dir_all(&warm_root).unwrap();
     std::fs::create_dir_all(&bak_root).unwrap();
     let db_path = dir.path().join("test.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
 
     let toml = format!(
@@ -1468,7 +1475,7 @@ backup_mode = "managed"
     .hash_hex;
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("test-host", "Test Host", "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, "test-host", StorageStatus::Online).unwrap();
@@ -1680,6 +1687,7 @@ backup_mode = "managed"
 fn resolve_conflict_use_backup_and_rename_src_preserve_invariants() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("vault.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = tmp.path().join("wing-photovault.toml");
     let hot_root = tmp.path().join("hot");
     let bak_root = tmp.path().join("bak");
@@ -2476,6 +2484,7 @@ fn step_c2_cli_commands_parse_and_abbreviate_cleanly() {
 fn derivatives_unlink_restores_independent_original_asset() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("test.db");
+    Database::create_new(&db_path).unwrap();
     let root = dir.path().join("hot");
     std::fs::create_dir_all(&root).unwrap();
 
@@ -2635,6 +2644,7 @@ backup_mode = "none"
 fn codex_review_regressions_prefix_limits_and_journal_isolation() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("test.db");
+    Database::create_new(&db_path).unwrap();
     let hot_root = dir.path().join("hot");
     std::fs::create_dir_all(hot_root.join("2017")).unwrap();
     std::fs::create_dir_all(hot_root.join("old/2017")).unwrap();
@@ -2847,6 +2857,7 @@ fn sharded_backup_domain_sealed_target_and_restore_work() {
     std::fs::write(nas1_root.join("2024/OLD_0001.JPG"), b"old-2024-photo-bytes").unwrap();
 
     let db_path = dir.path().join("shard_test.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let toml_text = format!(
         r#"[host]
@@ -2907,7 +2918,7 @@ sealed = false
     std::fs::write(&cfg_path, toml_text).unwrap();
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host("host1", "Host 1", "windows").unwrap();
     for s in &cfg.storages {
         db.upsert_storage(s, "host1", StorageStatus::Online).unwrap();
@@ -3100,6 +3111,7 @@ fn conflict_diagnose_and_resolve_quarantine_trash_work() {
     std::fs::write(&p_nas_jpg, &jpg_b).unwrap();
 
     let db_path = dir.path().join("vault.sqlite");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let toml_text = format!(
         r#"[host]
@@ -3296,6 +3308,7 @@ fn tier_based_move_demote_promote_and_backup_restore_work() {
     std::fs::write(&p2025_nas, b"photo-2025-03-01-payload").unwrap();
 
     let db_path = dir.path().join("vault.sqlite");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let toml_text = format!(
         r#"[host]
@@ -3379,6 +3392,7 @@ failure_domain = "nas-1"
             hash_hex: h,
             partial_hash: None,
             metadata: Some(ExtractedMetadata {
+                extractor: "fixture".into(),
                 captured_at: Some(cap.into()),
                 ..Default::default()
             }),
@@ -3569,6 +3583,7 @@ fn cascade_move_plans_downstream_first_and_handles_archive_overflow() {
     std::fs::write(&p_arch_unbacked, &payload_arch_u).unwrap();
 
     let db_path = dir.path().join("vault.sqlite");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let toml_text = format!(
         r#"[host]
@@ -3651,6 +3666,7 @@ failure_domain = "nas-1"
             hash_hex: h,
             partial_hash: None,
             metadata: Some(ExtractedMetadata {
+                extractor: "fixture".into(),
                 captured_at: Some(cap.into()),
                 ..Default::default()
             }),
@@ -3738,6 +3754,7 @@ failure_domain = "nas-1"
 fn issue2_move_protects_externally_edited_source_with_existing_destination_and_post_copy_swap() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("vault.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = tmp.path().join("wing-photovault.toml");
     let hot_root = tmp.path().join("hot");
     let warm_root = tmp.path().join("warm");
@@ -3985,6 +4002,7 @@ failure_domain = "bak"
 fn issue4_archive_eviction_verifies_live_healthy_backup_and_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("vault.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let arch_root = dir.path().join("archive");
     let bak_root = dir.path().join("backup");
@@ -4254,6 +4272,7 @@ fn issue3_cascade_authorization_matrix_and_e2e_fail_closed() {
     // 2. E2E test: JSON/JSONL without --yes or without --evict-backed-archive MUST leave files & DB untouched
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("vault.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let hot_root = dir.path().join("hot");
     let arch_root = dir.path().join("archive");
@@ -4379,6 +4398,7 @@ failure_domain = "nas"
 fn issue5_demote_omitted_source_moves_each_file_exactly_once_and_matches_dry_run() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("vault.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let hot1 = dir.path().join("hot1");
     let hot2 = dir.path().join("hot2");
@@ -4488,6 +4508,7 @@ priority = 30
             hash_hex: h,
             partial_hash: None,
             metadata: Some(ExtractedMetadata {
+                extractor: "fixture".into(),
                 captured_at: Some(cap.into()),
                 ..Default::default()
             }),
@@ -4562,6 +4583,7 @@ priority = 30
 fn issue6_cascade_respects_year_date_range_and_older_than_days_filters() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("vault.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let hot_root = dir.path().join("hot");
     let warm_root = dir.path().join("warm");
@@ -4630,6 +4652,7 @@ failure_domain = "pc"
             hash_hex: h,
             partial_hash: None,
             metadata: cap.map(|ts| ExtractedMetadata {
+                extractor: "fixture".into(),
                 captured_at: Some(ts.into()),
                 ..Default::default()
             }),
@@ -5037,6 +5060,7 @@ fn quarantine_dry_run_skips_full_hash_but_real_run_enforces_hash_fail_closed() {
     std::fs::write(&dup_path, payload).unwrap();
 
     let db_path = dir.path().join("vault.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = dir.path().join("wing-photovault.toml");
     let cfg_toml = format!(
         r#"
@@ -5168,6 +5192,7 @@ fn trash_to_quarantine_roundtrip_works_for_direct_and_quarantine_origin() {
     let hot_root = tmp.path().join("hot");
     std::fs::create_dir_all(&hot_root).unwrap();
     let db_path = tmp.path().join("catalog.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = tmp.path().join("wing-photovault.toml");
     std::fs::write(
         &cfg_path,
@@ -5203,7 +5228,7 @@ backup_mode = "none"
     std::fs::write(&p_dup, b"shared-dup-bytes").unwrap();
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -5386,6 +5411,7 @@ fn restore_supports_vault_to_external_to_and_rename_on_conflict() {
     std::fs::create_dir_all(&bak_root).unwrap();
     std::fs::create_dir_all(&ext_root).unwrap();
     let db_path = tmp.path().join("catalog.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = tmp.path().join("wing-photovault.toml");
     std::fs::write(
         &cfg_path,
@@ -5432,7 +5458,7 @@ backup_mode = "external"
     std::fs::write(&p_c, b"photo-c-bytes").unwrap();
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -5656,6 +5682,7 @@ fn backup_supports_wildcard_targets_path_and_path_regex() {
     std::fs::create_dir_all(&bak_root).unwrap();
     std::fs::create_dir_all(&restore_root).unwrap();
     let db_path = tmp.path().join("catalog.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = tmp.path().join("wing-photovault.toml");
     std::fs::write(
         &cfg_path,
@@ -5713,7 +5740,7 @@ backup_mode = "none"
     ];
 
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -5860,6 +5887,7 @@ fn issue18_quarantine_restore_refuses_self_copy_and_dry_run_never_mutates() {
     let hot_root = tmp.path().join("hot");
     std::fs::create_dir_all(&hot_root).unwrap();
     let db_path = tmp.path().join("catalog.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = tmp.path().join("wing-photovault.toml");
     std::fs::write(
         &cfg_path,
@@ -5890,7 +5918,7 @@ backup_mode = "none"
     let p_a = hot_root.join("a.jpg");
     std::fs::write(&p_a, b"12345678").unwrap();
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -6009,6 +6037,7 @@ fn issue19_restore_refuses_nested_and_overlapping_protected_backup_roots() {
         let nested_bak_root = hot_root.join("protected-backup");
         std::fs::create_dir_all(&nested_bak_root).unwrap();
         let db_path = tmp.path().join("catalog.db");
+        Database::create_new(&db_path).unwrap();
         let cfg_path = tmp.path().join("wing-photovault.toml");
 
         let hot_toml = format!(
@@ -6054,7 +6083,7 @@ backup_mode = "external"
         let p_a = hot_root.join("a.jpg");
         std::fs::write(&p_a, b"nested-test-bytes").unwrap();
         let cfg = Config::load(&cfg_path).unwrap();
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
         db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
         for st in &cfg.storages {
             db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -6148,6 +6177,7 @@ fn issue20_trash_to_quarantine_enforces_volume_id_on_both_source_and_destination
     std::fs::write(q_root.join(".wing-volume-id"), "WRONG-Q\n").unwrap();
 
     let db_path = tmp.path().join("catalog.db");
+    Database::create_new(&db_path).unwrap();
     let cfg_path = tmp.path().join("wing-photovault.toml");
     std::fs::write(
         &cfg_path,
@@ -6190,7 +6220,7 @@ volume_id = "EXPECTED-Q"
     let p_a = hot_root.join("a.jpg");
     std::fs::write(&p_a, b"volid-test-bytes").unwrap();
     let cfg = Config::load(&cfg_path).unwrap();
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
     db.upsert_host(&cfg.host.id, &cfg.host.name, "windows").unwrap();
     for st in &cfg.storages {
         db.upsert_storage(st, &cfg.host.id, StorageStatus::Online).unwrap();
@@ -6275,14 +6305,14 @@ volume_id = "EXPECTED-Q"
 }
 
 #[test]
-fn d0_v10_preservation_and_unsupported_schema_rejection() {
+fn d0_catalog_preservation_and_unsupported_schema_rejection() {
     use crate::commands::status::cmd_status;
 
     let dir = tempdir().unwrap();
     let hot_root = dir.path().join("hot");
     std::fs::create_dir_all(&hot_root).unwrap();
-    let v10_db = dir.path().join("wing-photovault.db");
-    let snap_db = dir.path().join("backups").join("v10-snapshot.db");
+    let catalog_db = dir.path().join("wing-photovault.db");
+    let snap_db = dir.path().join("backups").join("catalog-snapshot.db");
     let cfg_path = dir.path().join("wing-photovault.toml");
 
     let write_cfg = |db_target: &Path| {
@@ -6310,8 +6340,8 @@ tier = "hot"
         .unwrap();
     };
 
-    // 1. v10 dedicated copy: init -> backup snapshot -> status -> restore dry-run & apply
-    write_cfg(&v10_db);
+    // 1. Dedicated copy: init -> backup snapshot -> status -> restore dry-run & apply
+    write_cfg(&catalog_db);
     cmd_init(&cfg_path, false, OutputFormat::Json).unwrap();
     cmd_db_backup(
         &cfg_path,
@@ -6329,7 +6359,7 @@ tier = "hot"
     cmd_status(&cfg_path, true, OutputFormat::Json).unwrap();
 
     // Restore dry-run then apply into a fresh copy target
-    let restored_db = dir.path().join("restored-v10.db");
+    let restored_db = dir.path().join("restored-catalog.db");
     write_cfg(&restored_db);
     cmd_db_restore(
         &cfg_path,
@@ -6358,12 +6388,12 @@ tier = "hot"
     cmd_status(&cfg_path, true, OutputFormat::Json).unwrap();
 
     // 2. Patch SQLite header user_version (offset 60..64 BE i32) on standalone snapshot copies
-    //    to simulate v11 (11), prototype (1003), and unknown (99) generations.
+    //    to simulate v10 (10), prototype (1003), and unknown (99) generations.
     let base_bytes = std::fs::read(&snap_db).unwrap();
     assert!(base_bytes.len() >= 100);
 
     for (label, user_version, expected_substr) in [
-        ("v11", 11i32, "schema v11"),
+        ("v10", 10i32, "v10"),
         ("proto1003", 1003i32, "user_version=1003"),
         ("unknown99", 99i32, "user_version=99"),
     ] {

@@ -28,11 +28,11 @@ pub(crate) fn cmd_export_manifest(
     format: OutputFormat,
 ) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
-    let db = Database::open(&cfg.general.db_path)?;
+    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
 
     let exported = match output_path {
         Some(path) => {
-            let file = File::create(path)
+            let file = File::create_new(path)
                 .with_context(|| format!("failed to create manifest file: {}", path.display()))?;
             let mut writer = BufWriter::new(file);
             let count = db.stream_storage_manifest(storage_id, |rec| {
@@ -70,7 +70,8 @@ pub(crate) fn cmd_export_manifest(
     };
 
     match format {
-        OutputFormat::Json | OutputFormat::Jsonl => {
+        OutputFormat::Jsonl => println!("{}", serde_json::to_string(&summary)?),
+        OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         OutputFormat::Text => {
@@ -147,7 +148,7 @@ pub(crate) fn cmd_emit_manifest(
     let mut last_report = Instant::now();
     let summary = match output_path {
         Some(path) => {
-            let file = File::create(path)
+            let file = File::create_new(path)
                 .with_context(|| format!("failed to create manifest file: {}", path.display()))?;
             let mut writer = BufWriter::new(file);
             emit_manifest_jsonl(&opts, &mut writer, |p| {
@@ -168,13 +169,15 @@ pub(crate) fn cmd_emit_manifest(
         None => {
             let stdout = io::stdout();
             let mut writer = BufWriter::new(stdout.lock());
-            let _ = emit_manifest_jsonl(&opts, &mut writer, |_| {})?;
+            let result = emit_manifest_jsonl(&opts, &mut writer, |_| {})?;
+            anyhow::ensure!(result.errors == 0, "manifest incomplete");
             return Ok(());
         }
     };
 
     match format {
-        OutputFormat::Json | OutputFormat::Jsonl => {
+        OutputFormat::Jsonl => println!("{}", serde_json::to_string(&summary)?),
+        OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         OutputFormat::Text => {
@@ -191,6 +194,7 @@ pub(crate) fn cmd_emit_manifest(
             );
         }
     }
+    anyhow::ensure!(summary.errors == 0, "manifest incomplete");
     Ok(())
 }
 
@@ -205,7 +209,7 @@ pub(crate) fn cmd_import_manifest(
 
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
-    let mut db = Database::open(&cfg.general.db_path)?;
+    let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
     db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
 
     let (mut reader, total_bytes): (Box<dyn BufRead>, u64) = if input_path == Path::new("-") {
@@ -332,9 +336,9 @@ pub(crate) fn cmd_import_manifest(
         entry.push(input);
         if entry.len() >= batch_size {
             let to_flush = std::mem::take(entry);
-            let (added, updated) = db.upsert_scanned_batch(&to_flush, run_id)?;
-            total_added += added;
-            total_updated += updated;
+            let report = db.upsert_scanned_batch(&to_flush, run_id)?;
+            total_added += report.added;
+            total_updated += report.updated;
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let rate = (total_read as f64 / elapsed) as u64;
             pb.set_position(bytes_read.min(total_bytes));
@@ -351,9 +355,9 @@ pub(crate) fn cmd_import_manifest(
     for (storage_id, items) in batches {
         let run_id = *scan_runs.get(&storage_id).unwrap();
         if !items.is_empty() {
-            let (added, updated) = db.upsert_scanned_batch(&items, run_id)?;
-            total_added += added;
-            total_updated += updated;
+            let report = db.upsert_scanned_batch(&items, run_id)?;
+            total_added += report.added;
+            total_updated += report.updated;
         }
         pb.set_message(format!(
             "pairing RAW+JPEG & sidecars for [{storage_id}] ({total_read} recs)..."
@@ -401,7 +405,8 @@ pub(crate) fn cmd_import_manifest(
     };
 
     match format {
-        OutputFormat::Json | OutputFormat::Jsonl => {
+        OutputFormat::Jsonl => println!("{}", serde_json::to_string(&summary)?),
+        OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         OutputFormat::Text => {
@@ -425,5 +430,3 @@ pub(crate) fn cmd_import_manifest(
     }
     Ok(())
 }
-
-

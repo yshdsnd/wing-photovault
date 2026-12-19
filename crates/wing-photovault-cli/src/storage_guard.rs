@@ -381,7 +381,7 @@ mod tests {
         // 3. DB-recorded volume_id fallback when config volume_id is None
         let st_db_vid = mk_storage("s2", online_root.clone(), StorageTier::Hot, AccessMode::Managed, BackupMode::None, false, None);
         db.upsert_storage(&st_db_vid, "h1", StorageStatus::Online).unwrap();
-        db.set_storage_volume_id("s2", "VOL-DB").unwrap();
+        db.register_storage_volume_id("s2", "VOL-DB").unwrap();
         // Currently marker is VOL-A != VOL-DB -> must fail closed!
         assert!(guard_storage(&db, &st_db_vid, StoragePolicy::ConflictTarget, "src").is_err());
 

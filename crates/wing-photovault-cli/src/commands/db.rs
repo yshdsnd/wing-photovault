@@ -27,9 +27,9 @@ pub(crate) fn cmd_normalize_lenses(config_path: &Path, dry_run: bool, format: Ou
                 cfg.general.db_path.display()
             );
         }
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        Database::open(&cfg.general.db_path)?
+        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
     };
 
     let report = db.reapply_lens_aliases(&cfg.exif.lens_aliases, dry_run)?;
@@ -259,6 +259,7 @@ pub(crate) fn cmd_db_backup(config_path: &Path, opts: DbBackupOpts<'_>, format: 
     };
 
     if opts.dry_run {
+        Database::open_preview(&cfg.general.db_path)?;
         if is_auto_named {
             if let Some(dir) = output_path.parent() {
                 report.rotated_out = rotate_db_snapshots(dir, opts.keep, Some(&auto_name), true)?;
@@ -279,7 +280,7 @@ pub(crate) fn cmd_db_backup(config_path: &Path, opts: DbBackupOpts<'_>, format: 
                 rotate_db_snapshots(&meta_dir, opts.keep, Some(&auto_name), true)?;
         }
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         report.snapshot_bytes = db.backup_to_snapshot(&output_path)?;
         if is_auto_named {
             if let Some(dir) = output_path.parent() {
@@ -404,15 +405,8 @@ pub(crate) fn cmd_db_restore(
 
     // Fail Closed: verify snapshot integrity BEFORE touching any destination file.
     {
-        let snap = Database::open_read_only(opts.backup_db)
+        Database::validate_restore_source(opts.backup_db)
             .with_context(|| format!("failed to open snapshot DB: {}", opts.backup_db.display()))?;
-        let issues = snap.integrity_check()?;
-        if !issues.is_empty() {
-            anyhow::bail!(
-                "Fail Closed: snapshot DB failed integrity_check: {}",
-                issues.join("; ")
-            );
-        }
     }
 
     if let Some(cfg_src) = opts.config_from {
@@ -431,8 +425,27 @@ pub(crate) fn cmd_db_restore(
         }
     };
 
+    if let Some(source) = opts.config_from {
+        let config = Config::load(source)?;
+        anyhow::ensure!(config.general.db_path == target_db,
+            "restored configuration must refer to the selected DB target");
+        anyhow::ensure!(config_path != target_db && config_path != opts.backup_db,
+            "configuration and DB paths must be separate");
+        if config_path.try_exists()? {
+            Config::load(config_path)?;
+        }
+    }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let prev_db_bak = if target_db.exists() {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut side=target_db.as_os_str().to_owned();
+        side.push(suffix);
+        anyhow::ensure!(!std::path::Path::new(&side).try_exists()?, "restore target has sidecar {suffix}");
+    }
+    let prev_db_bak = if target_db.try_exists()? {
+        Database::validate_restore_source(&target_db)?;
+        // A live SQLite reader can create WAL sidecars on a closed catalog,
+        // causing this restore's own next validation to reject the target.
+        Database::open_preview(&target_db)?;
         let mut s = target_db.as_os_str().to_os_string();
         s.push(format!(".pre-restore-{stamp}.bak"));
         Some(PathBuf::from(s))
@@ -460,9 +473,12 @@ pub(crate) fn cmd_db_restore(
                 std::fs::create_dir_all(parent)?;
             }
         }
-        if let Some(bak) = &prev_db_bak {
-            std::fs::copy(&target_db, bak)?;
-        }
+        let expected_target = if let Some(bak) = &prev_db_bak {
+            anyhow::ensure!(!bak.try_exists()?, "backup already exists");
+            Some(hash_file(&target_db, HashAlgorithm::Blake3, false)?.hash_hex)
+        } else {
+            None
+        };
 
         // Copy snapshot via temp file + BLAKE3 hash verification before atomic replace.
         let src_hash = hash_file(opts.backup_db, HashAlgorithm::Blake3, false)?.hash_hex;
@@ -471,9 +487,7 @@ pub(crate) fn cmd_db_restore(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .join(format!(".wingpv-restore-{}.tmp", std::process::id()));
-        if tmp_dst.exists() {
-            let _ = std::fs::remove_file(&tmp_dst);
-        }
+        anyhow::ensure!(!tmp_dst.try_exists()?, "restore temporary path already exists");
         let copy_res = verified_copy_file(
             opts.backup_db,
             &tmp_dst,
@@ -482,26 +496,23 @@ pub(crate) fn cmd_db_restore(
             false,
         );
         if copy_res.status != CopyStatus::Copied {
-            let _ = std::fs::remove_file(&tmp_dst);
             anyhow::bail!("verified restore copy failed: {:?}", copy_res.detail);
         }
 
-        // Remove stale WAL/SHM sidecar files before swapping in the clean snapshot.
-        for suffix in ["-wal", "-shm"] {
-            let mut side = target_db.as_os_str().to_os_string();
-            side.push(suffix);
-            let p = PathBuf::from(side);
-            if p.exists() {
-                let _ = std::fs::remove_file(p);
-            }
+        Database::validate_restore_source(&tmp_dst)?;
+        if let Some(bak) = &prev_db_bak {
+            Database::validate_restore_source(&target_db)?;
+            let actual = hash_file(&target_db, HashAlgorithm::Blake3, false)?.hash_hex;
+            anyhow::ensure!(expected_target.as_ref() == Some(&actual), "restore target changed");
+            std::fs::hard_link(&target_db, bak)?;
+            std::fs::rename(&tmp_dst, &target_db)?;
+        } else {
+            std::fs::hard_link(&tmp_dst, &target_db)?;
+            std::fs::remove_file(&tmp_dst)?;
         }
-        if target_db.exists() {
-            std::fs::remove_file(&target_db)?;
-        }
-        std::fs::rename(&tmp_dst, &target_db)?;
 
         // Final integrity check on restored DB
-        let restored_db = Database::open_read_only(&target_db)?;
+        let restored_db = Database::open_preview(&target_db)?;
         let issues = restored_db.integrity_check()?;
         if !issues.is_empty() {
             anyhow::bail!(
@@ -520,6 +531,7 @@ pub(crate) fn cmd_db_restore(
                 let mut bak = config_path.as_os_str().to_os_string();
                 bak.push(format!(".pre-restore-{stamp}.bak"));
                 let bak_path = PathBuf::from(bak);
+                anyhow::ensure!(!bak_path.try_exists()?, "config backup already exists");
                 std::fs::copy(config_path, &bak_path)?;
                 report.previous_config_backup = Some(bak_path.to_string_lossy().into_owned());
             }
@@ -560,5 +572,3 @@ pub(crate) fn cmd_db_restore(
     }
     Ok(())
 }
-
-

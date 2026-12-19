@@ -63,7 +63,7 @@ pub(crate) fn cmd_find(
             "--copy-to requires --presence present (cannot copy missing/corrupted records)"
         );
     }
-    let db = Database::open_read_only(&cfg.general.db_path)?;
+    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
     let storage_roots: std::collections::HashMap<&str, &Path> = cfg
         .storages
         .iter()

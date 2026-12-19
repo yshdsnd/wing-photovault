@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use exif::{In, Tag, Value};
 
 use crate::config::{ExifBackend, ExifConfig};
-use crate::model::ExtractedMetadata;
+use crate::model::{CaptureTimeOrigin, ExtractedMetadata};
 
 /// Canon CR3 metadata UUID inside `moov` box: 85c0b687-820f-11e0-8111-f4ce462b6a48
 const CANON_CR3_UUID: [u8; 16] = [
@@ -115,9 +115,22 @@ fn merge_metadata(
     };
     if primary.captured_at.is_none() {
         primary.captured_at = fb.captured_at;
-    }
-    if primary.captured_subsec.is_none() {
         primary.captured_subsec = fb.captured_subsec;
+        primary.captured_offset_minutes = fb.captured_offset_minutes;
+        primary.capture_time_origin = fb.capture_time_origin;
+    } else if primary.captured_at == fb.captured_at
+        && primary.capture_time_origin.is_some()
+        && primary.capture_time_origin == fb.capture_time_origin
+    {
+        let subsecs_compatible = primary.captured_subsec.is_none()
+            || fb.captured_subsec.is_none()
+            || primary.captured_subsec == fb.captured_subsec;
+        if primary.captured_subsec.is_none() {
+            primary.captured_subsec = fb.captured_subsec;
+        }
+        if primary.captured_offset_minutes.is_none() && subsecs_compatible {
+            primary.captured_offset_minutes = fb.captured_offset_minutes;
+        }
     }
     if primary.camera_make.is_none() {
         primary.camera_make = fb.camera_make;
@@ -720,33 +733,87 @@ fn read_box_header(file: &mut File, pos: u64, limit: u64) -> Option<([u8; 4], u6
     Some((box_type, payload_start, box_end))
 }
 
+/// Parse a strict EXIF timezone offset string (`±HH:MM`, `00 <= HH <= 23`, `00 <= MM <= 59`)
+/// into signed minutes (`-1439..=1439`).
+///
+/// - `"+00:00"` -> `Some(0)` (explicit UTC; distinct from `None` unknown).
+/// - `"-00:00"` -> `None` (ISO-8601 / RFC 3339 convention for unknown local offset).
+/// - Never guesses or falls back to local system timezone; rejects blank placeholders (`"   :  "`),
+///   `"Z"`, `"+0900"`, out-of-range hours/minutes, and non-ASCII digits.
+pub fn parse_exif_offset_minutes_strict(raw: &str) -> Option<i32> {
+    let b = raw.as_bytes();
+    if b.len() != 6 || b[3] != b':' {
+        return None;
+    }
+    let sign = match b[0] {
+        b'+' => 1i32,
+        b'-' => -1i32,
+        _ => return None,
+    };
+    if ![1, 2, 4, 5].iter().all(|&i| b[i].is_ascii_digit()) {
+        return None;
+    }
+    let hours = i32::from((b[1] - b'0') * 10 + (b[2] - b'0'));
+    let mins = i32::from((b[4] - b'0') * 10 + (b[5] - b'0'));
+    if hours > 23 || mins >= 60 {
+        return None;
+    }
+    if sign < 0 && hours == 0 && mins == 0 {
+        return None;
+    }
+    Some(sign * (hours * 60 + mins))
+}
+
 /// Canon CR3 stores ExifIFD tags directly in IFD0 of the `CMT2` TIFF box (without an ExifIFD pointer),
 /// so `kamadak-exif` tags them with `Context::Tiff`. Match by raw EXIF tag number here.
+///
+/// Pairs each timestamp tag strictly with its matching subsecond and offset tag:
+/// - `0x9003` (`DateTimeOriginal`) <-> `0x9291` (`SubSecTimeOriginal`) + `0x9011` (`OffsetTimeOriginal`)
+/// - `0x9004` (`DateTimeDigitized`) <-> `0x9292` (`SubSecTimeDigitized`) + `0x9012` (`OffsetTimeDigitized`)
+///
+/// Never borrows `OffsetTimeOriginal` for a fallback `DateTimeDigitized` or `CMT1 DateTime`.
 fn populate_from_cr3_cmt2(exif: &exif::Exif, meta: &mut ExtractedMetadata) {
+    let mut dt_orig: Option<String> = None;
+    let mut subsec_orig: Option<String> = None;
+    let mut offset_orig: Option<i32> = None;
+
+    let mut dt_dig: Option<String> = None;
+    let mut subsec_dig: Option<String> = None;
+    let mut offset_dig: Option<i32> = None;
+
     for field in exif.fields() {
         if field.ifd_num != In::PRIMARY {
             continue;
         }
         match field.tag.number() {
             0x9003 => {
-                // DateTimeOriginal takes precedence over CMT1 DateTime
                 if let Some(dt) = value_as_ascii(&field.value) {
-                    meta.captured_at = Some(normalize_exif_datetime(&dt));
+                    dt_orig = Some(normalize_exif_datetime(&dt));
                 }
             }
-            0x9004 if meta.captured_at.is_none() => {
+            0x9004 => {
                 if let Some(dt) = value_as_ascii(&field.value) {
-                    meta.captured_at = Some(normalize_exif_datetime(&dt));
+                    dt_dig = Some(normalize_exif_datetime(&dt));
+                }
+            }
+            0x9011 => {
+                if let Some(off) = value_as_ascii(&field.value) {
+                    offset_orig = parse_exif_offset_minutes_strict(&off);
+                }
+            }
+            0x9012 => {
+                if let Some(off) = value_as_ascii(&field.value) {
+                    offset_dig = parse_exif_offset_minutes_strict(&off);
                 }
             }
             0x9291 => {
                 if let Some(s) = value_as_ascii(&field.value) {
-                    meta.captured_subsec = Some(s);
+                    subsec_orig = Some(s);
                 }
             }
-            0x9292 if meta.captured_subsec.is_none() => {
+            0x9292 => {
                 if let Some(s) = value_as_ascii(&field.value) {
-                    meta.captured_subsec = Some(s);
+                    subsec_dig = Some(s);
                 }
             }
             0x829A => {
@@ -819,6 +886,22 @@ fn populate_from_cr3_cmt2(exif: &exif::Exif, meta: &mut ExtractedMetadata) {
             _ => {}
         }
     }
+
+    if let Some(dt) = dt_orig {
+        // DateTimeOriginal takes precedence over CMT1 DateTime; always replace the whole tuple
+        // so a stale CMT1 offset/subsec is never attached to DateTimeOriginal.
+        meta.captured_at = Some(dt);
+        meta.captured_subsec = subsec_orig;
+        meta.captured_offset_minutes = offset_orig;
+        meta.capture_time_origin = Some(CaptureTimeOrigin::Original);
+    } else if meta.captured_at.is_none() {
+        if let Some(dt) = dt_dig {
+            meta.captured_at = Some(dt);
+            meta.captured_subsec = subsec_dig;
+            meta.captured_offset_minutes = offset_dig;
+            meta.capture_time_origin = Some(CaptureTimeOrigin::Digitized);
+        }
+    }
 }
 
 fn value_as_ascii(value: &Value) -> Option<String> {
@@ -834,16 +917,25 @@ fn value_as_ascii(value: &Value) -> Option<String> {
 
 fn populate_from_exif(exif: &exif::Exif, meta: &mut ExtractedMetadata) {
     if meta.captured_at.is_none() {
-        if let Some(dt) = get_ascii(exif, Tag::DateTimeOriginal)
-            .or_else(|| get_ascii(exif, Tag::DateTimeDigitized))
-            .or_else(|| get_ascii(exif, Tag::DateTime))
-        {
+        if let Some(dt) = get_ascii(exif, Tag::DateTimeOriginal) {
             meta.captured_at = Some(normalize_exif_datetime(&dt));
+            meta.captured_subsec = get_ascii(exif, Tag::SubSecTimeOriginal);
+            meta.captured_offset_minutes = get_ascii(exif, Tag::OffsetTimeOriginal)
+                .and_then(|s| parse_exif_offset_minutes_strict(&s));
+            meta.capture_time_origin = Some(CaptureTimeOrigin::Original);
+        } else if let Some(dt) = get_ascii(exif, Tag::DateTimeDigitized) {
+            meta.captured_at = Some(normalize_exif_datetime(&dt));
+            meta.captured_subsec = get_ascii(exif, Tag::SubSecTimeDigitized);
+            meta.captured_offset_minutes = get_ascii(exif, Tag::OffsetTimeDigitized)
+                .and_then(|s| parse_exif_offset_minutes_strict(&s));
+            meta.capture_time_origin = Some(CaptureTimeOrigin::Digitized);
+        } else if let Some(dt) = get_ascii(exif, Tag::DateTime) {
+            meta.captured_at = Some(normalize_exif_datetime(&dt));
+            meta.captured_subsec = get_ascii(exif, Tag::SubSecTime);
+            meta.captured_offset_minutes = get_ascii(exif, Tag::OffsetTime)
+                .and_then(|s| parse_exif_offset_minutes_strict(&s));
+            meta.capture_time_origin = Some(CaptureTimeOrigin::ModifyDate);
         }
-    }
-    if meta.captured_subsec.is_none() {
-        meta.captured_subsec = get_ascii(exif, Tag::SubSecTimeOriginal)
-            .or_else(|| get_ascii(exif, Tag::SubSecTimeDigitized));
     }
     if meta.camera_make.is_none() {
         meta.camera_make = get_ascii(exif, Tag::Make);
@@ -1117,10 +1209,32 @@ fn parse_exiftool_json(bytes: &[u8], extractor_name: &str) -> Option<ExtractedMe
         })
     };
 
-    let captured_at = get_str("DateTimeOriginal")
-        .or_else(|| get_str("CreateDate"))
-        .or_else(|| get_str("MediaCreateDate"))
-        .map(|s| normalize_exif_datetime(&s));
+    let (captured_at, captured_subsec, captured_offset_minutes, capture_time_origin) =
+        if let Some(dto) = get_str("DateTimeOriginal") {
+            (
+                Some(normalize_exif_datetime(&dto)),
+                get_str("SubSecTimeOriginal"),
+                get_str("OffsetTimeOriginal").and_then(|s| parse_exif_offset_minutes_strict(&s)),
+                Some(CaptureTimeOrigin::Original),
+            )
+        } else if let Some(cd) = get_str("CreateDate") {
+            // Never borrow OffsetTimeOriginal / SubSecTimeOriginal for fallback CreateDate.
+            (
+                Some(normalize_exif_datetime(&cd)),
+                get_str("SubSecTimeDigitized"),
+                get_str("OffsetTimeDigitized").and_then(|s| parse_exif_offset_minutes_strict(&s)),
+                Some(CaptureTimeOrigin::Digitized),
+            )
+        } else if let Some(mcd) = get_str("MediaCreateDate") {
+            (
+                Some(normalize_exif_datetime(&mcd)),
+                None,
+                None,
+                Some(CaptureTimeOrigin::MediaCreate),
+            )
+        } else {
+            (None, None, None, None)
+        };
 
     let (shutter_speed_s, shutter_speed_str) =
         parse_exiftool_shutter(obj.get("ExposureTime").or_else(|| obj.get("ShutterSpeed")));
@@ -1136,7 +1250,9 @@ fn parse_exiftool_json(bytes: &[u8], extractor_name: &str) -> Option<ExtractedMe
     Some(ExtractedMetadata {
         extractor: extractor_name.to_string(),
         captured_at,
-        captured_subsec: get_str("SubSecTimeOriginal"),
+        captured_subsec,
+        captured_offset_minutes,
+        capture_time_origin,
         camera_make: get_str("Make"),
         camera_model: get_str("Model"),
         camera_serial: get_str("SerialNumber").or_else(|| get_str("InternalSerialNumber")),
@@ -1515,5 +1631,245 @@ mod tests {
 
         // Fail Closed: unknown camera without EXIF 35mm returns None
         assert!(resolve_focal_length_35mm(10.0, None, Some("Unknown Mystery Cam"), &empty).is_none());
+    }
+
+    /// Build a minimal little-endian TIFF container with a single IFD0 containing ASCII tags
+    /// (plus an optional ExifIFD sub-IFD with ASCII tags).
+    fn build_minimal_tiff(ifd0_ascii: &[(u16, &str)], exif_ifd_ascii: &[(u16, &str)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // TIFF header: "II", 42, IFD0 offset = 8
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+
+        let has_exif = !exif_ifd_ascii.is_empty();
+        let ifd0_count = ifd0_ascii.len() + usize::from(has_exif);
+        let ifd0_start = buf.len();
+        let ifd0_size = 2 + ifd0_count * 12 + 4;
+        buf.resize(ifd0_start + ifd0_size, 0);
+
+        let mut entries: Vec<(u16, u16, u32, [u8; 4])> = Vec::new();
+        for &(tag, val) in ifd0_ascii {
+            let mut bytes = val.as_bytes().to_vec();
+            bytes.push(0);
+            let count = bytes.len() as u32;
+            let value_or_off = if bytes.len() <= 4 {
+                let mut inline = [0u8; 4];
+                inline[..bytes.len()].copy_from_slice(&bytes);
+                inline
+            } else {
+                let off = buf.len() as u32;
+                buf.extend_from_slice(&bytes);
+                off.to_le_bytes()
+            };
+            entries.push((tag, 2, count, value_or_off));
+        }
+
+        if has_exif {
+            let exif_start = buf.len();
+            let exif_size = 2 + exif_ifd_ascii.len() * 12 + 4;
+            buf.resize(exif_start + exif_size, 0);
+            let mut exif_entries: Vec<(u16, u16, u32, [u8; 4])> = Vec::new();
+            for &(tag, val) in exif_ifd_ascii {
+                let mut bytes = val.as_bytes().to_vec();
+                bytes.push(0);
+                let count = bytes.len() as u32;
+                let value_or_off = if bytes.len() <= 4 {
+                    let mut inline = [0u8; 4];
+                    inline[..bytes.len()].copy_from_slice(&bytes);
+                    inline
+                } else {
+                    let off = buf.len() as u32;
+                    buf.extend_from_slice(&bytes);
+                    off.to_le_bytes()
+                };
+                exif_entries.push((tag, 2, count, value_or_off));
+            }
+            exif_entries.sort_by_key(|e| e.0);
+            buf[exif_start..exif_start + 2]
+                .copy_from_slice(&(exif_entries.len() as u16).to_le_bytes());
+            for (idx, (tag, typ, cnt, val)) in exif_entries.into_iter().enumerate() {
+                let pos = exif_start + 2 + idx * 12;
+                buf[pos..pos + 2].copy_from_slice(&tag.to_le_bytes());
+                buf[pos + 2..pos + 4].copy_from_slice(&typ.to_le_bytes());
+                buf[pos + 4..pos + 8].copy_from_slice(&cnt.to_le_bytes());
+                buf[pos + 8..pos + 12].copy_from_slice(&val);
+            }
+            entries.push((0x8769, 4, 1, (exif_start as u32).to_le_bytes()));
+        }
+
+        entries.sort_by_key(|e| e.0);
+        buf[ifd0_start..ifd0_start + 2].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (idx, (tag, typ, cnt, val)) in entries.into_iter().enumerate() {
+            let pos = ifd0_start + 2 + idx * 12;
+            buf[pos..pos + 2].copy_from_slice(&tag.to_le_bytes());
+            buf[pos + 2..pos + 4].copy_from_slice(&typ.to_le_bytes());
+            buf[pos + 4..pos + 8].copy_from_slice(&cnt.to_le_bytes());
+            buf[pos + 8..pos + 12].copy_from_slice(&val);
+        }
+        buf
+    }
+
+    fn wrap_isobmff_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn d5_extracts_capture_offset_in_native_cr3_and_exiftool_without_guessing() {
+        // 1. Strict EXIF offset parser
+        assert_eq!(parse_exif_offset_minutes_strict("+09:00"), Some(540));
+        assert_eq!(parse_exif_offset_minutes_strict("+00:00"), Some(0));
+        assert_eq!(parse_exif_offset_minutes_strict("-05:30"), Some(-330));
+        assert_eq!(parse_exif_offset_minutes_strict("-00:00"), None);
+        assert_eq!(parse_exif_offset_minutes_strict("   :  "), None);
+        assert_eq!(parse_exif_offset_minutes_strict("+0900"), None);
+        assert_eq!(parse_exif_offset_minutes_strict("Z"), None);
+
+        // 2. Native TIFF/EXIF: DateTimeOriginal + SubSecTimeOriginal + OffsetTimeOriginal
+        let tiff_orig = build_minimal_tiff(
+            &[(0x0110, "Canon EOS R5")],
+            &[
+                (0x9003, "2026:06:01 12:34:56"),
+                (0x9291, "07"),
+                (0x9011, "+09:00"),
+            ],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let tiff_path = dir.path().join("orig.tif");
+        std::fs::write(&tiff_path, &tiff_orig).unwrap();
+        let m_orig = extract_native(&tiff_path, ".tif").unwrap();
+        assert_eq!(m_orig.captured_at.as_deref(), Some("2026-06-01T12:34:56"));
+        assert_eq!(m_orig.captured_subsec.as_deref(), Some("07"));
+        assert_eq!(m_orig.captured_offset_minutes, Some(540));
+
+        // Native TIFF/EXIF: DateTimeDigitized MUST NOT borrow OffsetTimeOriginal
+        let tiff_dig = build_minimal_tiff(
+            &[(0x0110, "Canon EOS R5")],
+            &[(0x9004, "2026:06:01 12:34:56"), (0x9011, "+09:00")],
+        );
+        let dig_path = dir.path().join("dig.tif");
+        std::fs::write(&dig_path, &tiff_dig).unwrap();
+        let m_dig = extract_native(&dig_path, ".tif").unwrap();
+        assert_eq!(m_dig.captured_at.as_deref(), Some("2026-06-01T12:34:56"));
+        assert_eq!(m_dig.captured_offset_minutes, None);
+
+        // 3. CR3 native: CMT1 (DateTime + OffsetTime=-05:00) overridden by CMT2 (DateTimeOriginal + OffsetTimeOriginal=+00:00)
+        let cmt1_tiff = build_minimal_tiff(
+            &[(0x0110, "Canon EOS R6m2"), (0x0132, "2026:06:01 00:00:01")],
+            &[(0x9010, "-05:00")],
+        );
+        let cmt2_tiff = build_minimal_tiff(
+            &[
+                (0x9003, "2026:06:01 01:02:03"),
+                (0x9291, "009"),
+                (0x9011, "+00:00"),
+            ],
+            &[],
+        );
+        let mut uuid_payload = Vec::new();
+        uuid_payload.extend_from_slice(&CANON_CR3_UUID);
+        uuid_payload.extend_from_slice(&wrap_isobmff_box(b"CMT1", &cmt1_tiff));
+        uuid_payload.extend_from_slice(&wrap_isobmff_box(b"CMT2", &cmt2_tiff));
+        let moov = wrap_isobmff_box(b"moov", &wrap_isobmff_box(b"uuid", &uuid_payload));
+        let cr3_path = dir.path().join("sample.cr3");
+        std::fs::write(&cr3_path, &moov).unwrap();
+        let m_cr3 = extract_native(&cr3_path, ".cr3").unwrap();
+        assert_eq!(m_cr3.extractor, "native-cr3");
+        assert_eq!(m_cr3.captured_at.as_deref(), Some("2026-06-01T01:02:03"));
+        assert_eq!(m_cr3.captured_subsec.as_deref(), Some("009"));
+        assert_eq!(m_cr3.captured_offset_minutes, Some(0));
+
+        // CR3 native: CMT2 DateTimeOriginal WITHOUT OffsetTimeOriginal MUST clear CMT1 offset (not keep -05:00)
+        let cmt2_no_off = build_minimal_tiff(&[(0x9003, "2026:06:01 01:02:03")], &[]);
+        let mut uuid_payload2 = Vec::new();
+        uuid_payload2.extend_from_slice(&CANON_CR3_UUID);
+        uuid_payload2.extend_from_slice(&wrap_isobmff_box(b"CMT1", &cmt1_tiff));
+        uuid_payload2.extend_from_slice(&wrap_isobmff_box(b"CMT2", &cmt2_no_off));
+        let moov2 = wrap_isobmff_box(b"moov", &wrap_isobmff_box(b"uuid", &uuid_payload2));
+        let cr3_path2 = dir.path().join("sample_no_off.cr3");
+        std::fs::write(&cr3_path2, &moov2).unwrap();
+        let m_cr3_no_off = extract_native(&cr3_path2, ".cr3").unwrap();
+        assert_eq!(m_cr3_no_off.captured_at.as_deref(), Some("2026-06-01T01:02:03"));
+        assert_eq!(m_cr3_no_off.captured_offset_minutes, None);
+
+        // 4. ExifTool JSON: DateTimeOriginal pairs with OffsetTimeOriginal, CreateDate does NOT
+        let et_orig = parse_exiftool_json(
+            br#"[{"DateTimeOriginal":"2026:06:01 23:59:59","SubSecTimeOriginal":"05","OffsetTimeOriginal":"-05:00"}]"#,
+            "exiftool",
+        )
+        .unwrap();
+        assert_eq!(et_orig.captured_at.as_deref(), Some("2026-06-01T23:59:59"));
+        assert_eq!(et_orig.captured_subsec.as_deref(), Some("05"));
+        assert_eq!(et_orig.captured_offset_minutes, Some(-300));
+
+        let et_create = parse_exiftool_json(
+            br#"[{"CreateDate":"2026:06:01 23:59:59","OffsetTimeOriginal":"+09:00"}]"#,
+            "exiftool",
+        )
+        .unwrap();
+        assert_eq!(et_create.captured_at.as_deref(), Some("2026-06-01T23:59:59"));
+        assert_eq!(et_create.captured_offset_minutes, None);
+
+        // 5. merge_metadata never attaches offset/subsec from a different timestamp or tag family
+        let primary = ExtractedMetadata {
+            captured_at: Some("2026-06-01T12:00:00".into()),
+            capture_time_origin: Some(CaptureTimeOrigin::Original),
+            ..Default::default()
+        };
+        let fallback_diff = ExtractedMetadata {
+            captured_at: Some("2026-06-01T12:00:01".into()),
+            captured_offset_minutes: Some(540),
+            capture_time_origin: Some(CaptureTimeOrigin::Original),
+            ..Default::default()
+        };
+        let merged_diff = merge_metadata(primary.clone(), Some(fallback_diff));
+        assert_eq!(merged_diff.captured_offset_minutes, None);
+
+        let fallback_same = ExtractedMetadata {
+            captured_at: Some("2026-06-01T12:00:00".into()),
+            captured_offset_minutes: Some(540),
+            capture_time_origin: Some(CaptureTimeOrigin::Original),
+            ..Default::default()
+        };
+        let merged_same = merge_metadata(primary, Some(fallback_same));
+        assert_eq!(merged_same.captured_offset_minutes, Some(540));
+
+        // Review item 2: same second from DIFFERENT tag families MUST NOT cross-borrow subsec/offset!
+        // Direction A: primary = CreateDate (Digitized), fallback = DateTimeOriginal (Original)
+        let p_create = parse_exiftool_json(
+            br#"[{"CreateDate":"2026:01:01 12:00:00"}]"#,
+            "exiftool",
+        )
+        .unwrap();
+        let fb_orig = parse_exiftool_json(
+            br#"[{"DateTimeOriginal":"2026:01:01 12:00:00","SubSecTimeOriginal":"07","OffsetTimeOriginal":"+09:00"}]"#,
+            "exiftool",
+        )
+        .unwrap();
+        let merged_a = merge_metadata(p_create, Some(fb_orig));
+        assert_eq!(merged_a.captured_at.as_deref(), Some("2026-01-01T12:00:00"));
+        assert_eq!(merged_a.captured_subsec, None);
+        assert_eq!(merged_a.captured_offset_minutes, None);
+
+        // Direction B (reverse): primary = DateTimeOriginal (Original), fallback = CreateDate (Digitized)
+        let p_orig = parse_exiftool_json(
+            br#"[{"DateTimeOriginal":"2026:01:01 12:00:00"}]"#,
+            "exiftool",
+        )
+        .unwrap();
+        let fb_dig = parse_exiftool_json(
+            br#"[{"CreateDate":"2026:01:01 12:00:00","SubSecTimeDigitized":"09","OffsetTimeDigitized":"-05:00"}]"#,
+            "exiftool",
+        )
+        .unwrap();
+        let merged_b = merge_metadata(p_orig, Some(fb_dig));
+        assert_eq!(merged_b.captured_at.as_deref(), Some("2026-01-01T12:00:00"));
+        assert_eq!(merged_b.captured_subsec, None);
+        assert_eq!(merged_b.captured_offset_minutes, None);
     }
 }

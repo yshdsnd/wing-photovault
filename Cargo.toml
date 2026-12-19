@@ -7,11 +7,12 @@ members = [
     "crates/wing-photovault-agent",
 ]
 exclude = [
+    "tools/wingpv-migrate",
     "tools/wingpv-mini-ui",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "BSD-2-Clause"
 repository = "https://github.com/yshdsnd/wing-photovault"
@@ -29,6 +30,7 @@ kamadak-exif = "0.5"
 rayon = "1.10"
 regex = "1.11"
 rusqlite = { version = "0.32", features = ["bundled", "functions"] }
+same-file = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

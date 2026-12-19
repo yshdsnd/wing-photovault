@@ -455,7 +455,7 @@ pub(crate) fn cmd_conflict(
         if !cfg.general.db_path.exists() {
             anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
         }
-        let db = Database::open_read_only(&cfg.general.db_path)?;
+        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
         let managed_ids: Vec<&str> = match src_st.as_deref() {
             Some(s) => vec![s],
             None => managed_non_backup_storage_ids(&cfg),
@@ -543,7 +543,7 @@ pub(crate) fn cmd_conflict_list(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_read_only(&cfg.general.db_path)?;
+    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
     let managed_ids: Vec<&str> = match storage_filter {
         Some(s) => vec![s],
         None => managed_non_backup_storage_ids(&cfg),
@@ -947,9 +947,9 @@ pub(crate) fn cmd_conflict_remove_src(
     }
 
     let mut db = if args.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db
     };
@@ -1620,9 +1620,9 @@ pub(crate) fn cmd_resolve_conflict(
     }
 
     let mut db = if args.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        Database::open(&cfg.general.db_path)?
+        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
     };
 
     // 1. Resolve target (src_storage, src_rel_path, dst_storage, dst_rel_path, failed_journal_id)
@@ -2148,9 +2148,9 @@ pub(crate) fn cmd_resolve_conflict_batch(
     };
 
     let mut db = if args.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        Database::open(&cfg.general.db_path)?
+        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
     };
     verify_storage_volume(&db, src_storage, "source")?;
     verify_storage_volume(&db, dst_storage, "backup")?;

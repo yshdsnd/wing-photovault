@@ -171,7 +171,7 @@ pub(crate) fn cmd_derivatives_list(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_read_only(&cfg.general.db_path)?;
+    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
     let storage_map: std::collections::HashMap<&str, &StorageConfig> = cfg
         .storages
         .iter()
@@ -416,9 +416,9 @@ pub(crate) fn cmd_derivatives_unlink(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
     let mut db = if dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        Database::open(&cfg.general.db_path)?
+        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
     };
 
     let (target_file_id, st_id, rel, old_asset_id) = if let Some(fid) = file_id {
@@ -575,13 +575,13 @@ pub(crate) fn cmd_link_derivatives(
     }
 
     let report = if opts.dry_run {
-        let db = Database::open_read_only(&cfg.general.db_path)?;
+        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
         let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG / Video）の一致候補を解析中...");
         let res = db.plan_derivative_jpegs(&opts);
         sp.finish_and_clear();
         res?
     } else {
-        let mut db = Database::open(&cfg.general.db_path)?;
+        let mut db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG / Video）の紐付けを解析・適用中...");
         let res = db.link_derivative_jpegs(&opts);
         sp.finish_and_clear();

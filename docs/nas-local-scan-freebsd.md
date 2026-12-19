@@ -57,7 +57,7 @@ EOF
 （`--max-files` 指定時は未走査ファイルを `missing` 扱いにしません）
 
 ```sh
-./target/release/wingpv --config ./nas.toml init
+./target/release/wingpv --config ./nas.toml db init
 ./target/release/wingpv --config ./nas.toml scan --max-files 100 --cooldown-every 50 --cooldown-secs 5
 ./target/release/wingpv --config ./nas.toml stats
 ```
@@ -65,38 +65,36 @@ EOF
 ## 4. 長時間スキャンの実行（インターバル付き・SSH 切断耐性）
 
 HDD の連続負荷・発熱を抑えるため `--cooldown-every` と `--cooldown-secs` を指定し、`tmux` 内で実行します。  
-休止前に必ず SQLite へバッチコミットされるため、途中で中断しても次回 `scan` で未処理分から自動再開されます。
+中断した場合は、接続を確認して `scan` を再実行してください。
 
 ```sh
 tmux new -s wingpv
-./target/release/wingpv --config ./nas.toml scan --cooldown-every 500 --cooldown-secs 30 2>&1 | tee nas-scan.log
+./target/release/wingpv --config ./nas.toml scan --cooldown-every 500 --cooldown-secs 30 > nas-scan.log 2>&1
 ```
 
 - デタッチ（バックグラウンド継続して SSH ログアウト可）: `Ctrl+b` のあと `d`
 - 再接続して進捗確認: `tmux attach -t wingpv`
 - 別シェルから現在の登録状況を確認:
   ```sh
-  ./target/release/wingpv --config ./nas.toml status
+  ./target/release/wingpv --config ./nas.toml db status
   ./target/release/wingpv --config ./nas.toml stats
   ```
 
 ## 5. マニフェスト書き出し（FreeBSD NAS 側）
 
-スキャン完了後（または途中段階でも可）、DB から軽量な JSONL マニフェストを書き出します。
+走査が正常に完了したことを確認し、未使用のファイル名を指定してDB から軽量な JSONL マニフェストを書き出します。
 
 ```sh
-./target/release/wingpv --config ./nas.toml export-manifest \
-  --storage nas_backup_eagle \
-  --output nas-manifest.jsonl
+./target/release/wingpv --config ./nas.toml manifest export nas_backup_eagle nas-manifest.jsonl
 ```
 
 ## 6. Windows PC 側への取り込み
 
-`nas-manifest.jsonl` を Windows PC へコピー（または共有経由で参照）し、`import-manifest` を実行します。
+`nas-manifest.jsonl` を Windows PC へコピー（または共有経由で参照）し、`manifest import` を実行します。
 
 ```powershell
 # Windows 側の wing-photovault.toml に同じ storage id (例: nas_backup_eagle) が定義されている状態で実行
-.\target\release\wingpv.exe import-manifest .\nas-manifest.jsonl
+.\target\release\wingpv.exe manifest import .\nas-manifest.jsonl
 
 # バックアップ済みコンテンツ数（Backed-up Contents）を確認
 .\target\release\wingpv.exe stats

@@ -8,11 +8,7 @@ use wing_photovault_db::Database;
 
 pub(crate) fn cmd_status(config_path: &Path, quiet: bool, format: OutputFormat) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
-    let db = if cfg.general.db_path.exists() {
-        Database::open_read_only(&cfg.general.db_path)?
-    } else {
-        Database::open(&cfg.general.db_path)?
-    };
+    let db = Database::open_read_only(&cfg.general.db_path)?.with_host(&cfg.host.id);
     let cache = SummaryCacheLoader {
         db: &db,
         db_path: &cfg.general.db_path,
@@ -20,10 +16,12 @@ pub(crate) fn cmd_status(config_path: &Path, quiet: bool, format: OutputFormat) 
         no_cache: false,
         quiet,
     };
-    let st = cache.load_or_compute("status", "ステータス", || db.status_uncached())?;
+    let mut st = cache.load_or_compute("status", "ステータス", || db.status_uncached())?;
 
+    db.refresh_storage_observations(&mut st.storages, &cfg.host.id)?;
     match format {
-        OutputFormat::Json | OutputFormat::Jsonl => {
+        OutputFormat::Jsonl => println!("{}", serde_json::to_string(&st)?),
+        OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&st)?);
         }
         OutputFormat::Text => {

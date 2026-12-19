@@ -59,6 +59,7 @@ pub struct RecommendedAction {
 
 #[derive(Debug, Clone, Default)]
 pub struct CheckSnapshot {
+    revision: u64,
     pub loading: bool,
     pub report: Option<CheckReport>,
     pub error: Option<String>,
@@ -89,20 +90,24 @@ impl CheckFetcher {
 
     pub fn clear(&self) {
         if let Ok(mut guard) = self.shared.lock() {
+            guard.revision = guard.revision.wrapping_add(1);
+            guard.loading = false;
             guard.report = None;
             guard.error = None;
         }
     }
 
     pub fn refresh(&self, bin_path: PathBuf, config_path: PathBuf, ctx: egui::Context) {
-        {
+        let revision = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.loading {
                 return;
             }
             guard.loading = true;
+            guard.report = None;
             guard.error = None;
-        }
+            guard.revision
+        };
 
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
@@ -115,6 +120,7 @@ impl CheckFetcher {
             ];
 
             let mut cmd = Command::new(&bin_path);
+            cmd.arg(crate::CLI_PROTOCOL_ARG);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -157,6 +163,7 @@ impl CheckFetcher {
                 });
 
             if let Ok(mut guard) = shared.lock() {
+                if guard.revision != revision { return; }
                 guard.loading = false;
                 match outcome {
                     Ok(report) => {

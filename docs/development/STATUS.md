@@ -1,0 +1,40 @@
+# 開発状況
+
+## リリース前の確認
+
+[実機での手動確認 #113](https://github.com/yshdsnd/wing-photovault/issues/113) は一旦保留し、リリース前に USB と NAS の切断、Mini UI の設定切替と中断を確認する。動画と THM の実写素材での検証も残っている。
+
+## 検証範囲
+
+実運用で基本動作を確認した。[旧 DB の取り込みと8媒体の差分スキャン](benchmarks/production-import.md) は合計約8分5秒。
+
+[0.3.0 の回帰試験](history/r7-regression.md) で本体の独立ビルドと合成データでの日常操作を確認した。
+
+Windows のローカル媒体で静止画の登録・検索・整理・バックアップ・復元を確認した。一般配布の判断は実機確認後に見直す。[統合試験の記録](history/e7-readiness.md) に環境と未検証の範囲を記載している。
+
+## 開発とテスト
+
+<a id="d-git"></a>
+
+- 統合までは `develop/v11`、統合後は `main` を起点に作業ブランチを切り、同じブランチ宛てに PR を作る。直接 push しない。
+- [AGENTS.md](../../AGENTS.md)・[GEMINI.md](../../GEMINI.md) に従う。実データを使った試験では専用コピーに限定し、写真や個人情報を公開しない。
+- PR には変更の理由、確認した正常系と拒否系、未検証の範囲を記す。統合後に関連 Issue を確認する。
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Mini UI は独立したパッケージ。CLI の起動時には通常実行・プレビュー・バックグラウンド確認のいずれも `--mini-ui-protocol=1` を渡す。CLI がこのオプションや値に対応していなければ引数解析で停止する。実 CLI を呼び出すテストがあるため、先に CLI をビルドする。
+
+```sh
+cargo build --bin wingpv
+cargo test --manifest-path tools/wingpv-mini-ui/Cargo.toml
+cargo clippy --manifest-path tools/wingpv-mini-ui/Cargo.toml --all-targets -- -D warnings
+```
+
+[移行ツール](../../tools/wingpv-migrate/README.md) も独立したパッケージ。変更時は `cargo test --locked --manifest-path tools/wingpv-migrate/Cargo.toml` を別途実行する。
+
+## 文書の更新
+
+利用者向けには現在の操作と制約を記載する。設計や将来案は [開発者向け資料](README.md)、計測値は [調査レポート](benchmarks/README.md)、完了した作業の詳細は [履歴](history/integration-status.md) に分ける。

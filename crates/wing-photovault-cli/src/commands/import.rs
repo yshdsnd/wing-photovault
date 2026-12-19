@@ -110,13 +110,13 @@ pub(crate) fn cmd_ingest(
     check_storage_policy(dst_storage, StoragePolicy::ManagedWrite, "destination")?;
     ensure_storage_online(dst_storage, "destination")?;
 
-    let mut db = if opts.dry_run {
+    let db = if opts.dry_run {
         if !cfg.general.db_path.exists() {
             anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
         }
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db
     };
@@ -755,9 +755,9 @@ pub(crate) fn cmd_ingest(
             db.insert_journal_entries_batch(&journal_entries)?;
             if let Some(sid) = scan_run_id {
                 if !batch_inputs.is_empty() {
-                    let (a, u) = db.upsert_scanned_batch(&batch_inputs, sid)?;
-                    added_total += a;
-                    updated_total += u;
+                    let report = db.upsert_scanned_batch(&batch_inputs, sid)?;
+                    added_total += report.added;
+                    updated_total += report.updated;
                 }
             }
         }
@@ -770,9 +770,9 @@ pub(crate) fn cmd_ingest(
     // Flush any remaining ingested files into DB, pair RAW+JPEG, and close scan_run
     if let Some(sid) = scan_run_id {
         if !ingested_inputs.is_empty() {
-            let (a, u) = db.upsert_scanned_batch(&ingested_inputs, sid)?;
-            added_total += a;
-            updated_total += u;
+            let report = db.upsert_scanned_batch(&ingested_inputs, sid)?;
+            added_total += report.added;
+            updated_total += report.updated;
             ingested_inputs.clear();
         }
         if added_total + updated_total > 0 {
@@ -926,5 +926,3 @@ pub(crate) fn cmd_import(
     }
     Ok(())
 }
-
-

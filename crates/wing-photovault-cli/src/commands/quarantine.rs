@@ -92,8 +92,8 @@ pub(crate) fn cmd_quarantine(
     }
 
     if opts.list_only {
-        let db = Database::open_read_only(&cfg.general.db_path)?;
-        let rows = db.list_quarantine_records(true, opts.limit)?;
+        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let rows = db.list_quarantine_for_display(true, opts.limit)?;
         match format {
             OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&rows)?),
             OutputFormat::Jsonl => {
@@ -163,9 +163,9 @@ pub(crate) fn cmd_quarantine(
         .unwrap_or_else(|| format!("<storage_root>/{QUARANTINE_DIR_NAME}"));
 
     let mut db = if opts.dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db
     };
@@ -699,9 +699,9 @@ pub(crate) fn cmd_restore(
         .transpose()?;
 
     let mut db = if dry_run {
-        Database::open_read_only(&cfg.general.db_path)?
+        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
     } else {
-        let db = Database::open(&cfg.general.db_path)?;
+        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
         db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
         db
     };

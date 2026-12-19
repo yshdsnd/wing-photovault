@@ -20,8 +20,8 @@ If the user is asking you to **modify Rust source code, DB schema, CLI commands,
 Rust コード・DB スキーマ・CLI・Mini UI・設計ドキュメントの **開発・修正** を依頼された場合：
 
 - Read **[GEMINI.md](GEMINI.md)** (non-negotiable safety invariants, coding & security rules).
-- Read **[docs/STATUS.md](docs/STATUS.md)** (current implementation status & benchmarks) and **[docs/ROADMAP.md](docs/ROADMAP.md)** (upcoming Phase 5–7 plans).
-- Reference **[docs/WING-PhotoVault-spec.md](docs/WING-PhotoVault-spec.md)**, **[docs/CLI-v2-reference.md](docs/CLI-v2-reference.md)**, and **[docs/db-schema.md](docs/db-schema.md)** as canonical specs.
+- Read **[docs/development/STATUS.md](docs/development/STATUS.md)** (current status and next tasks) and **[docs/development/ROADMAP.md](docs/development/ROADMAP.md)** (Phase 5–8 plans). Consult [docs/development/history/STATUS-HISTORY.md](docs/development/history/STATUS-HISTORY.md) only when historical details are needed.
+- Reference **[docs/development/WING-PhotoVault-spec.md](docs/development/WING-PhotoVault-spec.md)**, **[docs/CLI.md](docs/CLI.md)**, and **[docs/development/schema-v11.md](docs/development/schema-v11.md)** as canonical specs.
 
 ---
 

@@ -1269,24 +1269,27 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wing-photovault-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
  "serde_json",
+ "tempfile",
  "wing-photovault-core",
 ]
 
 [[package]]
 name = "wing-photovault-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "chrono",
  "clap",
  "console",
  "indicatif",
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -1298,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "wing-photovault-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1316,17 +1319,19 @@ dependencies = [
 
 [[package]]
 name = "wing-photovault-db"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chrono",
  "regex",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "uuid",
+ "winapi-util",
  "wing-photovault-core",
 ]
 
