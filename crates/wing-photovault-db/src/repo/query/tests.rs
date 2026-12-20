@@ -1,6 +1,11 @@
-use super::*;
+use rusqlite::params;
+
+use crate::model::{
+    FindCursor, FindFilter, StatsFilter, StatsReport, StatusReport, StorageCoverageReport,
+};
 use crate::repo::assets::CreateAssetInput;
 use crate::repo::metadata::{MetadataField, MetadataValue};
+use crate::Database;
 use wing_photovault_core::model::ExtractedMetadata;
 
 fn seed_storage(
@@ -535,4 +540,88 @@ fn review_p2_storage_config_add_and_tier_change_invalidate_standard_summary_cach
         .storages
         .iter()
         .any(|s| s.storage_id == "hot_b" && s.is_backup));
+}
+
+
+#[test]
+fn curation_updates_bump_generation_invalidate_cache_and_reject_invalid_inputs() {
+    let db = Database::open_in_memory().unwrap();
+    let sk_hot = seed_storage(&db, "hot", "hot", 10, Some("pc"));
+    let sk_bak = seed_storage(&db, "bak", "backup", 1, Some("nas"));
+
+    let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
+    let (c1, _) = seed_content_and_file(&db, sk_hot, "h1", "2025/a.jpg", a1.id, "JPEG", 1200);
+    db.conn()
+        .execute(
+            "INSERT INTO files (
+                storage_key, rel_path, file_name, file_stem, ext, byte_size, mtime_ns,
+                content_id, asset_id, role, presence, created_at, updated_at
+             ) VALUES (?1, '2025/a.jpg', 'a.jpg', 'a', 'jpg', 1200, 1000, ?2, ?3, 'backup', 'present', 1000, 1000)",
+            params![sk_bak, c1, a1.id],
+        )
+        .unwrap();
+
+    // Cached standard summaries match uncached calculations
+    let (st_cached, cov_cached, stats_cached) = db.refresh_standard_summaries().unwrap();
+    let st_uncached = db.status_uncached().unwrap();
+    let cov_uncached = db.storage_coverage_matrix_uncached().unwrap();
+    let stats_uncached = db.stats_filtered_uncached(&StatsFilter::default()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&st_cached).unwrap(),
+        serde_json::to_value(&st_uncached).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&cov_cached).unwrap(),
+        serde_json::to_value(&cov_uncached).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&stats_cached).unwrap(),
+        serde_json::to_value(&stats_uncached).unwrap()
+    );
+
+    let gen0 = db.catalog_generation().unwrap();
+    assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_some());
+
+    // Empty hot_pinned batch is a no-op and keeps generation + cache intact
+    assert_eq!(db.set_asset_hot_pinned(&[], true).unwrap(), 0);
+    assert_eq!(db.catalog_generation().unwrap(), gen0);
+    assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_some());
+
+    // Invalid inputs and unknown asset IDs are rejected without bumping generation
+    assert!(db.set_asset_rating(a1.id, -1).is_err());
+    assert!(db.set_asset_rating(a1.id, 6).is_err());
+    assert!(db.set_asset_rating(999_999, 5).is_err());
+    assert!(db.set_asset_pick_status(a1.id, "invalid").is_err());
+    assert!(db.set_asset_pick_status(999_999, "picked").is_err());
+    assert!(db.set_asset_favorite(999_999, true).is_err());
+    assert_eq!(db.catalog_generation().unwrap(), gen0);
+
+    // Rating update bumps generation, invalidates cache, and blocks stale-generation writes
+    db.set_asset_rating(a1.id, 5).unwrap();
+    let gen1 = db.catalog_generation().unwrap();
+    assert!(gen1 > gen0);
+    assert!(db.read_summary_cache::<StatusReport>("status").unwrap().is_none());
+    assert!(!db.write_summary_cache("status", gen0, &st_cached).unwrap());
+
+    // Pick status and favorite updates each bump generation
+    db.set_asset_pick_status(a1.id, "picked").unwrap();
+    let gen2 = db.catalog_generation().unwrap();
+    assert!(gen2 > gen1);
+
+    db.set_asset_favorite(a1.id, true).unwrap();
+    let gen3 = db.catalog_generation().unwrap();
+    assert!(gen3 > gen2);
+
+    // Hot pinned update bumps generation and persists all curation columns
+    assert_eq!(db.set_asset_hot_pinned(&[a1.id], true).unwrap(), 1);
+    assert!(db.catalog_generation().unwrap() > gen3);
+    let (rating, pick, fav, pinned): (i64, String, i64, i64) = db
+        .conn()
+        .query_row(
+            "SELECT rating, pick_status, is_favorite, hot_pinned FROM assets WHERE id = ?1",
+            params![a1.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((rating, pick.as_str(), fav, pinned), (5, "picked", 1, 1));
 }
