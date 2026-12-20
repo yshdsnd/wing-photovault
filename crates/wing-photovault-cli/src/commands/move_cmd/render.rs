@@ -169,3 +169,193 @@ pub(crate) fn print_move_report(report: &MoveReport, format: OutputFormat) -> Re
     }
     Ok(())
 }
+
+pub(super) fn render_tier_list_report(
+    report: &TierListReport,
+    format: OutputFormat,
+) -> Result<()> {
+    match format {
+        OutputFormat::Json => crate::common::print_json(report)?,
+        OutputFormat::Jsonl => {
+            crate::common::print_json_lines(&report.storages)?;
+        }
+        OutputFormat::Text => {
+            println!("Tier Distribution (Hot / Warm / Archive):");
+            for t in &report.tiers {
+                println!(
+                    "  - {:<7} ({} storages): {:>7} files  {:>10}",
+                    t.tier.to_ascii_uppercase(),
+                    t.storages,
+                    t.files,
+                    human_bytes(t.bytes)
+                );
+            }
+            for s in &report.storages {
+                let status_tag = if !s.online {
+                    " [OFFLINE]".to_string()
+                } else if s.sealed {
+                    " [SEALED]".to_string()
+                } else if let Some(free) = s.usable_free_bytes {
+                    format!(" [free={}]", human_bytes(free))
+                } else {
+                    String::new()
+                };
+                println!(
+                    "\n[{}] tier={} prio={}{}  ({} folders, {} files, {}):",
+                    s.storage_id,
+                    s.tier,
+                    s.priority,
+                    status_tag,
+                    s.folders.len(),
+                    s.files,
+                    human_bytes(s.bytes)
+                );
+                for f in &s.folders {
+                    let b_pct = if f.files == 0 {
+                        100.0
+                    } else {
+                        (f.backed_up_files as f64 / f.files as f64) * 100.0
+                    };
+                    let oldest = f
+                        .oldest_captured_at
+                        .as_deref()
+                        .map(|ts| &ts[..10.min(ts.len())])
+                        .unwrap_or("-");
+                    let pin_tag = if f.pinned_files > 0 {
+                        format!("  pinned={}", f.pinned_files)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  - {:<28} {:>6} files {:>10}  backed={:>5.1}%  oldest={}{}",
+                        f.folder,
+                        f.files,
+                        human_bytes(f.bytes),
+                        b_pct,
+                        oldest,
+                        pin_tag
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn render_empty_multi_move_report(dry_run: bool, format: OutputFormat) -> Result<()> {
+    match format {
+        OutputFormat::Json => {
+            #[derive(Serialize)]
+            struct EmptyMultiMoveReport {
+                dry_run: bool,
+                total_actionable_files: usize,
+                total_moved: usize,
+                batches: Vec<MoveReport>,
+            }
+            crate::common::print_json(&EmptyMultiMoveReport {
+                dry_run,
+                total_actionable_files: 0,
+                total_moved: 0,
+                batches: Vec::new(),
+            })?;
+        }
+        OutputFormat::Jsonl => {}
+        OutputFormat::Text => {
+            println!("No matching files found to move.");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn render_multi_move_report(dry_run: bool, batches: Vec<MoveReport>) -> Result<()> {
+    #[derive(Serialize)]
+    struct MultiMoveReport {
+        dry_run: bool,
+        total_actionable_files: usize,
+        total_actionable_bytes: u64,
+        total_moved: usize,
+        total_moved_bytes: u64,
+        total_conflicts: usize,
+        total_errors: usize,
+        batches: Vec<MoveReport>,
+    }
+    let multi = MultiMoveReport {
+        dry_run,
+        total_actionable_files: batches.iter().map(|r| r.actionable_files).sum(),
+        total_actionable_bytes: batches.iter().map(|r| r.actionable_bytes).sum(),
+        total_moved: batches.iter().map(|r| r.moved).sum(),
+        total_moved_bytes: batches.iter().map(|r| r.moved_bytes).sum(),
+        total_conflicts: batches.iter().map(|r| r.conflicts).sum(),
+        total_errors: batches.iter().map(|r| r.errors).sum(),
+        batches,
+    };
+    crate::common::print_json(&multi)
+}
+
+pub(super) fn render_cascade_plan_preview(
+    plan: &super::plan::CascadeMovePlan,
+    dry_run: bool,
+    format: OutputFormat,
+) -> Result<bool> {
+    if matches!(format, OutputFormat::Text) {
+        let prefix = if dry_run { "[dry-run] " } else { "" };
+        println!(
+            "{prefix}Cascade Move Plan: free {} on [{}] (planned={})",
+            human_bytes(plan.target_free_bytes),
+            plan.src_storage_id,
+            human_bytes(plan.planned_free_bytes)
+        );
+        if !plan.source_filter.is_empty() {
+            println!("  Upstream filter   : {:?}", plan.source_filter);
+            println!("  Downstream policy : {}", plan.downstream_policy);
+        }
+        if plan.steps.is_empty() && plan.archive_evictions.is_empty() {
+            println!("  No eligible folders found to move.");
+            return Ok(true);
+        }
+        if !plan.archive_evictions.is_empty() {
+            let ev_bytes: u64 = plan.archive_evictions.iter().map(|e| e.bytes).sum();
+            println!(
+                "\n[ARCHIVE Overflow] Backed-up oldest folders eligible for local release ({} folders, {}):",
+                plan.archive_evictions.len(),
+                human_bytes(ev_bytes)
+            );
+            for e in &plan.archive_evictions {
+                println!(
+                    "  - [EVICT-BACKED] {}  ({} files, {}, backup verified)",
+                    crate::common::fmt_vault_path(&e.storage_id, &e.folder),
+                    e.files,
+                    human_bytes(e.bytes)
+                );
+            }
+        }
+        println!("\nMove Steps (executed downstream -> upstream):");
+        for (i, st) in plan.steps.iter().enumerate() {
+            println!(
+                "  {}. [{}] {} -> {}  {}  ({} files, {})",
+                i + 1,
+                st.stage,
+                st.from_storage_id,
+                st.to_storage_id,
+                st.folder,
+                st.files,
+                human_bytes(st.bytes)
+            );
+        }
+        if !plan.space_simulation.is_empty() {
+            println!("\nUsable Free Space Simulation:");
+            for d in &plan.space_simulation {
+                println!(
+                    "  - {:<18} ({:<7}): {} -> {}",
+                    d.storage_id,
+                    d.tier,
+                    human_bytes(d.usable_free_before),
+                    human_bytes(d.usable_free_after)
+                );
+            }
+        }
+    } else if dry_run {
+        crate::common::print_json(plan)?;
+    }
+    Ok(false)
+}
