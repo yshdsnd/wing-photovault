@@ -88,8 +88,34 @@ pub struct FindFilter {
     pub cursor: Option<FindCursor>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingStatus {
+    Known,
+    Unverified,
+    Lost,
+    Eligible,
+    Protected,
+}
+
+impl std::str::FromStr for MissingStatus {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim() {
+            "known" => Ok(Self::Known),
+            "unverified" => Ok(Self::Unverified),
+            "lost" => Ok(Self::Lost),
+            "eligible" => Ok(Self::Eligible),
+            "protected" => Ok(Self::Protected),
+            _ => Err("expected known, unverified, lost, eligible or protected"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PruneMissingFilter {
+    /// Match any copy or policy status before counting or limiting rows.
+    pub statuses: Vec<MissingStatus>,
     pub include_unverified: bool,
     pub storage_id: Option<String>,
     /// Boundary-aware exact file or folder-prefix match (`2017/` matches `2017/a.jpg`, never `old/2017/b.jpg`).

@@ -23,7 +23,7 @@ pub use derivatives::{
 pub use find::{
     extract_event_folder, summarize_move_folders, CopyCandidateRow, DeleteCandidateRow, FindCursor,
     FindFilter, FindPage, FindRow, MoveCandidateRow, MoveFolderSummary, PruneMissingFilter,
-    MissingSample, PruneMissingReport,
+    MissingSample, MissingStatus, PruneMissingReport,
 };
 pub use journal::{JournalEntryInput, JournalFilter, JournalOpType, JournalRow, JournalState};
 pub use scan::{

@@ -371,3 +371,84 @@ fn missing_without_configured_volume_id_still_requires_recent_verified_copy() {
     assert_eq!(db.prune_missing(&filter, false).unwrap().deleted_files, 1);
     assert_eq!(fs::read(root.join("new.jpg")).unwrap(), b"original");
 }
+
+#[test]
+fn missing_status_filters_before_counts_limits_and_deletion() {
+    use crate::{MissingStatus::*, PruneMissingFilter};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut db = Database::open_in_memory().unwrap().with_host("pc");
+    seed_host(&db, "pc");
+    external_storage(&db, "hot", "hot", root);
+    for (name, bytes) in [
+        ("a", "lost"),
+        ("b", "unknown"),
+        ("c", "known"),
+        ("d", "known"),
+    ] {
+        fs::write(root.join(format!("{name}.jpg")), bytes).unwrap();
+    }
+    external_scan(&db, "hot", root, &["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    fs::rename(root.join("a.jpg"), root.join("outside.bin")).unwrap();
+    fs::rename(root.join("b.jpg"), root.join("copy.jpg")).unwrap();
+    fs::rename(root.join("c.jpg"), root.join("outside2.bin")).unwrap();
+    fs::copy(root.join("copy.jpg"), root.join("copy2.jpg")).unwrap();
+    external_scan(&db, "hot", root, &["d.jpg", "copy.jpg", "copy2.jpg"]);
+    db.conn
+        .execute(
+            "UPDATE files SET last_verified_at=NULL WHERE rel_path LIKE 'copy%'",
+            [],
+        )
+        .unwrap();
+    let filter = |statuses| PruneMissingFilter {
+        statuses,
+        ..Default::default()
+    };
+    for (statuses, expected) in [
+        (vec![Known], (1, 0, 0, 1)),
+        (vec![Unverified], (0, 1, 0, 0)),
+        (vec![Lost], (0, 0, 1, 0)),
+        (vec![Protected], (0, 1, 1, 0)),
+        (vec![Eligible, Known, Eligible], (1, 0, 0, 1)),
+        (vec![Known, Unverified], (1, 1, 0, 1)),
+    ] {
+        let report = db.prune_missing(&filter(statuses), true).unwrap();
+        assert_eq!(
+            (
+                report.known_copy,
+                report.unverified_only,
+                report.no_copy,
+                report.selected
+            ),
+            expected
+        );
+        assert_eq!(report.total_missing, expected.0 + expected.1 + expected.2);
+    }
+    assert_eq!(
+        db.prune_missing(&filter(vec![Lost]), false)
+            .unwrap()
+            .deleted_files,
+        0
+    );
+    let request = PruneMissingFilter {
+        include_unverified: true,
+        max_delete: Some(1),
+        sample_limit: Some(1),
+        ..filter(vec![Unverified])
+    };
+    let preview = db.prune_missing(&request, true).unwrap();
+    assert_eq!(preview.sample_paths, ["hot:/b.jpg"]);
+    let actual = db.prune_missing(&request, false).unwrap();
+    assert_eq!(actual.sample_paths, preview.sample_paths);
+    assert_eq!(actual.deleted_files, 1);
+    assert_eq!(
+        db.prune_missing(&filter(vec![Eligible]), false)
+            .unwrap()
+            .deleted_files,
+        1
+    );
+    assert_eq!(
+        db.prune_missing(&Default::default(), true).unwrap().no_copy,
+        1
+    );
+}
