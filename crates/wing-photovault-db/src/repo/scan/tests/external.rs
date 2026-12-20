@@ -174,11 +174,20 @@ fn external_backup_candidate_and_prune_recheck_across_connections() {
         .unwrap();
     let held = db.prune_missing(&filter, false).unwrap();
     assert_eq!((held.unverified_only, held.deleted_files), (1, 0));
+    assert_eq!(
+        held.samples[1].unverified_reason.as_deref(),
+        Some("storage offline")
+    );
     other
         .conn
         .execute("UPDATE mount_probe SET state='online',checked_at=1", [])
         .unwrap();
-    assert_eq!(db.prune_missing(&filter, true).unwrap().unverified_only, 1);
+    let stale = db.prune_missing(&filter, true).unwrap();
+    assert_eq!(stale.unverified_only, 1);
+    assert_eq!(
+        stale.samples[1].unverified_reason.as_deref(),
+        Some("storage probe outside 30-day window")
+    );
     other
         .conn
         .execute(
@@ -190,7 +199,22 @@ fn external_backup_candidate_and_prune_recheck_across_connections() {
         .conn
         .execute("UPDATE mount_probe SET detected_id=NULL", [])
         .unwrap();
-    assert_eq!(db.prune_missing(&filter, true).unwrap().unverified_only, 1);
+    let missing = db.prune_missing(&filter, true).unwrap();
+    assert_eq!(missing.unverified_only, 1);
+    assert_eq!(
+        missing.samples[1].unverified_reason.as_deref(),
+        Some("volume marker missing")
+    );
+    other
+        .conn
+        .execute("UPDATE mount_probe SET detected_id='wrong'", [])
+        .unwrap();
+    let mismatch = db.prune_missing(&filter, false).unwrap();
+    assert_eq!(mismatch.deleted_files, 0);
+    assert_eq!(
+        mismatch.samples[1].unverified_reason.as_deref(),
+        Some("volume ID mismatch")
+    );
     other
         .conn
         .execute("UPDATE mount_probe SET detected_id='backup'", [])
@@ -301,4 +325,49 @@ fn external_same_identity_and_stale_content_evidence_cannot_replace_original() {
         "unconfirmed"
     );
     assert_eq!(fs::read(root.join("new.jpg")).unwrap(), b"modified");
+}
+
+#[test]
+fn missing_without_configured_volume_id_still_requires_recent_verified_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut db = Database::open_in_memory().unwrap().with_host("pc");
+    seed_host(&db, "pc");
+    let sk = seed_storage(&db, "nas", "hot", "managed");
+    seed_online_probe(&db, sk, "pc", root.to_str().unwrap());
+    db.conn
+        .execute(
+            "UPDATE mount_probe SET checked_at=?1",
+            [crate::repo::time::now_utc_ns().unwrap()],
+        )
+        .unwrap();
+    for name in ["old.jpg", "new.jpg"] {
+        fs::write(root.join(name), b"original").unwrap();
+    }
+    external_scan(&db, "nas", root, &["old.jpg", "new.jpg"]);
+    fs::rename(root.join("old.jpg"), root.join("outside.bin")).unwrap();
+    external_scan(&db, "nas", root, &["new.jpg"]);
+    let filter = crate::PruneMissingFilter::default();
+    let preview = db.prune_missing(&filter, true).unwrap();
+    assert_eq!((preview.known_copy, preview.selected), (1, 1));
+    assert_eq!(
+        preview.samples[0].same_storage.as_deref(),
+        Some("nas:/new.jpg")
+    );
+    assert!(preview.samples[0].unverified_reason.is_none());
+    db.conn
+        .execute(
+            "UPDATE files SET last_verified_at=NULL WHERE presence='present'",
+            [],
+        )
+        .unwrap();
+    let protected = db.prune_missing(&filter, false).unwrap();
+    assert_eq!(protected.deleted_files, 0);
+    assert_eq!(
+        protected.samples[0].unverified_reason.as_deref(),
+        Some("no valid verification timestamp")
+    );
+    external_scan(&db, "nas", root, &["new.jpg"]);
+    assert_eq!(db.prune_missing(&filter, false).unwrap().deleted_files, 1);
+    assert_eq!(fs::read(root.join("new.jpg")).unwrap(), b"original");
 }

@@ -249,14 +249,25 @@ impl Database {
             ))?;
             let mut copies = tx.prepare(
                 "SELECT s.id,g.rel_path,g.storage_key,s.tier='backup' OR g.role='backup',
-                    coalesce(g.presence='present' AND s.retired=0 AND p.state='online'
-                    AND length(trim(s.volume_id))>0 AND trim(s.volume_id)=p.detected_id
-                    AND p.checked_at BETWEEN ?3 AND ?4
-                    AND g.last_seen_at BETWEEN ?3 AND ?4 AND g.last_verified_at BETWEEN 1 AND ?4
-                    AND g.byte_size=?2 AND c.byte_size=?2
-                    AND c.hash_algo IN ('blake3','sha256') AND length(c.hash_hex)=64
-                    AND c.hash_hex NOT GLOB '*[^0-9a-fA-F]*'
-                    AND NOT EXISTS(SELECT 1 FROM journal_pending j WHERE j.file_id=g.id),0)
+                    CASE
+                      WHEN s.retired<>0 THEN 'storage retired'
+                      WHEN p.state IS NULL THEN 'no probe on this host'
+                      WHEN p.state='offline' THEN 'storage offline'
+                      WHEN p.state<>'online' THEN 'storage probe failed'
+                      WHEN length(trim(s.volume_id))>0 AND p.detected_id IS NULL THEN 'volume marker missing'
+                      WHEN length(trim(s.volume_id))>0 AND trim(s.volume_id)<>p.detected_id THEN 'volume ID mismatch'
+                      WHEN p.checked_at NOT BETWEEN ?3 AND ?4 THEN 'storage probe outside 30-day window'
+                      WHEN g.presence<>'present' THEN 'file unconfirmed'
+                      WHEN g.last_seen_at IS NULL THEN 'file never observed'
+                      WHEN g.last_seen_at NOT BETWEEN ?3 AND ?4 THEN 'file observation outside 30-day window'
+                      WHEN g.last_verified_at IS NULL OR g.last_verified_at NOT BETWEEN 1 AND ?4
+                        THEN 'no valid verification timestamp'
+                      WHEN g.byte_size<>?2 OR c.byte_size<>?2 THEN 'size mismatch'
+                      WHEN c.hash_algo NOT IN ('blake3','sha256') OR length(c.hash_hex)<>64
+                        OR c.hash_hex GLOB '*[^0-9a-fA-F]*' THEN 'invalid content hash'
+                      WHEN EXISTS(SELECT 1 FROM journal_pending j WHERE j.file_id=g.id) THEN 'operation pending'
+                      ELSE NULL
+                    END
                  FROM files g JOIN storage_config s USING(storage_key)
                  JOIN contents c ON c.id=g.content_id
                  LEFT JOIN mount_probe p ON p.storage_key=g.storage_key AND p.host_id=?5
@@ -281,7 +292,9 @@ impl Database {
                     self.host
                 ])?;
                 while let Some(copy) = matches.next()? {
-                    let slot = if !copy.get::<_, bool>(4)? {
+                    let slot = if let Some(reason) = copy.get::<_, Option<String>>(4)? {
+                        // Keep the reason paired with the first representative path.
+                        sample.unverified_reason.get_or_insert(reason);
                         &mut sample.offline_or_unverified
                     } else if copy.get::<_, bool>(3)? {
                         &mut sample.backup

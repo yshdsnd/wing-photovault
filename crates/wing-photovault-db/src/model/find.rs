@@ -109,6 +109,7 @@ pub struct MissingSample {
     pub other_storage: Option<String>,
     pub backup: Option<String>,
     pub offline_or_unverified: Option<String>,
+    pub unverified_reason: Option<String>,
     pub protection: Option<String>,
     pub selected: bool,
 }
