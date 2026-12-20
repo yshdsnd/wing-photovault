@@ -1,4 +1,8 @@
 use super::*;
+use std::collections::HashMap;
+use std::io::Cursor;
+
+use crate::model::CaptureTimeOrigin;
 
 #[test]
 fn normalizes_exif_datetime_format() {
@@ -532,4 +536,145 @@ fn d5_extracts_capture_offset_in_native_cr3_and_exiftool_without_guessing() {
     assert_eq!(merged_b.captured_at.as_deref(), Some("2026-01-01T12:00:00"));
     assert_eq!(merged_b.captured_subsec, None);
     assert_eq!(merged_b.captured_offset_minutes, None);
+}
+
+
+#[test]
+fn missing_exiftool_falls_back_to_native_and_handles_corrupt_inputs_gracefully() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Build a valid minimal CR3 with Canon EOS R5 and missing LensModel (triggers Auto fallback)
+    let cmt1 = build_minimal_tiff(&[(0x010F, "Canon"), (0x0110, "Canon EOS R5")], &[]);
+    let cmt2 = build_minimal_tiff(&[(0x9003, "2025:06:01 12:34:56"), (0x9011, "+09:00")], &[]);
+    let mut uuid_payload = Vec::new();
+    uuid_payload.extend_from_slice(&CANON_CR3_UUID);
+    uuid_payload.extend_from_slice(&wrap_isobmff_box(b"CMT1", &cmt1));
+    uuid_payload.extend_from_slice(&wrap_isobmff_box(b"CMT2", &cmt2));
+    let moov = wrap_isobmff_box(b"moov", &wrap_isobmff_box(b"uuid", &uuid_payload));
+    let cr3_path = dir.path().join("sample.cr3");
+    std::fs::write(&cr3_path, &moov).unwrap();
+
+    let missing_bin = dir
+        .path()
+        .join("definitely-missing-exiftool-binary")
+        .to_string_lossy()
+        .into_owned();
+
+    // 1. ExifBackend::None always returns None
+    let cfg_none = ExifConfig {
+        backend: ExifBackend::None,
+        exiftool_path: missing_bin.clone(),
+        ..Default::default()
+    };
+    assert!(extract_metadata(&cr3_path, ".cr3", &cfg_none).is_none());
+    assert!(MetadataSession::new(cfg_none).extract(&cr3_path, ".cr3").is_none());
+
+    // 2. ExifBackend::ExifTool with missing binary returns None without panicking
+    let cfg_et = ExifConfig {
+        backend: ExifBackend::ExifTool,
+        exiftool_path: missing_bin.clone(),
+        persistent_exiftool: true,
+        ..Default::default()
+    };
+    assert!(extract_metadata(&cr3_path, ".cr3", &cfg_et).is_none());
+    assert!(MetadataSession::new(cfg_et).extract(&cr3_path, ".cr3").is_none());
+
+    // 3. ExifBackend::Auto falls back cleanly to native when ExifTool is absent
+    let cfg_auto = ExifConfig {
+        backend: ExifBackend::Auto,
+        exiftool_path: missing_bin,
+        persistent_exiftool: true,
+        ..Default::default()
+    };
+    let meta_oneshot = extract_metadata(&cr3_path, ".cr3", &cfg_auto).unwrap();
+    let meta_session = MetadataSession::new(cfg_auto).extract(&cr3_path, ".cr3").unwrap();
+    assert_eq!(meta_oneshot.extractor, "native-cr3");
+    assert_eq!(meta_oneshot.camera_model.as_deref(), Some("Canon EOS R5"));
+    assert_eq!(meta_oneshot.captured_at.as_deref(), Some("2025-06-01T12:34:56"));
+    assert_eq!(meta_oneshot.captured_offset_minutes, Some(540));
+    assert_eq!(meta_session.camera_model, meta_oneshot.camera_model);
+    assert_eq!(meta_session.captured_at, meta_oneshot.captured_at);
+
+    // 4. Malformed / truncated CR3 and empty files return None safely
+    let empty_cr3 = dir.path().join("empty.cr3");
+    std::fs::write(&empty_cr3, b"").unwrap();
+    assert!(extract_native(&empty_cr3, ".cr3").is_none());
+
+    let bad_box_cr3 = dir.path().join("bad_box.cr3");
+    // box size = 3 (< 8, invalid header)
+    std::fs::write(&bad_box_cr3, [0, 0, 0, 3, b'm', b'o', b'o', b'v']).unwrap();
+    assert!(extract_native(&bad_box_cr3, ".cr3").is_none());
+}
+
+#[test]
+fn merge_metadata_preserves_primary_priority_and_strips_video_fields_for_stills() {
+    let primary = ExtractedMetadata {
+        extractor: "exiftool".into(),
+        captured_at: Some("2025-06-01T12:00:00".into()),
+        captured_subsec: Some("12".into()),
+        captured_offset_minutes: None,
+        capture_time_origin: Some(CaptureTimeOrigin::Original),
+        camera_model: Some("Canon EOS R5".into()),
+        lens_model_raw: Some("RF100-500mm".into()),
+        duration_ms: Some(1000),
+        fps: Some(29.97),
+        ..Default::default()
+    };
+    let fallback_compat = ExtractedMetadata {
+        extractor: "native-cr3".into(),
+        captured_at: Some("2025-06-01T12:00:00".into()),
+        captured_subsec: Some("12".into()),
+        captured_offset_minutes: Some(540),
+        capture_time_origin: Some(CaptureTimeOrigin::Original),
+        camera_make: Some("Canon".into()),
+        camera_model: Some("Ignored Fallback".into()),
+        iso: Some(800),
+        ..Default::default()
+    };
+
+    let mut merged = merge_metadata(primary.clone(), Some(fallback_compat));
+    assert_eq!(merged.camera_model.as_deref(), Some("Canon EOS R5"));
+    assert_eq!(merged.camera_make.as_deref(), Some("Canon"));
+    assert_eq!(merged.iso, Some(800));
+    assert_eq!(merged.captured_offset_minutes, Some(540));
+
+    // Incompatible subsec must not borrow fallback offset
+    let fallback_conflict = ExtractedMetadata {
+        captured_at: Some("2025-06-01T12:00:00".into()),
+        captured_subsec: Some("99".into()),
+        captured_offset_minutes: Some(540),
+        capture_time_origin: Some(CaptureTimeOrigin::Original),
+        ..Default::default()
+    };
+    let merged_conflict = merge_metadata(primary, Some(fallback_conflict));
+    assert_eq!(merged_conflict.captured_offset_minutes, None);
+
+    // Video-only fields stripped for stills, preserved for video extensions
+    let mut video_meta = merged.clone();
+    strip_video_only_fields_for_stills(&mut video_meta, ".mp4");
+    assert_eq!(video_meta.duration_ms, Some(1000));
+    assert_eq!(video_meta.fps, Some(29.97));
+
+    strip_video_only_fields_for_stills(&mut merged, ".cr3");
+    assert_eq!(merged.duration_ms, None);
+    assert_eq!(merged.fps, None);
+}
+
+#[test]
+fn parse_exiftool_json_handles_malformed_empty_and_unknown_lens_values() {
+    assert!(parse_exiftool_json(b"not json", "exiftool").is_none());
+    assert!(parse_exiftool_json(b"[]", "exiftool").is_none());
+
+    let unknown_lens = br#"[{
+        "Make": "Canon",
+        "Model": "Canon EOS 20D",
+        "LensModel": "Unknown (123)",
+        "FocalLength": "invalid",
+        "Duration": "bad"
+    }]"#;
+    let parsed = parse_exiftool_json(unknown_lens, "exiftool").unwrap();
+    assert_eq!(parsed.camera_model.as_deref(), Some("Canon EOS 20D"));
+    assert_eq!(parsed.lens_model_raw, None);
+    assert_eq!(parsed.focal_length_mm, None);
+    assert_eq!(parsed.duration_ms, None);
 }
