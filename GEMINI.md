@@ -40,6 +40,12 @@ Every change in Core, DB, CLI, and future UI/API must uphold these invariants:
   - Do not adopt durability-compromising SQLite settings (e.g. `synchronous = OFF`) without explicit measurement and approval.
 - **Scope discipline**: Keep changes small and focused. Distinguish "keeping room for future extension" from "prematurely implementing future-phase features". Do not expand Phase 1 scope unnecessarily.
 
+### Refactoring and shared code
+
+- Follow the [F-series plan and regression checks](docs/development/refactoring.md). Compare existing callers before extracting shared code. Share mechanisms with matching behavior and keep operation-specific decisions at the call site.
+- Use standard Rust child modules with narrow visibility. Keep orchestration in the parent. Review files over 1,000 lines and functions over 300 lines for mixed responsibilities. These are review prompts, not size limits.
+- Preserve CLI output, exit codes, DB schema, transaction boundaries and file safety checks. Record behavioral differences before consolidating code. Handle intentional behavior changes in a separate PR.
+
 ### Rust test layout
 
 - Keep unit tests in separate child modules in every crate, including tools. In `src/foo.rs` declare `#[cfg(test)]` followed by `mod tests;` and put the tests in `src/foo/tests.rs`. For `lib.rs`, `main.rs` and `mod.rs`, place `tests.rs` alongside the parent. Preserve existing named test modules such as `context_tests` in files of the same name.

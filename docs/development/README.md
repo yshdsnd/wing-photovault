@@ -5,6 +5,7 @@
 ## 実装を確認する
 
 - [開発状況とテスト手順](STATUS.md) ・ [ロードマップ](ROADMAP.md)
+- [F工程の作業一覧・共通化の判断基準・回帰確認](refactoring.md)
 - [移行ツールの保守方針と使い方](../../tools/wingpv-migrate/README.md) ・ [実運用DBの移行結果](benchmarks/production-import.md)
 - [製品仕様と設計案](WING-PhotoVault-spec.md)
 - [カタログ設計](schema-v11.md) ・ [実装が読み込む SQLite 定義](../../crates/wing-photovault-db/src/schema.sql)
