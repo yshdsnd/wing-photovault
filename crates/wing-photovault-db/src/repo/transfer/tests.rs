@@ -1,13 +1,19 @@
 use super::*;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::cell::Cell;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
+use rusqlite::params;
 use tempfile::tempdir;
 use wing_photovault_core::config::StorageConfig;
-use wing_photovault_core::model::{AccessMode, BackupMode, FileRole, MediaType, StorageTier};
+use wing_photovault_core::model::{
+    AccessMode, BackupMode, FileRole, HashAlgorithm, MediaKind, MediaType, StorageTier,
+};
 use wing_photovault_core::volume::VOLUME_ID_FILENAME;
-use crate::model::UpsertFileInput;
+use crate::database::Database;
+use crate::model::{JournalEntryInput, JournalOpType, JournalState, UpsertFileInput};
+use crate::repo::file_ops::{hash_file_with_algo, split_rel_path_parts};
+use crate::repo::storage::IdentityRequirement;
 
 fn write_volume_id_marker(root: &Path, volume_id: &str) -> std::io::Result<()> {
     fs::write(root.join(VOLUME_ID_FILENAME), format!("{volume_id}\n"))
