@@ -1,4 +1,8 @@
 use super::*;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use eframe::egui;
 
 #[test]
 fn builds_safe_cli_args_with_option_injection_guard() {
@@ -811,4 +815,104 @@ fn strips_ansi_escape_sequences_cleanly() {
     );
     let osc = "\x1b]0;window title\x07OK\x1b]2;title2\x1b\\!";
     assert_eq!(strip_ansi_escapes(osc), "OK!");
+}
+
+
+#[test]
+fn build_cli_command_prepends_protocol_arg_for_normal_preview_and_background_check() {
+    let bin = Path::new("wingpv");
+    let cfg = Path::new(r"C:\test\wing-photovault.toml");
+    let cases: &[(&str, Vec<String>)] = &[
+        (
+            "normal",
+            build_backup_args(cfg, &BackupParams::default(), false),
+        ),
+        (
+            "preview",
+            build_backup_args(cfg, &BackupParams::default(), true),
+        ),
+        ("background_check", build_simple_args(cfg, true, "check")),
+    ];
+
+    for (label, args) in cases {
+        let cmd = build_cli_command(bin, args, None);
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv.first().map(String::as_str),
+            Some(crate::CLI_PROTOCOL_ARG),
+            "{label}: first arg must be protocol flag"
+        );
+        assert_eq!(&argv[1..], args.as_slice(), "{label}: remaining args mismatch");
+
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("NO_COLOR".to_string(), Some("1".to_string()))));
+        assert!(envs.contains(&("CLICOLOR".to_string(), Some("0".to_string()))));
+    }
+}
+
+#[test]
+fn runner_prevents_concurrent_spawn_and_clear_while_running() {
+    let runner = CommandRunner::default();
+    {
+        let mut g = runner.shared.lock().unwrap();
+        g.running = true;
+        g.command_line = "wingpv existing".to_string();
+        g.stdout = "keep-stdout".to_string();
+        g.preview_key = Some("backup|existing".to_string());
+    }
+
+    // Attempted concurrent spawn is ignored without mutating running state
+    runner.spawn(
+        PathBuf::from("nonexistent-wingpv-bin"),
+        vec!["check".into()],
+        None,
+        Some("other|key".into()),
+        egui::Context::default(),
+    );
+    let snap = runner.snapshot();
+    assert!(snap.running);
+    assert_eq!(snap.command_line, "wingpv existing");
+    assert_eq!(snap.stdout, "keep-stdout");
+    assert_eq!(snap.preview_key.as_deref(), Some("backup|existing"));
+
+    // clear() while running is a no-op
+    runner.clear();
+    assert_eq!(runner.snapshot().stdout, "keep-stdout");
+
+    // Once finished, clear() resets logs and preview key
+    runner.shared.lock().unwrap().running = false;
+    runner.clear();
+    let cleared = runner.snapshot();
+    assert!(cleared.command_line.is_empty());
+    assert!(cleared.stdout.is_empty());
+    assert!(cleared.stderr.is_empty());
+    assert!(cleared.preview_key.is_none());
+}
+
+#[test]
+fn log_bounding_and_normalization_preserve_utf8_boundaries_and_cap_size() {
+    let normalized = log::normalize_log_chunk(b"\x1b[32mOK\x1b[0m\r\nprogress 50%\rnext\n");
+    assert_eq!(normalized, "OK\nprogress 50%\nnext\n");
+
+    let mut target = String::new();
+    let unit = "あいうえお12345\n"; // 3-byte UTF-8 chars + ASCII
+    let repeats = (log::MAX_LOG_CHARS / unit.len()) + 50;
+    for _ in 0..repeats {
+        log::append_bounded(&mut target, unit);
+    }
+    log::append_bounded(&mut target, "TAIL_MARKER\n");
+
+    assert!(target.len() <= log::MAX_LOG_CHARS);
+    assert!(target.ends_with("TAIL_MARKER\n"));
 }
