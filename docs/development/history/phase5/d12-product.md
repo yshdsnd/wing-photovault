@@ -1,10 +1,10 @@
 # D12　製品入口と E 工程への引き継ぎ
 
-対象は develop/v11。運用版の実行ファイル・設定・DB は [v10 保全手順](v10-preservation.md) に従って分離する。D12 のマージでは運用移行も書込再開も承認しない。
+対象は develop/v11。運用版の実行ファイル・設定・DB は [v10 保全手順](d0-v10-preservation.md) に従って分離する。D12 のマージでは運用移行も書込再開も承認しない。
 
 ## 接続と呼出先
 
-CLI は `wing_photovault_db::Database` を使う。以下の「読取」は `Database::open_read_only` またはプレビュー用の `Database::open_preview`、「更新」は `Database::open` を指す。接続と初期化は [database.rs](../../../crates/wing-photovault-db/src/database.rs) に集約している。通常起動は既存ファイルに限定する。判定指標は user_version、schema_migrations、catalog_meta.schema_version。必須 DDL も照合する。v10 は wingpv-migrate を案内して停止し、試作 1003、未知世代、指標不一致、空・破損 DB も拒否する。
+CLI は `wing_photovault_db::Database` を使う。以下の「読取」は `Database::open_read_only` またはプレビュー用の `Database::open_preview`、「更新」は `Database::open` を指す。接続と初期化は [database.rs](../../../../crates/wing-photovault-db/src/database.rs) に集約している。通常起動は既存ファイルに限定する。判定指標は user_version、schema_migrations、catalog_meta.schema_version。必須 DDL も照合する。v10 は wingpv-migrate を案内して停止し、試作 1003、未知世代、指標不一致、空・破損 DB も拒否する。
 
 変換後の候補には [切替記録](d11b-cutover.md) が必要。設定の db_path を候補へ明示的に向ける。Prepared と RolledBack は候補を拒否し、ReadOnly と Checked は独立した閉じた候補を immutable で開く。Writable で初めて更新できる。記録の参照先・実体識別・ゲートを照合する。旧設定から候補への自動転送は行わない。
 

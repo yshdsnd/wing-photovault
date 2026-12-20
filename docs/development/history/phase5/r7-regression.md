@@ -18,4 +18,4 @@ Windows で合成データと一時カタログを使った。全6クレート�
 
 ## 未検証の範囲
 
-実写素材を要する `e2e_real_corpus_full_lifecycle` は本体の両構成で各1件スキップした。実 DB コピーでの性能測定、動画・THM の実写確認、[実機と画面の手動確認 #113](https://github.com/yshdsnd/wing-photovault/issues/113) は今回の対象外。[RAW/JPEG のペア数に関する既知の差](../benchmarks/README.md) も今回の合成データでは再評価していない。
+実写素材を要する `e2e_real_corpus_full_lifecycle` は本体の両構成で各1件スキップした。実 DB コピーでの性能測定、動画・THM の実写確認、[実機と画面の手動確認 #113](https://github.com/yshdsnd/wing-photovault/issues/113) は今回の対象外。[RAW/JPEG のペア数に関する既知の差](../../benchmarks/README.md) も今回の合成データでは再評価していない。

@@ -9,7 +9,7 @@ Windows、release、v10-preserved（c74e140）、develop/v11（7583e41）。[B4 
 1. 閉じた base.db を二重に複製する。1,216,090,112 bytes、SHA-256 の先頭 12 桁は 60350779D8FE。複製前後と試験後の全桁が一致。元の補助ファイル増加なし。user_version 0、schema_migrations 最大 10、integrity_check は ok、外部キー違反 0。journal は committed 64,837、resolved 4,887、rolled_back 2、未完了 0。
 2. 未加工の複製で wingpv-migrate old.db new.db -n を実行。THM 1 Content の 3 コピーで異なる親を検出し、convert_domains で停止。出力非公開。Windows の相対出力先は空き容量取得に失敗していたため、修正前の実 DB 試験には絶対パスを使用した。
 3. **検証専用の別複製**で [B1](b1-asset-contents.md) の手順を再現する。保全版の crates/wing-photovault-db/examples/support/video.rs の prepare_video_trial を呼び出す。plan.matches の derivative_asset_id と target_asset_id をローカルに記録し、リンク前後で照合する。未所属のうち 7 件を再判定し、3 件を保留。v2v 候補 17 件を試験適用。17 件とも統合元が消え、対応先が現存。映像の同一性は未確認。この操作を本番移行に使用しない。
-4. 再判定後の閉じたコピーで wingpv-migrate -n と別名変換を順に行い、[D11b](../history/d11b-cutover.md) の prepare、switch で全件再照合する。入力 BLAKE3 の先頭 12 桁は bacf931aa433、予行・本実行で一致。変換先 924,454,912 bytes、BLAKE3 の先頭 12 桁は 48e319568fe2。10 ドメイン検証成功。実 DB 由来の候補では resume しない。比較用の旧 CLI はさらに別コピーに向ける。設定は試験用ホストと各 DB の絶対パス、native EXIF のみ。実媒体へのマウントは設定しない。
+4. 再判定後の閉じたコピーで wingpv-migrate -n と別名変換を順に行い、[D11b](../history/phase5/d11b-cutover.md) の prepare、switch で全件再照合する。入力 BLAKE3 の先頭 12 桁は bacf931aa433、予行・本実行で一致。変換先 924,454,912 bytes、BLAKE3 の先頭 12 桁は 48e319568fe2。10 ドメイン検証成功。実 DB 由来の候補では resume しない。比較用の旧 CLI はさらに別コピーに向ける。設定は試験用ホストと各 DB の絶対パス、native EXIF のみ。実媒体へのマウントは設定しない。
 
 ### 独立照合
 

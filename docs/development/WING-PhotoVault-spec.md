@@ -220,7 +220,7 @@ flowchart TD
 | Contents | Content ID、ハッシュ方式、ハッシュ、サイズ、形式 |
 | Files | File ID、Asset ID、Content ID、Storage ID、相対パス、更新日時、役割、存在状態（`present`/`missing`/`corrupted`）、存在確認日時、内容検証日時 |
 
-その他: メタデータ、サイドカー関連付け、移動履歴、連写、タグ、隔離・送信・スキャン履歴、操作ジャーナル。移動・復元後も Asset ID を維持する。詳細スキーマとインデックスは [db-schema.md](history/db-schema.md) に定義する。
+その他: メタデータ、サイドカー関連付け、移動履歴、連写、タグ、隔離・送信・スキャン履歴、操作ジャーナル。移動・復元後も Asset ID を維持する。詳細スキーマとインデックスは [db-schema.md](history/phase5/v10-schema.md) に定義する。
 
 ## 8. CLI 仕様
 `wingpv [global-options] <command> [target] [options]`

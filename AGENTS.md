@@ -15,7 +15,7 @@ If the user asks to **inspect, search, ingest, back up, verify, or organize phot
 If the user asks to **modify Rust source code, DB schema, CLI commands, Mini UI, or docs**:
 
 - Read **[GEMINI.md](GEMINI.md)** (non-negotiable safety invariants, coding & security rules).
-- Read **[docs/development/STATUS.md](docs/development/STATUS.md)** (current status and next tasks) and **[docs/development/ROADMAP.md](docs/development/ROADMAP.md)** (Phase 6–8 plans). Consult [docs/development/history/STATUS-HISTORY.md](docs/development/history/STATUS-HISTORY.md) only when historical details are needed.
+- Read **[docs/development/STATUS.md](docs/development/STATUS.md)** (current status and next tasks) and **[docs/development/ROADMAP.md](docs/development/ROADMAP.md)** (Phase 6–8 plans). Consult [docs/development/history/status-history.md](docs/development/history/status-history.md) only when historical details are needed.
 - Reference **[docs/development/WING-PhotoVault-spec.md](docs/development/WING-PhotoVault-spec.md)**, **[docs/CLI.md](docs/CLI.md)**, and **[docs/development/schema-v11.md](docs/development/schema-v11.md)** as canonical specs.
 
 ## 2. Universal Non-Negotiable Safety Rules

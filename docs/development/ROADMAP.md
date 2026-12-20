@@ -1,7 +1,7 @@
 # WING PhotoVault — 開発ロードマップ・これからの予定 (`ROADMAP.md`)
 
 > 本ファイルは、**今後の計画（Phase 6〜8）**を管理します。
-> 完了した Phase 5 の計画・完了条件・実績記録は **[history/phase5-roadmap.md](history/phase5-roadmap.md)** に移設しました。
+> 完了した Phase 5 の計画・完了条件・実績記録は **[history/phase5-roadmap.md](history/phase5/roadmap.md)** に移設しました。
 > 現在の進捗・テスト状況・Git 運用ルールは **[docs/development/STATUS.md](STATUS.md)**、全体の正準仕様は **[docs/development/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md)** を参照してください。
 
 ---

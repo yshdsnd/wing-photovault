@@ -1,10 +1,10 @@
 # WING PhotoVault DB スキーマ仕様（Schema v10・Phase 5）
 
-> この文書は旧運用版・変換元の仕様。develop/v11 の製品入口は [v11 設計](../schema-v11.md) と [D12 接続一覧](d12-product.md) を参照。
+> この文書は旧運用版・変換元の仕様。develop/v11 の製品入口は [v11 設計](../../schema-v11.md) と [D12 接続一覧](d12-product.md) を参照。
 
 > 開発版の独立ツール wingpv-migrate と wingpv-cutover の操作、照合範囲、書込再開条件は [D11b の切替・復帰手順](d11b-cutover.md) を参照。
 
-> 次期仕様は [v11の変換対応表と不変条件](../schema-v11.md)・[全表の参照DDL](../../../crates/wing-photovault-db/src/schema.sql) を参照。以下はD0保全版の仕様。
+> 次期仕様は [v11の変換対応表と不変条件](../../schema-v11.md)・[全表の参照DDL](../../../../crates/wing-photovault-db/src/schema.sql) を参照。以下はD0保全版の仕様。
 
 - Version: 0.2.0-draft
 - Engine: SQLite 3（WAL モード、`rusqlite` bundled、**各ホストのローカル SSD 上に配置**）
@@ -24,7 +24,7 @@ PRAGMA temp_store = MEMORY;
 - `foreign_keys = ON` により参照整合性を常に強制する。
 - `journal_mode = WAL` により読み取り（検索・統計・将来の WING-UI）と書き込み（スキャン）の競合を抑える。
 - 耐障害性を損なう `synchronous = OFF` は採用しない。
-- **v10 世代判定ガード（D0 / Issue #60）**: `Database::open`・`Database::open_read_only`・`run_migrations` は、上記 PRAGMA 設定変更や DDL 実行の**前**に読み取り専用プレフライト検査（単独ファイル時は `immutable=1`）を行い、`PRAGMA user_version = 0` かつ `schema_migrations.version` が `1..=10` の整数であること（新規作成時のみ空 DB を許容）を検証する。v11 相当（`user_version = 11`、`schema_migrations` > 10、`catalog_meta.schema_version` > 10）、試作形式（`user_version = 1001..=1003`、`version` 列欠落）、未知世代・外部 DB は入力バイト不変かつ補助ファイル（`-wal`/`-shm`/`-journal`）未生成のまま `DbError::UnsupportedSchema` で拒否する。保全・分離・復帰手順の詳細は [docs/development/history/v10-preservation.md](v10-preservation.md) を参照。
+- **v10 世代判定ガード（D0 / Issue #60）**: `Database::open`・`Database::open_read_only`・`run_migrations` は、上記 PRAGMA 設定変更や DDL 実行の**前**に読み取り専用プレフライト検査（単独ファイル時は `immutable=1`）を行い、`PRAGMA user_version = 0` かつ `schema_migrations.version` が `1..=10` の整数であること（新規作成時のみ空 DB を許容）を検証する。v11 相当（`user_version = 11`、`schema_migrations` > 10、`catalog_meta.schema_version` > 10）、試作形式（`user_version = 1001..=1003`、`version` 列欠落）、未知世代・外部 DB は入力バイト不変かつ補助ファイル（`-wal`/`-shm`/`-journal`）未生成のまま `DbError::UnsupportedSchema` で拒否する。保全・分離・復帰手順の詳細は [docs/development/history/v10-preservation.md](d0-v10-preservation.md) を参照。
 
 ## 2. 主要テーブルの関係（Schema v10 抜粋）
 
@@ -342,7 +342,7 @@ CREATE INDEX IF NOT EXISTS idx_trash_file_id ON trash_records(file_id);
 
 `catalog_generation` と同じ世代の集計を再利用する。Phase 5 の A1 ではストレージの確認日時だけが変わっても世代を進めず、status と stats の読み出し時に最新の確認日時を反映する。
 
-[A2](../benchmarks/a2-summary-dependencies.md)では、変更内容に依存しない集計に限り、直前の有効世代から新世代へ `summary_cache.generation` を進める。保存データの変更と同じトランザクションで実施し、引き継いだ行の `computed_at` は元の計算日時を保つ。再計算結果の保存時は共通の `catalog_generation` を再確認する。世代用の列・テーブルの追加はない。
+[A2](../../benchmarks/a2-summary-dependencies.md)では、変更内容に依存しない集計に限り、直前の有効世代から新世代へ `summary_cache.generation` を進める。保存データの変更と同じトランザクションで実施し、引き継いだ行の `computed_at` は元の計算日時を保つ。再計算結果の保存時は共通の `catalog_generation` を再確認する。世代用の列・テーブルの追加はない。
 
 ```sql
 CREATE TABLE IF NOT EXISTS catalog_meta (
@@ -388,11 +388,11 @@ CREATE INDEX IF NOT EXISTS idx_files_presence_content_storage ON files(presence,
 CREATE INDEX IF NOT EXISTS idx_files_presence_rel_path_storage_content ON files(presence, rel_path, storage_id, content_id);
 ```
 
-[A4](../benchmarks/a4-index-review.md)で比較した索引はすべて維持した。[A5](../benchmarks/a5-find.md)の日時順検索は撮影日時の索引を利用し、ファイルの結合に `idx_files_asset_id` を明示する。A1・A5 に伴うマイグレーションはない。
+[A4](../../benchmarks/a4-index-review.md)で比較した索引はすべて維持した。[A5](../../benchmarks/a5-find.md)の日時順検索は撮影日時の索引を利用し、ファイルの結合に `idx_files_asset_id` を明示する。A1・A5 に伴うマイグレーションはない。
 
 ## 5. 将来のテーブル候補（未実装）
 
-[ロードマップ](../ROADMAP.md)に沿った候補。Phase 5 の検索専用テーブル（B3）は採否未定。採用時の版番号は別途決める。
+[ロードマップ](../../ROADMAP.md)に沿った候補。Phase 5 の検索専用テーブル（B3）は採否未定。採用時の版番号は別途決める。
 
 - `background_jobs`（Proposed / Phase 6 / 版番号未定: 非同期バックグラウンド実行・同一ストレージ直列キューイング・キュー上限制御・`pause`/`resume`/`cancel`・OS 再起動時自動再開用のジョブ管理テーブル。主なカラム: `id`, `host_id`, `pid`, `op_type`, `args_json`, `target_storages_json`, `state` (`queued`/`running`/`paused`/`completed`/`failed`/`cancelled`/`interrupted`), `requested_state` (`pause`/`cancel`), `resume_policy` (`auto`/`manual`), `progress_done`, `progress_total`, `bytes_done`, `speed_mbps`, `log_path`, `error_message`, `created_at`, `started_at`, `updated_at`, `finished_at`）
 - `file_move_history`（時期未定: 物理パス移動履歴 — Lightroom 等の外部アプリ参照復旧支援）
