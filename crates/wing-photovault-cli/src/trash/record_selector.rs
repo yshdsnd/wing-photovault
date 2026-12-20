@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
 use chrono::{Duration as ChronoDuration, Utc};
+use wing_photovault_db::{Database, QuarantineRecordRow, TrashRecordRow};
 
 const MAX_SPEC_IDS: usize = 100_000;
 
@@ -65,3 +66,47 @@ pub(crate) fn compute_trash_expires_at(retention_days: u32) -> Option<String> {
         Some((Utc::now() + ChronoDuration::days(i64::from(retention_days))).to_rfc3339())
     }
 }
+
+/// Select active (`status == "quarantined"`) quarantine records either for all records
+/// (`all == true`) or by a parsed ID spec (`spec`), failing closed on missing or non-active IDs.
+pub(crate) fn select_active_quarantine_records(
+    db: &Database,
+    spec: Option<&str>,
+    all: bool,
+) -> Result<Vec<QuarantineRecordRow>> {
+    if all {
+        Ok(db.list_quarantine_records(true, None)?)
+    } else {
+        let ids = parse_id_spec(spec.unwrap_or(""))?;
+        let mut selected = Vec::with_capacity(ids.len());
+        for qid in ids {
+            match db.get_quarantine_record(qid)? {
+                Some(r) if r.status == "quarantined" => selected.push(r),
+                Some(r) => anyhow::bail!("quarantine record #{qid} is already '{}'", r.status),
+                None => anyhow::bail!("quarantine record #{qid} not found"),
+            }
+        }
+        Ok(selected)
+    }
+}
+
+/// Select active (`status == "trashed"`) trash records by a parsed ID spec,
+/// failing closed on missing or non-active IDs.
+pub(crate) fn select_active_trash_records_by_spec(
+    db: &Database,
+    spec: &str,
+) -> Result<Vec<TrashRecordRow>> {
+    let ids = parse_id_spec(spec)?;
+    let mut selected = Vec::with_capacity(ids.len());
+    for tid in ids {
+        match db.get_trash_record(tid)? {
+            Some(r) if r.status == "trashed" => selected.push(r),
+            Some(r) => anyhow::bail!("trash record #{tid} is already '{}'", r.status),
+            None => anyhow::bail!("trash record #{tid} not found"),
+        }
+    }
+    Ok(selected)
+}
+
+#[cfg(test)]
+mod tests;

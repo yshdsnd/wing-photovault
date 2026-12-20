@@ -12,7 +12,10 @@ use wing_photovault_db::{
 };
 
 use super::box_transfer::move_file_to_hidden_box;
-use super::record_selector::{compute_trash_expires_at, parse_id_spec};
+use super::record_selector::{
+    compute_trash_expires_at, select_active_quarantine_records,
+    select_active_trash_records_by_spec,
+};
 use super::report::{print_trash_action_report, TrashActionItemResult, TrashActionReport};
 use crate::cli::OutputFormat;
 use crate::common::{catalog, human_bytes, parse_hash_algo_str, refresh_summaries_with_spinner};
@@ -52,20 +55,7 @@ pub(crate) fn cmd_quarantine_to_trash(
 
     let mut db = catalog::preview_or_register_host(&cfg, dry_run)?;
 
-    let targets = if all {
-        db.list_quarantine_records(true, None)?
-    } else {
-        let ids = parse_id_spec(spec.unwrap())?;
-        let mut selected = Vec::with_capacity(ids.len());
-        for qid in ids {
-            match db.get_quarantine_record(qid)? {
-                Some(r) if r.status == "quarantined" => selected.push(r),
-                Some(r) => anyhow::bail!("quarantine record #{qid} is already '{}'", r.status),
-                None => anyhow::bail!("quarantine record #{qid} not found"),
-            }
-        }
-        selected
-    };
+    let targets = select_active_quarantine_records(&db, spec, all)?;
 
     let mut target_items = Vec::with_capacity(targets.len());
     let mut last_copy_count = 0usize;
@@ -351,16 +341,7 @@ pub(super) fn cmd_trash_to_quarantine(
     let targets = if all {
         db.list_trash_records(true, false, &now, None)?
     } else {
-        let ids = parse_id_spec(spec.unwrap())?;
-        let mut selected = Vec::with_capacity(ids.len());
-        for tid in ids {
-            match db.get_trash_record(tid)? {
-                Some(r) if r.status == "trashed" => selected.push(r),
-                Some(r) => anyhow::bail!("trash record #{tid} is already '{}'", r.status),
-                None => anyhow::bail!("trash record #{tid} not found"),
-            }
-        }
-        selected
+        select_active_trash_records_by_spec(&db, spec.unwrap())?
     };
 
     if !dry_run && !yes && !targets.is_empty() && matches!(format, OutputFormat::Text) {
