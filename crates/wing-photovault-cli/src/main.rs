@@ -353,6 +353,7 @@ fn run_main() -> Result<()> {
             path_regex,
             list,
             prune,
+            include_unverified,
             limit,
             dry_run,
         } => {
@@ -368,6 +369,7 @@ fn run_main() -> Result<()> {
                     resolved_prefix,
                     path_contains,
                     path_regex,
+                    include_unverified,
                     limit.filter(|&n| n > 0),
                     limit.or(Some(50)).filter(|&n| n > 0),
                     dry_run,
@@ -381,6 +383,7 @@ fn run_main() -> Result<()> {
                     resolved_prefix,
                     path_contains,
                     path_regex,
+                    false,
                     None,
                     limit.or(Some(50)).filter(|&n| n > 0),
                     true,

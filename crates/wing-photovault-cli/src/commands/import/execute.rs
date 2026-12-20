@@ -495,6 +495,7 @@ pub(crate) fn cmd_ingest(
         }
         db.finish_scan_run(
             &ScanRunSummary {
+                relocations: Vec::new(),
                 scan_run_id: sid,
                 storage_id: dst_storage.id.clone(),
                 mode: "ingest".to_string(),

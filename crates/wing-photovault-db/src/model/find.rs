@@ -90,6 +90,7 @@ pub struct FindFilter {
 
 #[derive(Debug, Clone, Default)]
 pub struct PruneMissingFilter {
+    pub include_unverified: bool,
     pub storage_id: Option<String>,
     /// Boundary-aware exact file or folder-prefix match (`2017/` matches `2017/a.jpg`, never `old/2017/b.jpg`).
     pub path_prefix: Option<String>,
@@ -102,7 +103,25 @@ pub struct PruneMissingFilter {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
+pub struct MissingSample {
+    pub path: String,
+    pub same_storage: Option<String>,
+    pub other_storage: Option<String>,
+    pub backup: Option<String>,
+    pub offline_or_unverified: Option<String>,
+    pub protection: Option<String>,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PruneMissingReport {
+    pub total_missing: u64,
+    pub known_copy: u64,
+    pub no_copy: u64,
+    pub unverified_only: u64,
+    pub protected_by_copy_policy: u64,
+    pub selected: u64,
+    pub samples: Vec<MissingSample>,
     pub dry_run: bool,
     pub matched_files: u64,
     pub skipped_quarantined: u64,

@@ -111,11 +111,7 @@ impl Database {
         Ok(stmt.query_row(params![byte_size as i64, partial_hash], |r| r.get(0))?)
     }
 
-    pub fn has_present_content_hash(
-        &self,
-        algo: HashAlgorithm,
-        hash_hex: &str,
-    ) -> DbResult<bool> {
+    pub fn has_present_content_hash(&self, algo: HashAlgorithm, hash_hex: &str) -> DbResult<bool> {
         let exists: i64 = self.conn.query_row(
             "SELECT EXISTS(
                 SELECT 1
@@ -230,9 +226,8 @@ impl Database {
         let (run_sk, _) = validate_scan_run_for_write_in_tx(&tx, scan_run_id)?;
         let mut restored = false;
         {
-            let mut check = tx.prepare_cached(
-                "SELECT storage_key, last_seen_scan_id FROM files WHERE id = ?1",
-            )?;
+            let mut check = tx
+                .prepare_cached("SELECT storage_key, last_seen_scan_id FROM files WHERE id = ?1")?;
             let mut stmt = tx.prepare_cached(
                 "UPDATE files SET last_seen_scan_id = ?1, last_seen_at = ?2, updated_at = ?2
                  WHERE id = ?3 AND presence = 'present'",
@@ -287,6 +282,29 @@ impl Database {
         host_id: &str,
         scan_run_id: i64,
     ) -> DbResult<u64> {
+        self.sweep(storage_id, host_id, scan_run_id, None)
+            .map(|(count, _)| count)
+    }
+
+    /// Called only after successful, untruncated discovery and live mount verification.
+    pub fn reconcile_scan(
+        &self,
+        storage_id: &str,
+        host_id: &str,
+        scan_run_id: i64,
+        root: &std::path::Path,
+    ) -> DbResult<(u64, Vec<crate::Relocation>)> {
+        self.cache_scan_identities(host_id, scan_run_id, root)?;
+        self.sweep(storage_id, host_id, scan_run_id, Some(root))
+    }
+
+    fn sweep(
+        &self,
+        storage_id: &str,
+        host_id: &str,
+        scan_run_id: i64,
+        root: Option<&std::path::Path>,
+    ) -> DbResult<(u64, Vec<crate::Relocation>)> {
         let now = now_utc_ns()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let row: Option<(i64, i64)> = tx
@@ -378,7 +396,13 @@ impl Database {
         if marked > 0 {
             bump_catalog_generation(&tx)?;
         }
+        let relocations = if let Some(root) = root {
+            super::relocation::reconcile(&tx, scan_run_id, sk, host_id, root, now)?
+        } else {
+            vec![]
+        };
+        let reconciled = relocations.iter().filter(|r| r.reconciled).count() as u64;
         tx.commit()?;
-        Ok(marked)
+        Ok((marked.saturating_sub(reconciled), relocations))
     }
 }

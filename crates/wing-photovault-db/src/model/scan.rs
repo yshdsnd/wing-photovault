@@ -52,7 +52,17 @@ pub struct SidecarLinkReport {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
+pub struct Relocation {
+    pub old_path: String,
+    pub new_path: String,
+    pub reconciled: bool,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ScanRunSummary {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relocations: Vec<Relocation>,
     pub scan_run_id: i64,
     pub storage_id: String,
     pub mode: String,

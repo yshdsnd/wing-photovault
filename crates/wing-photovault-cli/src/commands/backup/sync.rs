@@ -516,6 +516,7 @@ pub(crate) fn cmd_sync_backup(
             let _ = db.link_sidecar_files(&dst_storage.id)?;
             db.finish_scan_run(
                 &ScanRunSummary {
+                    relocations: Vec::new(),
                     scan_run_id: rid,
                     storage_id: dst_storage.id.clone(),
                     mode: "sync-backup".to_string(),

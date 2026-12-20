@@ -1,0 +1,304 @@
+use super::*;
+
+fn external_scan(
+    db: &Database,
+    storage: &str,
+    root: &Path,
+    paths: &[&str],
+) -> (u64, Vec<crate::Relocation>) {
+    let run = db.start_scan_run(storage, "full").unwrap();
+    for path in paths {
+        let (size, hash) = hash_file_blake3(&root.join(path)).unwrap();
+        let name = path.rsplit('/').next().unwrap();
+        let input = file_input(
+            storage,
+            path,
+            name,
+            name.trim_end_matches(".jpg"),
+            ".jpg",
+            MediaKind::Image,
+            "jpg",
+            FileRole::Original,
+            &hash,
+            size,
+            None,
+        );
+        db.upsert_scanned_batch(&[input], run).unwrap();
+    }
+    let result = db.reconcile_scan(storage, "pc", run, root).unwrap();
+    db.finish_scan_run(
+        &crate::ScanRunSummary {
+            scan_run_id: run,
+            status: "completed".into(),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    result
+}
+
+fn external_storage(db: &Database, id: &str, tier: &str, root: &Path) {
+    let sk = seed_storage(db, id, tier, "managed");
+    db.conn
+        .execute(
+            "UPDATE storage_config SET volume_id=id WHERE storage_key=?1",
+            [sk],
+        )
+        .unwrap();
+    seed_online_probe(db, sk, "pc", root.to_str().unwrap());
+    db.conn
+        .execute(
+            "UPDATE mount_probe SET detected_id=?1 WHERE storage_key=?2",
+            params![id, sk],
+        )
+        .unwrap();
+    db.conn
+        .execute(
+            "UPDATE mount_probe SET checked_at=?1 WHERE storage_key=?2",
+            params![crate::repo::time::now_utc_ns().unwrap(), sk],
+        )
+        .unwrap();
+}
+
+#[test]
+fn external_directory_move_and_rename_keep_file_and_asset_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db_path = root.join("catalog.db");
+    let db = Database::create_new(&db_path).unwrap();
+    seed_host(&db, "pc");
+    external_storage(&db, "hot", "hot", root);
+    fs::create_dir(root.join("a")).unwrap();
+    fs::write(root.join("a/old.jpg"), b"original").unwrap();
+    external_scan(&db, "hot", root, &["a/old.jpg"]);
+    let ids = |db: &Database| {
+        db.conn
+            .query_row(
+                "SELECT id,asset_id FROM files WHERE presence='present'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+    };
+    let original = ids(&db);
+    drop(db);
+    let db = Database::open(&db_path).unwrap();
+    fs::rename(root.join("a"), root.join("b")).unwrap();
+    for path in ["b/old.jpg", "b/new.jpg"] {
+        if path == "b/new.jpg" {
+            fs::rename(root.join("b/old.jpg"), root.join(path)).unwrap();
+        }
+        let (missing, moves) = external_scan(&db, "hot", root, &[path]);
+        assert_eq!(missing, 0);
+        assert_eq!(moves.len(), 1);
+        assert!(moves[0].reconciled);
+        assert_eq!(ids(&db), original);
+        assert!(external_scan(&db, "hot", root, &[path]).1.is_empty());
+        assert_eq!(fs::read(root.join(path)).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn external_ambiguous_links_and_changed_content_never_merge() {
+    for case in ["duplicate", "hardlink", "changed", "existing"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = Database::open_in_memory().unwrap();
+        seed_host(&db, "pc");
+        external_storage(&db, "hot", "hot", root);
+        fs::write(root.join("old.jpg"), b"original").unwrap();
+        if case == "existing" {
+            fs::copy(root.join("old.jpg"), root.join("copy.jpg")).unwrap();
+            external_scan(&db, "hot", root, &["old.jpg", "copy.jpg"]);
+        } else {
+            external_scan(&db, "hot", root, &["old.jpg"]);
+        }
+        fs::rename(root.join("old.jpg"), root.join("new.jpg")).unwrap();
+        let mut paths = vec!["new.jpg"];
+        match case {
+            "duplicate" => {
+                fs::copy(root.join("new.jpg"), root.join("copy.jpg")).unwrap();
+                paths.push("copy.jpg");
+            }
+            "existing" => paths.push("copy.jpg"),
+            "hardlink" => fs::hard_link(root.join("new.jpg"), root.join("hidden.bin")).unwrap(),
+            "changed" => fs::write(root.join("new.jpg"), b"modified").unwrap(),
+            _ => unreachable!(),
+        }
+        let (missing, moves) = external_scan(&db, "hot", root, &paths);
+        assert_eq!(missing, 1, "{case}");
+        assert!(moves.iter().all(|m| !m.reconciled));
+        assert!(root.join("new.jpg").exists());
+    }
+}
+
+#[test]
+fn external_backup_candidate_and_prune_recheck_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    let file = dir.path().join("catalog.db");
+    let mut db = Database::create_new(&file).unwrap().with_host("pc");
+    seed_host(&db, "pc");
+    external_storage(&db, "hot", "hot", &src);
+    external_storage(&db, "backup", "backup", &dst);
+    fs::write(src.join("old.jpg"), b"original").unwrap();
+    fs::write(src.join("last.jpg"), b"last").unwrap();
+    external_scan(&db, "hot", &src, &["last.jpg", "old.jpg"]);
+    fs::copy(src.join("old.jpg"), dst.join("new.jpg")).unwrap();
+    fs::rename(&src, dir.path().join("outside")).unwrap();
+    fs::create_dir(&src).unwrap();
+    assert_eq!(external_scan(&db, "hot", &src, &[]).0, 2);
+    let (_, moves) = external_scan(&db, "backup", &dst, &["new.jpg"]);
+    assert_eq!(moves.len(), 1);
+    assert!(!moves[0].reconciled);
+    let filter = crate::PruneMissingFilter::default();
+    let generation = db.catalog_generation().unwrap();
+    let preview = db.prune_missing(&filter, true).unwrap();
+    assert_eq!(
+        (preview.no_copy, preview.known_copy, preview.selected),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        preview.samples[1].backup.as_deref(),
+        Some("backup:/new.jpg")
+    );
+    assert_eq!(db.catalog_generation().unwrap(), generation);
+    let other = Database::open(&file).unwrap();
+    other
+        .conn
+        .execute("UPDATE mount_probe SET state='offline'", [])
+        .unwrap();
+    let held = db.prune_missing(&filter, false).unwrap();
+    assert_eq!((held.unverified_only, held.deleted_files), (1, 0));
+    other
+        .conn
+        .execute("UPDATE mount_probe SET state='online',checked_at=1", [])
+        .unwrap();
+    assert_eq!(db.prune_missing(&filter, true).unwrap().unverified_only, 1);
+    other
+        .conn
+        .execute(
+            "UPDATE mount_probe SET checked_at=?1",
+            [crate::repo::time::now_utc_ns().unwrap()],
+        )
+        .unwrap();
+    other
+        .conn
+        .execute("UPDATE mount_probe SET detected_id=NULL", [])
+        .unwrap();
+    assert_eq!(db.prune_missing(&filter, true).unwrap().unverified_only, 1);
+    other
+        .conn
+        .execute("UPDATE mount_probe SET detected_id='backup'", [])
+        .unwrap();
+    let limited = db
+        .prune_missing(
+            &crate::PruneMissingFilter {
+                max_delete: Some(1),
+                sample_limit: Some(1),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(limited.samples[0].path, "hot:/old.jpg");
+    let actual = db.prune_missing(&filter, false).unwrap();
+    assert_eq!(actual.deleted_files, preview.selected);
+    assert_eq!(actual.sample_paths, preview.sample_paths);
+    assert_eq!(db.prune_missing(&filter, false).unwrap().deleted_files, 0);
+    assert_eq!(
+        db.prune_missing(
+            &crate::PruneMissingFilter {
+                include_unverified: true,
+                ..filter
+            },
+            false
+        )
+        .unwrap()
+        .deleted_files,
+        1
+    );
+    assert_eq!(fs::read(dst.join("new.jpg")).unwrap(), b"original");
+    assert_eq!(
+        fs::read(dir.path().join("outside/last.jpg")).unwrap(),
+        b"last"
+    );
+}
+
+#[test]
+fn external_destination_first_is_only_a_candidate_and_same_storage_copy_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    let mut db = Database::open_in_memory().unwrap().with_host("pc");
+    seed_host(&db, "pc");
+    external_storage(&db, "hot", "hot", &src);
+    external_storage(&db, "other", "hot", &dst);
+    fs::write(src.join("old.jpg"), b"original").unwrap();
+    external_scan(&db, "hot", &src, &["old.jpg"]);
+    fs::copy(src.join("old.jpg"), dst.join("new.jpg")).unwrap();
+    fs::rename(src.join("old.jpg"), src.join("local.jpg")).unwrap();
+    external_scan(&db, "other", &dst, &["new.jpg"]);
+    let (missing, moves) = external_scan(&db, "hot", &src, &["local.jpg"]);
+    assert_eq!(missing, 1);
+    assert!(moves.iter().any(|m| m.new_path == "other:/new.jpg"));
+    assert!(moves.iter().all(|m| !m.reconciled));
+    let report = db.prune_missing(&Default::default(), true).unwrap();
+    assert_eq!(
+        report.samples[0].other_storage.as_deref(),
+        Some("other:/new.jpg")
+    );
+    assert_eq!(
+        report.samples[0].same_storage.as_deref(),
+        Some("hot:/local.jpg")
+    );
+}
+
+#[test]
+fn external_same_identity_and_stale_content_evidence_cannot_replace_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = Database::open_in_memory().unwrap();
+    seed_host(&db, "pc");
+    external_storage(&db, "hot", "hot", root);
+    fs::write(root.join("old.jpg"), b"original").unwrap();
+    external_scan(&db, "hot", root, &["old.jpg"]);
+    fs::rename(root.join("old.jpg"), root.join("new.jpg")).unwrap();
+    let run = db.start_scan_run("hot", "incremental").unwrap();
+    let (size, hash) = hash_file_blake3(&root.join("new.jpg")).unwrap();
+    let input = file_input(
+        "hot",
+        "new.jpg",
+        "new.jpg",
+        "new",
+        ".jpg",
+        MediaKind::Image,
+        "jpg",
+        FileRole::Original,
+        &hash,
+        size,
+        None,
+    );
+    db.upsert_scanned_batch(&[input], run).unwrap();
+    fs::write(root.join("new.jpg"), b"modified").unwrap();
+    let (missing, moves) = db.reconcile_scan("hot", "pc", run, root).unwrap();
+    assert_eq!(missing, 1);
+    assert!(!moves[0].reconciled);
+    assert_eq!(
+        db.conn
+            .query_row(
+                "SELECT presence FROM files WHERE rel_path='new.jpg'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "unconfirmed"
+    );
+    assert_eq!(fs::read(root.join("new.jpg")).unwrap(), b"modified");
+}
