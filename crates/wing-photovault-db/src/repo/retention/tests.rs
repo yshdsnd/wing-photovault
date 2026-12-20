@@ -1,13 +1,19 @@
 use super::*;
 use std::cell::Cell;
+use std::fs;
+use rusqlite::{params, OptionalExtension};
 use tempfile::tempdir;
 use wing_photovault_core::config::StorageConfig;
 use wing_photovault_core::model::{
-    AccessMode, BackupMode, ExtractedMetadata, FileRole, MediaKind, MediaType, StorageTier,
+    AccessMode, BackupMode, ExtractedMetadata, FileRole, HashAlgorithm, MediaKind, MediaType,
+    StorageTier,
 };
 use wing_photovault_core::volume::VOLUME_ID_FILENAME;
 
-use crate::model::UpsertFileInput;
+use crate::model::{JournalEntryInput, JournalOpType, JournalState, UpsertFileInput};
+use crate::repo::file_ops::{hash_file_with_algo, split_rel_path_parts};
+use crate::repo::storage::{require_storage_key, IdentityRequirement};
+use crate::Database;
 
 fn write_marker(root: &Path, vid: &str) {
     fs::create_dir_all(root).unwrap();

@@ -78,14 +78,7 @@ fn hide(tx: &Transaction<'_>, x: &QuarantineRecordInput, role: &str) -> DbResult
 
 fn finish(tx: Transaction<'_>, journal: Option<i64>) -> DbResult<()> {
     if let Some(id) = journal {
-        transition_journal_state_in_tx(
-            &tx,
-            id,
-            JournalState::Committed,
-            None,
-            None,
-            now_utc_ns()?,
-        )?;
+        journal::commit_journal_in_tx(&tx, id, None, now_utc_ns()?)?;
     }
     bump_catalog_generation(&tx)?;
     tx.commit()?;

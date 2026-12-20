@@ -35,7 +35,6 @@ mod derivatives;
 mod scan_index;
 use crate::Database;
 use assets::bump_catalog_generation;
-use journal::transition_journal_state_in_tx;
 pub use scan_index::ScanIndex;
 use stats::append_stats_asset_where;
 mod catalog;
