@@ -1,14 +1,14 @@
 # WING PhotoVault — 開発ロードマップ・これからの予定 (`ROADMAP.md`)
 
-> 本ファイルは、**進行中の作業と今後の計画（Phase 5〜8）**を管理します。
+> 本ファイルは、**完了した Phase 5 の記録と今後の計画（Phase 6〜8）**を管理します。
 > 現在の進捗・テスト状況・Git 運用ルールは **[docs/development/STATUS.md](STATUS.md)** を参照してください。
 > 全体の正準仕様は **[docs/development/WING-PhotoVault-spec.md](WING-PhotoVault-spec.md)** にあります。
 
 ---
 
-## Phase 5: 大規模性能改善・リファクタリング（進行中）
+## Phase 5: 大規模性能改善・リファクタリング（完了）
 
-[F工程（F1〜F23）](refactoring.md) では、重複処理を共通化し、複数の責務を持つモジュールを整理する。各項目の進捗はリンク先の Issue で管理する。
+[F工程（F1〜F23）](refactoring.md) を完了し、[F23 評価](history/f23-review.md) で重複削減・責務分割と全構成の回帰試験を確認した。あわせて、同一ストレージ内の外部移動追従（PR #184 / #137）と `missing` のコピー有無・整理判定（PR #185・#186）を完了した。実機での手動確認（[#113](https://github.com/yshdsnd/wing-photovault/issues/113)）は一般配布前の確認ゲートとして [STATUS.md](STATUS.md) で引き続き管理する。
 
 約121万ファイルの実DBコピーで検索・集計を計測した。件数制限付き検索の詳細取得を後回しにし、標準キャッシュ再生成時の重複集計を削減した。[開発履歴](history/STATUS-HISTORY.md) と [benchmarks/](benchmarks/) に実測値と検証条件を記載している。
 
@@ -143,29 +143,36 @@ C1〜C8 および独立Issue 4件（#27〜#29, #33）をすべて完了した。
 
 ## Phase 6: 常駐バックグラウンド運用・自動化（仕様検討中 / Proposed）
 
-> **基本設計メモ（2026-12 議論反映）**:
-> - CLI のみで裏ジョブを走らせると存在を忘れやすいため、**ジョブ台帳（`background_jobs`）→ GUI ジョブモニター＆タスクトレイ常駐 → バックグラウンド起動（`-b` / 設定オプトイン）**の順に整備する。
-> - 既定は全コマンドフォアグラウンド（最小驚き原則）とし、`-b` / `--background` または `[jobs].default_background` でオプトイン切替可能にする（`-n`・`--format json|jsonl`・非 TTY 時は設定を無視して常に FG）。
+> **基本設計方針（2026-12 更新）**:
+> - Phase 5 で整備したデータ管理基盤の上に載せる **ジョブ実行・自動運用基盤** として構築し、Phase 7 の高速ビジュアル UI へ接続する。Core の大規模リファクタリングは繰り返さず、既存の CLI・安全確認機構・操作ジャーナル（`journal_history` / `journal_pending`）・ホスト別接続判定（`mount_probe`）を再利用する。
+> - **既定は全コマンドフォアグラウンド**（最小驚き原則）とし、`-b` / `--background` または `[jobs].default_background` でオプトイン切替可能にする（`-n`・`--format json|jsonl`・非 TTY 時は設定を無視して常に FG）。常駐プロセスなしでも従来の CLI 単独動作を維持する。
+> - **ジョブ台帳（`jobs`）と操作ジャーナルの責務分離**: ジョブ単位の実行状態・キュー・優先度・進捗・一時停止/中断要求はジョブ台帳が担い、個別ファイル操作の検証・復旧・監査証跡は既存の `journal_history` / `journal_pending` が担う。状態遷移では `Paused` と `Interrupted`、`Failed` と `Blocked`（未接続等）を区別する。
+> - 旧計画の「6-0: `scan` 時の外部リネーム・フォルダ移動の自動追従」は、Phase 5（Schema v11 の `asset_contents` および PR #184〜#186 の移動追従・`missing` 判定）で日常運用に必要な安全要件を満たしたため完了扱いとする。
 
-### 6-0. `scan` 時の外部リネーム・フォルダ移動の自動追従（独立枠）
-- エクスプローラー等での外部リネーム／同ストレージ内フォルダ移動に対し、`scan` 完了時に同一ストレージ内で「消えた旧パス（`missing`）」と「増えた新パス（`present`）」の `content_id` 一致を検知して Asset ID 維持のまま自動統合（不要な `missing` 残存を解消）。
+### 工程一覧
 
-### 6-1. ジョブ台帳＆可視化コア（CLI + DBスキーマ拡張）
-- `background_jobs` テーブルと `wingpv jobs`（一覧・進捗・速度・ETA・`--format json`・`--follow`・安全な `pause`/`resume`/`cancel`）を実装。
-- フォアグラウンド実行中でも進捗・対象ストレージ・PID を `background_jobs` へ記録し、別ターミナルや GUI から監視可能にしつつ同一ストレージの重複書き込み競合を自動キューイング／ガード（`[performance].max_queued_jobs` 上限）。
+| ID | 工程 | 主な内容 | 優先度 |
+|---|---|---|---|
+| **6-0** | アーキテクチャ設計（ADR） | 常駐モデル（CLI デタッチ vs 常駐マネージャー＋CLI ワーカー）、ジョブ台帳の DB 配置（専用 DB 分離 vs Schema v12 昇格）、通信方式（CLI+JSON → ローカル IPC への段階進化）、状態遷移、リソース管理モデルを確定する | 最優先 |
+| **6-1** | ジョブ台帳＆構造化進捗 | `jobs` 台帳と `wingpv jobs`（一覧・進捗・速度・ETA・`--format json`・`--follow`）、CLI 共通の構造化進捗イベント、同一ストレージ競合の Fail-Closed ガードを実装。フォアグラウンド実行も台帳へ記録し外部から監視可能にする | 高 |
+| **6-2** | 実行・リソース管理 | ワーカー実行、キュー上限（`[performance].max_queued_jobs`）、優先度、物理デバイス・読み書き・DB 更新を考慮したリソース調停を実装する | 高 |
+| **6-3** | バックグラウンド実行 | `-b` / `--background`、`-f` / `--foreground`、`[jobs].default_background`、起動時のカード抜去注意メッセージを実装する | 高 |
+| **6-4** | Mini UI・常駐監視 | `wingpv-mini-ui` を拡張し（UI/Core 分離原則を維持、`--mini-ui-protocol` を更新）、実行中／待機中／完了ジョブのプログレスバー・速度・ETA・安全な協調制御（`child.kill()` からの移行）、タスクトレイ常駐バッジ、完了・失敗時の OS 標準通知（ヘッドレス自動スキップ）、二重起動防止を実装する | 高 |
+| **6-5** | 中断・復旧・再開 | ファイル／バッチ境界での安全な `pause` / `resume` / `cancel`（既存の `PauseGate` を横展開）と、OS ログオン時スタートアップ連携 `wingpv jobs --resume-interrupted` を実装。PID 再利用検知・設定/カタログ/ストレージ識別子の再検査・`journal_history` / `journal_pending` 回復・`mount_probe` オンライン確認後の冪等再開を `scan`/`verify` → `backup` → `move`/`import` の順で段階対応する（カード取り込み系は `manual`、オフラインは `Blocked` 保留の Fail Closed） | 高 |
+| **6-6** | 定期実行・時間バジェット・割り込み | 定期実行ポリシー（`scan` / `verify` / `backup` / DB バックアップ / 期限確認）、時間バジェット（`--max-duration` で日次 `verify` を少しずつ消化、`scan` 打ち切り時は `missing` 判定をスキップ）、電源連動（`--ac-power-only`）、スリープ復帰後の自動レジューム、長時間 `verify` / `scan` への `import` / `backup` 協調的割り込み一時停止＆自動再開を実装する | 中 |
+| **6-7** | NAS ローカルスキャン SSH キック | SMB ボトルネックを避け、SSH 経由で NAS ローカルの `wingpv` / `wingpv-agent` を起動〜自動 `manifest import` 連携。`wingpv-agent` への構造化進捗出力追加、公開鍵認証・ホスト鍵検証（`StrictHostKeyChecking=yes` / `BatchMode=yes`）・最小権限・コマンドインジェクション対策を必須とする | 中 |
+| **6-8** | 統合試験・性能評価 | ストレージ切断・プロセス強制終了の障害注入、競合試験、実データ性能確認、Phase 7 接続要件（検索応答維持・GUI 終了後もジョブ継続）を検証する | 高 |
 
-### 6-2. タスクトレイ常駐の監視・運用コンソール UI（`wingpv-mini-ui` 拡張）
-- UI/Core 分離原則を維持（`wingpv jobs --format json` のみ参照、SQLite 非直接アクセス）。
-- 実行中／待機中／完了ジョブのプログレスバー・転送速度・ETA・一時停止／キャンセル操作、タスクトレイ常駐バッジ、完了・失敗時の OS 標準トースト通知（Windows / macOS / Linux、ヘッドレス自動スキップ）。
+### 完了条件案（目標）
 
-### 6-3. バックグラウンド起動・再起動自動再開・割り込み・時間バジェット
-- `-b` / `--background`、`-f` / `--foreground`、`[jobs].default_background`、起動時のカード抜去注意メッセージ。
-- OS ログオン時スタートアップ連携 `wingpv jobs --resume-interrupted`（PID 不在ジョブの `operation_journal` 回復＋オンライン確認後の冪等自動再開；カード取り込み系は `manual`、オフラインは保留の Fail Closed）。
-- 長時間 `verify` / `scan` 実行中への `import` / `backup` 協調的割り込み一時停止＆自動再開。
-- 時間バジェット（`--max-duration` で日次 `verify` を少しずつ消化）・電源連動（`--ac-power-only`）・スリープ復帰後の自動レジューム。
+数値は実測に基づいて調整する。
 
-### 6-4. Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター
-- SMB ボトルネックを避け、SSH 経由で NAS ローカル `wingpv` / `wingpv-agent`（~90 MB/s）を起動〜自動 `manifest import`（鍵認証・ホスト鍵検証・最小権限・コマンドインジェクション対策必須）。
+- **応答性・性能**: ジョブ投入応答 100ms 以下（事前検査・プロセス起動時間を除く）、進捗更新 0.5〜1 秒間隔、常駐アイドル時の CPU 負荷ほぼゼロ、バックグラウンド実行時も Phase 5 の通常検索性能を維持。
+- **安全性・互換性**: 一時停止は安全な処理境界で停止、異常終了時は原本保全と安全な復旧、ストレージ切断時は Fail Closed、GUI 終了・再起動が実行中ジョブへ影響しないこと、既存 CLI の動作・終了コードとの互換性維持。
+
+### Phase 6 の対象外（スコープ境界）
+
+当面は Windows を主対象とし、FreeBSD NAS 連携を維持する（macOS / Linux への可搬性は設計上確保するが、全 OS 向けネイティブ常駐サービス実装は完了条件に含めない）。本格的な写真ブラウザー、サムネイルキャッシュの本実装、ファイルシステムのリアルタイム監視、Live Photos ペアリング（[#42](https://github.com/yshdsnd/wing-photovault/issues/42)）、EXIF 一括補正 CLI / GUI、高度な時差検索は Phase 6 の本線には含めない。
 
 ---
 
