@@ -86,12 +86,20 @@ pub(crate) fn cmd_prune_missing(
                     ("same", &row.same_storage),
                     ("other", &row.other_storage),
                     ("backup", &row.backup),
-                    ("offline/unverified", &row.offline_or_unverified),
                 ] {
                     if let Some(path) = path {
                         if !pager.line(format!("    {kind}: {}", ui::path(path)))? {
                             return Ok(());
                         }
+                    }
+                }
+                if let Some(path) = &row.offline_or_unverified {
+                    let reason = row.unverified_reason.as_deref().unwrap_or("unknown");
+                    if !pager.line(format!(
+                        "    offline/unverified: {} [{reason}]",
+                        ui::path(path)
+                    ))? {
+                        return Ok(());
                     }
                 }
             }
