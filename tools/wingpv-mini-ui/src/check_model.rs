@@ -298,6 +298,7 @@ impl DriveProbe {
     }
 }
 
+// Mini UI uses binary units with one decimal for KiB/MiB and two for GiB/TiB.
 pub fn human_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;

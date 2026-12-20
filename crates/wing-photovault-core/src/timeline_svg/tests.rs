@@ -3,14 +3,14 @@ use super::*;
 #[test]
 fn renders_valid_xml_escaped_svg_and_handles_empty_input() {
     let empty = render_timeline_svg(&TimelineSvgInput {
-        title: "Empty <Test> & \"Quotes\"".into(),
+        title: "撮影 <A&B> \"機材\" '写真'".into(),
         subtitle: "0 assets".into(),
         ..Default::default()
     });
     assert!(empty.starts_with("<svg "));
     assert!(empty.trim_end().ends_with("</svg>"));
-    assert!(empty.contains("Empty &lt;Test&gt; &amp; &quot;Quotes&quot;"));
-    assert!(!empty.contains("<Test>"));
+    assert!(empty.contains("撮影 &lt;A&amp;B&gt; &quot;機材&quot; &apos;写真&apos;"));
+    assert!(!empty.contains("<A&B>"));
 
     let populated = render_timeline_svg(&TimelineSvgInput {
         title: "Camera History".into(),

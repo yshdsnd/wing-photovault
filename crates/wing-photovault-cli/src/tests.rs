@@ -6461,3 +6461,19 @@ tier = "hot"
         assert_eq!(std::fs::read(&bad_db).unwrap(), patched);
     }
 }
+
+#[test]
+fn human_bytes_preserves_units_and_rounding() {
+    for (bytes, expected) in [
+        (0, "0 B"),
+        (999, "999 B"),
+        (1_000, "1.00 KB"),
+        (1_024, "1.02 KB"),
+        (999_999, "1000.00 KB"),
+        (1_000_000, "1.00 MB"),
+        (1_000_000_000, "1.00 GB"),
+        (1_000_000_000_000, "1.00 TB"),
+    ] {
+        assert_eq!(human_bytes(bytes), expected, "{bytes}");
+    }
+}

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn renders_valid_coverage_svg_with_overlap_and_unbacked() {
     let input = CoverageSvgInput {
-        title: "Test Coverage".into(),
+        title: "撮影 <A&B> \"機材\" '写真'".into(),
         subtitle: String::new(),
         metric: CoverageSvgMetric::Count,
         total_contents: 1000,
@@ -78,10 +78,24 @@ fn renders_valid_coverage_svg_with_overlap_and_unbacked() {
 
     let svg = render_coverage_svg(&input);
     assert!(svg.starts_with("<?xml version=\"1.0\""));
+    assert!(svg.contains("撮影 &lt;A&amp;B&gt; &quot;機材&quot; &apos;写真&apos;"));
+    assert!(!svg.contains("<A&B>"));
     assert!(svg.contains("nas_backup_eagle"));
     assert!(svg.contains("#e53935")); // unbacked red
     assert!(svg.contains("#f59e0b")); // local overlap amber strip
     assert!(svg.contains("未バックアップ"));
     assert!(svg.contains("ファイル数基準"));
     assert!(svg.trim_end().ends_with("</svg>"));
+}
+
+#[test]
+fn format_bytes_preserves_units_and_rounding() {
+    for (bytes, expected) in [
+        (1_023, "1023 B"),
+        (1_024, "1.00 KB"),
+        (1 << 20, "1.00 MB"),
+        (1 << 40, "1.00 TB"),
+    ] {
+        assert_eq!(format_bytes(bytes), expected, "{bytes}");
+    }
 }
