@@ -1,9 +1,14 @@
-use super::*;
+use std::path::{Path, PathBuf};
+
+use super::execute::{
+    build_renamed_rel_path, execute_conflict_rename_pair, execute_conflict_use_backup_pair,
+};
+use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::config::StorageConfig;
 use wing_photovault_core::model::{
-    AccessMode, FileRole, MediaKind, MediaType, StorageStatus,
+    AccessMode, BackupMode, FileRole, HashAlgorithm, MediaKind, MediaType, StorageStatus, StorageTier,
 };
-use wing_photovault_db::{JournalFilter, UpsertFileInput};
+use wing_photovault_db::{ConflictFileDetail, Database, JournalFilter, UpsertFileInput};
 
 fn mk_storage(id: &str, root: PathBuf, tier: StorageTier, bm: BackupMode) -> StorageConfig {
     StorageConfig {
@@ -199,7 +204,15 @@ fn shared_conflict_executors_handle_use_backup_rename_and_failure_recovery() {
         None,
     )
     .is_err());
-    assert!(src3.exists());
+    assert!(db
+        .list_journal_entries(&JournalFilter {
+            state: Some("failed".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .iter()
+        .any(|row| row.op_group_id == "g3-race"));
+    assert_eq!(std::fs::read(&src3).unwrap(), b"src-c");
     assert_eq!(std::fs::read(&new_abs).unwrap(), b"occupied");
 
     // Remove blocker -> rename succeeds and updates DB

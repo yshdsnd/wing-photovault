@@ -786,3 +786,51 @@ fn trash_report_keeps_preview_and_partial_failure_separate() {
     assert_eq!(fs::read(vault.ssd_hot.join("a.jpg")).unwrap(), b"occupied");
     assert_eq!(fs::read(vault.ssd_hot.join("b.jpg")).unwrap(), b"bbbbb");
 }
+
+#[test]
+fn conflict_single_and_batch_agree_on_the_same_backup_pair() {
+    let mut diagnoses = Vec::new();
+    for (name, target) in [
+        ("single", "hdd_archive:/album/a.jpg"),
+        ("batch", "hdd_archive:/album/"),
+    ] {
+        let vault = TestVault::new(name);
+        let path = "album/a.jpg";
+        let good = b"original backup payload";
+        vault.write_file("hdd_archive", path, good);
+        vault.run_ok_text(&["scan"]);
+        vault.run_ok_text(&["backup", "--yes"]);
+        vault.write_file("hdd_archive", path, b"bad");
+        vault.run_ok_text(&["scan", "hdd_archive", "--full"]);
+
+        let before = vault.snapshot();
+        let list = vault.run_json(&["conflict", target, "--backup", "nas_backup", "--diagnose"]);
+        assert_eq!(list["total_conflicts"], 1);
+        let diagnosis = &list["items"][0]["diagnosis"];
+        assert!(diagnosis["verdict"].is_string());
+        diagnoses.push(diagnosis.clone());
+
+        let resolve = |flag| {
+            vault.run_json(&[
+                "conflict",
+                target,
+                "--backup",
+                "nas_backup",
+                "--resolve",
+                "use-backup",
+                flag,
+            ])
+        };
+        let preview = resolve("-n");
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(before, vault.snapshot());
+        let result = resolve("--yes");
+        assert_eq!(result["dry_run"], false);
+        assert_eq!(fs::read(vault.hdd_archive.join(path)).unwrap(), good);
+        assert_eq!(fs::read(vault.nas_backup.join(path)).unwrap(), good);
+        let remaining = vault.run_json(&["conflict", "--diagnose"]);
+        assert_eq!(remaining["total_conflicts"], 0);
+        vault.assert_all_storages_match_db();
+    }
+    assert_eq!(diagnoses[0], diagnoses[1]);
+}
