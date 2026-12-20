@@ -24,6 +24,6 @@
 
 当時の判断と再現条件を残しています。履歴中のコマンド、ブランチ名、試験結果は記録時点のものです。
 
-- [開発履歴](history/STATUS-HISTORY.md) ・ [統合試験までの進捗](history/integration-status.md)
+- [開発履歴](history/STATUS-HISTORY.md) ・ [Phase 5 完了記録](history/phase5-roadmap.md) ・ [統合試験までの進捗](history/integration-status.md)
 - [旧カタログの仕様](history/db-schema.md) ・ [保全手順](history/v10-preservation.md)
 - [変換試験](history/d11a-migration-matrix.md) ・ [切替と復帰](history/d11b-cutover.md) ・ [実 DB コピーの比較](benchmarks/e1-parity.md)

@@ -10,7 +10,7 @@
 
 > 現行 DB は通常の初期化で作成する。初回スキャンを短縮する場合は [任意のインポート手順](../../tools/wingpv-migrate/README.md) を参照。旧変換で作った試験 DB は開かない。
 
-D1 [#61](https://github.com/yshdsnd/wing-photovault/issues/61) / 2026-12-14。対象は開発ブランチ。当時の製品仕様は[履歴](history/db-schema.md)に記録。方針は[ADR 0012](adr/0012-v11-cutover.md)、実装順は[ROADMAP](ROADMAP.md#d-plan)。この設計の採用と、製品の動作確認・移行承認は別に記録する。
+D1 [#61](https://github.com/yshdsnd/wing-photovault/issues/61) / 2026-12-14。対象は開発ブランチ。当時の製品仕様は[履歴](history/db-schema.md)に記録。方針は[ADR 0012](adr/0012-v11-cutover.md)、実装順は[Phase 5 記録](history/phase5-roadmap.md#d-plan)。この設計の採用と、製品の動作確認・移行承認は別に記録する。
 
 [参照DDL](../../crates/wing-photovault-db/src/schema.sql) は空の隔離DBで検査するための定義。全22表の列名、型、NULL、既定値、キー、索引、トリガーはDDLを正とする。D2で同じ構造を製品初期化に組み込み、sqlite_schemaとPRAGMAで差を検出する。運用DBに適用しない。B10の1003、比較ビュー、一時トリガーは出荷しない。
 

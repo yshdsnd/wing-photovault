@@ -6,7 +6,7 @@
 
 1. [実機確認 #113](https://github.com/yshdsnd/wing-photovault/issues/113) の結果を記録し、一般配布を再判定する。対象版・検証範囲・運用手順は [E7](../history/e7-readiness.md) を参照。
 
-[親 Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [依存関係と完了条件](../ROADMAP.md#d-plan) · [v11 設計契約](../schema-v11.md) · [ADR 0012](../adr/0012-v11-cutover.md)
+[親 Issue #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [依存関係と完了条件](phase5-roadmap.md#d-plan) · [v11 設計契約](../schema-v11.md) · [ADR 0012](../adr/0012-v11-cutover.md)
 
 ## 現在地
 
