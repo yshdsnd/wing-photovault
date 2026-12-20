@@ -10,7 +10,7 @@
 
 > 現行 DB は通常の初期化で作成する。初回スキャンを短縮する場合は [任意のインポート手順](../../tools/wingpv-migrate/README.md) を参照。旧変換で作った試験 DB は開かない。
 
-D1 [#61](https://github.com/yshdsnd/wing-photovault/issues/61) / 2026-12-14。対象は開発ブランチ。当時の製品仕様は[履歴](history/db-schema.md)に記録。方針は[ADR 0012](adr/0012-v11-cutover.md)、実装順は[ROADMAP](ROADMAP.md#d-plan)。この設計の採用と、製品の動作確認・移行承認は別に記録する。
+D1 [#61](https://github.com/yshdsnd/wing-photovault/issues/61) / 2026-12-14。対象は開発ブランチ。当時の製品仕様は[履歴](history/phase5/v10-schema.md)に記録。方針は[ADR 0012](adr/0012-v11-cutover.md)、実装順は[Phase 5 記録](history/phase5/roadmap.md#d-plan)。この設計の採用と、製品の動作確認・移行承認は別に記録する。
 
 [参照DDL](../../crates/wing-photovault-db/src/schema.sql) は空の隔離DBで検査するための定義。全22表の列名、型、NULL、既定値、キー、索引、トリガーはDDLを正とする。D2で同じ構造を製品初期化に組み込み、sqlite_schemaとPRAGMAで差を検出する。運用DBに適用しない。B10の1003、比較ビュー、一時トリガーは出荷しない。
 
@@ -93,4 +93,4 @@ D2は製品と別の内部モジュールで初期化と接続を試験する。
 
 ## D12 製品経路
 
-[D1 対応表と E 工程の手順](history/d12-product.md) を参照。読取確認中の変換済み候補は単独の閉じた DB に限定する。通常の dry-run は閉じた DB なら immutable、稼働中は検証した WAL を含む読取接続を使う。退避先はホストのマウント内なら相対パスで保存する。明示された外部隔離先と移行済みの絶対パスはそのまま保持し、マウント相対専用 API では拒否する。最終コピーの削除後も論理所属と履歴を保持する。
+[D1 対応表と E 工程の手順](history/phase5/d12-product.md) を参照。読取確認中の変換済み候補は単独の閉じた DB に限定する。通常の dry-run は閉じた DB なら immutable、稼働中は検証した WAL を含む読取接続を使う。退避先はホストのマウント内なら相対パスで保存する。明示された外部隔離先と移行済みの絶対パスはそのまま保持し、マウント相対専用 API では拒否する。最終コピーの削除後も論理所属と履歴を保持する。

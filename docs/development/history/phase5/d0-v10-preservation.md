@@ -112,7 +112,7 @@ $AppRoot = Join-Path $env:LOCALAPPDATA "WING-PhotoVault"
 ## 5. v10 への復帰手順
 
 > [!WARNING]
-> v11 側で書き込みを再開した後は、自動復帰を行わず両世代の DB を保全して差分を確認する（[ROADMAP.md §5-4 / §5-5](../ROADMAP.md#d-plan)）。
+> v11 側で書き込みを再開した後は、自動復帰を行わず両世代の DB を保全して差分を確認する（[ROADMAP.md §5-4 / §5-5](roadmap.md#d-plan)）。
 
 ```powershell
 # 1. 稼働中の全 wingpv / wingpv-mini-ui プロセスを停止

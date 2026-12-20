@@ -4,7 +4,7 @@
 
 ## 調査結果
 
-[DB仕様](../history/db-schema.md)ではホスト別パスが優先される。[現行の保存処理](../../../crates/wing-photovault-db/src/repo.rs)はホスト別パスに加えて共通の storages.root_path、status、last_seen_at も更新する。共通列だけからはどのホストの観測か復元できない。同じストレージを別PCから参照した際、共通列を読む処理が別PCのパスや接続状態を使う可能性がある。実データは1ホストなので複数PCでの発生は未確認。
+[DB仕様](../history/phase5/v10-schema.md)ではホスト別パスが優先される。[現行の保存処理](../../../crates/wing-photovault-db/src/repo.rs)はホスト別パスに加えて共通の storages.root_path、status、last_seen_at も更新する。共通列だけからはどのホストの観測か復元できない。同じストレージを別PCから参照した際、共通列を読む処理が別PCのパスや接続状態を使う可能性がある。実データは1ホストなので複数PCでの発生は未確認。
 
 ## 再現
 

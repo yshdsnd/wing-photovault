@@ -220,7 +220,7 @@ flowchart TD
 | Contents | Content ID、ハッシュ方式、ハッシュ、サイズ、形式 |
 | Files | File ID、Asset ID、Content ID、Storage ID、相対パス、更新日時、役割、存在状態（`present`/`missing`/`corrupted`）、存在確認日時、内容検証日時 |
 
-その他: メタデータ、サイドカー関連付け、移動履歴、連写、タグ、隔離・送信・スキャン履歴、操作ジャーナル。移動・復元後も Asset ID を維持する。詳細スキーマとインデックスは [db-schema.md](history/db-schema.md) に定義する。
+その他: メタデータ、サイドカー関連付け、移動履歴、連写、タグ、隔離・送信・スキャン履歴、操作ジャーナル。移動・復元後も Asset ID を維持する。詳細スキーマとインデックスは [db-schema.md](history/phase5/v10-schema.md) に定義する。
 
 ## 8. CLI 仕様
 `wingpv [global-options] <command> [target] [options]`
@@ -559,8 +559,8 @@ flowchart TD
  P1["Phase 1: 読み取り専用カタログ基盤 (完了)"] --> P2["Phase 2: 安全操作・取り込み・3-2-1 バックアップ (完了)"]
  P2 --> P3["Phase 3: 日常 UX・egui 管理 UI・AI 運用 (完了/β稼働)"]
  P3 --> P4["Phase 4〜4.5: 本番運用基盤・応答性・階層移動 (完了)"]
- P4 --> P5["Phase 5: 大規模性能改善・リファクタリング (進行中)"]
- P5 --> P6["Phase 6: 常駐バックグラウンド運用・自動化"]
+ P4 --> P5["Phase 5: 大規模性能改善・リファクタリング (完了)"]
+ P5 --> P6["Phase 6: 常駐バックグラウンド運用・自動化 (設計着手)"]
  P6 --> P7["Phase 7: 写真ブラウザー・選別・ビジュアル管理 UI"]
  P7 --> P8["Phase 8: 外部サービス連携・AI 発展機能"]
 ```
@@ -571,8 +571,8 @@ flowchart TD
 | **2** | 安全操作・取り込み・3-2-1 バックアップ | 完了 | 操作ジャーナル（Schema v4）、整合性検証・復旧（`verify`/`journal`/`recover`）、カード取り込み（`ingest`/`import`、`--preserve-camera-dir`、並列 1 パス検証コピー、`.wing-volume-id` ガード）、重複検出・安全隔離／復元（`duplicates`/`quarantine`/`restore`、Schema v5）、Managed/External 3-2-1 バックアップ同期（`sync-backup`/`backup`、`--coverage`/`--export-coverage-svg`）、`warm`/`priority`（Schema v6）、`link-derivatives`、`prune-missing` |
 | **3** | 日常 UX・egui 管理 UI・AI 運用 | 完了（β 稼働中） | タスク型 CLI（`setup`/`check`/`import`/`backup`）・日英ヘルプ統一（`--help-expert`）、egui デスクトップ管理 UI（ホームダッシュボード・初回ウィザード・2 段階安全ガード付きタスク画面）、段階的導入ガイド＆日英 AI オペレータ規約（`AGENTS.md`/`AI_OPERATOR_GUIDE.md`） |
 | **4〜4.5** | 本番運用基盤・応答性・階層移動 | 完了 | 本番／開発分離＆アップデートインストーラ（`%LOCALAPPDATA%` 標準配置・`db-backup`/`db-restore`・別障害ドメインへの DB+設定自動ミラー）、応答性改善（書き込み時事前集計スナップショット＋`catalog_generation` キャッシュ＋`stderr` スピナー）、運用ユーティリティ（`delete`・`sync-backup --skip-exported`・`WPV_<ASSETID>` 作業コピー命名）、イベント／フォルダ単位の `Hot ↔ Warm ↔ Archive` 階層移動（空き容量シミュレーション・Pin 固定）、`wingpv-agent` 増分スキャン（`--state-cache` / `ctime` 基準 `--changed-since`） |
-| **5** | 大規模性能改善・リファクタリング | 進行中 | 集計キャッシュと日時順検索の改善、SQLite統計・索引の比較、DB再設計の採否検討（[ロードマップ](ROADMAP.md)） |
-| **6** | 常駐バックグラウンド運用・自動化 | 計画中 | 非同期バックグラウンドジョブ実行＆制御（`status`/`pause`/`resume`/`stop`・割り込み `import`/`backup` 後の自動再開）、PC スリープ復帰自動再開・時間バジェット実行（`--max-duration` で日次 `verify` 消化）・ノート PC AC 電源連動（`--ac-power-only`）、タスクトレイ常駐監視コンソール UI、Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター |
+| **5** | 大規模性能改善・リファクタリング | 完了 | 集計キャッシュと日時順検索の改善、Schema v11 データ基盤刷新（C〜E 工程）、重複処理の共通化と責務分割（F 工程）、同一ストレージ内の外部移動追従と `missing` 判定（[ロードマップ](ROADMAP.md)） |
+| **6** | 常駐バックグラウンド運用・自動化 | 設計着手 | ジョブ実行基盤（ジョブ台帳・リソース調停・既定フォアグラウンド＆オプトインバックグラウンド・`wingpv jobs` 制御）、中断復旧・再起動再開・協調割り込み、定期実行・時間バジェット（`--max-duration`）・電源連動（`--ac-power-only`）、タスクトレイ常駐監視コンソール UI、Windows 側からの NAS ローカルスキャン SSH キック＆進捗モニター |
 | **7** | 写真ブラウザー・選別・ビジュアル管理 UI | 計画中 | サムネイル生成＆高速ブラウザー、`derivatives` ビジュアル比較プレビュー・確信度フィルタ・別物マーク＆`derivatives --unlink` UI 連携、連写グルーピング・評価（レーティング）・タグ・重複ビジュアル比較、マルチターゲット配布パッケージ |
 | **8** | 外部サービス連携・AI 発展機能 | 将来検討 | Google フォト縮小 JPEG 連携、外部現像／AI ツール連携（Photoshop ACR / Canon NNIP 等）、類似画像・ピント・ブレ判定、API・バインディング、iOS PhotoKit コンパニオン連携 |
 
@@ -592,20 +592,21 @@ RAW現像、レタッチ、動画編集、AI完全自動削除、クラウド上
 - **外部現像・AI処理ツール連携: Photoshop (ACR) / Canon NNIP・Upscaling Tool（Proposed / Phase 8 以降の将来検討・要実機確認）**:
   - WING-UI で検索・選別した対象カットのみを Hot SSD 作業フォルダへ展開（原本・`read_only` NAS には非破壊）し、Photoshop（Adobe Camera Raw）や Canon Digital Photo Professional（DPP）／Neural network Image Processing Tool（NNIP）／Neural network Upscaling Tool へ安全に渡す連携構想（引数配列渡し、直接 CLI 起動可否は実機確認が必要）。
   - NNIP 処理済み RAW/DNG や現像・アップスケーリング出力を元の撮影 `Asset ID` に派生物（`role = 'exported'`、将来的に派生元参照）として紐付け、原本と多段階生成物の対応関係を維持する。
-- **長時間ジョブの既定バックグラウンド実行・キュー制御・再起動自動再開・完了通知（Proposed / Phase 6）**:
-  - **既定バックグラウンド＆`--foreground`（`-f`）**: 長時間コマンド（`scan` / `verify` / `move` / `backup` / `import`）は既定でバックグラウンド実行とし、対話確認があるコマンドはプレビュー＆`y/N` 承認までを端末上で行い、承認直後に子プロセスをデタッチ起動して即プロンプトへ返却する（`--dry-run` は常にフォアグラウンドで即時返却）。バッチ連携（`&&` 等）向けに `--foreground`（`-f`）を提供し、`--quiet` で端末出力を抑えても DB の `background_jobs` テーブルへ進捗・速度・ETA を記録することで、別ターミナルの `wingpv jobs` からリアルタイム監視可能にする。
-  - **ストレージ単位キューイング＆キュー上限（バックプレッシャー）**: 同一ストレージを扱うジョブは自動で `queued` にして直列実行し（別ストレージ同士は並列許可）、`[performance].max_queued_jobs`（既定 10 件）に達している場合は新規投入を Fail Closed で拒否し、完了を待ってから再実行するよう案内する。
-  - **ジョブ制御（`wingpv jobs`）**: 一覧・進捗・速度・ETA 表示、`--follow <ID>` によるログ追従、およびファイル単位・チャンク境界での安全な `pause` / `resume` / `cancel` 制御を提供する。
-  - **OS 再起動時の中断ジョブ自動再開**: `background_jobs` テーブルに元のコマンド引数（`args_json`）と `resume_policy`（`auto` / `manual`）を保持し、OS ログオン時スタートアップ（Windows タスクスケジューラ / Unix `@reboot`）から `wingpv jobs --resume-interrupted` を実行する。PID 不在の実行中ジョブを `interrupted` と判定して `operation_journal` を安全解消したのち、`auto` 対象（`move` / `backup` / `verify` / `scan`）で対象ストレージがオンラインのもののみ冪等に再開する（`import` 等リムーバブルカード系は `manual`、オフラインストレージは保留の Fail Closed）。
-  - **完了／失敗時の OS 標準通知**: Phase 6-1 では常駐プロセス不要の OS 標準デスクトップ通知（Windows トースト通知 / macOS 通知 / Linux `notify-send`、ヘッドレス環境は自動スキップ、`[notifications]` 設定で有効化・エラー時のみ通知を切替）を提供し、タスクトレイ常駐監視 UI は Phase 6-2 以降の拡張とする。
+- **ジョブ実行基盤・オプトインのバックグラウンド実行・リソース調停・再起動再開・定期実行（Proposed / Phase 6）**:
+  - **既定フォアグラウンド＆オプトインのバックグラウンド（`-b` / `--background`）**: 既存 CLI やスクリプトとの互換性・最小驚き原則を優先し、全コマンド既定フォアグラウンドとする。`-b` / `--background` または `[jobs].default_background` でオプトイン切替可能とし（`-f` / `--foreground` で明示上書き、`--dry-run`・`--format json|jsonl`・非 TTY 時は設定を無視して常にフォアグラウンド）、対話確認があるコマンドはプレビュー＆`y/N` 承認までを端末上で行う。常駐プロセスなしでも従来の CLI 単独動作を維持する。
+  - **ジョブ台帳（`jobs`）と操作ジャーナルの責務分離**: フォアグラウンド／バックグラウンド共通でジョブ単位の実行状態・進捗・速度・ETA・一時停止/中断要求をジョブ台帳へ記録し、個別ファイル操作の検証・復旧は既存の `journal_history` / `journal_pending` が担う。ジョブ台帳の配置先（専用 DB 分離 vs Schema v12 昇格）および常駐マネージャー／ローカル IPC の採否は Phase 6-0 の ADR で決定する。
+  - **リソース調停＆キュー上限（バックプレッシャー）**: 同一ストレージへの重複書き込みガードから発展させ、物理デバイス・読み書き対象・DB 更新・優先度を踏まえたリソース調停を行う。キュー上限（`[performance].max_queued_jobs`、既定 10 件）超過時は Fail Closed で拒否する。
+  - **ジョブ制御（`wingpv jobs`）**: 一覧・進捗・速度・ETA 表示、`--follow <ID>` による追従、およびファイル／バッチ境界での安全な `pause` / `resume` / `cancel` 制御を提供する。状態遷移では `Paused` と `Interrupted`、`Failed` と `Blocked`（未接続等）を区別する。
+  - **OS 再起動時の中断ジョブ再開**: ジョブ台帳に実行条件と `resume_policy`（`auto` / `manual`）を保持し、OS ログオン時スタートアップから `wingpv jobs --resume-interrupted` を実行する。PID 不在・再利用の検知、設定・カタログ・ストレージ識別子の再検査、`journal_history` / `journal_pending` の安全解消、ホスト別 `mount_probe` によるオンライン確認を経たうえで、`auto` 対象のみ冪等に再開する（`import` 等カード系は `manual`、オフラインは `Blocked` 保留の Fail Closed）。
+  - **定期実行・時間バジェット・完了通知**: 設定ベースの定期実行（`scan` / `verify` / `backup` / DB バックアップ等）、時間バジェット（`--max-duration`、`scan` 打ち切り時は `missing` 判定スキップ）、電源連動（`--ac-power-only`）、OS 標準デスクトップ通知（ヘッドレス環境は自動スキップ）を段階的に整備する。
 - **長時間スキャン・検証への安全な割り込み中断＆自動再開（Proposed / Phase 6）**:
   - 長時間かかる `scan` / `verify` の実行中に、`import` や `backup` 等 DB 更新を伴う別操作をユーザーが行った場合、手動停止・手動再開を強いずに、現在のバッチ境界で安全に一時中断（チェックポイント保持・DB ロック解放）し、割り込み処理の完了後に自動で元のスキャン／検証を再開する協調的ジョブ制御機構。
 - **タスクトレイ常駐のバックグラウンド監視・運用コンソール UI（Proposed / Phase 6）**:
-  - 長時間スキャン、定期自動バックアップ、チェックサム再計算による整合性チェック（scrub / `verify`）をコンソール画面を開き続けずにバックグラウンド実行でき、タスクトレイ常駐からいつでも進捗・状態・履歴をモニター・制御できる専用管理コンソール。
-  - CLI から構造化進捗イベント（対象ストレージ・処理フェーズ・処理件数／総数・転送速度・ETA 等）を受け取り、UI 上で **プログレスバー＋対象ストレージや処理内容の補足テキスト** として視覚的に表示する（`scan` / `import` / `backup` / `verify` 共通）。
+  - 長時間スキャン、定期自動バックアップ、チェックサム再計算による整合性チェック（scrub / `verify`）をコンソール画面を開き続けずにバックグラウンド実行でき、タスクトレイ常駐からいつでも進捗・状態・履歴をモニター・制御できる専用管理コンソール（`wingpv-mini-ui` 拡張、UI/Core 分離原則を維持）。
+  - 初期の CLI + JSON から段階的にローカル IPC・イベント通知へ発展させ、構造化進捗イベント（対象ストレージ・処理フェーズ・処理件数／総数・転送速度・ETA 等）を UI 上で **プログレスバー＋補足テキスト** として視覚的に表示する（`scan` / `import` / `backup` / `verify` 共通）。
 - **NAS ローカルスキャンのリモート投入＆モニター（Proposed / Phase 6）**:
-  - リモート NAS 上の `wingpv-agent` 等を SSH 経由で起動し、進捗やマニフェスト取り込み結果をメイン PC の UI からモニターできる仕組み。
-  - セキュリティ要件: 公開鍵認証前提（パスワード平文保存禁止）、ホスト鍵検証、引数配列・固定コマンド制約によるコマンドインジェクション防止、NAS 側での読み取り専用・最小権限実行。
+  - リモート NAS 上の `wingpv-agent` 等を SSH 経由で起動し、構造化進捗やマニフェスト取り込み結果をメイン PC の CLI / UI からモニターできる仕組み。
+  - セキュリティ要件: 公開鍵認証前提（パスワード平文保存禁止）、ホスト鍵検証（`StrictHostKeyChecking=yes` / `BatchMode=yes`）、引数配列・固定コマンド制約によるコマンドインジェクション防止、NAS 側での読み取り専用・最小権限実行。
 - **一般ユーザー向けインストーラー・標準データ配置・DB 簡単バックアップ（Phase 4 実装済み、[現状](STATUS.md)を参照）**:
   - 管理者権限不要のインストールスクリプト等で `%LOCALAPPDATA%`（`USERPROFILE` 配下）等の標準領域へ配置し、設定ファイルと SQLite DB も標準のアプリデータ領域をデフォルト参照とすることで、通常利用時にファイル配置を意識させない構成にする（デバッグ・上級者向けの `--config` 等の上書きオプションは維持）。
   - DB 破損・環境移行時に長時間の再スキャンを避けるため、WAL 整合性を保った DB の簡単バックアップ／復元機能（SQLite Online Backup API / `VACUUM INTO` 等によるスナップショット＋世代管理）および別障害ドメインの管理対象ストレージへの自動ミラーを提供する。

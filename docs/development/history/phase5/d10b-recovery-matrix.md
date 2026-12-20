@@ -1,6 +1,6 @@
 # D10b 中断復旧マトリクス・移行引き渡し契約 (`recover_journal`)
 
-関連: [D10b #72](https://github.com/yshdsnd/wing-photovault/issues/72) · [親 #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [D11a #73](https://github.com/yshdsnd/wing-photovault/issues/73) · [D11b #74](https://github.com/yshdsnd/wing-photovault/issues/74) · [v11 設計契約](../schema-v11.md) · [B9](../benchmarks/b9-journal.md)
+関連: [D10b #72](https://github.com/yshdsnd/wing-photovault/issues/72) · [親 #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [D11a #73](https://github.com/yshdsnd/wing-photovault/issues/73) · [D11b #74](https://github.com/yshdsnd/wing-photovault/issues/74) · [v11 設計契約](../../schema-v11.md) · [B9](../../benchmarks/b9-journal.md)
 
 ## 1. 操作種別ごとの状態遷移と中断点一覧
 

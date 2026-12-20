@@ -1,6 +1,6 @@
 # D11a 移行ドメイン棚卸し・変換検証マトリクス (`wingpv-migrate`)
 
-関連: [D11a #73](https://github.com/yshdsnd/wing-photovault/issues/73) · [親 #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [v11 設計契約](../schema-v11.md) · [ADR 0012](../adr/0012-v11-cutover.md)
+関連: [D11a #73](https://github.com/yshdsnd/wing-photovault/issues/73) · [親 #59](https://github.com/yshdsnd/wing-photovault/issues/59) · [v11 設計契約](../../schema-v11.md) · [ADR 0012](../../adr/0012-v11-cutover.md)
 
 本ドキュメントは `develop/v11` に統合済みの D2〜D8・D10a の変換規則・合成テスト・検証方法と、未統合（D9・D10b・D11b）の扱いを一覧化する。
 
