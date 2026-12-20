@@ -16,7 +16,7 @@ pub use model::{
     Focal35DistributionReport, FocalBucketRow, FocalDistributionReport, FocalExactRow,
     GearHistoryReport, GearTimelineRow, JournalEntryInput, JournalFilter, JournalOpType,
     JournalRow, JournalState, LensAliasChange, MoveCandidateRow, MoveFolderSummary,
-    NormalizeLensesReport, PairReport, PruneMissingFilter, PruneMissingReport,
+    MissingStatus, NormalizeLensesReport, PairReport, PruneMissingFilter, PruneMissingReport,
     QuarantineRecordInput, QuarantineRecordRow, RestoreCommitMode, Relocation, ScanRunSummary,
     SeedBenchmarkReport, SidecarConflict, SidecarLinkReport, StatsFilter, StatsReport,
     StatusReport, StorageCoverageReport, StorageCoverageSegment, StorageCoverageStorage,

@@ -277,7 +277,6 @@ impl Database {
             )?;
             let mut rows = stmt.query(rusqlite::params_from_iter(bind_values))?;
             while let Some(row) = rows.next()? {
-                report.total_missing += 1;
                 let id: i64 = row.get(0)?;
                 let sk: i64 = row.get(3)?;
                 let mut sample = MissingSample {
@@ -314,6 +313,22 @@ impl Database {
                 let known = sample.same_storage.is_some()
                     || sample.other_storage.is_some()
                     || sample.backup.is_some();
+                let retained = row.get::<_, bool>(6)?;
+                let eligible = !retained && (known || filter.include_unverified);
+                if !filter.statuses.is_empty()
+                    && !filter.statuses.iter().any(|status| match status {
+                        MissingStatus::Known => known,
+                        MissingStatus::Unverified => {
+                            !known && sample.offline_or_unverified.is_some()
+                        }
+                        MissingStatus::Lost => !known && sample.offline_or_unverified.is_none(),
+                        MissingStatus::Eligible => eligible,
+                        MissingStatus::Protected => !eligible,
+                    })
+                {
+                    continue;
+                }
+                report.total_missing += 1;
                 if known {
                     report.known_copy += 1;
                 } else if sample.offline_or_unverified.is_some() {
@@ -321,10 +336,10 @@ impl Database {
                 } else {
                     report.no_copy += 1;
                 }
-                if row.get::<_, bool>(6)? {
+                if retained {
                     report.skipped_quarantined += 1;
                     sample.protection = Some("retention/pending".into());
-                } else if !known && !filter.include_unverified {
+                } else if !eligible {
                     report.protected_by_copy_policy += 1;
                     sample.protection = Some("no verified copy".into());
                 } else {

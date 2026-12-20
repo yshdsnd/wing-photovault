@@ -359,6 +359,10 @@ pub(crate) enum Commands {
         #[arg(long, requires = "prune")]
         include_unverified: bool,
 
+        /// Match any of known, unverified, lost, eligible, protected (comma-separated or repeated)
+        #[arg(long, value_delimiter = ',', value_name = "STATUS")]
+        status: Vec<wing_photovault_db::MissingStatus>,
+
         /// Maximum number of rows to display (list mode, default 50) or prune (prune mode, default unlimited; `0` = unlimited)
         #[arg(long)]
         limit: Option<usize>,

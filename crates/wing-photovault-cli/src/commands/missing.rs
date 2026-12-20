@@ -6,16 +6,9 @@ use std::path::Path;
 use anyhow::Result;
 use wing_photovault_db::PruneMissingFilter;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_prune_missing(
     config_path: &Path,
-    storage_id: Option<String>,
-    path_prefix: Option<String>,
-    path_contains: Option<String>,
-    path_regex: Option<String>,
-    include_unverified: bool,
-    max_delete: Option<usize>,
-    sample_limit: Option<usize>,
+    filter: PruneMissingFilter,
     dry_run: bool,
     list_mode: bool,
     format: OutputFormat,
@@ -25,18 +18,7 @@ pub(crate) fn cmd_prune_missing(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
     let mut db = catalog::preview_or_open(&cfg, dry_run)?;
-    let report = db.prune_missing(
-        &PruneMissingFilter {
-            storage_id,
-            path_prefix,
-            path_contains,
-            path_regex,
-            include_unverified,
-            max_delete,
-            sample_limit,
-        },
-        dry_run,
-    )?;
+    let report = db.prune_missing(&filter, dry_run)?;
     if !dry_run && report.deleted_files > 0 {
         refresh_summaries_with_spinner(&db, false);
     }

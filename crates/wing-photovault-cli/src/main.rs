@@ -354,6 +354,7 @@ fn run_main() -> Result<()> {
             list,
             prune,
             include_unverified,
+            status,
             limit,
             dry_run,
         } => {
@@ -362,35 +363,22 @@ fn run_main() -> Result<()> {
             }
             let (resolved_storage, resolved_prefix) =
                 resolve_storage_and_path_target(&config_path, target.as_deref(), None, None)?;
-            if prune {
-                cmd_prune_missing(
-                    &config_path,
-                    resolved_storage,
-                    resolved_prefix,
+            cmd_prune_missing(
+                &config_path,
+                wing_photovault_db::PruneMissingFilter {
+                    storage_id: resolved_storage,
+                    path_prefix: resolved_prefix,
                     path_contains,
                     path_regex,
+                    statuses: status,
                     include_unverified,
-                    limit.filter(|&n| n > 0),
-                    limit.or(Some(50)).filter(|&n| n > 0),
-                    dry_run,
-                    false,
-                    cli.format,
-                )
-            } else {
-                cmd_prune_missing(
-                    &config_path,
-                    resolved_storage,
-                    resolved_prefix,
-                    path_contains,
-                    path_regex,
-                    false,
-                    None,
-                    limit.or(Some(50)).filter(|&n| n > 0),
-                    true,
-                    true,
-                    cli.format,
-                )
-            }
+                    max_delete: limit.filter(|&n| prune && n > 0),
+                    sample_limit: limit.or(Some(50)).filter(|&n| n > 0),
+                },
+                dry_run || !prune,
+                !prune,
+                cli.format,
+            )
         }
         Commands::Conflict(args) => cmd_conflict(&config_path, &args, cli.quiet, cli.format),
         Commands::Db(args) => match args.subcommand {

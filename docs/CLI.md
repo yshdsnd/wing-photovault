@@ -344,6 +344,28 @@ Explorer などで移動した後は、移動元と移動先をスキャンし�
   - `--path <TEXT>`: 相対パスフィルタ（部分一致または `*`/`?` ワイルドカード、先頭 `/` 付きはルート前方一致、ストレージ未指定でも全ストレージ横断で適用可、例: `._*`）
   - `--path-regex <REGEX>`（エイリアス `--path-rx`）: 相対パスの正規表現フィルタ（既定で大文字小文字無視、`--path` とは AND 条件）
 
+### missing の状態で絞り込む
+
+`--status` は一覧・予行・整理で共通です。省略するとすべての状態が対象になります。
+
+| 値 | 対象 |
+|---|---|
+| `known` | 確認済みの別コピーがある。未確認のコピーもある場合はこちらに分類 |
+| `unverified` | 別コピーはあるが、オフラインや未検証などで確認できるものがない |
+| `lost` | DB に別コピーの候補がない。実ファイルの喪失が確定したわけではない |
+| `eligible` | 指定したオプションで整理できる |
+| `protected` | 指定したオプションで保護される |
+
+`wingpv missing --status known,unverified` と `wingpv missing --status known --status unverified` は同じ結果になります。いずれかに一致する行を重複なく集計し、その後に `--limit` を適用します。ストレージやパスの条件も指定すると、その範囲内で絞り込みます。
+
+```powershell
+wingpv missing --status lost
+wingpv missing --status unverified,lost --limit 0
+wingpv missing --status eligible --prune -n
+```
+
+状態指定だけでは保護は解除されません。`--prune --include-unverified` を併用すると、`eligible` と `protected` はその指定を反映して判定します。隔離履歴などで保護された行は `known` と `protected` の両方に該当することがあります。
+
 ### `wingpv duplicates [TARGET]`
 完全同一ハッシュの重複ファイルグループを検出・表示し、必要に応じて管理対象ストレージ上の冗長コピーを安全に隔離ボックスへ移動します（意図的な階層間バックアップ・最後の 1 コピーは絶対保護）。`[TARGET]`（`<storage>:/<path>`）および `--path` での絞り込みに対応。
 - 共通グループ: `[G]` `[M]` `[P]`

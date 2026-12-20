@@ -2745,13 +2745,13 @@ backup_mode = "none"
 
     cmd_prune_missing(
         &cfg_path,
-        Some("hot_test".into()),
-        None,
-        None,
-        None,
-        true,
-        Some(1),
-        Some(1),
+        wing_photovault_db::PruneMissingFilter {
+            storage_id: Some("hot_test".into()),
+            include_unverified: true,
+            max_delete: Some(1),
+            sample_limit: Some(1),
+            ..Default::default()
+        },
         false,
         false,
         OutputFormat::Json,
@@ -6476,5 +6476,21 @@ fn human_bytes_preserves_units_and_rounding() {
         (1_000_000_000_000, "1.00 TB"),
     ] {
         assert_eq!(human_bytes(bytes), expected, "{bytes}");
+    }
+}
+
+#[test]
+fn missing_status_accepts_csv_and_repeated_options() {
+    use wing_photovault_db::MissingStatus::{Known, Unverified};
+    for args in [
+        vec!["wingpv", "missing", "--status", "known,unverified"],
+        vec!["wingpv", "missing", "--status", "known", "--status", "unverified"],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Commands::Missing { status, .. } = cli.command else { panic!("expected missing") };
+        assert_eq!(status, [Known, Unverified]);
+    }
+    for bad in ["unknown", "known,", "lost,bad"] {
+        assert!(Cli::try_parse_from(["wingpv", "missing", "--status", bad]).is_err());
     }
 }
