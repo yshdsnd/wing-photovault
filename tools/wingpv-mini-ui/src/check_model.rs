@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use eframe::egui;
 use serde::Deserialize;
 use wing_photovault_core::platform::{detect_candidate_drives, DetectedDrive};
+
+use crate::runner::{build_cli_command, build_simple_args};
 
 /// Deserialized JSON output of `wingpv check --format json`.
 /// Keeps the UI strictly decoupled from SQLite (UI/Core separation invariant).
@@ -111,34 +112,12 @@ impl CheckFetcher {
 
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
-            let args = vec![
-                "--config".to_string(),
-                config_path.to_string_lossy().into_owned(),
-                "--format".to_string(),
-                "json".to_string(),
-                "check".to_string(),
-            ];
-
-            let mut cmd = Command::new(&bin_path);
-            cmd.arg(crate::CLI_PROTOCOL_ARG);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            if let Some(cfg_dir) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if cfg_dir.is_dir() {
-                    cmd.current_dir(cfg_dir);
-                }
-            }
+            let args = build_simple_args(&config_path, true, "check");
+            let work_dir = config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+            let mut cmd = build_cli_command(&bin_path, &args, work_dir);
             let outcome: Result<CheckReport, String> = cmd
-                .args(&args)
-                .env("NO_COLOR", "1")
-                .env("CLICOLOR", "0")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
                 .output()
                 .map_err(|err| {
                     format!(
