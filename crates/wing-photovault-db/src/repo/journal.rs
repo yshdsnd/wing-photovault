@@ -429,6 +429,80 @@ pub(crate) fn transition_journal_state_in_tx(
     Ok(())
 }
 
+/// Commit an open journal entry inside an existing write transaction.
+pub(super) fn commit_journal_in_tx(
+    tx: &Transaction<'_>,
+    id: i64,
+    actual_hash: Option<&str>,
+    now_ns: i64,
+) -> DbResult<()> {
+    transition_journal_state_in_tx(tx, id, JournalState::Committed, actual_hash, None, now_ns)
+}
+
+/// Mark a single `failed` journal entry as `resolved` inside an existing transaction,
+/// appending `resolve_note` to any existing `error_message`.
+pub(super) fn resolve_failed_journal_by_id_in_tx(
+    tx: &Transaction<'_>,
+    failed_id: i64,
+    resolve_note: &str,
+    now_ns: i64,
+) -> DbResult<usize> {
+    let updated = tx.execute(
+        "UPDATE journal_history
+         SET state = 'resolved',
+             error_message = CASE
+                 WHEN error_message IS NULL OR error_message = '' THEN ?1
+                 ELSE error_message || ' | ' || ?1
+             END,
+             updated_at = ?2
+         WHERE id = ?3 AND state = 'failed'",
+        params![resolve_note, now_ns, failed_id],
+    )?;
+    Ok(updated)
+}
+
+/// Mark `failed` journal entries matching `(src_storage_id, src_rel_path)` as `resolved`
+/// inside an existing transaction, optionally excluding a specific `journal_id`.
+pub(super) fn resolve_failed_journals_for_src_in_tx(
+    tx: &Transaction<'_>,
+    src_storage_id: &str,
+    src_rel_path: &str,
+    exclude_journal_id: Option<i64>,
+    resolve_note: &str,
+    now_ns: i64,
+) -> DbResult<usize> {
+    let updated = match exclude_journal_id {
+        Some(excluded_id) => tx.execute(
+            "UPDATE journal_history
+             SET state = 'resolved',
+                 error_message = CASE
+                     WHEN error_message IS NULL OR error_message = '' THEN ?1
+                     ELSE error_message || ' | ' || ?1
+                 END,
+                 updated_at = ?2
+             WHERE state = 'failed'
+               AND src_storage_id = ?3
+               AND src_rel_path = ?4
+               AND id != ?5",
+            params![resolve_note, now_ns, src_storage_id, src_rel_path, excluded_id],
+        )?,
+        None => tx.execute(
+            "UPDATE journal_history
+             SET state = 'resolved',
+                 error_message = CASE
+                     WHEN error_message IS NULL OR error_message = '' THEN ?1
+                     ELSE error_message || ' | ' || ?1
+                 END,
+                 updated_at = ?2
+             WHERE state = 'failed'
+               AND src_storage_id = ?3
+               AND src_rel_path = ?4",
+            params![resolve_note, now_ns, src_storage_id, src_rel_path],
+        )?,
+    };
+    Ok(updated)
+}
+
 impl Database {
     pub fn batch_update_journal_states(
         &mut self,
@@ -442,9 +516,7 @@ impl Database {
         tx.commit()?;
         Ok(updates.len())
     }
-}
 
-impl Database {
     /// Insert a new journal entry into `journal_history` and, if its initial state is open
     /// (`planned`, `copied`, `verified`), atomically insert the matching live FK row into
     /// `journal_pending` with the same `id` and resolved `storage_key`s.

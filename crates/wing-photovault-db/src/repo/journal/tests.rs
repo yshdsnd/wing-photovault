@@ -447,3 +447,80 @@ fn review_p2_terminal_transition_fails_closed_if_pending_row_missing_and_allows_
     assert_eq!(db.get_journal_entry(id_f1).unwrap().unwrap().state, "resolved");
     assert_eq!(db.get_journal_entry(id_f2).unwrap().unwrap().state, "ignored");
 }
+
+#[test]
+fn journal_builder_and_tx_resolution_helpers_preserve_fields_and_pending_consistency() {
+    let db = Database::open_in_memory().unwrap();
+    seed_host(&db, "pc-1");
+    let sk_hot = seed_storage(&db, "hot_1", "hot");
+    let _sk_bak = seed_storage(&db, "bak_1", "backup");
+    let a1 = db.create_asset(&CreateAssetInput::default()).unwrap();
+    let f1 = seed_file(&db, sk_hot, "b1111", "2026/b.jpg", a1.id);
+
+    let planned = JournalEntryInput::new("grp-b1", JournalOpType::Backup, JournalState::Planned)
+        .with_host("pc-1")
+        .with_asset_id(Some(a1.id))
+        .with_file_id(Some(f1))
+        .with_src(Some("hot_1".into()), Some("2026/b.jpg".into()))
+        .with_dst(Some("bak_1".into()), Some("2026/b.jpg".into()))
+        .with_expected_hash("blake3", Some("abcd".into()))
+        .with_byte_size(2048);
+
+    let failed_by_id = planned
+        .clone()
+        .with_dst(Some("bak_1".into()), Some("2026/b1.jpg".into()))
+        .finish_failed(None, Some("disk full".into()));
+    let failed_by_src = planned
+        .clone()
+        .with_dst(Some("bak_1".into()), Some("2026/b2.jpg".into()))
+        .finish_failed(None, None);
+    let committed_from_builder = planned
+        .clone()
+        .with_dst(Some("bak_1".into()), Some("2026/b3.jpg".into()))
+        .finish_committed(Some("abcd".into()));
+
+    let j_planned = db.insert_journal_entry(&planned).unwrap();
+    let j_failed_1 = db.insert_journal_entry(&failed_by_id).unwrap();
+    let j_failed_2 = db.insert_journal_entry(&failed_by_src).unwrap();
+    let j_committed = db.insert_journal_entry(&committed_from_builder).unwrap();
+
+    assert_eq!(db.count_pending_journal().unwrap(), 1);
+    assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
+    let committed_row = db.get_journal_entry(j_committed).unwrap().unwrap();
+    assert_eq!(committed_row.state, "committed");
+    assert_eq!(committed_row.actual_hash.as_deref(), Some("abcd"));
+    assert_eq!(committed_row.error_message, None);
+
+    // Commit planned entry and resolve failed entries inside a single transaction
+    let tx = Transaction::new_unchecked(db.conn(), TransactionBehavior::Immediate).unwrap();
+    let now = now_utc_ns().unwrap();
+    commit_journal_in_tx(&tx, j_planned, Some("abcd"), now).unwrap();
+    assert_eq!(
+        resolve_failed_journal_by_id_in_tx(&tx, j_failed_1, "fixed by id", now).unwrap(),
+        1
+    );
+    assert_eq!(
+        resolve_failed_journals_for_src_in_tx(
+            &tx,
+            "hot_1",
+            "2026/b.jpg",
+            Some(j_planned),
+            "fixed by src",
+            now,
+        )
+        .unwrap(),
+        1
+    );
+    tx.commit().unwrap();
+
+    assert_eq!(db.count_pending_journal().unwrap(), 0);
+    assert!(db.verify_journal_pending_consistency().unwrap().is_consistent());
+
+    let r1 = db.get_journal_entry(j_failed_1).unwrap().unwrap();
+    assert_eq!(r1.state, "resolved");
+    assert_eq!(r1.error_message.as_deref(), Some("disk full | fixed by id"));
+
+    let r2 = db.get_journal_entry(j_failed_2).unwrap().unwrap();
+    assert_eq!(r2.state, "resolved");
+    assert_eq!(r2.error_message.as_deref(), Some("fixed by src"));
+}

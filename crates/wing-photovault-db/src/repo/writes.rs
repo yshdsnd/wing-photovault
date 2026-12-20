@@ -51,14 +51,7 @@ impl Database {
             |r| r.get(0),
         )?;
         if let Some(jid) = journal_id {
-            journal::transition_journal_state_in_tx(
-                &tx,
-                jid,
-                JournalState::Committed,
-                None,
-                None,
-                now,
-            )?;
+            journal::commit_journal_in_tx(&tx, jid, None, now)?;
         }
         bump_catalog_generation(&tx)?;
         tx.commit()?;
@@ -110,48 +103,21 @@ impl Database {
             ],
         )?;
 
-        transition_journal_state_in_tx(
-            &tx,
-            journal_id,
-            JournalState::Committed,
-            Some(actual_hash),
-            None,
-            now,
-        )?;
+        journal::commit_journal_in_tx(&tx, journal_id, Some(actual_hash), now)?;
 
         let resolve_note =
             format!("resolved via resolve-conflict --mode use-backup (quarantine #{qrec_id})");
         if let Some(fid) = failed_journal_id {
-            tx.execute(
-                "UPDATE journal_history
-                 SET state = 'resolved',
-                     error_message = CASE
-                         WHEN error_message IS NULL OR error_message = '' THEN ?1
-                         ELSE error_message || ' | ' || ?1
-                     END,
-                     updated_at = ?2
-                 WHERE id = ?3 AND state = 'failed'",
-                params![resolve_note, now, fid],
-            )?;
+            journal::resolve_failed_journal_by_id_in_tx(&tx, fid, &resolve_note, now)?;
         }
         // Also close any matching failed backup/copy journal entries for this exact file
-        tx.execute(
-            "UPDATE journal_history
-             SET state = 'resolved',
-                 error_message = CASE
-                     WHEN error_message IS NULL OR error_message = '' THEN ?1
-                     ELSE error_message || ' | ' || ?1
-                 END,
-                 updated_at = ?2
-             WHERE state = 'failed'
-               AND src_storage_id = ?3
-               AND src_rel_path = ?4",
-            params![
-                resolve_note,
-                now,
-                quarantine_input.orig_storage_id,
-                quarantine_input.orig_rel_path
-            ],
+        journal::resolve_failed_journals_for_src_in_tx(
+            &tx,
+            &quarantine_input.orig_storage_id,
+            &quarantine_input.orig_rel_path,
+            None,
+            &resolve_note,
+            now,
         )?;
 
         bump_catalog_generation(&tx)?;
@@ -202,36 +168,20 @@ impl Database {
             params![new_rel_path, new_file_name, new_file_stem, now, file_id],
         )?;
 
-        transition_journal_state_in_tx(&tx, journal_id, JournalState::Committed, None, None, now)?;
+        journal::commit_journal_in_tx(&tx, journal_id, None, now)?;
 
         let resolve_note =
             format!("resolved via resolve-conflict --mode rename-src (renamed to {new_rel_path})");
         if let Some(fid) = failed_journal_id {
-            tx.execute(
-                "UPDATE journal_history
-                 SET state = 'resolved',
-                     error_message = CASE
-                         WHEN error_message IS NULL OR error_message = '' THEN ?1
-                         ELSE error_message || ' | ' || ?1
-                     END,
-                     updated_at = ?2
-                 WHERE id = ?3 AND state = 'failed'",
-                params![resolve_note, now, fid],
-            )?;
+            journal::resolve_failed_journal_by_id_in_tx(&tx, fid, &resolve_note, now)?;
         }
-        tx.execute(
-            "UPDATE journal_history
-             SET state = 'resolved',
-                 error_message = CASE
-                     WHEN error_message IS NULL OR error_message = '' THEN ?1
-                     ELSE error_message || ' | ' || ?1
-                 END,
-                 updated_at = ?2
-             WHERE state = 'failed'
-               AND src_storage_id = ?3
-               AND src_rel_path = ?4
-               AND id != ?5",
-            params![resolve_note, now, storage_id, old_rel_path, journal_id],
+        journal::resolve_failed_journals_for_src_in_tx(
+            &tx,
+            storage_id,
+            &old_rel_path,
+            Some(journal_id),
+            &resolve_note,
+            now,
         )?;
 
         bump_catalog_generation(&tx)?;
@@ -360,7 +310,7 @@ impl Database {
     pub fn commit_deleted_file(&mut self, file_id: i64, journal_id: i64) -> DbResult<(u64, u64)> {
         let tx = self.conn.transaction()?;
         let now = now_utc_ns()?;
-        transition_journal_state_in_tx(&tx, journal_id, JournalState::Committed, None, None, now)?;
+        journal::commit_journal_in_tx(&tx, journal_id, None, now)?;
         if tx.execute("DELETE FROM files WHERE id=?1", [file_id])? != 1 {
             return Err(DbError::InvalidInput("delete source changed".into()));
         }
@@ -384,7 +334,7 @@ impl Database {
             dst_storage_id,
             dst_rel_path,
         )?;
-        transition_journal_state_in_tx(&tx, journal_id, JournalState::Committed, None, None, now)?;
+        journal::commit_journal_in_tx(&tx, journal_id, None, now)?;
         let updated=tx.execute("UPDATE files SET presence='present',last_seen_at=?1,last_verified_at=?1,updated_at=?1 WHERE storage_key=?2 AND rel_path=?3 AND id<>?4 AND content_id=(SELECT content_id FROM files WHERE id=?4)",params![now,sk,dst_rel_path,file_id])?;
         if updated == 1 {
             tx.execute("DELETE FROM files WHERE id=?1", [file_id])?;

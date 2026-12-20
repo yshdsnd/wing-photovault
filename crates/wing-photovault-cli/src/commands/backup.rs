@@ -343,23 +343,10 @@ pub(crate) fn cmd_sync_backup(
                         report.skipped_identical += 1;
                     }
                     if !opts.dry_run {
-                        pending_journals.push(JournalEntryInput {
-                            op_group_id: op_group_id.clone(),
-                            op_type: JournalOpType::Backup,
-                            state: JournalState::Committed,
-                            host_id: Some(cfg.host.id.clone()),
-                            asset_id: cand.asset_id,
-                            file_id: Some(cand.file_id),
-                            src_storage_id: Some(cand.src_storage_id.clone()),
-                            src_rel_path: Some(cand.rel_path.clone()),
-                            dst_storage_id: Some(dst_storage.id.clone()),
-                            dst_rel_path: Some(cand.rel_path.clone()),
-                            expected_algo: Some(cand.hash_algo.as_str().to_string()),
-                            expected_hash: Some(cand.hash_hex.clone()),
-                            actual_hash: Some(cand.hash_hex.clone()),
-                            byte_size: Some(cand.byte_size as i64),
-                            error_message: None,
-                        });
+                        pending_journals.push(
+                            backup_sync_journal_base(&op_group_id, &cfg.host.id, &cand, &dst_storage.id)
+                                .finish_committed(Some(cand.hash_hex.clone())),
+                        );
                         let dst_role = if cand.role == "sidecar" {
                             FileRole::Sidecar
                         } else {
@@ -398,23 +385,10 @@ pub(crate) fn cmd_sync_backup(
                 CopyStatus::ConflictDifferentContent => {
                     report.conflicts += 1;
                     if !opts.dry_run {
-                        pending_journals.push(JournalEntryInput {
-                            op_group_id: op_group_id.clone(),
-                            op_type: JournalOpType::Backup,
-                            state: JournalState::Failed,
-                            host_id: Some(cfg.host.id.clone()),
-                            asset_id: cand.asset_id,
-                            file_id: Some(cand.file_id),
-                            src_storage_id: Some(cand.src_storage_id.clone()),
-                            src_rel_path: Some(cand.rel_path.clone()),
-                            dst_storage_id: Some(dst_storage.id.clone()),
-                            dst_rel_path: Some(cand.rel_path.clone()),
-                            expected_algo: Some(cand.hash_algo.as_str().to_string()),
-                            expected_hash: Some(cand.hash_hex.clone()),
-                            actual_hash: None,
-                            byte_size: Some(cand.byte_size as i64),
-                            error_message: copy_res.detail.clone(),
-                        });
+                        pending_journals.push(
+                            backup_sync_journal_base(&op_group_id, &cfg.host.id, &cand, &dst_storage.id)
+                                .finish_failed(None, copy_res.detail.clone()),
+                        );
                     }
                     report.items.push(SyncBackupItemResult {
                         src_storage_id: cand.src_storage_id,
@@ -427,23 +401,10 @@ pub(crate) fn cmd_sync_backup(
                 CopyStatus::MissingSource | CopyStatus::Failed => {
                     report.errors += 1;
                     if !opts.dry_run {
-                        pending_journals.push(JournalEntryInput {
-                            op_group_id: op_group_id.clone(),
-                            op_type: JournalOpType::Backup,
-                            state: JournalState::Failed,
-                            host_id: Some(cfg.host.id.clone()),
-                            asset_id: cand.asset_id,
-                            file_id: Some(cand.file_id),
-                            src_storage_id: Some(cand.src_storage_id.clone()),
-                            src_rel_path: Some(cand.rel_path.clone()),
-                            dst_storage_id: Some(dst_storage.id.clone()),
-                            dst_rel_path: Some(cand.rel_path.clone()),
-                            expected_algo: Some(cand.hash_algo.as_str().to_string()),
-                            expected_hash: Some(cand.hash_hex.clone()),
-                            actual_hash: None,
-                            byte_size: Some(cand.byte_size as i64),
-                            error_message: copy_res.detail.clone(),
-                        });
+                        pending_journals.push(
+                            backup_sync_journal_base(&op_group_id, &cfg.host.id, &cand, &dst_storage.id)
+                                .finish_failed(None, copy_res.detail.clone()),
+                        );
                     }
                     report.items.push(SyncBackupItemResult {
                         src_storage_id: cand.src_storage_id,
@@ -1076,23 +1037,22 @@ pub(crate) fn cmd_backup_restore(
         };
 
         let journal_id = if !args.dry_run {
-            Some(db.insert_journal_entry(&JournalEntryInput {
-                op_group_id: op_group_id.clone(),
-                op_type: JournalOpType::BackupRestore,
-                state: JournalState::Planned,
-                host_id: Some(cfg.host.id.clone()),
-                asset_id: cand.asset_id,
-                file_id: Some(cand.file_id),
-                src_storage_id: Some(backup_st.id.clone()),
-                src_rel_path: Some(cand.rel_path.clone()),
-                dst_storage_id: Some(dst_st.id.clone()),
-                dst_rel_path: Some(cand.rel_path.clone()),
-                expected_algo: Some(cand.hash_algo.as_str().to_string()),
-                expected_hash: Some(cand.hash_hex.clone()),
-                actual_hash: None,
-                byte_size: Some(cand.byte_size as i64),
-                error_message: None,
-            })?)
+            Some(
+                db.insert_journal_entry(
+                    &JournalEntryInput::new(
+                        op_group_id.clone(),
+                        JournalOpType::BackupRestore,
+                        JournalState::Planned,
+                    )
+                    .with_host(cfg.host.id.clone())
+                    .with_asset_id(cand.asset_id)
+                    .with_file_id(Some(cand.file_id))
+                    .with_src(Some(backup_st.id.clone()), Some(cand.rel_path.clone()))
+                    .with_dst(Some(dst_st.id.clone()), Some(cand.rel_path.clone()))
+                    .with_expected_hash(cand.hash_algo.as_str(), Some(cand.hash_hex.clone()))
+                    .with_byte_size(cand.byte_size),
+                )?,
+            )
         } else {
             None
         };
@@ -1241,6 +1201,25 @@ pub(crate) fn cmd_backup_restore(
         "backup restore incomplete"
     );
     Ok(())
+}
+
+fn backup_sync_journal_base(
+    op_group_id: &str,
+    host_id: &str,
+    cand: &wing_photovault_db::SyncBackupCandidateRow,
+    dst_storage_id: &str,
+) -> JournalEntryInput {
+    JournalEntryInput::new(op_group_id, JournalOpType::Backup, JournalState::Planned)
+        .with_host(host_id)
+        .with_asset_id(cand.asset_id)
+        .with_file_id(Some(cand.file_id))
+        .with_src(
+            Some(cand.src_storage_id.clone()),
+            Some(cand.rel_path.clone()),
+        )
+        .with_dst(Some(dst_storage_id.to_string()), Some(cand.rel_path.clone()))
+        .with_expected_hash(cand.hash_algo.as_str(), Some(cand.hash_hex.clone()))
+        .with_byte_size(cand.byte_size)
 }
 
 
