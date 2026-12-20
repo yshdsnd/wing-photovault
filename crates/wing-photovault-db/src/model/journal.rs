@@ -142,7 +142,7 @@ impl fmt::Display for JournalState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalEntryInput {
     pub op_group_id: String,
     pub op_type: JournalOpType,
@@ -159,6 +159,99 @@ pub struct JournalEntryInput {
     pub actual_hash: Option<String>,
     pub byte_size: Option<i64>,
     pub error_message: Option<String>,
+}
+
+impl JournalEntryInput {
+    /// Start building a journal entry with required group, operation type, and initial state.
+    pub fn new(
+        op_group_id: impl Into<String>,
+        op_type: JournalOpType,
+        state: JournalState,
+    ) -> Self {
+        Self {
+            op_group_id: op_group_id.into(),
+            op_type,
+            state,
+            host_id: None,
+            asset_id: None,
+            file_id: None,
+            src_storage_id: None,
+            src_rel_path: None,
+            dst_storage_id: None,
+            dst_rel_path: None,
+            expected_algo: None,
+            expected_hash: None,
+            actual_hash: None,
+            byte_size: None,
+            error_message: None,
+        }
+    }
+
+    pub fn with_host(mut self, host_id: impl Into<String>) -> Self {
+        self.host_id = Some(host_id.into());
+        self
+    }
+
+    pub fn with_asset_id(mut self, asset_id: Option<i64>) -> Self {
+        self.asset_id = asset_id;
+        self
+    }
+
+    pub fn with_file_id(mut self, file_id: Option<i64>) -> Self {
+        self.file_id = file_id;
+        self
+    }
+
+    pub fn with_src(mut self, storage_id: Option<String>, rel_path: Option<String>) -> Self {
+        self.src_storage_id = storage_id;
+        self.src_rel_path = rel_path;
+        self
+    }
+
+    pub fn with_dst(mut self, storage_id: Option<String>, rel_path: Option<String>) -> Self {
+        self.dst_storage_id = storage_id;
+        self.dst_rel_path = rel_path;
+        self
+    }
+
+    pub fn with_expected_hash(mut self, algo: impl Into<String>, hash: Option<String>) -> Self {
+        self.expected_algo = Some(algo.into());
+        self.expected_hash = hash;
+        self
+    }
+
+    pub fn with_actual_hash(mut self, hash: Option<String>) -> Self {
+        self.actual_hash = hash;
+        self
+    }
+
+    pub fn with_byte_size(mut self, byte_size: u64) -> Self {
+        self.byte_size = Some(byte_size as i64);
+        self
+    }
+
+    pub fn with_error(mut self, error_message: Option<String>) -> Self {
+        self.error_message = error_message;
+        self
+    }
+
+    pub fn finish_committed(mut self, actual_hash: Option<String>) -> Self {
+        self.state = JournalState::Committed;
+        self.actual_hash = actual_hash;
+        self.error_message = None;
+        self
+    }
+
+    pub fn finish_failed(
+        mut self,
+        actual_hash: Option<String>,
+        error_message: Option<String>,
+    ) -> Self {
+        self.state = JournalState::Failed;
+        self.actual_hash = actual_hash;
+        self.error_message = error_message;
+        self
+    }
 }
 
 /// Row read from `operation_journal`.

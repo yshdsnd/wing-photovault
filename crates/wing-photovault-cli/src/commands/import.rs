@@ -602,23 +602,19 @@ pub(crate) fn cmd_ingest(
                     report.copied += 1;
                     report.bytes_copied += copy_res.byte_size;
 
-                    journal_entries.push(JournalEntryInput {
-                        op_group_id: op_group_id.clone(),
-                        op_type: JournalOpType::Ingest,
-                        state: JournalState::Committed,
-                        host_id: Some(cfg.host.id.clone()),
-                        asset_id: None,
-                        file_id: None,
-                        src_storage_id: None,
-                        src_rel_path: Some(job.src_str.clone()),
-                        dst_storage_id: Some(dst_storage.id.clone()),
-                        dst_rel_path: Some(job.dst_rel_path.clone()),
-                        expected_algo: Some(cfg.hash.algorithm.as_str().to_string()),
-                        expected_hash: Some(final_hash_hex.clone()),
-                        actual_hash: Some(final_hash_hex.clone()),
-                        byte_size: Some(f.byte_size as i64),
-                        error_message: None,
-                    });
+                    journal_entries.push(
+                        import_journal_base(
+                            &op_group_id,
+                            &cfg.host.id,
+                            &job.src_str,
+                            &dst_storage.id,
+                            &job.dst_rel_path,
+                            cfg.hash.algorithm.as_str(),
+                            Some(final_hash_hex.clone()),
+                            f.byte_size,
+                        )
+                        .finish_committed(Some(final_hash_hex.clone())),
+                    );
 
                     let file_role = if job.is_sidecar {
                         FileRole::Sidecar
@@ -658,23 +654,19 @@ pub(crate) fn cmd_ingest(
                         .or(copy_res.hash_hex);
                     report.skipped_identical += 1;
                     if !opts.dry_run {
-                        journal_entries.push(JournalEntryInput {
-                            op_group_id: op_group_id.clone(),
-                            op_type: JournalOpType::Ingest,
-                            state: JournalState::Committed,
-                            host_id: Some(cfg.host.id.clone()),
-                            asset_id: None,
-                            file_id: None,
-                            src_storage_id: None,
-                            src_rel_path: Some(job.src_str.clone()),
-                            dst_storage_id: Some(dst_storage.id.clone()),
-                            dst_rel_path: Some(job.dst_rel_path.clone()),
-                            expected_algo: Some(cfg.hash.algorithm.as_str().to_string()),
-                            expected_hash: identical_hash.clone(),
-                            actual_hash: identical_hash,
-                            byte_size: Some(f.byte_size as i64),
-                            error_message: None,
-                        });
+                        journal_entries.push(
+                            import_journal_base(
+                                &op_group_id,
+                                &cfg.host.id,
+                                &job.src_str,
+                                &dst_storage.id,
+                                &job.dst_rel_path,
+                                cfg.hash.algorithm.as_str(),
+                                identical_hash.clone(),
+                                f.byte_size,
+                            )
+                            .finish_committed(identical_hash),
+                        );
                     }
                     report.items.push(IngestItemResult {
                         src_path: job.src_str,
@@ -687,23 +679,19 @@ pub(crate) fn cmd_ingest(
                 CopyStatus::ConflictDifferentContent => {
                     report.conflicts += 1;
                     if !opts.dry_run {
-                        journal_entries.push(JournalEntryInput {
-                            op_group_id: op_group_id.clone(),
-                            op_type: JournalOpType::Ingest,
-                            state: JournalState::Failed,
-                            host_id: Some(cfg.host.id.clone()),
-                            asset_id: None,
-                            file_id: None,
-                            src_storage_id: None,
-                            src_rel_path: Some(job.src_str.clone()),
-                            dst_storage_id: Some(dst_storage.id.clone()),
-                            dst_rel_path: Some(job.dst_rel_path.clone()),
-                            expected_algo: Some(cfg.hash.algorithm.as_str().to_string()),
-                            expected_hash: job.pre_hash.as_ref().map(|h| h.hash_hex.clone()),
-                            actual_hash: None,
-                            byte_size: Some(f.byte_size as i64),
-                            error_message: copy_res.detail.clone(),
-                        });
+                        journal_entries.push(
+                            import_journal_base(
+                                &op_group_id,
+                                &cfg.host.id,
+                                &job.src_str,
+                                &dst_storage.id,
+                                &job.dst_rel_path,
+                                cfg.hash.algorithm.as_str(),
+                                job.pre_hash.as_ref().map(|h| h.hash_hex.clone()),
+                                f.byte_size,
+                            )
+                            .finish_failed(None, copy_res.detail.clone()),
+                        );
                     }
                     report.items.push(IngestItemResult {
                         src_path: job.src_str,
@@ -716,23 +704,19 @@ pub(crate) fn cmd_ingest(
                 CopyStatus::MissingSource | CopyStatus::Failed => {
                     report.errors += 1;
                     if !opts.dry_run {
-                        journal_entries.push(JournalEntryInput {
-                            op_group_id: op_group_id.clone(),
-                            op_type: JournalOpType::Ingest,
-                            state: JournalState::Failed,
-                            host_id: Some(cfg.host.id.clone()),
-                            asset_id: None,
-                            file_id: None,
-                            src_storage_id: None,
-                            src_rel_path: Some(job.src_str.clone()),
-                            dst_storage_id: Some(dst_storage.id.clone()),
-                            dst_rel_path: Some(job.dst_rel_path.clone()),
-                            expected_algo: Some(cfg.hash.algorithm.as_str().to_string()),
-                            expected_hash: job.pre_hash.as_ref().map(|h| h.hash_hex.clone()),
-                            actual_hash: None,
-                            byte_size: Some(f.byte_size as i64),
-                            error_message: copy_res.detail.clone(),
-                        });
+                        journal_entries.push(
+                            import_journal_base(
+                                &op_group_id,
+                                &cfg.host.id,
+                                &job.src_str,
+                                &dst_storage.id,
+                                &job.dst_rel_path,
+                                cfg.hash.algorithm.as_str(),
+                                job.pre_hash.as_ref().map(|h| h.hash_hex.clone()),
+                                f.byte_size,
+                            )
+                            .finish_failed(None, copy_res.detail.clone()),
+                        );
                     }
                     report.items.push(IngestItemResult {
                         src_path: job.src_str,
@@ -915,4 +899,26 @@ pub(crate) fn cmd_import(
         );
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_journal_base(
+    op_group_id: &str,
+    host_id: &str,
+    src_str: &str,
+    dst_storage_id: &str,
+    dst_rel_path: &str,
+    expected_algo: &str,
+    expected_hash: Option<String>,
+    byte_size: u64,
+) -> JournalEntryInput {
+    JournalEntryInput::new(op_group_id, JournalOpType::Ingest, JournalState::Planned)
+        .with_host(host_id)
+        .with_src(None, Some(src_str.to_string()))
+        .with_dst(
+            Some(dst_storage_id.to_string()),
+            Some(dst_rel_path.to_string()),
+        )
+        .with_expected_hash(expected_algo, expected_hash)
+        .with_byte_size(byte_size)
 }
