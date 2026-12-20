@@ -111,7 +111,7 @@ fn seed_file(
         run_id,
     )
     .unwrap();
-    let sk = resolve_storage_key(&db.conn, storage_id).unwrap();
+    let sk = require_storage_key(&db.conn, storage_id).unwrap();
     let (fid, cid, aid): (i64, i64, i64) = db
         .conn
         .query_row(
@@ -2339,7 +2339,7 @@ fn rereview_p1_scan_move_backup_ingest_reject_retained_paths_and_shadowed_held_f
     fs::rename(&stashed_held, hot_root.join("held/a.jpg")).unwrap();
 
     // 4. Backup into a path reserved by `retained` on backup storage MUST be rejected too!
-    let sk_bak = resolve_storage_key(&db.conn, "bak_1").unwrap();
+    let sk_bak = require_storage_key(&db.conn, "bak_1").unwrap();
     db.conn
         .execute(
             "INSERT INTO retention_history (

@@ -1795,3 +1795,23 @@ fn pairing_preserves_all_files_and_contents_across_reruns() {
     assert_eq!(rows[0].asset_id, rows[1].asset_id);
     assert_eq!(db.pair_raw_jpeg_assets(&hot.id).unwrap().pairs_merged, 0);
 }
+
+#[test]
+fn directory_like_pattern_matches_literal_special_characters() {
+    let conn = Connection::open_in_memory().unwrap();
+    let matches = |prefix: &str, path: &str| {
+        conn.query_row(
+            r"SELECT ?1 LIKE ?2 ESCAPE '\'",
+            params![path, escape_like_prefix_dir(prefix)],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    let prefix = normalize_path_prefix(r"photos\100%_raw");
+    assert!(matches(&prefix, "photos/100%_raw/a.jpg"));
+    assert!(!matches(&prefix, "photos/1000_raw/a.jpg"));
+    assert!(!matches(&prefix, "photos/100%Xraw/a.jpg"));
+    assert!(!matches(&prefix, "photos/100%_raw2/a.jpg"));
+    assert!(matches(r"a\b", r"a\b/file"));
+    assert!(!matches(r"a\b", "ab/file"));
+}

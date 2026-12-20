@@ -1108,3 +1108,30 @@ fn rereview2_aba_retire_and_path_roundtrip_discard_stale_probe_across_two_connec
         }
     );
 }
+
+#[test]
+fn storage_key_lookup_preserves_missing_id_and_transaction_semantics() {
+    let db = Database::open_in_memory().unwrap();
+    assert_eq!(db.resolve_storage_key("new").unwrap(), None);
+    assert!(matches!(
+        lookup_storage_key(&db.conn, "new"),
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    ));
+    assert!(matches!(
+        require_storage_key(&db.conn, "new"),
+        Err(DbError::InvalidInput(msg)) if msg == "unknown storage 'new'"
+    ));
+
+    let tx = db.conn.unchecked_transaction().unwrap();
+    tx.execute(
+        "INSERT INTO storage_config(id,media_type,tier,created_at,updated_at,retired)
+         VALUES('new','ssd','hot',1,1,0)",
+        [],
+    )
+    .unwrap();
+    let key = tx.last_insert_rowid();
+    assert_eq!(require_storage_key(&tx, "new").unwrap(), key);
+    assert_eq!(db.resolve_storage_key("new").unwrap(), Some(key));
+    tx.rollback().unwrap();
+    assert_eq!(db.resolve_storage_key("new").unwrap(), None);
+}

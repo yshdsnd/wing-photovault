@@ -22,11 +22,7 @@ pub(super) fn begin(
     last: Option<bool>,
     expires: Option<i64>,
 ) -> DbResult<i64> {
-    let sk: i64 = tx.query_row(
-        "SELECT storage_key FROM storage_config WHERE id=?1",
-        [&x.orig_storage_id],
-        |r| r.get(0),
-    )?;
+    let sk = storage::lookup_storage_key(tx, &x.orig_storage_id)?;
     let root:String=tx.query_row("SELECT root_path FROM storage_mounts WHERE storage_key=?1 AND (?2 IS NULL OR host_id=?2) GROUP BY storage_key HAVING count(*)=1",params![sk,host],|r|r.get(0))?;
     let held = Path::new(&x.quarantine_path)
         .strip_prefix(&root)

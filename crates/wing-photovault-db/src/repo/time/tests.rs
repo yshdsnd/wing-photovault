@@ -393,3 +393,14 @@ fn review_item3_leap_second_60_rejected_for_rfc3339_and_not_rolled_over_in_captu
         assert_eq!(ts.to_utc_ns().unwrap(), None);
     }
 }
+
+#[test]
+fn utc_clock_conversion_rejects_out_of_range_instead_of_wrapping() {
+    for ns in [i64::MIN, 0, i64::MAX] {
+        assert_eq!(utc_ns(DateTime::from_timestamp_nanos(ns)).unwrap(), ns);
+    }
+    for year in [1600, 2300] {
+        let timestamp = Utc.with_ymd_and_hms(year, 1, 1, 0, 0, 0).unwrap();
+        assert!(matches!(utc_ns(timestamp), Err(DbError::InvalidInput(_))));
+    }
+}
