@@ -269,6 +269,17 @@ pub(crate) fn validate_cli_date_range(from: Option<&str>, to: Option<&str>) -> R
     Ok(())
 }
 
+pub(crate) fn resolve_cli_date_range(
+    date: Option<&str>,
+    since: Option<&str>,
+    until: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
+    let from_date = since.or(date).map(normalize_cli_date_from).transpose()?;
+    let to_date = until.or(date).map(normalize_cli_date_to).transpose()?;
+    validate_cli_date_range(from_date.as_deref(), to_date.as_deref())?;
+    Ok((from_date, to_date))
+}
+
 /// Parse a relative duration (`10m`, `24h`, `7d`, `60s`) or local/RFC3339 date/time
 /// (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, RFC3339) into an RFC3339 UTC string
 /// suitable for comparing against `files.created_at` / `files.updated_at`.
