@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use uuid::Uuid;
 use wing_photovault_core::config::StorageConfig;
