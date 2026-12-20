@@ -49,3 +49,20 @@ fn parses_wingpv_check_json_payload() {
     assert_eq!(report.recommendations[0].command, "wingpv backup");
     assert_eq!(human_bytes(report.unbacked_bytes), "40.00 GiB");
 }
+
+#[test]
+fn human_bytes_preserves_units_and_rounding() {
+    for (bytes, expected) in [
+        (0, "0 B"),
+        (1_000, "1000 B"),
+        (1_023, "1023 B"),
+        (1_024, "1.0 KiB"),
+        (1_536, "1.5 KiB"),
+        (1_048_575, "1024.0 KiB"),
+        (1 << 20, "1.0 MiB"),
+        (1 << 30, "1.00 GiB"),
+        (1 << 40, "1.00 TiB"),
+    ] {
+        assert_eq!(human_bytes(bytes), expected, "{bytes}");
+    }
+}

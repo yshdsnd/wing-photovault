@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 
+use crate::svg::escape_xml;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CoverageSvgMetric {
     /// Width proportional to unique content (file) count (default for photo management).
@@ -59,21 +61,7 @@ pub struct CoverageSvgInput {
     pub segments: Vec<CoverageSvgSegment>,
 }
 
-fn escape_xml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
+// Coverage reports use powers of 1024 with KB–TB labels and two decimals.
 fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut val = bytes as f64;

@@ -13,5 +13,6 @@ pub mod metadata;
 pub mod model;
 pub mod platform;
 pub mod scanner;
+mod svg;
 pub mod timeline_svg;
 pub mod volume;

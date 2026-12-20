@@ -425,7 +425,7 @@ pub(crate) fn parse_hash_algo_str(raw: &str) -> HashAlgorithm {
     }
 }
 
-
+// CLI output uses decimal KB–TB with two decimals, unlike the Mini UI.
 pub(crate) fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut val = bytes as f64;
