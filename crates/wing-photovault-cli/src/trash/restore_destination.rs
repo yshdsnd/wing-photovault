@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::safe_join_rel_path;
-use wing_photovault_db::{Database, VaultRestoreDest};
+use wing_photovault_db::{Database, RestoreCommitMode, VaultRestoreDest};
 
 use crate::common::fmt_vault_path;
 use crate::storage_guard::{
@@ -42,6 +42,42 @@ impl ResolvedRestoreDest {
         match &self.vault_target {
             Some((st, rel)) => fmt_vault_path(st, rel),
             None => self.abs_path.display().to_string(),
+        }
+    }
+
+    pub(crate) fn detail_note(&self) -> Option<String> {
+        if !self.is_alternate_dest {
+            return None;
+        }
+        let mut note = format!("-> {}", self.display_label());
+        if self.vault_target.is_none() {
+            note.push_str(" (external)");
+        }
+        if self.conflict_renamed {
+            note.push_str(" (renamed on conflict)");
+        }
+        Some(note)
+    }
+
+    pub(crate) fn journal_dst_fields(&self) -> (Option<String>, Option<String>) {
+        match &self.vault_target {
+            Some((st_id, rel)) => (Some(st_id.clone()), Some(rel.clone())),
+            None => (None, Some(self.abs_path.to_string_lossy().into_owned())),
+        }
+    }
+
+    pub(crate) fn commit_mode(&self, byte_size: i64) -> RestoreCommitMode {
+        if !self.is_alternate_dest {
+            RestoreCommitMode::Original
+        } else if let Some((dst_st, dst_rel)) = &self.vault_target {
+            RestoreCommitMode::VaultPath(build_vault_restore_dest(
+                dst_st,
+                dst_rel,
+                &self.abs_path,
+                byte_size,
+            ))
+        } else {
+            RestoreCommitMode::External
         }
     }
 }
