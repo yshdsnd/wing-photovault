@@ -17,7 +17,7 @@ pub use model::{
     GearHistoryReport, GearTimelineRow, JournalEntryInput, JournalFilter, JournalOpType,
     JournalRow, JournalState, LensAliasChange, MoveCandidateRow, MoveFolderSummary,
     NormalizeLensesReport, PairReport, PruneMissingFilter, PruneMissingReport,
-    QuarantineRecordInput, QuarantineRecordRow, RestoreCommitMode, ScanRunSummary,
+    QuarantineRecordInput, QuarantineRecordRow, RestoreCommitMode, Relocation, ScanRunSummary,
     SeedBenchmarkReport, SidecarConflict, SidecarLinkReport, StatsFilter, StatsReport,
     StatusReport, StorageCoverageReport, StorageCoverageSegment, StorageCoverageStorage,
     StorageStatsRow, SyncBackupCandidateRow, TrashRecordInput, TrashRecordRow, TrashSummary,

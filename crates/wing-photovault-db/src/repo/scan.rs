@@ -7,6 +7,7 @@ mod batch;
 mod ingest;
 mod pairing;
 mod runs;
+mod relocation;
 
 pub use batch::UpsertBatchReport;
 pub use ingest::{IngestFileOutcome, IngestFileRequest};

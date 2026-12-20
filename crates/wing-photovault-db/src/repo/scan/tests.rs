@@ -1172,3 +1172,5 @@ fn scanned_candidates_keep_query_order_and_conflict_sides() {
         }
     }
 }
+
+mod external;

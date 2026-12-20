@@ -34,7 +34,13 @@ fn historical_quarantine_protects_missing_rows_and_display_does_not_grant_access
     );
     for dry_run in [true, false] {
         let report = db
-            .prune_missing(&PruneMissingFilter::default(), dry_run)
+            .prune_missing(
+                &PruneMissingFilter {
+                    include_unverified: true,
+                    ..Default::default()
+                },
+                dry_run,
+            )
             .unwrap();
         assert_eq!((report.matched_files, report.skipped_quarantined), (1, 1));
         assert_eq!(report.deleted_files, u64::from(!dry_run));

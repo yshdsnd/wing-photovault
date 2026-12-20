@@ -355,6 +355,10 @@ pub(crate) enum Commands {
         #[arg(long)]
         prune: bool,
 
+        /// Also prune records without a recently observed copy (never bypass retention or pending operations)
+        #[arg(long, requires = "prune")]
+        include_unverified: bool,
+
         /// Maximum number of rows to display (list mode, default 50) or prune (prune mode, default unlimited; `0` = unlimited)
         #[arg(long)]
         limit: Option<usize>,

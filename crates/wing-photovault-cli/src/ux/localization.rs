@@ -449,6 +449,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("missing", "path_contains", UiLang::Ja) => Some("相対パスの部分一致・ワイルドカード（`*`/`?`、先頭 `/` でルート前方一致、大文字小文字無視）"),
         ("missing", "path_regex", UiLang::Ja) => Some("相対パスの正規表現フィルタ（既定で大文字小文字無視、`(?-i)` で区別可、別名 `--path-rx`）"),
         ("missing", "list", UiLang::Ja) => Some("`presence = 'missing'` レコード一覧を表示（既定の読み取り専用動作）"),
+        ("missing", "include_unverified", UiLang::Ja) => Some("別コピーの確認が不十分な行も対象にする（保管履歴・処理中の保護は維持）"),
         ("missing", "prune", UiLang::Ja) => Some("確認済みの不要な `missing` レコードを DB から安全削除（実ファイル非操作）"),
         ("missing", "limit", UiLang::Ja) => Some("一覧表示の最大件数（既定 50）または `--prune` 時の最大削除件数（既定無制限、`0` で無制限）"),
         ("missing", "dry_run", UiLang::Ja) => Some("`--prune` 時に DB を変更せず対象レコードのみプレビュー"),

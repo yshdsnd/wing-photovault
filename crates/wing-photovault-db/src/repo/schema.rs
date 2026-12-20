@@ -212,6 +212,14 @@ fn snapshot_schema(conn: &Connection) -> DbResult<SchemaSnapshot> {
     })
 }
 
+// Disposable scan evidence. Existing catalogs acquire it on a complete scan.
+// Validate its exact DDL whenever present, including the cascading file reference.
+pub(crate) const IDENTITY_CACHE: &str = "CREATE TABLE IF NOT EXISTS scan_identity (
+ file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+ host TEXT NOT NULL, token TEXT, content_id INTEGER NOT NULL,
+ verified INTEGER NOT NULL, rel_path TEXT NOT NULL, storage_key INTEGER NOT NULL
+) STRICT";
+
 fn expected_schema() -> &'static SchemaSnapshot {
     static EXPECTED: OnceLock<SchemaSnapshot> = OnceLock::new();
     EXPECTED.get_or_init(|| {
@@ -219,6 +227,8 @@ fn expected_schema() -> &'static SchemaSnapshot {
             .expect("failed to open in-memory SQLite for reference DDL");
         conn.execute_batch(SCHEMA_SQL)
             .expect("canonical crates/wing-photovault-db/src/schema.sql must execute cleanly");
+        conn.execute_batch(IDENTITY_CACHE)
+            .expect("scan identity cache DDL");
         snapshot_schema(&conn).expect("failed to snapshot canonical schema")
     })
 }
@@ -302,7 +312,8 @@ pub(crate) fn validate_schema(conn: &Connection) -> DbResult<()> {
                 )));
             }
             return Err(DbError::UnsupportedSchema(
-                "unsupported database schema (user_version=0 is not a supported catalog)".to_string(),
+                "unsupported database schema (user_version=0 is not a supported catalog)"
+                    .to_string(),
             ));
         }
         1001..=1003 => {
@@ -330,7 +341,7 @@ pub(crate) fn validate_schema(conn: &Connection) -> DbResult<()> {
     }
 
     for name in expected.tables.keys() {
-        if !actual.tables.contains_key(name) {
+        if name != "scan_identity" && !actual.tables.contains_key(name) {
             return Err(DbError::UnsupportedSchema(format!(
                 "missing required table '{name}'"
             )));
@@ -344,6 +355,9 @@ pub(crate) fn validate_schema(conn: &Connection) -> DbResult<()> {
         }
     }
     for (name, exp_tbl) in &expected.tables {
+        if name == "scan_identity" && !actual.tables.contains_key(name) {
+            continue;
+        }
         let act_tbl = &actual.tables[name];
         if act_tbl.columns != exp_tbl.columns {
             return Err(DbError::UnsupportedSchema(format!(

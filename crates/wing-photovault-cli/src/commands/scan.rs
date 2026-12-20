@@ -546,7 +546,11 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                 IdentityRequirement::AllowUnregistered, storage.sealed, false,
             )?;
             anyhow::ensure!(live.root_path.as_ref() == Some(&storage.root), "mount changed during scan");
-            summary.files_missing = db.mark_unseen_as_missing(&storage.id, &cfg.host.id, scan_run_id)?;
+            (summary.files_missing, summary.relocations) =
+                db.reconcile_scan(&storage.id, &cfg.host.id, scan_run_id, &storage.root)?;
+            let moved = summary.relocations.iter().filter(|r| r.reconciled).count() as u64;
+            summary.files_added = summary.files_added.saturating_sub(moved);
+            summary.files_updated += moved;
         }
         let needs_post_sweep =
             mode == "full" || summary.files_added > 0 || summary.files_updated > 0;
@@ -619,6 +623,9 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             }
             OutputFormat::Text => {
                 for s in &summaries {
+                    for item in &s.relocations {
+                        println!("[{}] {} -> {} ({})", if item.reconciled {"reconciled"} else {"candidate"}, item.old_path,item.new_path,item.evidence);
+                    }
                     println!(
                         "[{}] mode={} scanned={} added={} updated={} skipped={} missing={} paired={} hashed={} errors={}",
                         s.storage_id,

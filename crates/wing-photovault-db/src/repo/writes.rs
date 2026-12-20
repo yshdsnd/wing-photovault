@@ -222,90 +222,129 @@ impl Database {
             bind_values.push(pat.trim().to_string().into());
         }
 
-        // Like v10, keep every quarantine reference, including those moved
-        // to trash and later deleted. Only active trash rows protect a file.
-        let skipped_sql = format!(
-            "SELECT COUNT(*) FROM files f {where_clause}
-             AND (
-                EXISTS (SELECT 1 FROM retention_history h WHERE h.source_file=f.id AND (h.kind='quarantine' OR h.outcome IS NULL))
-                OR EXISTS (SELECT 1 FROM journal_pending p WHERE p.file_id=f.id)
-             )"
-        );
-        let skipped_quarantined: i64 = self.conn.query_row(
-            &skipped_sql,
-            rusqlite::params_from_iter(bind_values.clone()),
-            |r| r.get(0),
-        )?;
-
-        let select_sql = format!(
-            "SELECT f.id, (SELECT id FROM storage_config WHERE storage_key=f.storage_key), f.rel_path
-             FROM files f {where_clause}
-             AND NOT EXISTS (SELECT 1 FROM retention_history h WHERE h.source_file=f.id AND (h.kind='quarantine' OR h.outcome IS NULL))
-             AND NOT EXISTS (SELECT 1 FROM journal_pending p WHERE p.file_id=f.id)
-             ORDER BY (SELECT id FROM storage_config WHERE storage_key=f.storage_key) ASC, f.rel_path ASC"
-        );
-        let delete_cap = filter.max_delete.filter(|&n| n > 0).unwrap_or(usize::MAX);
-        let sample_cap = filter.sample_limit.unwrap_or(usize::MAX).min(delete_cap);
-        let mut matched_files: u64 = 0;
-        let mut eligible_ids: Vec<i64> = Vec::new();
-        let mut sample_paths: Vec<String> = Vec::new();
+        // Reserve the writer before evaluating protection and replacement evidence.
+        // Preview uses the same queries in a single read snapshot.
+        let tx = self.conn.transaction_with_behavior(if dry_run {
+            rusqlite::TransactionBehavior::Deferred
+        } else {
+            rusqlite::TransactionBehavior::Immediate
+        })?;
+        let now = now_utc_ns()?;
+        let cutoff = now - 30 * 86_400_000_000_000_i64;
+        let mut report = PruneMissingReport {
+            dry_run,
+            ..Default::default()
+        };
+        let cap = filter.max_delete.filter(|&n| n > 0).unwrap_or(usize::MAX);
+        let samples = filter.sample_limit.unwrap_or(usize::MAX);
+        let mut ids = Vec::new();
         {
-            let mut stmt = self.conn.prepare(&select_sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (file_id, storage_id, rel_path) = row?;
-                matched_files += 1;
-                if eligible_ids.len() < delete_cap {
-                    eligible_ids.push(file_id);
+            let mut stmt = tx.prepare(&format!(
+                "SELECT f.id,s.id,f.rel_path,f.storage_key,f.content_id,f.byte_size,
+                    EXISTS(SELECT 1 FROM retention_history h WHERE h.source_file=f.id
+                           AND (h.kind='quarantine' OR h.outcome IS NULL))
+                    OR EXISTS(SELECT 1 FROM journal_pending p WHERE p.file_id=f.id)
+                 FROM files f JOIN storage_config s USING(storage_key) {where_clause}
+                 ORDER BY s.id,f.rel_path"
+            ))?;
+            let mut copies = tx.prepare(
+                "SELECT s.id,g.rel_path,g.storage_key,s.tier='backup' OR g.role='backup',
+                    coalesce(g.presence='present' AND s.retired=0 AND p.state='online'
+                    AND length(trim(s.volume_id))>0 AND trim(s.volume_id)=p.detected_id
+                    AND p.checked_at BETWEEN ?3 AND ?4
+                    AND g.last_seen_at BETWEEN ?3 AND ?4 AND g.last_verified_at BETWEEN 1 AND ?4
+                    AND g.byte_size=?2 AND c.byte_size=?2
+                    AND c.hash_algo IN ('blake3','sha256') AND length(c.hash_hex)=64
+                    AND c.hash_hex NOT GLOB '*[^0-9a-fA-F]*'
+                    AND NOT EXISTS(SELECT 1 FROM journal_pending j WHERE j.file_id=g.id),0)
+                 FROM files g JOIN storage_config s USING(storage_key)
+                 JOIN contents c ON c.id=g.content_id
+                 LEFT JOIN mount_probe p ON p.storage_key=g.storage_key AND p.host_id=?5
+                 WHERE g.content_id=?1 AND g.presence IN ('present','unconfirmed')
+                 AND g.role NOT IN ('deleted','trashed','quarantined')
+                 ORDER BY s.id,g.rel_path",
+            )?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(bind_values))?;
+            while let Some(row) = rows.next()? {
+                report.total_missing += 1;
+                let id: i64 = row.get(0)?;
+                let sk: i64 = row.get(3)?;
+                let mut sample = MissingSample {
+                    path: format!("{}:/{}", row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                    ..Default::default()
+                };
+                let mut matches = copies.query(params![
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    cutoff,
+                    now,
+                    self.host
+                ])?;
+                while let Some(copy) = matches.next()? {
+                    let slot = if !copy.get::<_, bool>(4)? {
+                        &mut sample.offline_or_unverified
+                    } else if copy.get::<_, bool>(3)? {
+                        &mut sample.backup
+                    } else if copy.get::<_, i64>(2)? == sk {
+                        &mut sample.same_storage
+                    } else {
+                        &mut sample.other_storage
+                    };
+                    if slot.is_none() {
+                        *slot = Some(format!(
+                            "{}:/{}",
+                            copy.get::<_, String>(0)?,
+                            copy.get::<_, String>(1)?
+                        ));
+                    }
                 }
-                if sample_paths.len() < sample_cap {
-                    let trimmed = rel_path.replace('\\', "/");
-                    let clean = trimmed.trim_start_matches('/');
-                    sample_paths.push(format!("{storage_id}:/{clean}"));
+                let known = sample.same_storage.is_some()
+                    || sample.other_storage.is_some()
+                    || sample.backup.is_some();
+                if known {
+                    report.known_copy += 1;
+                } else if sample.offline_or_unverified.is_some() {
+                    report.unverified_only += 1;
+                } else {
+                    report.no_copy += 1;
+                }
+                if row.get::<_, bool>(6)? {
+                    report.skipped_quarantined += 1;
+                    sample.protection = Some("retention/pending".into());
+                } else if !known && !filter.include_unverified {
+                    report.protected_by_copy_policy += 1;
+                    sample.protection = Some("no verified copy".into());
+                } else {
+                    report.matched_files += 1;
+                    if ids.len() < cap {
+                        ids.push(id);
+                        sample.selected = true;
+                        if report.sample_paths.len() < samples {
+                            report.sample_paths.push(sample.path.clone());
+                        }
+                    }
+                }
+                if report.samples.len() < samples {
+                    report.samples.push(sample);
+                } else if filter.max_delete.is_some() && sample.selected {
+                    // A protected row must not hide the actual target of --limit 1.
+                    if let Some(slot) = report.samples.iter_mut().rev().find(|s| !s.selected) {
+                        *slot = sample;
+                    }
                 }
             }
         }
-
-        if dry_run || eligible_ids.is_empty() {
-            return Ok(PruneMissingReport {
-                dry_run,
-                matched_files,
-                skipped_quarantined: skipped_quarantined.max(0) as u64,
-                deleted_files: 0,
-                deleted_orphan_assets: 0,
-                deleted_orphan_contents: 0,
-                sample_paths,
-            });
-        }
-
-        let tx = self.conn.transaction()?;
-        let mut deleted_files = 0;
-        for id in eligible_ids {
-            deleted_files += tx.execute(
-                "DELETE FROM files WHERE id=?1 AND presence='missing'
-            AND NOT EXISTS(SELECT 1 FROM retention_history WHERE source_file=?1 AND (kind='quarantine' OR outcome IS NULL))
-            AND NOT EXISTS(SELECT 1 FROM journal_pending WHERE file_id=?1)",
-                [id],
-            )? as u64;
-        }
-        if deleted_files > 0 {
+        report.selected = ids.len() as u64;
+        if !dry_run && !ids.is_empty() {
+            for id in ids {
+                report.deleted_files += tx
+                    .execute("DELETE FROM files WHERE id=?1 AND presence='missing'", [id])?
+                    as u64;
+            }
             bump_catalog_generation(&tx)?;
         }
         tx.commit()?;
-        Ok(PruneMissingReport {
-            dry_run,
-            matched_files,
-            skipped_quarantined: skipped_quarantined as u64,
-            deleted_files,
-            sample_paths,
-            ..Default::default()
-        })
+        Ok(report)
     }
     pub fn commit_deleted_file(&mut self, file_id: i64, journal_id: i64) -> DbResult<(u64, u64)> {
         let tx = self.conn.transaction()?;

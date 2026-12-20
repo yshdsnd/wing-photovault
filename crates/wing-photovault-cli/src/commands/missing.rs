@@ -13,6 +13,7 @@ pub(crate) fn cmd_prune_missing(
     path_prefix: Option<String>,
     path_contains: Option<String>,
     path_regex: Option<String>,
+    include_unverified: bool,
     max_delete: Option<usize>,
     sample_limit: Option<usize>,
     dry_run: bool,
@@ -30,6 +31,7 @@ pub(crate) fn cmd_prune_missing(
             path_prefix,
             path_contains,
             path_regex,
+            include_unverified,
             max_delete,
             sample_limit,
         },
@@ -48,62 +50,58 @@ pub(crate) fn cmd_prune_missing(
         }
         OutputFormat::Text => {
             let mut pager = ui::Pager::new();
-            if list_mode {
-                pager.line(format!(
-                    "{}: {} {}",
-                    ui::header("Missing file records"),
-                    ui::accent(&report.matched_files.to_string()),
-                    ui::dim(&format!("(skipped_quarantined={})", report.skipped_quarantined))
-                ))?;
-            } else if report.dry_run {
-                pager.line(format!(
-                    "{} Matched {} missing file record(s) eligible to prune {}",
-                    ui::badge("dry-run"),
-                    ui::accent(&report.matched_files.to_string()),
-                    ui::dim(&format!("(skipped_quarantined={})", report.skipped_quarantined))
-                ))?;
+            let label = if dry_run && !list_mode {
+                "[dry-run] Missing"
             } else {
-                pager.line(format!(
-                    "{} {} missing file record(s)",
-                    ui::ok("Pruned"),
-                    ui::accent(&report.deleted_files.to_string()),
-                ))?;
-                pager.line(ui::dim(&format!(
-                    "  orphan assets removed={}  orphan contents removed={}  skipped_quarantined={}",
-                    report.deleted_orphan_assets,
-                    report.deleted_orphan_contents,
-                    report.skipped_quarantined
-                )))?;
-            }
-            if !report.sample_paths.is_empty() {
-                let heading = if list_mode || report.dry_run {
-                    "Sample matching paths:"
-                } else {
-                    "Sample pruned paths:"
-                };
-                pager.line(ui::section(heading))?;
-                for p in &report.sample_paths {
-                    if !pager.line(format!("  - {}", ui::path(p)))? {
-                        return Ok(());
+                "Missing"
+            };
+            pager.line(format!(
+                "{label}: {}  known copy={}  offline/unverified only={}  no known copy={}",
+                report.total_missing, report.known_copy, report.unverified_only, report.no_copy
+            ))?;
+            pager.line(format!(
+                "Eligible={}  selected={}  protected (copy policy)={}  retention/pending={}  {}={}",
+                report.matched_files,
+                report.selected,
+                report.protected_by_copy_policy,
+                report.skipped_quarantined,
+                ui::ok("pruned"),
+                report.deleted_files
+            ))?;
+            pager.line("Based on catalog observations. Current availability may differ.")?;
+            for row in &report.samples {
+                let status = row.protection.as_deref().unwrap_or(if row.selected {
+                    if dry_run {
+                        "eligible"
+                    } else {
+                        "pruned"
                     }
-                }
-                if (report.sample_paths.len() as u64) < report.matched_files
-                    && !pager.line(ui::dim(&format!(
-                        "  ... and {} more",
-                        report.matched_files - report.sample_paths.len() as u64
-                    )))?
-                {
+                } else {
+                    "over limit"
+                });
+                if !pager.line(format!("  {} [{status}]", ui::path(&row.path)))? {
                     return Ok(());
                 }
+                for (kind, path) in [
+                    ("same", &row.same_storage),
+                    ("other", &row.other_storage),
+                    ("backup", &row.backup),
+                    ("offline/unverified", &row.offline_or_unverified),
+                ] {
+                    if let Some(path) = path {
+                        if !pager.line(format!("    {kind}: {}", ui::path(path)))? {
+                            return Ok(());
+                        }
+                    }
+                }
             }
-            if list_mode && report.matched_files > 0 {
-                pager.line(ui::dim(
-                    "\nTip: Run `wingpv missing --prune -n` to preview pruning, or `wingpv missing --prune` to remove these catalog entries (never touches disk).",
+            if report.samples.len() < report.total_missing as usize {
+                pager.line(format!(
+                    "  ... {} more (use missing --list --limit 0 to list all)",
+                    report.total_missing - report.samples.len() as u64
                 ))?;
             }
         }
     }
     Ok(())
 }
-
-
