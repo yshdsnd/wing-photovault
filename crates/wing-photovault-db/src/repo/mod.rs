@@ -1,5 +1,6 @@
 //! Catalog queries and operations.
 pub(crate) mod assets;
+pub(crate) mod file_ops;
 pub(crate) mod journal;
 pub(crate) mod metadata;
 pub(crate) mod query;

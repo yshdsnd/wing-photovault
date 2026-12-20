@@ -36,7 +36,7 @@ use crate::repo::storage::{
     IdentityRequirement, StoragePolicy,
 };
 use crate::repo::time::now_utc_ns;
-use crate::repo::transfer::split_rel_path_parts;
+use crate::repo::file_ops::split_rel_path_parts;
 use crate::database::{Database, FileIdentity};
 
 /// Outcome of inspecting a single physical path on a live-probed storage mount.
