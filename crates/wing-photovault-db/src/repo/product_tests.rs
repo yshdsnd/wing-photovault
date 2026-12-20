@@ -1,4 +1,5 @@
 use super::*;
+use rusqlite::Connection;
 use std::path::PathBuf;
 use wing_photovault_core::model::{AccessMode, BackupMode, FileRole, MediaType, StorageTier};
 
