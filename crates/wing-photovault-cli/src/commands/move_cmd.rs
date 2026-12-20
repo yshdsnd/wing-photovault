@@ -19,7 +19,6 @@ use serde::Serialize;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::model::StorageTier;
 use wing_photovault_core::platform::available_disk_bytes;
-use wing_photovault_db::Database;
 
 use crate::cli::*;
 use crate::common::*;
@@ -95,7 +94,7 @@ pub(crate) fn cmd_move_cascade(
     }
 
     let plan = {
-        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let db = catalog::preview(cfg)?;
         plan_cascade_move(
             cfg,
             &db,
@@ -166,7 +165,7 @@ pub(crate) fn cmd_move_cascade(
             }
         }
     } else if args.dry_run {
-        println!("{}", serde_json::to_string_pretty(&plan)?);
+        crate::common::print_json(&plan)?;
     }
 
     if plan.archive_shortfall_bytes > 0 {
@@ -242,7 +241,7 @@ pub(crate) fn cmd_move_cascade(
             .find(|s| s.id == st.from_storage_id)
             .with_context(|| format!("source storage '{}' not found", st.from_storage_id))?;
         let step_plan = {
-            let db_ro = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+            let db_ro = catalog::preview(cfg)?;
             plan_from_cascade_step(&db_ro, src_st, st, args.allow_unbacked, args.include_pinned)?
         };
         let _ = execute_move_plan(
@@ -410,7 +409,7 @@ pub(crate) fn cmd_move_dispatch(
             }
         });
         if args.src_target.is_none() || src_tier_opt.is_some() {
-            let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+            let db = catalog::preview(&cfg)?;
             let mut target_storages: Vec<&StorageConfig> = cfg
                 .storages
                 .iter()
@@ -486,11 +485,9 @@ pub(crate) fn cmd_move_dispatch(
             };
 
             match format {
-                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputFormat::Json => crate::common::print_json(&report)?,
                 OutputFormat::Jsonl => {
-                    for s in &report.storages {
-                        println!("{}", serde_json::to_string(s)?);
-                    }
+                    crate::common::print_json_lines(&report.storages)?;
                 }
                 OutputFormat::Text => {
                     println!("Tier Distribution (Hot / Warm / Archive):");
@@ -721,7 +718,7 @@ pub(crate) fn cmd_move_dispatch(
         .collect();
 
     {
-        let db_ro = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let db_ro = catalog::preview(&cfg)?;
         for (src_st, path_prefix) in source_entries {
             let resolved_dst_tier: Option<StorageTier> = if let Some(steps) = args.demote {
                 match demote_target_tier(src_st.tier, steps) {
@@ -881,7 +878,7 @@ pub(crate) fn cmd_move_dispatch(
             total_errors: collected_reports.iter().map(|r| r.errors).sum(),
             batches: collected_reports,
         };
-        println!("{}", serde_json::to_string_pretty(&multi)?);
+        crate::common::print_json(&multi)?;
     }
     Ok(())
 }
@@ -944,7 +941,7 @@ pub(crate) fn execute_move_internal(
     };
 
     if opts.list_folders {
-        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let db = catalog::preview(&cfg)?;
         let folders = list_move_folders(&db, &src_storage.id, &selection)?;
         print_move_folders(&src_storage.id, &folders, format)?;
         return Ok(MoveReport {
@@ -999,7 +996,7 @@ pub(crate) fn execute_move_internal(
     }
 
     let plan = {
-        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let db = catalog::preview(&cfg)?;
         for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
             verify_storage_volume(&db, st, label)?;
         }

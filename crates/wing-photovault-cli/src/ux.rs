@@ -18,7 +18,7 @@ use wing_photovault_core::platform::{
 use wing_photovault_db::{Database, JournalFilter};
 
 use crate::cli::OutputFormat;
-use crate::common::{human_bytes, load_config_or_default, start_spinner};
+use crate::common::{catalog, human_bytes, load_config_or_default, start_spinner};
 
 // ============================================================================
 // Localized CLI help & --help-expert support
@@ -1398,11 +1398,11 @@ pub fn cmd_check(
             );
         }
     }
-    let db = Database::open_read_only(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = catalog::read_only(&cfg)?;
     let report = build_check_report_with_options(&cfg, &db, no_cache, quiet, lang)?;
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Json => crate::common::print_json(&report)?,
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&report)?),
         OutputFormat::Text => {
             if lang == UiLang::Ja {

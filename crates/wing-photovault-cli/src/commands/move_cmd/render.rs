@@ -67,11 +67,9 @@ pub(crate) fn print_move_folders(
     format: OutputFormat,
 ) -> Result<()> {
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(folders)?),
+        OutputFormat::Json => crate::common::print_json(folders)?,
         OutputFormat::Jsonl => {
-            for f in folders {
-                println!("{}", serde_json::to_string(f)?);
-            }
+            crate::common::print_json_lines(folders)?;
         }
         OutputFormat::Text => {
             let total_bytes: u64 = folders.iter().map(|f| f.bytes).sum();
@@ -115,12 +113,8 @@ pub(crate) fn print_move_folders(
 
 pub(crate) fn print_move_report(report: &MoveReport, format: OutputFormat) -> Result<()> {
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(report)?),
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
-        }
+        OutputFormat::Json => crate::common::print_json(report)?,
+        OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
         OutputFormat::Text => {
             let mut pager = ui::Pager::new();
             let prefix = if report.dry_run {

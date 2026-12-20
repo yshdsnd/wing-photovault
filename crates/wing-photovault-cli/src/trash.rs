@@ -22,16 +22,16 @@ use chrono::Utc;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::safe_join_rel_path;
-use wing_photovault_core::model::{current_host_os, StorageTier};
+use wing_photovault_core::model::StorageTier;
 use wing_photovault_core::platform::TRASH_DIR_NAME;
 use crate::storage_guard::{ensure_storage_online, verify_storage_volume};
 use wing_photovault_db::{
-    Database, JournalEntryInput, JournalOpType, JournalState, RestoreCommitMode, TrashRecordInput,
+    JournalEntryInput, JournalOpType, JournalState, RestoreCommitMode, TrashRecordInput,
 };
 
 use crate::cli::{OutputFormat, TrashArgs};
 use crate::common::{
-    fmt_vault_path, human_bytes, parse_hash_algo_str, refresh_summaries_with_spinner,
+    catalog, fmt_vault_path, human_bytes, parse_hash_algo_str, refresh_summaries_with_spinner,
     resolve_storage_and_path_target,
 };
 use crate::{ui, ux};
@@ -114,7 +114,7 @@ fn cmd_trash_list(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = catalog::preview(&cfg)?;
     let now = Utc::now().to_rfc3339();
     let summary = db.trash_summary(&now)?;
     let items = db.list_trash_for_display(
@@ -132,12 +132,8 @@ fn cmd_trash_list(
     };
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
-        }
+        OutputFormat::Json => crate::common::print_json(&report)?,
+        OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
         OutputFormat::Text => {
             if report.items.is_empty() {
                 if expired_only {
@@ -251,13 +247,7 @@ fn cmd_trash_put(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
 
-    let mut db = if args.dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, args.dry_run)?;
 
     let candidates = db.resolve_delete_candidates(
         &args.file_ids,
@@ -438,8 +428,7 @@ fn cmd_trash_put(
             if blocked_last_copy {
                 report.skipped += 1;
             } else {
-                report.would_apply += 1;
-                report.total_bytes += sz;
+                report.count_applied_or_planned(sz);
             }
             report.items.push(TrashActionItemResult {
                 trash_record_id: None,
@@ -602,8 +591,7 @@ fn cmd_trash_put(
                     Some(jid),
                 )?;
                 let sz = item.cand.byte_size.max(0) as u64;
-                report.succeeded += 1;
-                report.total_bytes += sz;
+                report.count_applied_or_planned(sz);
                 report.items.push(TrashActionItemResult {
                     trash_record_id: Some(tid),
                     quarantine_record_id: None,
@@ -666,13 +654,7 @@ fn cmd_trash_restore(
         .map(|raw| parse_restore_to_spec(raw, &cfg))
         .transpose()?;
 
-    let mut db = if dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, dry_run)?;
 
     let now = Utc::now().to_rfc3339();
     let targets = if all {
@@ -827,8 +809,7 @@ fn cmd_trash_restore(
                 true,
             ) {
                 Ok(_) => {
-                    report.would_apply += 1;
-                    report.total_bytes += sz;
+                    report.count_applied_or_planned(sz);
                     report.items.push(TrashActionItemResult {
                         trash_record_id: Some(rec.id),
                         quarantine_record_id: None,
@@ -904,8 +885,7 @@ fn cmd_trash_restore(
                     RestoreCommitMode::External
                 };
                 let restored_fid = db.commit_trash_restore_ex(rec.id, &commit_mode, Some(jid))?;
-                report.succeeded += 1;
-                report.total_bytes += sz;
+                report.count_applied_or_planned(sz);
                 report.items.push(TrashActionItemResult {
                     trash_record_id: Some(rec.id),
                     quarantine_record_id: None,
@@ -964,13 +944,7 @@ fn cmd_trash_purge(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
 
-    let mut db = if dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, dry_run)?;
 
     let now = Utc::now().to_rfc3339();
     let targets = if let Some(spec) = delete_spec {
@@ -1061,8 +1035,7 @@ fn cmd_trash_purge(
         pb.inc(1);
         let sz = rec.byte_size.max(0) as u64;
         if dry_run {
-            report.would_apply += 1;
-            report.total_bytes += sz;
+            report.count_applied_or_planned(sz);
             report.items.push(TrashActionItemResult {
                 trash_record_id: Some(rec.id),
                 quarantine_record_id: None,
@@ -1129,8 +1102,7 @@ fn cmd_trash_purge(
         match remove_res {
             Ok(()) => {
                 let (oa, oc) = db.commit_trash_permanent_delete(rec.id, Some(jid))?;
-                report.succeeded += 1;
-                report.total_bytes += sz;
+                report.count_applied_or_planned(sz);
                 report.deleted_orphan_assets += oa;
                 report.deleted_orphan_contents += oc;
                 report.items.push(TrashActionItemResult {

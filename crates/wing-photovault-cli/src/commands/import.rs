@@ -21,7 +21,7 @@ use wing_photovault_core::ingest::{
 };
 use wing_photovault_core::metadata::MetadataSession;
 use wing_photovault_core::model::{
-    current_host_os, is_sidecar_extension, AccessMode, BackupMode, FileRole,
+    is_sidecar_extension, AccessMode, BackupMode, FileRole,
     MediaType, StorageStatus, StorageTier,
 };
 use wing_photovault_core::scanner::{discover_storage_files, DiscoveredFile};
@@ -29,7 +29,7 @@ use crate::storage_guard::{
     check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
 };
 use wing_photovault_db::{
-    Database, JournalEntryInput, JournalOpType, JournalState, ScanRunSummary, UpsertFileInput,
+    JournalEntryInput, JournalOpType, JournalState, ScanRunSummary, UpsertFileInput,
 };
 
 pub(crate) struct IngestOpts<'a> {
@@ -110,16 +110,10 @@ pub(crate) fn cmd_ingest(
     check_storage_policy(dst_storage, StoragePolicy::ManagedWrite, "destination")?;
     ensure_storage_online(dst_storage, "destination")?;
 
-    let db = if opts.dry_run {
-        if !cfg.general.db_path.exists() {
-            anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
-        }
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    if opts.dry_run && !cfg.general.db_path.exists() {
+        anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
+    }
+    let db = catalog::preview_or_register_host(&cfg, opts.dry_run)?;
 
     // Enforce volume_id identity on destination storage if configured/recorded
     verify_storage_volume(&db, dst_storage, "destination")?;
@@ -808,13 +802,9 @@ pub(crate) fn cmd_ingest(
     if opts.emit_output {
         match format {
             OutputFormat::Json => {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                crate::common::print_json(&report)?;
             }
-            OutputFormat::Jsonl => {
-                for item in &report.items {
-                    println!("{}", serde_json::to_string(item)?);
-                }
-            }
+            OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
             OutputFormat::Text => {
                 let prefix = if report.dry_run { "[dry-run] " } else { "" };
                 println!(

@@ -15,13 +15,13 @@ use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::metadata::MetadataSession;
 use wing_photovault_core::model::{
-    current_host_os, is_sidecar_extension, FileRole, ScanManifestRecord, StorageStatus,
+    is_sidecar_extension, FileRole, ScanManifestRecord, StorageStatus,
 };
 use wing_photovault_core::scanner::{walk_storage_files, DiscoveredFile};
 use crate::storage_guard::resolve_expected_volume_id;
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
-    Database, ScanRunSummary, UpsertFileInput,
+    ScanRunSummary, UpsertFileInput,
 };
 
 pub(crate) struct PauseGate {
@@ -101,8 +101,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
     let config_bytes = std::fs::read(config_path)?;
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
-    let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-    db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
+    let db = catalog::open_and_register_host(&cfg)?;
     let allowed_exts = cfg.normalized_extensions();
 
     let targets: Vec<&StorageConfig> = cfg
@@ -614,11 +613,9 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
 
     if !export_jsonl {
         match format {
-            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&summaries)?),
+            OutputFormat::Json => crate::common::print_json(&summaries)?,
             OutputFormat::Jsonl => {
-                for s in &summaries {
-                    println!("{}", serde_json::to_string(s)?);
-                }
+                crate::common::print_json_lines(&summaries)?;
             }
             OutputFormat::Text => {
                 for s in &summaries {

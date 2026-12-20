@@ -135,7 +135,7 @@ pub(crate) fn cmd_benchmark(
 
     match format {
         OutputFormat::Json | OutputFormat::Jsonl => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::common::print_json(&report)?;
         }
         OutputFormat::Text => {
             println!("Benchmark target : {}", report.path);
@@ -328,7 +328,7 @@ pub(crate) fn cmd_benchmark_db_scale(target_files: usize, format: OutputFormat) 
 
     match format {
         OutputFormat::Json | OutputFormat::Jsonl => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::common::print_json(&report)?;
         }
         OutputFormat::Text => {
             println!("DB Scale Benchmark (temporary synthetic SQLite WAL DB):");

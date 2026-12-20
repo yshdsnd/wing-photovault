@@ -19,7 +19,7 @@ use wing_photovault_core::diagnose::{
 };
 use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::model::{
-    current_host_os, is_sidecar_extension, BackupMode, HashAlgorithm, StorageTier,
+    is_sidecar_extension, BackupMode, HashAlgorithm, StorageTier,
 };
 use wing_photovault_core::platform::{
     QUARANTINE_DIR_NAME, TRASH_DIR_NAME,
@@ -455,7 +455,7 @@ pub(crate) fn cmd_conflict(
         if !cfg.general.db_path.exists() {
             anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
         }
-        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let db = catalog::preview(&cfg)?;
         let managed_ids: Vec<&str> = match src_st.as_deref() {
             Some(s) => vec![s],
             None => managed_non_backup_storage_ids(&cfg),
@@ -543,7 +543,7 @@ pub(crate) fn cmd_conflict_list(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = catalog::preview(&cfg)?;
     let managed_ids: Vec<&str> = match storage_filter {
         Some(s) => vec![s],
         None => managed_non_backup_storage_ids(&cfg),
@@ -720,12 +720,8 @@ pub(crate) fn cmd_conflict_list(
     };
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
-        }
+        OutputFormat::Json => crate::common::print_json(&report)?,
+        OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
         OutputFormat::Text => {
             let mut pager = ui::Pager::new();
             if report.total_conflicts == 0 {
@@ -946,13 +942,7 @@ pub(crate) fn cmd_conflict_remove_src(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
 
-    let mut db = if args.dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, args.dry_run)?;
 
     let managed_ids: Vec<&str> = match storage_filter {
         Some(s) => vec![s],
@@ -1303,12 +1293,8 @@ pub(crate) fn cmd_conflict_remove_src(
     }
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
-        }
+        OutputFormat::Json => crate::common::print_json(&report)?,
+        OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
         OutputFormat::Text => {
             let prefix = if report.dry_run { "[dry-run] " } else { "" };
             println!(
@@ -1619,11 +1605,7 @@ pub(crate) fn cmd_resolve_conflict(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
 
-    let mut db = if args.dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    };
+    let mut db = catalog::preview_or_open(&cfg, args.dry_run)?;
 
     // 1. Resolve target (src_storage, src_rel_path, dst_storage, dst_rel_path, failed_journal_id)
     let (src_storage_id, src_rel_path, dst_storage_id, dst_rel_path, failed_journal_id) =
@@ -1972,7 +1954,7 @@ pub(crate) fn print_resolve_conflict_report(
     format: OutputFormat,
 ) -> Result<()> {
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(report)?),
+        OutputFormat::Json => crate::common::print_json(report)?,
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(report)?),
         OutputFormat::Text => {
             let prefix = if report.dry_run { "[dry-run] " } else { "" };
@@ -2147,11 +2129,7 @@ pub(crate) fn cmd_resolve_conflict_batch(
         }
     };
 
-    let mut db = if args.dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    };
+    let mut db = catalog::preview_or_open(&cfg, args.dry_run)?;
     verify_storage_volume(&db, src_storage, "source")?;
     verify_storage_volume(&db, dst_storage, "backup")?;
 
@@ -2451,12 +2429,8 @@ pub(crate) fn print_resolve_conflict_batch_report(
     format: OutputFormat,
 ) -> Result<()> {
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(report)?),
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
-        }
+        OutputFormat::Json => crate::common::print_json(report)?,
+        OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
         OutputFormat::Text => {
             let prefix = if report.dry_run { "[dry-run] " } else { "" };
             let pfx_note = report
