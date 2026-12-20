@@ -5,7 +5,7 @@ use crate::repo::{
         close_retention_event_in_tx, ensure_path_not_reserved_by_retained,
         insert_retention_and_entity_in_tx,
     },
-    transfer::parse_hash_algo,
+    file_ops::parse_hash_algo,
     RetentionHistoryRow, RetentionKind as Kind, RetentionOutcome as Outcome,
 };
 use rusqlite::Transaction;

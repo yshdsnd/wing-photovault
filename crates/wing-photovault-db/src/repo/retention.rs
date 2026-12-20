@@ -26,25 +26,26 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
-use uuid::Uuid;
 use wing_photovault_core::model::HashAlgorithm;
 
 use crate::error::{DbError, DbResult};
 use crate::model::{JournalEntryInput, JournalOpType, JournalState};
 use crate::repo::assets::bump_catalog_generation;
-use crate::repo::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
+use crate::repo::file_ops::{
+    check_free_space, hash_file_with_algo, is_same_physical_file, make_owned_tmp_name,
+    make_tmp_rel_path, parse_hash_algo, publish_tmp_exclusively, split_rel_path_parts,
+    stream_copy_to_tmp, ExpectedMount, OwnedTmpFile, PublishOutcome,
+};
+use crate::repo::journal::{
+    ensure_journal_verified_pending_in_tx, record_commit_error_preserving_verified_pending,
+    transition_journal_state_in_tx,
+};
 use crate::repo::metadata::recompute_asset_metadata_in_tx;
 use crate::repo::storage::{
     ensure_path_contained_in_root, require_storage_key, validate_safe_rel_path, IdentityMatchState,
     IdentityRequirement, StoragePolicy,
 };
 use crate::repo::time::now_utc_ns;
-use crate::repo::transfer::{
-    check_free_space, hash_file_with_algo, is_same_physical_file, make_tmp_rel_path,
-    parse_hash_algo, publish_tmp_exclusively, record_commit_error_preserving_verified_pending,
-    split_rel_path_parts, stream_copy_to_tmp, ExpectedMount, OwnedTmpFile,
-    PublishOutcome,
-};
 use crate::Database;
 
 // ---------------------------------------------------------------------------
@@ -1817,7 +1818,7 @@ impl Database {
             }
             ensure_path_contained_in_root(&root, req.held_rel_path, false)?;
 
-            let tmp_name = format!(".wingpv-tmp-{}-{}", journal_id, Uuid::now_v7());
+            let tmp_name = make_owned_tmp_name(journal_id);
             let tmp_rel_path = make_tmp_rel_path(req.held_rel_path, &tmp_name);
             let tmp_path = ensure_path_contained_in_root(&root, &tmp_rel_path, false)?;
             let copy_out = stream_copy_to_tmp(&src_path, &tmp_path, hooks.force_tmp_identity_none);
@@ -2297,7 +2298,7 @@ impl Database {
             }
             ensure_path_contained_in_root(&root, req.new_trash_held_rel_path, false)?;
 
-            let tmp_name = format!(".wingpv-tmp-{}-{}", journal_id, Uuid::now_v7());
+            let tmp_name = make_owned_tmp_name(journal_id);
             let tmp_rel_path = make_tmp_rel_path(req.new_trash_held_rel_path, &tmp_name);
             let tmp_path = ensure_path_contained_in_root(&root, &tmp_rel_path, false)?;
             let copy_out =
@@ -3258,7 +3259,7 @@ impl Database {
             }
             ensure_path_contained_in_root(&dst_root, &dst_rel_path, false)?;
 
-            let tmp_name = format!(".wingpv-tmp-{}-{}", journal_id, Uuid::now_v7());
+            let tmp_name = make_owned_tmp_name(journal_id);
             let tmp_rel_path = make_tmp_rel_path(&dst_rel_path, &tmp_name);
             let tmp_path = ensure_path_contained_in_root(&dst_root, &tmp_rel_path, false)?;
             let copy_out =

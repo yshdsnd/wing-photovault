@@ -429,6 +429,27 @@ pub(crate) fn transition_journal_state_in_tx(
     Ok(())
 }
 
+/// Record a DB-commit error message on a `verified` journal entry WITHOUT transitioning it out of
+/// `verified` or deleting its `journal_pending` reference, so recovery (`D10b`) and migration
+/// gates (`D11b`) continue tracking the incomplete operation after source removal.
+pub(crate) fn record_commit_error_preserving_verified_pending(
+    conn: &rusqlite::Connection,
+    journal_id: i64,
+    actual_hash: Option<&str>,
+    error_message: &str,
+) {
+    if let Ok(now) = now_utc_ns() {
+        let _ = conn.execute(
+            "UPDATE journal_history
+             SET actual_hash = COALESCE(?1, actual_hash),
+                 error_message = ?2,
+                 updated_at = ?3
+             WHERE id = ?4 AND state = 'verified'",
+            params![actual_hash, error_message, now, journal_id],
+        );
+    }
+}
+
 /// Commit an open journal entry inside an existing write transaction.
 pub(super) fn commit_journal_in_tx(
     tx: &Transaction<'_>,
