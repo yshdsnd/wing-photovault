@@ -1007,3 +1007,161 @@ fn rereview2_p1_stale_scan_touch_and_upsert_rejected_so_latest_scan_never_marks_
     assert_eq!(marked, 0);
     assert_eq!(db.scan_file_count("hot_1").unwrap(), 1);
 }
+
+#[test]
+fn scan_and_reextraction_preserve_raw_json_and_roll_back_invalid_metadata() {
+    let db = Database::open_in_memory().unwrap();
+    seed_storage(&db, "src", "hot", "managed");
+    let run = db.start_scan_run("src", "full").unwrap();
+    let item = |stem: &str, meta| {
+        file_input(
+            "src",
+            &format!("{stem}.jpg"),
+            &format!("{stem}.jpg"),
+            stem,
+            ".jpg",
+            MediaKind::Image,
+            "jpeg",
+            FileRole::Original,
+            stem,
+            128,
+            Some(meta),
+        )
+    };
+    let raw = r#"{"camera":"A"}"#;
+    let original = ExtractedMetadata {
+        extractor: "native".into(),
+        camera_model: Some("A".into()),
+        raw_json: Some(raw.into()),
+        ..Default::default()
+    };
+    db.upsert_scanned_batch(&[item("first", original.clone())], run)
+        .unwrap();
+    let (id, asset): (i64, i64) = db
+        .conn()
+        .query_row(
+            "SELECT content_id, asset_id FROM files WHERE rel_path='first.jpg'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let state = || {
+        db.conn()
+            .query_row(
+                "SELECT m.camera_model, m.raw_json, a.camera_model FROM content_metadata m
+         JOIN assets a ON a.id=?1 WHERE m.content_id=?2",
+                params![asset, id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(state(), (Some("A".into()), raw.into(), Some("A".into())));
+    let generation = db.catalog_generation().unwrap();
+    let update = ExtractedMetadata {
+        extractor: "updated".into(),
+        ..Default::default()
+    };
+    let report = db.upsert_content_metadata(id, &update).unwrap().unwrap();
+    assert_eq!(report.new_catalog_generation, generation + 1);
+    assert_eq!(db.get_chosen_content(asset).unwrap(), Some(id));
+    assert_eq!(state(), (None, raw.into(), None));
+
+    let bad = ExtractedMetadata {
+        extractor: " ".into(),
+        ..Default::default()
+    };
+    assert!(db.upsert_content_metadata(id, &bad).is_err());
+    assert!(db
+        .upsert_scanned_batch(&[item("first", original), item("bad", bad)], run)
+        .is_err());
+    assert_eq!(state(), (None, raw.into(), None));
+    assert_eq!(db.catalog_generation().unwrap(), generation + 1);
+    assert_eq!(
+        db.conn()
+            .query_row("SELECT COUNT(*) FROM contents", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn scanned_candidates_keep_query_order_and_conflict_sides() {
+    let db = Database::open_in_memory().unwrap();
+    for (storage, tier) in [("src", "hot"), ("dst", "backup")] {
+        seed_storage(&db, storage, tier, "managed");
+        let run = db.start_scan_run(storage, "full").unwrap();
+        let files = ["z", "a"].map(|stem| {
+            let name = format!("{stem}.jpg");
+            file_input(
+                storage,
+                &name,
+                &name,
+                stem,
+                ".jpg",
+                MediaKind::Image,
+                "jpeg",
+                FileRole::Original,
+                &format!("{storage}-{stem}"),
+                128,
+                None,
+            )
+        });
+        db.upsert_scanned_batch(&files, run).unwrap();
+    }
+    let sync = db
+        .select_sync_backup_candidates_filtered(
+            "dst",
+            "dst",
+            Some("src"),
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let restore = db
+        .select_backup_restore_candidates_filtered("dst", None, None, None, None, None, false, None)
+        .unwrap();
+    assert_eq!(
+        sync.iter().map(|x| x.hash_hex.as_str()).collect::<Vec<_>>(),
+        ["src-z", "src-a"]
+    );
+    assert_eq!(
+        restore
+            .iter()
+            .map(|x| x.hash_hex.as_str())
+            .collect::<Vec<_>>(),
+        ["dst-a", "dst-z"]
+    );
+    for row in sync.iter().chain(&restore) {
+        assert_eq!(row.byte_size, 128);
+        assert_eq!(row.ctime_ns, None);
+        assert_eq!(row.partial_hash, None);
+        assert_eq!(row.media_kind, MediaKind::Image);
+    }
+    for pairs in [
+        db.list_all_managed_conflicts(&["src"], None).unwrap(),
+        db.list_same_path_conflicts("src", "dst", None).unwrap(),
+    ] {
+        assert_eq!(pairs.len(), 2);
+        for ((src, dst), name) in pairs.iter().zip(["a.jpg", "z.jpg"]) {
+            for (side, storage) in [(src, "src"), (dst, "dst")] {
+                let detail = db.get_file_conflict_detail(storage, name).unwrap().unwrap();
+                assert_eq!(side.storage_id, storage);
+                assert_eq!(side.rel_path, name);
+                assert_eq!(
+                    serde_json::to_value(side).unwrap(),
+                    serde_json::to_value(detail).unwrap()
+                );
+            }
+        }
+    }
+}

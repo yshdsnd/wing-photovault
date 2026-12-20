@@ -1,5 +1,73 @@
 use super::*;
 
+fn backup_candidate_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncBackupCandidateRow> {
+    let mk_str: String = r.get(12)?;
+    let media_kind = match mk_str.as_str() {
+        "image" => MediaKind::Image,
+        "raw" => MediaKind::Raw,
+        "video" => MediaKind::Video,
+        _ => MediaKind::Other,
+    };
+    let algo_str: String = r.get(15)?;
+    let hash_algo = match algo_str.as_str() {
+        "sha256" => HashAlgorithm::Sha256,
+        _ => HashAlgorithm::Blake3,
+    };
+    Ok(SyncBackupCandidateRow {
+        file_id: r.get(0)?,
+        asset_id: r.get(1)?,
+        content_id: r.get(2)?,
+        src_storage_id: r.get(3)?,
+        src_tier: r.get(4)?,
+        rel_path: r.get(5)?,
+        file_name: r.get(6)?,
+        file_stem: r.get(7)?,
+        ext: r.get(8)?,
+        byte_size: r.get::<_, i64>(9)?.max(0) as u64,
+        mtime_ns: r.get(10)?,
+        ctime_ns: r.get(11)?,
+        media_kind,
+        format: r.get(13)?,
+        role: r.get(14)?,
+        hash_algo,
+        hash_hex: r.get(16)?,
+        partial_hash: r.get(17)?,
+    })
+}
+
+fn conflict_detail_from_row(
+    r: &rusqlite::Row<'_>,
+    start: usize,
+) -> rusqlite::Result<ConflictFileDetail> {
+    Ok(ConflictFileDetail {
+        file_id: r.get(start)?,
+        asset_id: r.get(start + 1)?,
+        content_id: r.get(start + 2)?,
+        storage_id: r.get(start + 3)?,
+        rel_path: r.get(start + 4)?,
+        role: r.get(start + 5)?,
+        presence: r.get(start + 6)?,
+        byte_size: r.get(start + 7)?,
+        mtime_ns: r.get(start + 8)?,
+        hash_algo: r.get(start + 9)?,
+        hash_hex: r.get(start + 10)?,
+        width: r.get(start + 11)?,
+        height: r.get(start + 12)?,
+        captured_at: r.get(start + 13)?,
+        camera_model: r.get(start + 14)?,
+    })
+}
+
+fn conflict_pair_from_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(ConflictFileDetail, ConflictFileDetail)> {
+    // The two projections contain the same 15 columns, source first.
+    Ok((
+        conflict_detail_from_row(r, 0)?,
+        conflict_detail_from_row(r, 15)?,
+    ))
+}
+
 impl Database {
     #[allow(clippy::too_many_arguments)]
     pub fn select_sync_backup_candidates_filtered(
@@ -87,40 +155,7 @@ impl Database {
         );
 
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
-            let mk_str: String = r.get(12)?;
-            let media_kind = match mk_str.as_str() {
-                "image" => MediaKind::Image,
-                "raw" => MediaKind::Raw,
-                "video" => MediaKind::Video,
-                _ => MediaKind::Other,
-            };
-            let algo_str: String = r.get(15)?;
-            let hash_algo = match algo_str.as_str() {
-                "sha256" => HashAlgorithm::Sha256,
-                _ => HashAlgorithm::Blake3,
-            };
-            Ok(SyncBackupCandidateRow {
-                file_id: r.get(0)?,
-                asset_id: r.get(1)?,
-                content_id: r.get(2)?,
-                src_storage_id: r.get(3)?,
-                src_tier: r.get(4)?,
-                rel_path: r.get(5)?,
-                file_name: r.get(6)?,
-                file_stem: r.get(7)?,
-                ext: r.get(8)?,
-                byte_size: r.get::<_, i64>(9)?.max(0) as u64,
-                mtime_ns: r.get(10)?,
-                ctime_ns: r.get(11)?,
-                media_kind,
-                format: r.get(13)?,
-                role: r.get(14)?,
-                hash_algo,
-                hash_hex: r.get(16)?,
-                partial_hash: r.get(17)?,
-            })
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), backup_candidate_from_row)?;
 
         let mut seen_contents: HashSet<i64> = HashSet::new();
         let mut out = Vec::new();
@@ -200,40 +235,7 @@ impl Database {
         }
 
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
-            let mk_str: String = r.get(12)?;
-            let media_kind = match mk_str.as_str() {
-                "image" => MediaKind::Image,
-                "raw" => MediaKind::Raw,
-                "video" => MediaKind::Video,
-                _ => MediaKind::Other,
-            };
-            let algo_str: String = r.get(15)?;
-            let hash_algo = match algo_str.as_str() {
-                "sha256" => HashAlgorithm::Sha256,
-                _ => HashAlgorithm::Blake3,
-            };
-            Ok(SyncBackupCandidateRow {
-                file_id: r.get(0)?,
-                asset_id: r.get(1)?,
-                content_id: r.get(2)?,
-                src_storage_id: r.get(3)?,
-                src_tier: r.get(4)?,
-                rel_path: r.get(5)?,
-                file_name: r.get(6)?,
-                file_stem: r.get(7)?,
-                ext: r.get(8)?,
-                byte_size: r.get::<_, i64>(9)?.max(0) as u64,
-                mtime_ns: r.get(10)?,
-                ctime_ns: r.get(11)?,
-                media_kind,
-                format: r.get(13)?,
-                role: r.get(14)?,
-                hash_algo,
-                hash_hex: r.get(16)?,
-                partial_hash: r.get(17)?,
-            })
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), backup_candidate_from_row)?;
         let mut out = Vec::new();
         for row in rows {
             let item = row?;
@@ -396,43 +398,7 @@ impl Database {
              ORDER BY (SELECT id FROM storage_config WHERE storage_key=s.storage_key) ASC, (SELECT id FROM storage_config WHERE storage_key=d.storage_key) ASC, s.rel_path ASC",
         )?;
 
-        let rows = stmt.query_map([], |r| {
-            let src = ConflictFileDetail {
-                file_id: r.get(0)?,
-                asset_id: r.get(1)?,
-                content_id: r.get(2)?,
-                storage_id: r.get(3)?,
-                rel_path: r.get(4)?,
-                role: r.get(5)?,
-                presence: r.get(6)?,
-                byte_size: r.get(7)?,
-                mtime_ns: r.get(8)?,
-                hash_algo: r.get(9)?,
-                hash_hex: r.get(10)?,
-                width: r.get(11)?,
-                height: r.get(12)?,
-                captured_at: r.get(13)?,
-                camera_model: r.get(14)?,
-            };
-            let dst = ConflictFileDetail {
-                file_id: r.get(15)?,
-                asset_id: r.get(16)?,
-                content_id: r.get(17)?,
-                storage_id: r.get(18)?,
-                rel_path: r.get(19)?,
-                role: r.get(20)?,
-                presence: r.get(21)?,
-                byte_size: r.get(22)?,
-                mtime_ns: r.get(23)?,
-                hash_algo: r.get(24)?,
-                hash_hex: r.get(25)?,
-                width: r.get(26)?,
-                height: r.get(27)?,
-                captured_at: r.get(28)?,
-                camera_model: r.get(29)?,
-            };
-            Ok((src, dst))
-        })?;
+        let rows = stmt.query_map([], conflict_pair_from_row)?;
 
         let mut out = Vec::new();
         for row in rows {
@@ -500,43 +466,7 @@ impl Database {
              ORDER BY s.rel_path ASC",
         )?;
 
-        let rows = stmt.query_map(params![src_storage_id, dst_storage_id], |r| {
-            let src = ConflictFileDetail {
-                file_id: r.get(0)?,
-                asset_id: r.get(1)?,
-                content_id: r.get(2)?,
-                storage_id: r.get(3)?,
-                rel_path: r.get(4)?,
-                role: r.get(5)?,
-                presence: r.get(6)?,
-                byte_size: r.get(7)?,
-                mtime_ns: r.get(8)?,
-                hash_algo: r.get(9)?,
-                hash_hex: r.get(10)?,
-                width: r.get(11)?,
-                height: r.get(12)?,
-                captured_at: r.get(13)?,
-                camera_model: r.get(14)?,
-            };
-            let dst = ConflictFileDetail {
-                file_id: r.get(15)?,
-                asset_id: r.get(16)?,
-                content_id: r.get(17)?,
-                storage_id: r.get(18)?,
-                rel_path: r.get(19)?,
-                role: r.get(20)?,
-                presence: r.get(21)?,
-                byte_size: r.get(22)?,
-                mtime_ns: r.get(23)?,
-                hash_algo: r.get(24)?,
-                hash_hex: r.get(25)?,
-                width: r.get(26)?,
-                height: r.get(27)?,
-                captured_at: r.get(28)?,
-                camera_model: r.get(29)?,
-            };
-            Ok((src, dst))
-        })?;
+        let rows = stmt.query_map(params![src_storage_id, dst_storage_id], conflict_pair_from_row)?;
 
         let mut out = Vec::new();
         for row in rows {
@@ -567,25 +497,7 @@ impl Database {
                  LEFT JOIN assets a ON a.id = f.asset_id
                  WHERE (SELECT id FROM storage_config WHERE storage_key=f.storage_key) = ?1 AND f.rel_path = ?2",
                 params![storage_id, rel_path],
-                |r| {
-                    Ok(ConflictFileDetail {
-                        file_id: r.get(0)?,
-                        asset_id: r.get(1)?,
-                        content_id: r.get(2)?,
-                        storage_id: r.get(3)?,
-                        rel_path: r.get(4)?,
-                        role: r.get(5)?,
-                        presence: r.get(6)?,
-                        byte_size: r.get(7)?,
-                        mtime_ns: r.get(8)?,
-                        hash_algo: r.get(9)?,
-                        hash_hex: r.get(10)?,
-                        width: r.get(11)?,
-                        height: r.get(12)?,
-                        captured_at: r.get(13)?,
-                        camera_model: r.get(14)?,
-                    })
-                },
+                |r| conflict_detail_from_row(r, 0),
             )
             .optional()
             .map_err(Into::into)

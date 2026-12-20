@@ -944,6 +944,85 @@ pub(crate) fn recompute_asset_metadata_in_tx(
     Ok((chosen_content_id, newly_protected, offset_conflict))
 }
 
+/// Write validated metadata. The caller owns validation, asset recomputation and commit.
+pub(super) fn upsert_content_metadata_in_tx(
+    tx: &Transaction<'_>,
+    content_id: i64,
+    meta: &ExtractedMetadata,
+    now_ns: i64,
+) -> DbResult<()> {
+    tx.execute(
+        "INSERT INTO content_metadata (
+            content_id, extractor, captured_at, captured_subsec, captured_offset_minutes,
+            camera_make, camera_model, camera_serial, lens_model_raw, lens_model,
+            focal_length_mm, focal_length_35mm, f_number, shutter_speed_s, shutter_speed_str,
+            iso, exposure_bias, width, height, orientation, gps_lat, gps_lon,
+            duration_ms, fps, raw_json, extracted_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+            ?23, ?24, ?25, ?26
+         )
+         ON CONFLICT(content_id) DO UPDATE SET
+            extractor = excluded.extractor,
+            captured_at = excluded.captured_at,
+            captured_subsec = excluded.captured_subsec,
+            captured_offset_minutes = excluded.captured_offset_minutes,
+            camera_make = excluded.camera_make,
+            camera_model = excluded.camera_model,
+            camera_serial = excluded.camera_serial,
+            lens_model_raw = excluded.lens_model_raw,
+            lens_model = excluded.lens_model,
+            focal_length_mm = excluded.focal_length_mm,
+            focal_length_35mm = excluded.focal_length_35mm,
+            f_number = excluded.f_number,
+            shutter_speed_s = excluded.shutter_speed_s,
+            shutter_speed_str = excluded.shutter_speed_str,
+            iso = excluded.iso,
+            exposure_bias = excluded.exposure_bias,
+            width = excluded.width,
+            height = excluded.height,
+            orientation = excluded.orientation,
+            gps_lat = excluded.gps_lat,
+            gps_lon = excluded.gps_lon,
+            duration_ms = excluded.duration_ms,
+            fps = excluded.fps,
+            raw_json = COALESCE(excluded.raw_json, content_metadata.raw_json),
+            extracted_at = excluded.extracted_at",
+        params![
+            content_id,
+            meta.extractor,
+            meta.captured_at,
+            meta.captured_subsec,
+            meta.captured_offset_minutes,
+            meta.camera_make,
+            meta.camera_model,
+            meta.camera_serial,
+            meta.lens_model_raw,
+            meta.lens_model,
+            meta.focal_length_mm,
+            meta.focal_length_35mm,
+            meta.f_number,
+            meta.shutter_speed_s,
+            meta.shutter_speed_str,
+            meta.iso,
+            meta.exposure_bias,
+            meta.width,
+            meta.height,
+            meta.orientation,
+            meta.gps_lat,
+            meta.gps_lon,
+            meta.duration_ms,
+            meta.fps,
+            meta.raw_json,
+            now_ns,
+        ],
+    )?;
+    Ok(())
+}
+
 impl Database {
     /// Insert or re-extract `content_metadata` for `content_id` (preserving `raw_json`),
     /// then recompute ONLY the single Asset owning `content_id` (if assigned) and bump
@@ -967,75 +1046,7 @@ impl Database {
             )));
         }
 
-        tx.execute(
-            "INSERT INTO content_metadata (
-                content_id, extractor, captured_at, captured_subsec, captured_offset_minutes,
-                camera_make, camera_model, camera_serial, lens_model_raw, lens_model,
-                focal_length_mm, focal_length_35mm, f_number, shutter_speed_s, shutter_speed_str,
-                iso, exposure_bias, width, height, orientation, gps_lat, gps_lon,
-                duration_ms, fps, raw_json, extracted_at
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19, ?20, ?21, ?22,
-                ?23, ?24, ?25, ?26
-             )
-             ON CONFLICT(content_id) DO UPDATE SET
-                extractor = excluded.extractor,
-                captured_at = excluded.captured_at,
-                captured_subsec = excluded.captured_subsec,
-                captured_offset_minutes = excluded.captured_offset_minutes,
-                camera_make = excluded.camera_make,
-                camera_model = excluded.camera_model,
-                camera_serial = excluded.camera_serial,
-                lens_model_raw = excluded.lens_model_raw,
-                lens_model = excluded.lens_model,
-                focal_length_mm = excluded.focal_length_mm,
-                focal_length_35mm = excluded.focal_length_35mm,
-                f_number = excluded.f_number,
-                shutter_speed_s = excluded.shutter_speed_s,
-                shutter_speed_str = excluded.shutter_speed_str,
-                iso = excluded.iso,
-                exposure_bias = excluded.exposure_bias,
-                width = excluded.width,
-                height = excluded.height,
-                orientation = excluded.orientation,
-                gps_lat = excluded.gps_lat,
-                gps_lon = excluded.gps_lon,
-                duration_ms = excluded.duration_ms,
-                fps = excluded.fps,
-                raw_json = COALESCE(excluded.raw_json, content_metadata.raw_json),
-                extracted_at = excluded.extracted_at",
-            params![
-                content_id,
-                meta.extractor,
-                meta.captured_at,
-                meta.captured_subsec,
-                meta.captured_offset_minutes,
-                meta.camera_make,
-                meta.camera_model,
-                meta.camera_serial,
-                meta.lens_model_raw,
-                meta.lens_model,
-                meta.focal_length_mm,
-                meta.focal_length_35mm,
-                meta.f_number,
-                meta.shutter_speed_s,
-                meta.shutter_speed_str,
-                meta.iso,
-                meta.exposure_bias,
-                meta.width,
-                meta.height,
-                meta.orientation,
-                meta.gps_lat,
-                meta.gps_lon,
-                meta.duration_ms,
-                meta.fps,
-                meta.raw_json,
-                now,
-            ],
-        )?;
+        upsert_content_metadata_in_tx(&tx, content_id, meta, now)?;
 
         let owner_asset: Option<i64> = tx
             .query_row(
