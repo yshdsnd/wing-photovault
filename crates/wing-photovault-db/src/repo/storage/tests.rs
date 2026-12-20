@@ -1,8 +1,13 @@
 use super::*;
 use std::fs;
+use std::path::PathBuf;
+use rusqlite::params;
 use tempfile::tempdir;
+use wing_photovault_core::config::StorageConfig;
 use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier};
 use wing_photovault_core::volume::VOLUME_ID_FILENAME;
+use crate::error::DbError;
+use crate::Database;
 
 fn mk_storage(
     id: &str,
@@ -1134,4 +1139,57 @@ fn storage_key_lookup_preserves_missing_id_and_transaction_semantics() {
     assert_eq!(db.resolve_storage_key("new").unwrap(), Some(key));
     tx.rollback().unwrap();
     assert_eq!(db.resolve_storage_key("new").unwrap(), None);
+}
+
+#[test]
+fn safe_rel_path_and_root_containment_reject_dangerous_paths() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault_root");
+    fs::create_dir_all(root.join("2026/sub")).unwrap();
+    fs::write(root.join("2026/sub/img.jpg"), b"ok").unwrap();
+    fs::write(root.join("not_a_dir"), b"file").unwrap();
+
+    // Valid relative paths
+    validate_safe_rel_path("2026/sub/img.jpg").unwrap();
+    let existing = ensure_path_contained_in_root(&root, "2026/sub/img.jpg", true).unwrap();
+    assert_eq!(existing, root.join("2026/sub/img.jpg"));
+    let non_existing_allowed =
+        ensure_path_contained_in_root(&root, "2026/new_dir/img.jpg", false).unwrap();
+    assert_eq!(non_existing_allowed, root.join("2026/new_dir/img.jpg"));
+    assert!(ensure_path_contained_in_root(&root, "2026/new_dir/img.jpg", true).is_err());
+
+    // Ancestor is a regular file rather than a directory
+    assert!(ensure_path_contained_in_root(&root, "not_a_dir/child.jpg", false).is_err());
+
+    // Non-existent root fails closed
+    let missing_root = dir.path().join("missing_root");
+    assert!(ensure_path_contained_in_root(&missing_root, "2026/img.jpg", false).is_err());
+
+    // Dangerous rel_path patterns
+    let long_path = "a".repeat(4097);
+    let dangerous = [
+        "",
+        "/abs/path.jpg",
+        "\\abs\\path.jpg",
+        "2026\\a.jpg",
+        "C:/Windows/win.ini",
+        "2026/a\0b.jpg",
+        ".",
+        "..",
+        "2026/./a.jpg",
+        "2026/../escape.jpg",
+        "2026//a.jpg",
+        "2026/a.jpg/",
+        long_path.as_str(),
+    ];
+    for bad in dangerous {
+        assert!(
+            validate_safe_rel_path(bad).is_err(),
+            "expected validate_safe_rel_path to reject '{bad}'"
+        );
+        assert!(
+            ensure_path_contained_in_root(&root, bad, false).is_err(),
+            "expected ensure_path_contained_in_root to reject '{bad}'"
+        );
+    }
 }
