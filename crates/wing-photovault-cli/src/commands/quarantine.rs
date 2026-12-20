@@ -22,7 +22,7 @@ use wing_photovault_core::copy::{
 };
 use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::model::{
-    current_host_os, StorageTier,
+    StorageTier,
 };
 use wing_photovault_core::platform::QUARANTINE_DIR_NAME;
 use crate::storage_guard::{ensure_storage_online, verify_storage_volume};
@@ -92,14 +92,12 @@ pub(crate) fn cmd_quarantine(
     }
 
     if opts.list_only {
-        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let db = catalog::preview(&cfg)?;
         let rows = db.list_quarantine_for_display(true, opts.limit)?;
         match format {
-            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&rows)?),
+            OutputFormat::Json => crate::common::print_json(&rows)?,
             OutputFormat::Jsonl => {
-                for r in &rows {
-                    println!("{}", serde_json::to_string(r)?);
-                }
+                crate::common::print_json_lines(&rows)?;
             }
             OutputFormat::Text => {
                 let mut pager = ui::Pager::new();
@@ -162,13 +160,7 @@ pub(crate) fn cmd_quarantine(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| format!("<storage_root>/{QUARANTINE_DIR_NAME}"));
 
-    let mut db = if opts.dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, opts.dry_run)?;
 
     let storage_map: std::collections::HashMap<&str, &StorageConfig> = cfg
         .storages
@@ -593,12 +585,8 @@ pub(crate) fn cmd_quarantine(
     pb.finish_and_clear();
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
-        }
+        OutputFormat::Json => crate::common::print_json(&report)?,
+        OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
         OutputFormat::Text => {
             let mut pager = ui::Pager::new();
             let prefix = if report.dry_run {
@@ -698,13 +686,7 @@ pub(crate) fn cmd_restore(
         .map(|raw| parse_restore_to_spec(raw, &cfg))
         .transpose()?;
 
-    let mut db = if dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, dry_run)?;
 
     let targets = if all {
         db.list_quarantine_records(true, None)?
@@ -947,12 +929,8 @@ pub(crate) fn cmd_restore(
     }
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
-        }
+        OutputFormat::Json => crate::common::print_json(&report)?,
+        OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
         OutputFormat::Text => {
             let mut pager = ui::Pager::new();
             let prefix = if report.dry_run {

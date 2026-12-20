@@ -7,12 +7,12 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rayon::prelude::*;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::{safe_join_rel_path, verified_copy_file, CopyStatus, VerifiedCopyResult};
-use wing_photovault_core::model::{current_host_os, HashAlgorithm, StorageStatus, StorageTier};
-use wing_photovault_db::{Database, JournalEntryInput, JournalOpType, JournalState};
+use wing_photovault_core::model::{HashAlgorithm, StorageStatus, StorageTier};
+use wing_photovault_db::{JournalEntryInput, JournalOpType, JournalState};
 
 use crate::cli::OutputFormat;
 use crate::common::{
-    human_bytes, parse_hash_algo_str, prune_empty_parent_dirs, refresh_summaries_with_spinner,
+    catalog, human_bytes, parse_hash_algo_str, prune_empty_parent_dirs, refresh_summaries_with_spinner,
 };
 use crate::storage_guard::{
     check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
@@ -72,15 +72,11 @@ pub(crate) fn execute_move_plan(
         ensure_storage_online(st, label)?;
     }
 
-    let mut db = if exec_opts.dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
+    let mut db = catalog::preview_or_register_host(cfg, exec_opts.dry_run)?;
+    if !exec_opts.dry_run {
         db.upsert_storage(src_storage, &cfg.host.id, StorageStatus::Online)?;
         db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
-        db
-    };
+    }
 
     // Enforce volume_id identity on BOTH source and destination storages (Fail Closed).
     for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
@@ -465,7 +461,7 @@ pub(crate) fn evict_backed_archive_folder(
 ) -> Result<(usize, u64)> {
     check_storage_policy(storage, StoragePolicy::ArchiveEvict, "archive")?;
     ensure_storage_online(storage, "archive")?;
-    let mut db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let mut db = catalog::open(cfg)?;
     verify_storage_volume(&db, storage, "archive")?;
     let cands = db.select_move_candidates_range(&storage.id, Some(folder), None, None, None)?;
     if cands.is_empty() {

@@ -179,17 +179,15 @@ pub(crate) fn cmd_journal(config_path: &Path, filter: JournalFilter, format: Out
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = catalog::preview(&cfg)?;
     let rows = db.list_journal_entries(&filter)?;
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&rows)?);
+            crate::common::print_json(&rows)?;
         }
         OutputFormat::Jsonl => {
-            for r in &rows {
-                println!("{}", serde_json::to_string(r)?);
-            }
+            crate::common::print_json_lines(&rows)?;
         }
         OutputFormat::Text => {
             let mut pager = ui::Pager::new();
@@ -434,11 +432,7 @@ pub(crate) fn cmd_recover(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let mut db = if opts.dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    };
+    let mut db = catalog::preview_or_open(&cfg, opts.dry_run)?;
 
     let sp = start_spinner(quiet, "ジャーナルを確認中...");
     let mut pending_journal_updates: Vec<(i64, JournalState, String)> = Vec::new();
@@ -739,7 +733,7 @@ pub(crate) fn cmd_recover(
     sp.finish_and_clear();
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&summary)?),
+        OutputFormat::Json => crate::common::print_json(&summary)?,
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&summary)?),
         OutputFormat::Text => {
             if summary.dry_run {

@@ -4,11 +4,10 @@ use crate::common::*;
 use std::path::Path;
 
 use anyhow::Result;
-use wing_photovault_db::Database;
 
 pub(crate) fn cmd_status(config_path: &Path, quiet: bool, format: OutputFormat) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
-    let db = Database::open_read_only(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = catalog::read_only(&cfg)?;
     let cache = SummaryCacheLoader {
         db: &db,
         db_path: &cfg.general.db_path,
@@ -22,7 +21,7 @@ pub(crate) fn cmd_status(config_path: &Path, quiet: bool, format: OutputFormat) 
     match format {
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&st)?),
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&st)?);
+            crate::common::print_json(&st)?;
         }
         OutputFormat::Text => {
             println!("Schema version : v{}", st.schema_version);

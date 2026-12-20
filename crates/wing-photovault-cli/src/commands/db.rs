@@ -27,9 +27,9 @@ pub(crate) fn cmd_normalize_lenses(config_path: &Path, dry_run: bool, format: Ou
                 cfg.general.db_path.display()
             );
         }
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
+        catalog::preview(&cfg)?
     } else {
-        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
+        catalog::open(&cfg)?
     };
 
     let report = db.reapply_lens_aliases(&cfg.exif.lens_aliases, dry_run)?;
@@ -39,7 +39,7 @@ pub(crate) fn cmd_normalize_lenses(config_path: &Path, dry_run: bool, format: Ou
 
     match format {
         OutputFormat::Json | OutputFormat::Jsonl => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::common::print_json(&report)?;
         }
         OutputFormat::Text => {
             let prefix = if report.dry_run { "[dry-run] " } else { "" };
@@ -280,7 +280,7 @@ pub(crate) fn cmd_db_backup(config_path: &Path, opts: DbBackupOpts<'_>, format: 
                 rotate_db_snapshots(&meta_dir, opts.keep, Some(&auto_name), true)?;
         }
     } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let db = catalog::open(&cfg)?;
         report.snapshot_bytes = db.backup_to_snapshot(&output_path)?;
         if is_auto_named {
             if let Some(dir) = output_path.parent() {
@@ -328,7 +328,7 @@ pub(crate) fn cmd_db_backup(config_path: &Path, opts: DbBackupOpts<'_>, format: 
     }
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Json => crate::common::print_json(&report)?,
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&report)?),
         OutputFormat::Text => {
             if report.dry_run {
@@ -540,7 +540,7 @@ pub(crate) fn cmd_db_restore(
     }
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Json => crate::common::print_json(&report)?,
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&report)?),
         OutputFormat::Text => {
             if report.dry_run {

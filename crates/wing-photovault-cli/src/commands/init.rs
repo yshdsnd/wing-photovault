@@ -48,7 +48,7 @@ pub(crate) fn cmd_init(config_path: &Path, write_config: bool, format: OutputFor
 
     match format {
         OutputFormat::Json | OutputFormat::Jsonl => {
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            crate::common::print_json(&res)?;
         }
         OutputFormat::Text => {
             println!("Initialized database: {}", res.db_path);

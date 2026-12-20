@@ -17,7 +17,7 @@ use wing_photovault_core::copy::{
     VerifiedCopyResult,
 };
 use wing_photovault_core::model::{
-    current_host_os, BackupMode, FileRole, StorageStatus, StorageTier,
+    BackupMode, FileRole, StorageStatus, StorageTier,
 };
 use wing_photovault_core::platform::available_disk_bytes;
 use crate::storage_guard::{
@@ -105,13 +105,7 @@ pub(crate) fn cmd_sync_backup(
     check_storage_policy(dst_storage, StoragePolicy::BackupWrite, "destination")?;
     ensure_storage_online(dst_storage, "destination backup")?;
 
-    let mut db = if opts.dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, opts.dry_run)?;
 
     verify_storage_volume(&db, dst_storage, "destination backup")?;
 
@@ -546,12 +540,8 @@ pub(crate) fn cmd_sync_backup(
 
     if opts.emit_output {
         match format {
-            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-            OutputFormat::Jsonl => {
-                for item in &report.items {
-                    println!("{}", serde_json::to_string(item)?);
-                }
-            }
+            OutputFormat::Json => crate::common::print_json(&report)?,
+            OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
             OutputFormat::Text => {
                 let mut pager = ui::Pager::new();
                 let prefix = if report.dry_run {
@@ -828,7 +818,7 @@ pub(crate) fn cmd_backup(
             dry_run: args.dry_run,
             targets: reports,
         };
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        crate::common::print_json(&out)?;
     }
     anyhow::ensure!(args.dry_run || !incomplete, "backup incomplete");
 
@@ -930,7 +920,7 @@ pub(crate) fn cmd_backup_restore(
         if online_backups.is_empty() {
             anyhow::bail!("no online backup storage available for `--restore` (Fail Closed)");
         }
-        let db_ro = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let db_ro = catalog::preview(&cfg)?;
         let mut found: Option<(&StorageConfig, Vec<wing_photovault_db::SyncBackupCandidateRow>)> =
             None;
         for b in online_backups {
@@ -973,7 +963,7 @@ pub(crate) fn cmd_backup_restore(
                 backup_st.root.display()
             );
         }
-        let db_ro = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let db_ro = catalog::preview(&cfg)?;
         let cands = db_ro.select_backup_restore_candidates_filtered(
             &backup_st.id,
             path_prefix.as_deref(),
@@ -1018,13 +1008,7 @@ pub(crate) fn cmd_backup_restore(
     check_storage_policy(dst_st, StoragePolicy::ManagedWrite, "destination")?;
     ensure_storage_online(dst_st, "destination")?;
 
-    let mut db = if args.dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, args.dry_run)?;
 
     verify_storage_volume(&db, backup_st, "backup")?;
     verify_storage_volume(&db, dst_st, "destination")?;
@@ -1211,12 +1195,8 @@ pub(crate) fn cmd_backup_restore(
     }
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
-        }
+        OutputFormat::Json => crate::common::print_json(&report)?,
+        OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
         OutputFormat::Text => {
             let prefix = if report.dry_run { "[dry-run] " } else { "" };
             println!(

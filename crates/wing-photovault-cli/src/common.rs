@@ -1,3 +1,5 @@
+pub(crate) mod catalog;
+
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -6,6 +8,18 @@ use tracing_subscriber::EnvFilter;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::model::HashAlgorithm;
 use wing_photovault_db::Database;
+
+pub(crate) fn print_json<T: serde::Serialize + ?Sized>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+pub(crate) fn print_json_lines<T: serde::Serialize>(items: &[T]) -> Result<()> {
+    for item in items {
+        println!("{}", serde_json::to_string(item)?);
+    }
+    Ok(())
+}
 
 pub(crate) fn init_logging(verbose: bool, quiet: bool) {
     let level = if quiet {

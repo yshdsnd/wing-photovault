@@ -10,7 +10,7 @@ use wing_photovault_core::model::{
     BackupMode, StorageTier,
 };
 use wing_photovault_db::{
-    Database, DerivativeConfidence, DerivativeLinkOptions, FindFilter, JournalEntryInput,
+    DerivativeConfidence, DerivativeLinkOptions, FindFilter, JournalEntryInput,
     JournalOpType, JournalState,
     UnlinkAffectedFile,
 };
@@ -171,7 +171,7 @@ pub(crate) fn cmd_derivatives_list(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = catalog::preview(&cfg)?;
     let storage_map: std::collections::HashMap<&str, &StorageConfig> = cfg
         .storages
         .iter()
@@ -310,12 +310,10 @@ pub(crate) fn cmd_derivatives_list(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::common::print_json(&report)?;
         }
         OutputFormat::Jsonl => {
-            for g in &report.groups {
-                println!("{}", serde_json::to_string(g)?);
-            }
+            crate::common::print_json_lines(&report.groups)?;
         }
         OutputFormat::Text => {
             let mut pager = ui::Pager::new();
@@ -415,11 +413,7 @@ pub(crate) fn cmd_derivatives_unlink(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let mut db = if dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    };
+    let mut db = catalog::preview_or_open(&cfg, dry_run)?;
 
     let (target_file_id, st_id, rel, old_asset_id) = if let Some(fid) = file_id {
         let row = db
@@ -525,7 +519,7 @@ pub(crate) fn cmd_derivatives_unlink(
     };
 
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Json => crate::common::print_json(&report)?,
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&report)?),
         OutputFormat::Text => {
             if report.dry_run {
@@ -575,13 +569,13 @@ pub(crate) fn cmd_link_derivatives(
     }
 
     let report = if opts.dry_run {
-        let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let db = catalog::preview(&cfg)?;
         let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG / Video）の一致候補を解析中...");
         let res = db.plan_derivative_jpegs(&opts);
         sp.finish_and_clear();
         res?
     } else {
-        let mut db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
+        let mut db = catalog::open(&cfg)?;
         let sp = start_spinner(quiet, "派生ファイル（JPEG / Enhanced DNG / Video）の紐付けを解析・適用中...");
         let res = db.link_derivative_jpegs(&opts);
         sp.finish_and_clear();
@@ -594,12 +588,10 @@ pub(crate) fn cmd_link_derivatives(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::common::print_json(&report)?;
         }
         OutputFormat::Jsonl => {
-            for m in &report.matches {
-                println!("{}", serde_json::to_string(m)?);
-            }
+            crate::common::print_json_lines(&report.matches)?;
         }
         OutputFormat::Text => {
             let prefix = if report.dry_run { "[dry-run] " } else { "" };

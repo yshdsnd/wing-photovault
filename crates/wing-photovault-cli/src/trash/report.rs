@@ -52,18 +52,26 @@ pub(super) struct TrashActionReport {
     pub(super) items: Vec<TrashActionItemResult>,
 }
 
+impl TrashActionReport {
+    /// Only items that passed the action's checks contribute to the byte total.
+    pub(super) fn count_applied_or_planned(&mut self, bytes: u64) {
+        if self.dry_run {
+            self.would_apply += 1;
+        } else {
+            self.succeeded += 1;
+        }
+        self.total_bytes += bytes;
+    }
+}
+
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
 pub(super) fn print_trash_action_report(report: &TrashActionReport, format: OutputFormat) -> Result<()> {
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(report)?),
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
-        }
+        OutputFormat::Json => crate::common::print_json(report)?,
+        OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
         OutputFormat::Text => {
             let mut pager = ui::Pager::new();
             let prefix = if report.dry_run {

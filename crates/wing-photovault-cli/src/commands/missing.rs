@@ -4,9 +4,7 @@ use crate::ui;
 use std::path::Path;
 
 use anyhow::Result;
-use wing_photovault_db::{
-    Database, PruneMissingFilter,
-};
+use wing_photovault_db::PruneMissingFilter;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_prune_missing(
@@ -25,11 +23,7 @@ pub(crate) fn cmd_prune_missing(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let mut db = if dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    };
+    let mut db = catalog::preview_or_open(&cfg, dry_run)?;
     let report = db.prune_missing(
         &PruneMissingFilter {
             storage_id,
@@ -47,7 +41,7 @@ pub(crate) fn cmd_prune_missing(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::common::print_json(&report)?;
         }
         OutputFormat::Jsonl => {
             println!("{}", serde_json::to_string(&report)?);

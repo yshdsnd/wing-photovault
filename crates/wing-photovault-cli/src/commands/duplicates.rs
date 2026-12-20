@@ -4,10 +4,7 @@ use crate::ui;
 use std::path::Path;
 
 use anyhow::Result;
-use wing_photovault_db::{
-    Database,
-    DuplicateFilter,
-};
+use wing_photovault_db::DuplicateFilter;
 
 pub(crate) fn cmd_duplicates(
     config_path: &Path,
@@ -19,7 +16,7 @@ pub(crate) fn cmd_duplicates(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = catalog::preview(&cfg)?;
     let sp = start_spinner(quiet, "重複ファイルグループを集計中...");
     let report = db.find_duplicates(&filter);
     sp.finish_and_clear();
@@ -27,12 +24,10 @@ pub(crate) fn cmd_duplicates(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::common::print_json(&report)?;
         }
         OutputFormat::Jsonl => {
-            for g in &report.groups {
-                println!("{}", serde_json::to_string(g)?);
-            }
+            crate::common::print_json_lines(&report.groups)?;
         }
         OutputFormat::Text => {
             let mut pager = ui::Pager::new();

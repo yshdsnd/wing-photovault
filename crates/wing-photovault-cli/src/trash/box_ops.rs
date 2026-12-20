@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::safe_join_rel_path;
-use wing_photovault_core::model::{current_host_os, StorageTier};
+use wing_photovault_core::model::StorageTier;
 use wing_photovault_core::platform::{QUARANTINE_DIR_NAME, TRASH_DIR_NAME};
 use wing_photovault_db::{
     Database, JournalEntryInput, JournalOpType, JournalState, TrashRecordInput,
@@ -15,7 +15,7 @@ use super::box_transfer::move_file_to_hidden_box;
 use super::record_selector::{compute_trash_expires_at, parse_id_spec};
 use super::report::{print_trash_action_report, TrashActionItemResult, TrashActionReport};
 use crate::cli::OutputFormat;
-use crate::common::{human_bytes, parse_hash_algo_str, refresh_summaries_with_spinner};
+use crate::common::{catalog, human_bytes, parse_hash_algo_str, refresh_summaries_with_spinner};
 use crate::storage_guard::{guard_storage, StoragePolicy};
 use crate::ux;
 
@@ -50,13 +50,7 @@ pub(crate) fn cmd_quarantine_to_trash(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
 
-    let mut db = if dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, dry_run)?;
 
     let targets = if all {
         db.list_quarantine_records(true, None)?
@@ -222,8 +216,7 @@ pub(crate) fn cmd_quarantine_to_trash(
             if blocked_last_copy {
                 report.skipped += 1;
             } else {
-                report.would_apply += 1;
-                report.total_bytes += sz;
+                report.count_applied_or_planned(sz);
             }
             report.items.push(TrashActionItemResult {
                 trash_record_id: None,
@@ -290,8 +283,7 @@ pub(crate) fn cmd_quarantine_to_trash(
                     },
                     Some(jid),
                 )?;
-                report.succeeded += 1;
-                report.total_bytes += sz;
+                report.count_applied_or_planned(sz);
                 report.items.push(TrashActionItemResult {
                     trash_record_id: Some(tid),
                     quarantine_record_id: Some(rec.id),
@@ -353,13 +345,7 @@ pub(super) fn cmd_trash_to_quarantine(
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
 
-    let mut db = if dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, dry_run)?;
 
     let now = Utc::now().to_rfc3339();
     let targets = if all {
@@ -556,8 +542,7 @@ pub(super) fn cmd_trash_to_quarantine(
         if dry_run {
             match move_file_to_hidden_box(&src_trash, &q_abs, algo, &rec.hash_hex, true) {
                 Ok(_) => {
-                    report.would_apply += 1;
-                    report.total_bytes += sz;
+                    report.count_applied_or_planned(sz);
                     report.items.push(TrashActionItemResult {
                         trash_record_id: Some(rec.id),
                         quarantine_record_id: None,
@@ -611,8 +596,7 @@ pub(super) fn cmd_trash_to_quarantine(
         match move_file_to_hidden_box(&src_trash, &q_abs, algo, &rec.hash_hex, false) {
             Ok(_) => {
                 let qid = db.commit_trash_to_quarantine(rec.id, &q_abs_str, Some(jid))?;
-                report.succeeded += 1;
-                report.total_bytes += sz;
+                report.count_applied_or_planned(sz);
                 report.items.push(TrashActionItemResult {
                     trash_record_id: Some(rec.id),
                     quarantine_record_id: Some(qid),

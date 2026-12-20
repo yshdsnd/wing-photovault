@@ -15,10 +15,10 @@ use wing_photovault_core::manifest_emit::{
 };
 use wing_photovault_core::metadata::apply_lens_aliases;
 use wing_photovault_core::model::{
-    current_host_os, is_sidecar_extension, FileRole, ScanManifestRecord, StorageStatus,
+    is_sidecar_extension, FileRole, ScanManifestRecord, StorageStatus,
 };
 use wing_photovault_db::{
-    Database, ScanRunSummary, UpsertFileInput,
+    ScanRunSummary, UpsertFileInput,
 };
 
 pub(crate) fn cmd_export_manifest(
@@ -28,7 +28,7 @@ pub(crate) fn cmd_export_manifest(
     format: OutputFormat,
 ) -> Result<()> {
     let cfg = load_config_or_default(config_path)?;
-    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = catalog::preview(&cfg)?;
 
     let exported = match output_path {
         Some(path) => {
@@ -72,7 +72,7 @@ pub(crate) fn cmd_export_manifest(
     match format {
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&summary)?),
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&summary)?);
+            crate::common::print_json(&summary)?;
         }
         OutputFormat::Text => {
             println!(
@@ -178,7 +178,7 @@ pub(crate) fn cmd_emit_manifest(
     match format {
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&summary)?),
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&summary)?);
+            crate::common::print_json(&summary)?;
         }
         OutputFormat::Text => {
             println!(
@@ -209,8 +209,7 @@ pub(crate) fn cmd_import_manifest(
 
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
-    let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-    db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
+    let db = catalog::open_and_register_host(&cfg)?;
 
     let (mut reader, total_bytes): (Box<dyn BufRead>, u64) = if input_path == Path::new("-") {
         (Box::new(BufReader::new(io::stdin())), 0)
@@ -407,7 +406,7 @@ pub(crate) fn cmd_import_manifest(
     match format {
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&summary)?),
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&summary)?);
+            crate::common::print_json(&summary)?;
         }
         OutputFormat::Text => {
             println!(

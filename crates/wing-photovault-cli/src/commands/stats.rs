@@ -749,7 +749,7 @@ pub(crate) fn cmd_stats(
     if !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = Database::open_read_only(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = catalog::read_only(&cfg)?;
     let cache = SummaryCacheLoader {
         db: &db,
         db_path: &cfg.general.db_path,
@@ -1002,7 +1002,7 @@ pub(crate) fn cmd_stats(
                 && coverage.is_none()
                 && coverage_svg_written_path.is_none()
             {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                crate::common::print_json(&report)?;
             } else {
                 #[derive(Serialize)]
                 struct FormatBucketJson<'a> {
@@ -1223,7 +1223,7 @@ pub(crate) fn cmd_stats(
                     storage_coverage: coverage.as_ref(),
                     coverage_svg_path: coverage_svg_written_path.as_deref(),
                 };
-                println!("{}", serde_json::to_string_pretty(&enriched)?);
+                crate::common::print_json(&enriched)?;
             }
         }
         OutputFormat::Text => {

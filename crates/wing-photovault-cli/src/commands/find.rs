@@ -63,7 +63,7 @@ pub(crate) fn cmd_find(
             "--copy-to requires --presence present (cannot copy missing/corrupted records)"
         );
     }
-    let db = Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id);
+    let db = catalog::preview(&cfg)?;
     let storage_roots: std::collections::HashMap<&str, &Path> = cfg
         .storages
         .iter()
@@ -221,14 +221,12 @@ pub(crate) fn cmd_find(
                             }))?
                         );
                     } else {
-                        println!("{}", serde_json::to_string_pretty(&detailed_items)?);
+                        crate::common::print_json(&detailed_items)?;
                     }
                     return Ok(());
                 }
                 OutputFormat::Jsonl => {
-                    for item in &detailed_items {
-                        println!("{}", serde_json::to_string(item)?);
-                    }
+                    crate::common::print_json_lines(&detailed_items)?;
                     if let Some(next) = &page.next_cursor {
                         eprintln!("next_cursor={next}");
                     }
@@ -389,16 +387,14 @@ pub(crate) fn cmd_find(
         match format {
             OutputFormat::Json => {
                 if exec_opts.page_info {
-                    println!("{}", serde_json::to_string_pretty(&page)?);
+                    crate::common::print_json(&page)?;
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&page.items)?);
+                    crate::common::print_json(&page.items)?;
                 }
                 return Ok(());
             }
             OutputFormat::Jsonl => {
-                for r in &page.items {
-                    println!("{}", serde_json::to_string(r)?);
-                }
+                crate::common::print_json_lines(&page.items)?;
                 if let Some(next) = &page.next_cursor {
                     eprintln!("next_cursor={next}");
                 }
@@ -721,13 +717,9 @@ pub(crate) fn run_verified_copy_to(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::common::print_json(&report)?;
         }
-        OutputFormat::Jsonl => {
-            for item in &report.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
-        }
+        OutputFormat::Jsonl => crate::common::print_json_lines(&report.items)?,
         OutputFormat::Text => {
             let mut pager = ui::Pager::new();
             let prefix = if report.dry_run {

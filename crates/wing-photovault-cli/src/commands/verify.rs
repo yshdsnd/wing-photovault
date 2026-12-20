@@ -14,12 +14,12 @@ use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::safe_join_rel_path;
 use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::model::{
-    current_host_os, Presence, StorageStatus,
+    Presence, StorageStatus,
 };
 use crate::storage_guard::resolve_expected_volume_id;
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
-    Database, JournalEntryInput, JournalOpType, JournalState,
+    JournalEntryInput, JournalOpType, JournalState,
 };
 
 pub(crate) struct VerifyOpts<'a> {
@@ -83,13 +83,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
     });
     let op_group_id = format!("verify-{}", chrono::Utc::now().timestamp_millis());
 
-    let mut db = if opts.dry_run {
-        Database::open_preview(&cfg.general.db_path)?.with_host(&cfg.host.id)
-    } else {
-        let db = Database::open(&cfg.general.db_path)?.with_host(&cfg.host.id);
-        db.upsert_host(&cfg.host.id, &cfg.host.name, current_host_os())?;
-        db
-    };
+    let mut db = catalog::preview_or_register_host(&cfg, opts.dry_run)?;
 
     let mut reports: Vec<VerifyStorageReport> = Vec::new();
 
@@ -428,12 +422,10 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&reports)?);
+            crate::common::print_json(&reports)?;
         }
         OutputFormat::Jsonl => {
-            for r in &reports {
-                println!("{}", serde_json::to_string(r)?);
-            }
+            crate::common::print_json_lines(&reports)?;
         }
         OutputFormat::Text => {
             for r in &reports {

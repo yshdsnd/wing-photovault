@@ -748,3 +748,41 @@ fn e6_restore_preview_preserves_closed_wal_target_and_allows_apply() {
     assert_eq!(fs::read(original).unwrap(), b"first");
     assert_eq!(fs::read(extra).unwrap(), b"second");
 }
+
+#[test]
+fn trash_report_keeps_preview_and_partial_failure_separate() {
+    let vault = TestVault::new("trash_report");
+    vault.write_file("ssd_hot", "a.jpg", b"aaa");
+    vault.write_file("ssd_hot", "b.jpg", b"bbbbb");
+    vault.run_ok_text(&["scan", "ssd_hot"]);
+    for path in ["ssd_hot:/a.jpg", "ssd_hot:/b.jpg"] {
+        let put = vault.run_json(&["trash", path, "--put", "--allow-last-copy", "--yes"]);
+        assert_eq!(put["succeeded"], 1);
+        assert_eq!(put["errors"], 0);
+    }
+    let before = vault.snapshot();
+    let preview = vault.run_json(&["trash", "--restore-all", "--dry-run"]);
+    assert_eq!(preview["would_apply"], 2);
+    assert_eq!(preview["succeeded"], 0);
+    assert_eq!(preview["total_bytes"], 8);
+    let lines = vault.run_ok(&["--format", "jsonl", "trash", "--restore-all", "--dry-run"]);
+    let items: Vec<serde_json::Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(preview["items"], serde_json::Value::Array(items));
+    assert_eq!(before, vault.snapshot());
+
+    vault.write_file("ssd_hot", "a.jpg", b"occupied");
+    let out = vault.run(&["--format", "json", "trash", "--restore-all", "--yes"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["matched"], 2);
+    assert_eq!(report["succeeded"], 1);
+    assert_eq!(report["errors"], 1);
+    assert_eq!(report["would_apply"], 0);
+    assert_eq!(report["total_bytes"], 5);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("finished with 1 error(s)"));
+    assert_eq!(fs::read(vault.ssd_hot.join("a.jpg")).unwrap(), b"occupied");
+    assert_eq!(fs::read(vault.ssd_hot.join("b.jpg")).unwrap(), b"bbbbb");
+}
