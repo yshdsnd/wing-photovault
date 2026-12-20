@@ -31,8 +31,10 @@ use crate::repo::retention::{
     ensure_path_not_reserved_by_retained, ensure_physical_path_not_aliased_to_retained,
     rel_paths_case_eq,
 };
+use crate::repo::escape_like_prefix_dir;
 use crate::repo::storage::{
-    ensure_path_contained_in_root, validate_safe_rel_path, IdentityRequirement, StoragePolicy,
+    ensure_path_contained_in_root, require_storage_key, validate_safe_rel_path, IdentityRequirement,
+    StoragePolicy,
 };
 use crate::repo::time::now_utc_ns;
 use crate::database::{Database, FileIdentity};
@@ -218,31 +220,6 @@ pub(crate) fn hash_file_with_algo(path: &Path, algo: HashAlgorithm) -> DbResult<
     let out = hash_file(path, algo, false)
         .map_err(|e| DbError::InvalidInput(format!("failed to hash '{}': {e}", path.display())))?;
     Ok((out.bytes_read, out.hash_hex))
-}
-
-fn escape_like_prefix_dir(trimmed: &str) -> String {
-    let mut out = String::with_capacity(trimmed.len() + 2);
-    for ch in trimmed.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            other => out.push(other),
-        }
-    }
-    out.push_str("/%");
-    out
-}
-
-pub(crate) fn resolve_storage_key(conn: &rusqlite::Connection, storage_id: &str) -> DbResult<i64> {
-    conn.query_row(
-        "SELECT storage_key FROM storage_config WHERE id = ?1",
-        params![storage_id],
-        |r| r.get(0),
-    )
-    .optional()?
-    .ok_or_else(|| DbError::InvalidInput(format!("unknown storage '{storage_id}'")))
 }
 
 pub(crate) fn check_free_space(
@@ -780,9 +757,9 @@ impl Database {
         skip_exported: bool,
         limit: Option<usize>,
     ) -> DbResult<Vec<BackupCandidateRow>> {
-        let dst_sk = resolve_storage_key(&self.conn, dst_storage_id)?;
+        let dst_sk = require_storage_key(&self.conn, dst_storage_id)?;
         let src_sk_filter = match src_storage_filter {
-            Some(sid) => Some(resolve_storage_key(&self.conn, sid)?),
+            Some(sid) => Some(require_storage_key(&self.conn, sid)?),
             None => None,
         };
 
@@ -1421,7 +1398,7 @@ impl Database {
         older_than_ns: Option<i64>,
         limit: Option<usize>,
     ) -> DbResult<Vec<StorageVerifyCandidateRow>> {
-        let sk = resolve_storage_key(&self.conn, storage_id)?;
+        let sk = require_storage_key(&self.conn, storage_id)?;
         let mut sql = String::from(
             "SELECT f.id, f.asset_id, f.content_id, s.id, f.rel_path,
                     f.byte_size, f.mtime_ns, c.hash_algo, c.hash_hex, f.last_verified_at
@@ -1941,7 +1918,7 @@ impl Database {
         }
 
         // Refuse moving a file whose source path is reserved by an active retained entry (double-registered catalog).
-        let src_sk_pre = resolve_storage_key(&self.conn, &src.storage_id)?;
+        let src_sk_pre = require_storage_key(&self.conn, &src.storage_id)?;
         ensure_path_not_reserved_by_retained(&self.conn, src_sk_pre, &src.storage_id, &src.rel_path)?;
 
         // Refuse moving a file referenced by an active pending journal operation.

@@ -145,7 +145,11 @@ impl CaptureTimestamp {
 
 /// Return current UTC timestamp as signed 64-bit Unix nanoseconds for direct writes.
 pub fn now_utc_ns() -> DbResult<i64> {
-    Utc::now()
+    utc_ns(Utc::now())
+}
+
+fn utc_ns(timestamp: DateTime<Utc>) -> DbResult<i64> {
+    timestamp
         .timestamp_nanos_opt()
         .ok_or_else(|| DbError::InvalidInput("current UTC timestamp out of i64 nanosecond range".into()))
 }

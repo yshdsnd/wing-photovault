@@ -61,13 +61,7 @@ fn resolve_required_storage_key(
             "invalid {role} '{raw}': must be non-empty without surrounding whitespace"
         )));
     }
-    let key: Option<i64> = tx
-        .query_row(
-            "SELECT storage_key FROM storage_config WHERE id = ?1",
-            params![raw],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let key = super::storage::lookup_storage_key(tx, raw).optional()?;
     match key {
         Some(k) => Ok(Some(k)),
         None => Err(DbError::InvalidInput(format!(

@@ -35,14 +35,14 @@ use crate::repo::assets::bump_catalog_generation;
 use crate::repo::journal::{ensure_journal_verified_pending_in_tx, transition_journal_state_in_tx};
 use crate::repo::metadata::recompute_asset_metadata_in_tx;
 use crate::repo::storage::{
-    ensure_path_contained_in_root, validate_safe_rel_path, IdentityMatchState,
+    ensure_path_contained_in_root, require_storage_key, validate_safe_rel_path, IdentityMatchState,
     IdentityRequirement, StoragePolicy,
 };
 use crate::repo::time::now_utc_ns;
 use crate::repo::transfer::{
     check_free_space, hash_file_with_algo, is_same_physical_file, make_tmp_rel_path,
     parse_hash_algo, publish_tmp_exclusively, record_commit_error_preserving_verified_pending,
-    resolve_storage_key, split_rel_path_parts, stream_copy_to_tmp, ExpectedMount, OwnedTmpFile,
+    split_rel_path_parts, stream_copy_to_tmp, ExpectedMount, OwnedTmpFile,
     PublishOutcome,
 };
 use crate::Database;
@@ -2542,7 +2542,7 @@ impl Database {
             // it still matches exact (source_file, original_storage, original_path, content_id,
             // presence='missing', role='quarantined'). Never touches missing/reused live rows!
             if let Some(src_fid) = history.source_file {
-                if let Ok(orig_sk) = resolve_storage_key(&tx, &history.storage) {
+                if let Ok(orig_sk) = require_storage_key(&tx, &history.storage) {
                     tx.execute(
                         "UPDATE files
                          SET role = 'trashed', updated_at = ?1
@@ -3126,7 +3126,7 @@ impl Database {
                 req.host_id
             ))
         })?;
-        let dst_sk = resolve_storage_key(&self.conn, &dst_storage_id)?;
+        let dst_sk = require_storage_key(&self.conn, &dst_storage_id)?;
         let dst_expected = ExpectedMount {
             storage_id: dst_storage_id.clone(),
             root_path: dst_root.clone(),

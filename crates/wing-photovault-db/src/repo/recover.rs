@@ -1399,14 +1399,7 @@ fn check_move_commit_preconditions(
         ));
     };
 
-    let Some(dst_sk): Option<i64> = conn
-        .query_row(
-            "SELECT storage_key FROM storage_config WHERE id = ?1",
-            params![dst_st],
-            |r| r.get(0),
-        )
-        .optional()?
-    else {
+    let Some(dst_sk) = super::storage::lookup_storage_key(conn, dst_st).optional()? else {
         return Ok(Err(format!(
             "destination storage '{dst_st}' not found in storage_config"
         )));
@@ -1522,14 +1515,7 @@ fn check_copy_commit_preconditions(
         ));
     };
 
-    let Some(dst_sk): Option<i64> = conn
-        .query_row(
-            "SELECT storage_key FROM storage_config WHERE id = ?1",
-            params![dst_st],
-            |r| r.get(0),
-        )
-        .optional()?
-    else {
+    let Some(dst_sk) = super::storage::lookup_storage_key(conn, dst_st).optional()? else {
         return Ok(Err(format!(
             "destination storage '{dst_st}' not found in storage_config"
         )));

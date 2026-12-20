@@ -377,11 +377,7 @@ impl Database {
     ) -> DbResult<()> {
         let tx = self.conn.transaction()?;
         let now = now_utc_ns()?;
-        let sk: i64 = tx.query_row(
-            "SELECT storage_key FROM storage_config WHERE id=?1",
-            [dst_storage_id],
-            |r| r.get(0),
-        )?;
+        let sk = storage::lookup_storage_key(&tx, dst_storage_id)?;
         crate::repo::retention::ensure_path_not_reserved_by_retained(
             &tx,
             sk,

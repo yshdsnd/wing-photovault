@@ -6,7 +6,6 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use uuid::Uuid;
@@ -16,6 +15,7 @@ use wing_photovault_core::volume::{read_volume_id_marker, verify_volume_identity
 
 use crate::error::{DbError, DbResult};
 use crate::repo::assets::bump_catalog_generation;
+use crate::repo::time::now_utc_ns;
 use crate::Database;
 
 /// Row from `storage_config`.
@@ -232,10 +232,23 @@ fn bump_storage_probe_epoch(tx: &rusqlite::Transaction<'_>) -> DbResult<i64> {
     Ok(next)
 }
 
-fn now_utc_ns() -> DbResult<i64> {
-    Utc::now()
-        .timestamp_nanos_opt()
-        .ok_or_else(|| DbError::InvalidInput("current UTC timestamp out of i64 nanosecond range".into()))
+// Keep the caller's connection (including any uncommitted transaction).
+// Callers that expect SQLite's QueryReturnedNoRows use this directly.
+pub(super) fn lookup_storage_key(
+    conn: &rusqlite::Connection,
+    storage_id: &str,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT storage_key FROM storage_config WHERE id = ?1",
+        params![storage_id],
+        |r| r.get(0),
+    )
+}
+
+pub(super) fn require_storage_key(conn: &rusqlite::Connection, storage_id: &str) -> DbResult<i64> {
+    lookup_storage_key(conn, storage_id)
+        .optional()?
+        .ok_or_else(|| DbError::InvalidInput(format!("unknown storage '{storage_id}'")))
 }
 
 /// Validate a canonical identifier (`storage_id`, `host_id`) WITHOUT silently trimming.
@@ -501,12 +514,7 @@ impl Database {
 
     /// Resolve a public storage name (`id`) to its internal integer `storage_key`.
     pub fn resolve_storage_key(&self, storage_id: &str) -> DbResult<Option<i64>> {
-        self.conn
-            .query_row(
-                "SELECT storage_key FROM storage_config WHERE id = ?1",
-                params![storage_id],
-                |r| r.get(0),
-            )
+        lookup_storage_key(&self.conn, storage_id)
             .optional()
             .map_err(Into::into)
     }
@@ -914,14 +922,7 @@ impl Database {
         }
         let now = now_utc_ns()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let key: i64 = tx
-            .query_row(
-                "SELECT storage_key FROM storage_config WHERE id = ?1",
-                params![storage_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| DbError::InvalidInput(format!("unknown storage '{storage_id}'")))?;
+        let key = require_storage_key(&tx, storage_id)?;
         let prev_root: Option<String> = tx
             .query_row(
                 "SELECT root_path FROM storage_mounts WHERE storage_key = ?1 AND host_id = ?2",

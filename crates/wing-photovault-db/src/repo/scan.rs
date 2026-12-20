@@ -26,7 +26,9 @@ use crate::repo::metadata::{
 use crate::repo::retention::{
     ensure_path_not_reserved_by_retained, ensure_physical_path_not_aliased_to_retained,
 };
-use crate::repo::storage::{validate_safe_rel_path, IdentityRequirement, StoragePolicy};
+use crate::repo::storage::{
+    require_storage_key, validate_safe_rel_path, IdentityRequirement, StoragePolicy,
+};
 use crate::repo::time::now_utc_ns;
 use crate::Database;
 
@@ -69,16 +71,6 @@ pub struct IngestFileOutcome {
     pub journal_id: Option<i64>,
     pub hash_hex: String,
     pub byte_size: u64,
-}
-
-fn resolve_storage_key(conn: &rusqlite::Connection, storage_id: &str) -> DbResult<i64> {
-    conn.query_row(
-        "SELECT storage_key FROM storage_config WHERE id = ?1",
-        params![storage_id],
-        |r| r.get(0),
-    )
-    .optional()?
-    .ok_or_else(|| DbError::InvalidInput(format!("unknown storage '{storage_id}'")))
 }
 
 fn is_sidecar_input(item: &UpsertFileInput) -> bool {
@@ -322,7 +314,7 @@ impl Database {
     // -----------------------------------------------------------------------
 
     pub fn start_scan_run(&self, storage_id: &str, mode: &str) -> DbResult<i64> {
-        let sk = resolve_storage_key(&self.conn, storage_id)?;
+        let sk = require_storage_key(&self.conn, storage_id)?;
         let now = now_utc_ns()?;
         self.conn.execute(
             "INSERT INTO scan_runs (storage_key, started_at, mode, status)
@@ -365,7 +357,7 @@ impl Database {
     }
 
     pub fn scan_file_count(&self, storage_id: &str) -> DbResult<usize> {
-        let sk = resolve_storage_key(&self.conn, storage_id)?;
+        let sk = require_storage_key(&self.conn, storage_id)?;
         Ok(self.conn.query_row(
             "SELECT count(*) FROM files INDEXED BY idx_files_storage_presence
              WHERE storage_key = ?1 AND presence = 'present'
@@ -379,7 +371,7 @@ impl Database {
         &self,
         storage_id: &str,
     ) -> DbResult<HashMap<String, ExistingFileSig>> {
-        let sk = resolve_storage_key(&self.conn, storage_id)?;
+        let sk = require_storage_key(&self.conn, storage_id)?;
         let mut stmt = self.conn.prepare(
             "SELECT id, rel_path, byte_size, mtime_ns, content_id, asset_id
              FROM files
@@ -512,7 +504,7 @@ impl Database {
             let sk = if let Some(&k) = storage_key_cache.get(&item.storage_id) {
                 k
             } else {
-                let k = resolve_storage_key(&tx, &item.storage_id)?;
+                let k = require_storage_key(&tx, &item.storage_id)?;
                 storage_key_cache.insert(item.storage_id.clone(), k);
                 k
             };
@@ -887,7 +879,7 @@ impl Database {
     /// Ambiguous groups (multiple distinct RAW or JPEG assets for the same `(dir, stem)`) or
     /// curation/override/pending-journal conflicts are skipped safely rather than force-merged.
     pub fn pair_raw_jpeg_assets(&self, storage_id: &str) -> DbResult<PairReport> {
-        let sk = resolve_storage_key(&self.conn, storage_id)?;
+        let sk = require_storage_key(&self.conn, storage_id)?;
         let mut stmt = self.conn.prepare(
             "SELECT f.rel_path, f.file_stem, f.asset_id, c.media_kind, lower(c.format)
              FROM files f
@@ -998,7 +990,7 @@ impl Database {
     /// Asset in the same directory, respecting the B1 0/1-parent invariant (reports `SidecarConflict`
     /// if a sidecar's `content_id` already belongs to a different Asset).
     pub fn link_sidecar_files(&self, storage_id: &str) -> DbResult<SidecarLinkReport> {
-        let sk = resolve_storage_key(&self.conn, storage_id)?;
+        let sk = require_storage_key(&self.conn, storage_id)?;
 
         // 1. Build (dir_lower, stem_lower) -> Set<asset_id> of present primary media files on `sk`.
         let mut parent_map: HashMap<(String, String), BTreeSet<i64>> = HashMap::new();
@@ -1177,7 +1169,7 @@ impl Database {
             });
         }
 
-        let dst_sk = resolve_storage_key(&self.conn, req.dst_storage_id)?;
+        let dst_sk = require_storage_key(&self.conn, req.dst_storage_id)?;
         ensure_path_not_reserved_by_retained(
             &self.conn,
             dst_sk,

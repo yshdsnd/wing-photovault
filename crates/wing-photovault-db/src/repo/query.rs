@@ -79,16 +79,6 @@ fn overlay_host_observations(
     }
 }
 
-fn resolve_storage_key_opt(conn: &rusqlite::Connection, storage_id: &str) -> DbResult<Option<i64>> {
-    conn.query_row(
-        "SELECT storage_key FROM storage_config WHERE id = ?1",
-        params![storage_id],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
-}
-
 impl Database {
     /// Return all matching rows for `filter` (convenience wrapper around `find_page`).
     pub fn find(&self, filter: &FindFilter) -> DbResult<Vec<FindRow>> {
@@ -193,7 +183,7 @@ impl Database {
     fn query_find_page(&self, filter: &FindFilter, plan: FindPlan<'_>) -> DbResult<FindPage> {
         // Resolve public storage IDs -> internal storage_key upfront.
         let resolved_storage_key = match &filter.storage_id {
-            Some(label) => match resolve_storage_key_opt(&self.conn, label)? {
+            Some(label) => match self.resolve_storage_key(label)? {
                 Some(k) => Some(k),
                 None => {
                     return Ok(FindPage {
@@ -211,7 +201,7 @@ impl Database {
             if trimmed.is_empty() {
                 continue;
             }
-            match resolve_storage_key_opt(&self.conn, trimmed)? {
+            match self.resolve_storage_key(trimmed)? {
                 Some(k) => on_storage_keys.push(k),
                 None => {
                     return Ok(FindPage {
@@ -228,7 +218,7 @@ impl Database {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(k) = resolve_storage_key_opt(&self.conn, trimmed)? {
+            if let Some(k) = self.resolve_storage_key(trimmed)? {
                 not_on_storage_keys.push(k);
             }
         }
