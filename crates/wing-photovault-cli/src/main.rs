@@ -16,9 +16,9 @@ use std::thread;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
 use wing_photovault_core::platform::resolve_default_config_path;
-use wing_photovault_db::{DuplicateFilter, FindCursor, FindFilter, JournalFilter};
+use wing_photovault_db::{DuplicateFilter, JournalFilter};
 
-use cli::{Cli, Commands, DbSubcommand, FindArgs, ManifestSubcommand};
+use cli::{Cli, Commands, DbSubcommand, ManifestSubcommand};
 use commands::{
     backup::cmd_backup,
     benchmark::{cmd_benchmark, cmd_benchmark_db_scale},
@@ -26,7 +26,7 @@ use commands::{
     db::{cmd_db_backup, cmd_db_restore, cmd_normalize_lenses, DbBackupOpts, DbRestoreOpts},
     derivatives::cmd_derivatives,
     duplicates::cmd_duplicates,
-    find::{cmd_find, FindExecOpts},
+    find::{cmd_find, FindRequest},
     import::cmd_import,
     init::cmd_init,
     journal::{cmd_journal, cmd_recover, RecoverOpts},
@@ -39,10 +39,7 @@ use commands::{
     status::cmd_status,
     verify::{cmd_verify, VerifyOpts},
 };
-use common::{
-    init_logging, normalize_cli_date_from, normalize_cli_date_to, parse_since_rfc3339,
-    resolve_storage_and_path_target, resolve_storage_only_target, validate_cli_date_range,
-};
+use common::{init_logging, resolve_storage_and_path_target, resolve_storage_only_target};
 use trash::{cmd_quarantine_to_trash, cmd_trash};
 
 fn main() -> Result<()> {
@@ -171,119 +168,8 @@ fn run_main() -> Result<()> {
             }
         }
         Commands::Find(args) => {
-            let FindArgs {
-                target,
-                ext,
-                camera,
-                lens,
-                year,
-                since,
-                until,
-                min_focal,
-                max_focal,
-                min_iso,
-                max_iso,
-                min_f,
-                max_f,
-                path,
-                path_regex,
-                asset_id,
-                file_id,
-                role,
-                presence,
-                unbacked,
-                on_storages,
-                not_on_storages,
-                added_since,
-                updated_since,
-                limit,
-                cursor,
-                page_info,
-                details,
-                diagnose,
-                full_path,
-                copy_to,
-                with_companions,
-                flat,
-                unique_names,
-                name_prefix,
-                dry_run,
-            } = *args;
-            let (resolved_storage, resolved_prefix) = resolve_storage_and_path_target(
-                &config_path,
-                target.as_deref(),
-                None,
-                None,
-            )?;
-            let from_date = since
-                .or_else(|| year.map(|y| format!("{y:04}")))
-                .map(|s| normalize_cli_date_from(&s))
-                .transpose()?;
-            let to_date = until
-                .or_else(|| year.map(|y| format!("{y:04}")))
-                .map(|s| normalize_cli_date_to(&s))
-                .transpose()?;
-            validate_cli_date_range(from_date.as_deref(), to_date.as_deref())?;
-            let added_since_rfc = added_since
-                .as_deref()
-                .map(parse_since_rfc3339)
-                .transpose()?;
-            let updated_since_rfc = updated_since
-                .as_deref()
-                .map(parse_since_rfc3339)
-                .transpose()?;
-            let decoded_cursor = match cursor {
-                Some(raw) => Some(
-                    FindCursor::decode(&raw)
-                        .map_err(|msg| anyhow::anyhow!("invalid --cursor: {msg}"))?,
-                ),
-                None => None,
-            };
-            cmd_find(
-                &config_path,
-                FindFilter {
-                    storage_id: resolved_storage,
-                    format: ext,
-                    camera,
-                    lens,
-                    from_date,
-                    to_date,
-                    min_focal_mm: min_focal,
-                    max_focal_mm: max_focal,
-                    min_iso,
-                    max_iso,
-                    min_f_number: min_f,
-                    max_f_number: max_f,
-                    path_prefix: resolved_prefix,
-                    path_contains: path,
-                    path_regex,
-                    asset_id,
-                    file_id,
-                    role,
-                    presence: Some(presence),
-                    unbacked_only: unbacked,
-                    on_storages,
-                    not_on_storages,
-                    added_since: added_since_rfc,
-                    updated_since: updated_since_rfc,
-                    limit: (limit > 0).then_some(limit as i64),
-                    cursor: decoded_cursor,
-                },
-                FindExecOpts {
-                    page_info,
-                    details,
-                    diagnose,
-                    full_path,
-                    quiet: cli.quiet,
-                    copy_to,
-                    with_companions,
-                    flat,
-                    unique_names: unique_names || name_prefix.is_some(),
-                    name_prefix,
-                    dry_run,
-                },
-                cli.format,
-            )
+            let req = FindRequest::from_cli_args(&config_path, *args, cli.quiet)?;
+            cmd_find(&config_path, req.filter, req.exec, cli.format)
         }
         Commands::Verify {
             target,
