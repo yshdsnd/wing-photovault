@@ -1,5 +1,8 @@
 use super::*;
+use rusqlite::params;
+use wing_photovault_core::model::ExtractedMetadata;
 use crate::repo::assets::CreateAssetInput;
+use crate::Database;
 
 fn seed_storage(db: &Database, id: &str) -> i64 {
     db.conn()

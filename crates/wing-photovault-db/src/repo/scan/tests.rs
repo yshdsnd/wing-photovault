@@ -1,5 +1,12 @@
+use super::ingest::hash_file_blake3;
 use super::*;
-use wing_photovault_core::model::ExtractedMetadata;
+use std::fs;
+use std::path::Path;
+use rusqlite::params;
+use wing_photovault_core::model::{ExtractedMetadata, FileRole, HashAlgorithm, MediaKind};
+use crate::model::UpsertFileInput;
+use crate::repo::storage::IdentityRequirement;
+use crate::Database;
 
 fn seed_host(db: &Database, id: &str) {
     db.conn()
