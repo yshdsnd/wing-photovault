@@ -23,3 +23,4 @@ WING PhotoVault の主要な設計判断と「なぜその方針を選んだか�
 | [0010](0010-canonical-relative-path-namespace.md) | ストレージ横断の共通相対パス空間と `conflict` / `duplicates` / `derivatives` の境界 | Accepted | 2026-12-07 |
 | [0011](0011-filesystem-first-external-operations.md) | 外部ツールによるファイル操作の許容（Filesystem-first 原則） | Accepted | 2026-12-07 |
 | [0012](0012-v11-cutover.md) | v11専用の製品と独立した一方向変換 | Accepted | 2026-12-14 |
+| [0013](0013-phase6-job-architecture.md) | Phase 6 ジョブ実行基盤・常駐マネージャー・専用ジョブ台帳の設計 | Proposed | 2026-12-22 |
