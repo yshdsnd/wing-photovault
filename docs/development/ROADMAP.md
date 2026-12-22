@@ -10,7 +10,7 @@
 
 > **基本設計方針（2026-12 更新）**:
 > - Phase 5 で整備したデータ管理基盤の上に載せる **ジョブ実行・自動運用基盤** として構築し、Phase 7 の高速ビジュアル UI へ接続する。Core の大規模リファクタリングは繰り返さず、既存の CLI・安全確認機構・操作ジャーナル（`journal_history` / `journal_pending`）・ホスト別接続判定（`mount_probe`）を再利用する。
-> - **既定は全コマンドフォアグラウンド**（最小驚き原則）とし、`-b` / `--background` または `[jobs].default_background` でオプトイン切替可能にする（`-n`・`--format json|jsonl`・非 TTY 時は設定を無視して常に FG）。常駐プロセスなしでも従来の CLI 単独動作を維持する。
+> - **既定は全コマンドフォアグラウンド**（最小驚き原則）とし、`-b` / `--background` または `[jobs].default_background` でオプトイン切替可能にする（暗黙の `default_background` は TTY 時のみ有効・非 TTY / `--format json|jsonl` 時は既定 FG、明示的な `-b` / `--background` は非 TTY / JSON でも有効、`-n` との併用は拒否）。常駐プロセスなしでも従来の CLI 単独動作を維持する。
 > - **ジョブ台帳（`jobs`）と操作ジャーナルの責務分離**: ジョブ単位の実行状態・キュー・優先度・進捗・一時停止/中断要求はジョブ台帳が担い、個別ファイル操作の検証・復旧・監査証跡は既存の `journal_history` / `journal_pending` が担う。状態遷移では `Paused` と `Interrupted`、`Failed` と `Blocked`（未接続等）を区別する。
 > - 旧計画の「6-0: `scan` 時の外部リネーム・フォルダ移動の自動追従」は、Phase 5（Schema v11 の `asset_contents` および PR #184〜#186 の移動追従・`missing` 判定）で日常運用に必要な安全要件を満たしたため完了扱いとする。
 
