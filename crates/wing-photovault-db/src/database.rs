@@ -112,6 +112,11 @@ impl Database {
             )?;
             configure_connection(&conn)?;
             conn.execute_batch(SCHEMA_SQL)?;
+            let catalog_id = uuid::Uuid::now_v7().to_string();
+            conn.execute(
+                "INSERT INTO catalog_meta (key, value, updated_at) VALUES ('catalog_id', ?1, datetime('now'))",
+                rusqlite::params![catalog_id],
+            )?;
             validate_schema(&conn)?;
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
             Ok(())

@@ -1,6 +1,38 @@
 use super::*;
 
 impl Database {
+    /// Read the persistent `catalog_id` (UUID v7) from `catalog_meta` if present.
+    /// Safe on read-only connections.
+    pub fn catalog_id(&self) -> DbResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM catalog_meta WHERE key = 'catalog_id'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Return the catalog's persistent `catalog_id`, generating and persisting a UUID v7
+    /// into `catalog_meta` if this v11 catalog predates `catalog_id`.
+    pub fn ensure_catalog_id(&self) -> DbResult<String> {
+        if let Some(existing) = self.catalog_id()? {
+            if !existing.trim().is_empty() {
+                return Ok(existing);
+            }
+        }
+        let generated = Uuid::now_v7().to_string();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO catalog_meta (key, value, updated_at)
+             VALUES ('catalog_id', ?1, datetime('now'))",
+            params![generated],
+        )?;
+        self.catalog_id()?
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| DbError::InvalidInput("failed to persist catalog_id".into()))
+    }
+
     pub fn backup_to_snapshot(&self, dst_path: &Path) -> DbResult<u64> {
         if let Some(parent) = dst_path.parent() {
             if !parent.as_os_str().is_empty() {

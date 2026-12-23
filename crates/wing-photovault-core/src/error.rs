@@ -22,6 +22,13 @@ pub enum CoreError {
 
     #[error("metadata extraction failed: {0}")]
     Metadata(String),
+
+    #[error("safety lock busy for {resource} ({mode} requested): {lock_path}")]
+    LockBusy {
+        resource: String,
+        mode: String,
+        lock_path: PathBuf,
+    },
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;
