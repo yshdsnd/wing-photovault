@@ -1,13 +1,21 @@
 use super::*;
 use crate::Database;
 use tempfile::tempdir;
-use wing_photovault_core::safety_lock::{LockMode, LockRequest, SafetyLockDir};
+use wing_photovault_core::safety_lock::{LockMode, SafetyLockDir};
 
 fn sample_job_input(catalog_path: &Path, catalog_id: Option<String>) -> NewJobInput {
+    sample_job_input_for_host(catalog_path, "host-win", catalog_id)
+}
+
+fn sample_job_input_for_host(
+    catalog_path: &Path,
+    host_id: &str,
+    catalog_id: Option<String>,
+) -> NewJobInput {
     NewJobInput {
         catalog_path: catalog_path.to_string_lossy().into_owned(),
         catalog_id,
-        host_id: "host-win".into(),
+        host_id: host_id.into(),
         op_type: "verify".into(),
         op_group_id: Some("verify-123".into()),
         args_json: r#"["verify","hdd_archive"]"#.into(),
@@ -46,7 +54,10 @@ fn catalog_id_is_persisted_on_create_and_ensure() {
     assert_eq!(db.catalog_id().unwrap(), None);
     let regenerated = db.ensure_catalog_id().unwrap();
     assert_ne!(regenerated, id1);
-    assert_eq!(db.catalog_id().unwrap().as_deref(), Some(regenerated.as_str()));
+    assert_eq!(
+        db.catalog_id().unwrap().as_deref(),
+        Some(regenerated.as_str())
+    );
 }
 
 #[test]
@@ -62,11 +73,13 @@ fn jobs_db_refuses_catalog_db_schema() {
 #[test]
 fn state_transitions_and_pause_reason_are_enforced() {
     let dir = tempdir().unwrap();
+    let cat_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
     let jobs_path = dir.path().join("jobs.db");
     let jdb = JobsDatabase::open_or_create(&jobs_path).unwrap();
 
     let job = jdb
-        .create_job(&sample_job_input(&dir.path().join("catalog.db"), None))
+        .create_job(&sample_job_input(&cat_path, None))
         .unwrap();
     assert_eq!(job.state, JobState::Queued);
     assert_eq!(job.resources.len(), 2);
@@ -76,12 +89,16 @@ fn state_transitions_and_pause_reason_are_enforced() {
         .transition_state(&job.job_id, JobState::Completed, None, None, None)
         .is_err());
 
-    let att = jdb.start_attempt(&job.job_id, 4242).unwrap();
+    let (att, guard1) = jdb.start_attempt(&job.job_id, 4242, &lock_dir).unwrap();
     assert_eq!(att.attempt_no, 1);
 
     // Pause request moves Running -> Pausing.
     let st = jdb
-        .request_control(&job.job_id, ControlRequest::Pause, Some(PauseReason::Preempted))
+        .request_control(
+            &job.job_id,
+            ControlRequest::Pause,
+            Some(PauseReason::Preempted),
+        )
         .unwrap();
     assert_eq!(st, JobState::Pausing);
     assert_eq!(
@@ -94,7 +111,7 @@ fn state_transitions_and_pause_reason_are_enforced() {
         .transition_state(&job.job_id, JobState::Paused, None, None, None)
         .is_err());
 
-    // Paused with explicit reason succeeds and clears control_request.
+    // Paused with explicit reason succeeds and clears control_request; worker releases lock.
     jdb.transition_state(
         &job.job_id,
         JobState::Paused,
@@ -103,6 +120,9 @@ fn state_transitions_and_pause_reason_are_enforced() {
         None,
     )
     .unwrap();
+    jdb.finish_attempt(&att.attempt_id, Some(0), None).unwrap();
+    drop(guard1);
+
     let paused = jdb.get_job(&job.job_id).unwrap().unwrap();
     assert_eq!(paused.state, JobState::Paused);
     assert_eq!(paused.pause_reason, Some(PauseReason::Preempted));
@@ -111,11 +131,10 @@ fn state_transitions_and_pause_reason_are_enforced() {
     // Re-queue and complete on attempt 2.
     jdb.transition_state(&job.job_id, JobState::Queued, None, None, None)
         .unwrap();
-    let att2 = jdb.start_attempt(&job.job_id, 4243).unwrap();
+    let (att2, guard2) = jdb.start_attempt(&job.job_id, 4243, &lock_dir).unwrap();
     assert_eq!(att2.attempt_no, 2);
 
     // Stale attempt 1 progress update is rejected after finish_attempt.
-    jdb.finish_attempt(&att.attempt_id, Some(0), None).unwrap();
     assert!(jdb
         .update_progress(
             &job.job_id,
@@ -148,6 +167,7 @@ fn state_transitions_and_pause_reason_are_enforced() {
     jdb.transition_state(&job.job_id, JobState::Completed, None, Some("done"), None)
         .unwrap();
     jdb.finish_attempt(&att2.attempt_id, Some(0), None).unwrap();
+    drop(guard2);
 
     // Terminal state refuses further transitions.
     assert!(jdb
@@ -157,68 +177,187 @@ fn state_transitions_and_pause_reason_are_enforced() {
 }
 
 #[test]
-fn detect_interrupted_jobs_uses_attempt_os_lock() {
+fn start_attempt_holds_lock_before_commit_across_two_connections() {
     let dir = tempdir().unwrap();
     let cat_path = dir.path().join("catalog.db");
+    let cat_str = cat_path.to_string_lossy().into_owned();
     let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
-    let jdb = JobsDatabase::open_or_create(&JobsDatabase::default_path_for_catalog(&cat_path))
+    let jobs_path = JobsDatabase::default_path_for_catalog(&cat_path);
+
+    let conn_worker = JobsDatabase::open_or_create(&jobs_path).unwrap();
+    let conn_monitor = JobsDatabase::open_or_create(&jobs_path).unwrap();
+
+    let job = conn_worker
+        .create_job(&sample_job_input(&cat_path, None))
+        .unwrap();
+    let (att, guard) = conn_worker
+        .start_attempt(&job.job_id, 1001, &lock_dir)
         .unwrap();
 
-    let alive_job = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
-    let dead_job = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
-
-    let alive_att = jdb.start_attempt(&alive_job.job_id, 1001).unwrap();
-    let _dead_att = jdb.start_attempt(&dead_job.job_id, 1002).unwrap();
-
-    // Hold OS lock only for alive_att.
-    let _guard = lock_dir
-        .try_acquire(&LockRequest::new().with_attempt(&alive_att.attempt_id))
+    // Immediately after commit on conn_worker, conn_monitor must see the attempt as alive.
+    let interrupted = conn_monitor
+        .detect_interrupted_jobs(&cat_str, "host-win", &lock_dir)
         .unwrap();
-
-    let found = jdb.detect_interrupted_jobs(&lock_dir).unwrap();
-    assert_eq!(found, vec![dead_job.job_id.clone()]);
-
+    assert!(interrupted.is_empty());
     assert_eq!(
-        jdb.get_job(&alive_job.job_id).unwrap().unwrap().state,
+        conn_monitor.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Running
+    );
+
+    // Once the worker crashes (guard dropped without closing attempt), conn_monitor marks it interrupted.
+    drop(guard);
+    let interrupted = conn_monitor
+        .detect_interrupted_jobs(&cat_str, "host-win", &lock_dir)
+        .unwrap();
+    assert_eq!(interrupted, vec![job.job_id.clone()]);
+    assert_eq!(
+        conn_monitor.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Interrupted
+    );
+    let attempts = conn_monitor.list_attempts(&job.job_id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].attempt_id, att.attempt_id);
+    assert!(attempts[0].finished_at.is_some());
+
+    // Interrupted -> Recovering -> Blocked -> Queued works per ADR 0013.
+    conn_monitor
+        .transition_state(&job.job_id, JobState::Recovering, None, None, None)
+        .unwrap();
+    conn_monitor
+        .transition_state(
+            &job.job_id,
+            JobState::Blocked,
+            None,
+            Some("storage offline"),
+            Some("STORAGE_OFFLINE"),
+        )
+        .unwrap();
+    conn_monitor
+        .transition_state(&job.job_id, JobState::Queued, None, None, None)
+        .unwrap();
+}
+
+#[test]
+fn detect_interrupted_jobs_is_scoped_by_catalog_path_and_host_id() {
+    let dir = tempdir().unwrap();
+    let cat_a = dir.path().join("a.db");
+    let cat_b = dir.path().join("a.sqlite");
+    let lock_dir_a = SafetyLockDir::for_catalog_db(&cat_a).unwrap();
+    let lock_dir_b = SafetyLockDir::for_catalog_db(&cat_b).unwrap();
+    assert_ne!(lock_dir_a, lock_dir_b);
+
+    // Both catalogs share the same jobs.db file (e.g. a-jobs.db).
+    let shared_jobs_path = JobsDatabase::default_path_for_catalog(&cat_a);
+    assert_eq!(
+        shared_jobs_path,
+        JobsDatabase::default_path_for_catalog(&cat_b)
+    );
+    let jdb = JobsDatabase::open_or_create(&shared_jobs_path).unwrap();
+
+    let job_a = jdb.create_job(&sample_job_input(&cat_a, None)).unwrap();
+    let job_b = jdb.create_job(&sample_job_input(&cat_b, None)).unwrap();
+    let job_other_host = jdb
+        .create_job(&sample_job_input_for_host(&cat_a, "host-other", None))
+        .unwrap();
+
+    let (_att_a, _guard_a) = jdb.start_attempt(&job_a.job_id, 2001, &lock_dir_a).unwrap();
+    let (_att_b, _guard_b) = jdb.start_attempt(&job_b.job_id, 2002, &lock_dir_b).unwrap();
+    let (_att_other, guard_other) = jdb
+        .start_attempt(&job_other_host.job_id, 2003, &lock_dir_a)
+        .unwrap();
+    // Drop other host's lock to ensure host_id scoping prevents host-win from touching host-other.
+    drop(guard_other);
+
+    let found_a = jdb
+        .detect_interrupted_jobs(&cat_a.to_string_lossy(), "host-win", &lock_dir_a)
+        .unwrap();
+    assert!(found_a.is_empty());
+    assert_eq!(
+        jdb.get_job(&job_a.job_id).unwrap().unwrap().state,
         JobState::Running
     );
     assert_eq!(
-        jdb.get_job(&dead_job.job_id).unwrap().unwrap().state,
-        JobState::Interrupted
+        jdb.get_job(&job_b.job_id).unwrap().unwrap().state,
+        JobState::Running
     );
+    assert_eq!(
+        jdb.get_job(&job_other_host.job_id).unwrap().unwrap().state,
+        JobState::Running
+    );
+}
 
-    // Interrupted -> Recovering -> Blocked -> Queued works per ADR 0013.
-    jdb.transition_state(&dead_job.job_id, JobState::Recovering, None, None, None)
+#[test]
+fn detect_interrupted_skips_when_newer_attempt_replaced_stale_candidate() {
+    let dir = tempdir().unwrap();
+    let cat_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
+    let jobs_path = dir.path().join("jobs.db");
+
+    let conn_worker = JobsDatabase::open_or_create(&jobs_path).unwrap();
+    let conn_monitor = JobsDatabase::open_or_create(&jobs_path).unwrap();
+
+    let job = conn_worker
+        .create_job(&sample_job_input(&cat_path, None))
         .unwrap();
-    jdb.transition_state(
-        &dead_job.job_id,
-        JobState::Blocked,
-        None,
-        Some("storage offline"),
-        Some("STORAGE_OFFLINE"),
-    )
-    .unwrap();
-    jdb.transition_state(&dead_job.job_id, JobState::Queued, None, None, None)
+    let (att_a, guard_a) = conn_worker
+        .start_attempt(&job.job_id, 3001, &lock_dir)
         .unwrap();
+
+    // Simulate conn_monitor having enumerated (job_id, att_a) before a concurrent pause/requeue/restart:
+    conn_worker
+        .request_control(&job.job_id, ControlRequest::Pause, Some(PauseReason::User))
+        .unwrap();
+    conn_worker
+        .transition_state(
+            &job.job_id,
+            JobState::Paused,
+            Some(PauseReason::User),
+            None,
+            None,
+        )
+        .unwrap();
+    conn_worker
+        .finish_attempt(&att_a.attempt_id, Some(0), None)
+        .unwrap();
+    drop(guard_a); // Attempt A's lock is now released!
+
+    // Job is requeued and Attempt B starts running with a live lock.
+    conn_worker
+        .transition_state(&job.job_id, JobState::Queued, None, None, None)
+        .unwrap();
+    let (_att_b, _guard_b) = conn_worker
+        .start_attempt(&job.job_id, 3002, &lock_dir)
+        .unwrap();
+
+    // Stale candidate (att_a) must NOT mark the now-running attempt B as interrupted.
+    let marked = conn_monitor
+        .try_mark_interrupted_if_matching(&job.job_id, Some(&att_a.attempt_id), &lock_dir)
+        .unwrap();
+    assert!(!marked);
+    assert_eq!(
+        conn_monitor.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Running
+    );
 }
 
 #[test]
 fn purge_finished_jobs_keeps_recent_and_preserves_failed_and_blocked() {
     let dir = tempdir().unwrap();
     let cat_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
     let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
 
     let mut completed_ids = Vec::new();
     for _ in 0..3 {
         let job = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
-        jdb.start_attempt(&job.job_id, 10).unwrap();
+        let (_att, _guard) = jdb.start_attempt(&job.job_id, 10, &lock_dir).unwrap();
         jdb.transition_state(&job.job_id, JobState::Completed, None, None, None)
             .unwrap();
         completed_ids.push(job.job_id);
     }
 
     let failed = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
-    jdb.start_attempt(&failed.job_id, 11).unwrap();
+    let (_att, _guard) = jdb.start_attempt(&failed.job_id, 11, &lock_dir).unwrap();
     jdb.transition_state(&failed.job_id, JobState::Failed, None, None, Some("ERR"))
         .unwrap();
 
@@ -240,23 +379,30 @@ fn purge_finished_jobs_keeps_recent_and_preserves_failed_and_blocked() {
 fn abnormal_state_transitions_and_read_only_open_follow_adr_0013() {
     let dir = tempdir().unwrap();
     let cat_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
     let jobs_path = dir.path().join("jobs.db");
     let jdb = JobsDatabase::open_or_create(&jobs_path).unwrap();
 
     // Pausing -> Completed (race between pause request and completion)
     let j1 = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
-    jdb.start_attempt(&j1.job_id, 100).unwrap();
+    let (_att1, _g1) = jdb.start_attempt(&j1.job_id, 100, &lock_dir).unwrap();
     assert_eq!(
         jdb.request_control(&j1.job_id, ControlRequest::Pause, Some(PauseReason::User))
             .unwrap(),
         JobState::Pausing
     );
-    jdb.transition_state(&j1.job_id, JobState::Completed, None, Some("finished before pause"), None)
-        .unwrap();
+    jdb.transition_state(
+        &j1.job_id,
+        JobState::Completed,
+        None,
+        Some("finished before pause"),
+        None,
+    )
+    .unwrap();
 
     // Pausing -> Cancelling -> Interrupted -> Recovering -> Interrupted
     let j2 = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
-    jdb.start_attempt(&j2.job_id, 101).unwrap();
+    let (_att2, _g2) = jdb.start_attempt(&j2.job_id, 101, &lock_dir).unwrap();
     jdb.request_control(&j2.job_id, ControlRequest::Pause, Some(PauseReason::User))
         .unwrap();
     assert_eq!(
@@ -273,17 +419,62 @@ fn abnormal_state_transitions_and_read_only_open_follow_adr_0013() {
 
     // Running -> Blocked -> Cancelled
     let j3 = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
-    jdb.start_attempt(&j3.job_id, 102).unwrap();
-    jdb.transition_state(&j3.job_id, JobState::Blocked, None, Some("disconnected"), None)
-        .unwrap();
+    let (_att3, _g3) = jdb.start_attempt(&j3.job_id, 102, &lock_dir).unwrap();
+    jdb.transition_state(
+        &j3.job_id,
+        JobState::Blocked,
+        None,
+        Some("disconnected"),
+        None,
+    )
+    .unwrap();
     assert_eq!(
         jdb.request_control(&j3.job_id, ControlRequest::Cancel, None)
             .unwrap(),
         JobState::Cancelled
     );
 
-    // Read-only connection can inspect jobs without mutating.
+    // Read-only connection can inspect jobs and batch-loaded resources without mutating.
     let ro = JobsDatabase::open_read_only(&jobs_path).unwrap();
     let all = ro.list_jobs(&JobFilter::default()).unwrap();
     assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|j| j.resources.len() == 2));
+}
+
+#[test]
+fn list_jobs_query_plans_avoid_temp_btree_for_latest_queries() {
+    let dir = tempdir().unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+
+    let explain = |sql: &str| -> Vec<String> {
+        let mut stmt = jdb.conn.prepare(sql).unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+
+    let plan_all = explain(
+        "EXPLAIN QUERY PLAN
+         SELECT job_id FROM jobs
+         WHERE 1=1
+         ORDER BY updated_at DESC, job_id DESC
+         LIMIT 50",
+    );
+    assert!(
+        plan_all.iter().all(|p| !p.contains("USE TEMP B-TREE")),
+        "unexpected temp B-tree in unfiltered list_jobs plan: {plan_all:?}"
+    );
+
+    let plan_by_catalog = explain(
+        "EXPLAIN QUERY PLAN
+         SELECT job_id FROM jobs
+         WHERE 1=1 AND catalog_path = '/tmp/a.db'
+         ORDER BY updated_at DESC, job_id DESC
+         LIMIT 50",
+    );
+    assert!(
+        plan_by_catalog.iter().all(|p| !p.contains("USE TEMP B-TREE")),
+        "unexpected temp B-tree in catalog-filtered list_jobs plan: {plan_by_catalog:?}"
+    );
 }

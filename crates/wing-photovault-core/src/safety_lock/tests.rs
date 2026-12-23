@@ -147,3 +147,60 @@ fn lock_file_names_prevent_case_collision_and_path_traversal() {
     assert!(!traversal.contains('\\'));
     assert!(!traversal.contains(".."));
 }
+
+#[test]
+fn symlink_and_real_catalog_db_paths_share_same_lock_dir_and_conflict() {
+    let dir = tempdir().unwrap();
+    let real_dir = dir.path().join("real");
+    let alias_dir = dir.path().join("alias");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::create_dir_all(&alias_dir).unwrap();
+
+    let real_db = real_dir.join("catalog.db");
+    fs::write(&real_db, b"").unwrap();
+    let link_db = alias_dir.join("linked_name.db");
+
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(&real_db, &link_db);
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_file(&real_db, &link_db);
+
+    match link_res {
+        Ok(()) => {
+            let real_lock_dir = SafetyLockDir::for_catalog_db(&real_db).unwrap();
+            let link_lock_dir = SafetyLockDir::for_catalog_db(&link_db).unwrap();
+            assert_eq!(real_lock_dir, link_lock_dir);
+
+            let req = LockRequest::new().with_catalog(LockMode::Exclusive);
+            let _guard = real_lock_dir.try_acquire(&req).unwrap();
+            assert!(matches!(
+                link_lock_dir.try_acquire(&req),
+                Err(CoreError::LockBusy { ref resource, .. }) if resource == "catalog"
+            ));
+        }
+        Err(err) if cfg!(windows) && err.raw_os_error() == Some(1314) => {
+            // Windows without Developer Mode / SeCreateSymbolicLinkPrivilege:
+            // fall back to testing directory junction alias to the real DB directory.
+            let junction_dir = dir.path().join("junction_dir");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction_dir)
+                .arg(&real_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+            let via_junction = junction_dir.join("catalog.db");
+            let real_lock_dir = SafetyLockDir::for_catalog_db(&real_db).unwrap();
+            let junc_lock_dir = SafetyLockDir::for_catalog_db(&via_junction).unwrap();
+            assert_eq!(real_lock_dir, junc_lock_dir);
+
+            let req = LockRequest::new().with_catalog(LockMode::Exclusive);
+            let _guard = real_lock_dir.try_acquire(&req).unwrap();
+            assert!(matches!(
+                junc_lock_dir.try_acquire(&req),
+                Err(CoreError::LockBusy { ref resource, .. }) if resource == "catalog"
+            ));
+        }
+        Err(err) => panic!("failed to create symlink for test: {err}"),
+    }
+}

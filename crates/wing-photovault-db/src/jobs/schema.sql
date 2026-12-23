@@ -66,8 +66,10 @@ CREATE TABLE job_resources (
     PRIMARY KEY(job_id, resource_kind, resource_id)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX idx_jobs_state_updated ON jobs(state, updated_at DESC);
-CREATE INDEX idx_jobs_catalog_state ON jobs(catalog_path, state);
+CREATE INDEX idx_jobs_updated_id ON jobs(updated_at DESC, job_id DESC);
+CREATE INDEX idx_jobs_catalog_updated_id ON jobs(catalog_path, updated_at DESC, job_id DESC);
+CREATE INDEX idx_jobs_state_updated ON jobs(state, updated_at DESC, job_id DESC);
+CREATE INDEX idx_jobs_catalog_host_state ON jobs(catalog_path, host_id, state);
 CREATE INDEX idx_jobs_op_group ON jobs(op_group_id) WHERE op_group_id IS NOT NULL;
 CREATE INDEX idx_job_attempts_job ON job_attempts(job_id, attempt_no DESC);
 

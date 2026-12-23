@@ -9,12 +9,13 @@ pub use types::{
     JobResourceSpec, JobState, NewJobInput, PauseReason, ResourceKind, ResumePolicy,
 };
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
 use uuid::Uuid;
-use wing_photovault_core::safety_lock::{LockMode, SafetyLockDir};
+use wing_photovault_core::safety_lock::{LockMode, LockRequest, SafetyLockDir, SafetyLockGuard};
 
 use crate::error::{DbError, DbResult};
 use crate::repo::time::now_utc_ns;
@@ -125,28 +126,40 @@ fn map_job_row(r: &Row<'_>) -> rusqlite::Result<JobRecord> {
     })
 }
 
-fn load_job_resources(conn: &Connection, job_id: &str) -> DbResult<Vec<JobResourceSpec>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT resource_kind, resource_id, lock_mode
-         FROM job_resources
-         WHERE job_id = ?1
-         ORDER BY resource_kind ASC, resource_id ASC",
-    )?;
-    let rows = stmt.query_map(params![job_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (kind_raw, id, mode_raw) = row?;
-        out.push(JobResourceSpec {
-            kind: ResourceKind::parse(&kind_raw)?,
-            id,
-            mode: parse_lock_mode(&mode_raw)?,
-        });
+fn load_job_resources_batch(
+    conn: &Connection,
+    job_ids: &[String],
+) -> DbResult<HashMap<String, Vec<JobResourceSpec>>> {
+    let mut out: HashMap<String, Vec<JobResourceSpec>> = HashMap::new();
+    if job_ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in job_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT job_id, resource_kind, resource_id, lock_mode
+             FROM job_resources
+             WHERE job_id IN ({placeholders})
+             ORDER BY job_id ASC, resource_kind ASC, resource_id ASC"
+        );
+        let binds: Vec<rusqlite::types::Value> = chunk.iter().cloned().map(Into::into).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (jid, kind_raw, id, mode_raw) = row?;
+            out.entry(jid).or_default().push(JobResourceSpec {
+                kind: ResourceKind::parse(&kind_raw)?,
+                id,
+                mode: parse_lock_mode(&mode_raw)?,
+            });
+        }
     }
     Ok(out)
 }
@@ -271,10 +284,29 @@ impl JobsDatabase {
 
     /// Transition a `Queued` job to `Running` and record a new execution attempt with a fresh
     /// `attempt_id` and `worker_token`.
-    pub fn start_attempt(&self, job_id: &str, pid: u32) -> DbResult<JobAttempt> {
+    ///
+    /// Acquires the attempt's OS exclusive lock **before** committing `running` to `jobs.db` so
+    /// another connection calling `detect_interrupted_jobs` immediately after commit can never
+    /// observe a `running` attempt without a held lock. Returns both the `JobAttempt` and the
+    /// `SafetyLockGuard` that the worker must keep alive until the attempt finishes.
+    pub fn start_attempt(
+        &self,
+        job_id: &str,
+        pid: u32,
+        lock_dir: &SafetyLockDir,
+    ) -> DbResult<(JobAttempt, SafetyLockGuard)> {
         let now = now_utc_ns()?;
         let attempt_id = Uuid::now_v7().to_string();
         let worker_token = Uuid::now_v7().to_string();
+
+        // Acquire the attempt OS lock before publishing `running` to jobs.db.
+        let guard = lock_dir
+            .try_acquire(&LockRequest::new().with_attempt(&attempt_id))
+            .map_err(|e| {
+                DbError::InvalidInput(format!(
+                    "failed to acquire attempt lock for '{attempt_id}': {e}"
+                ))
+            })?;
 
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let current_state: String = tx
@@ -317,18 +349,21 @@ impl JobsDatabase {
         )?;
         tx.commit()?;
 
-        Ok(JobAttempt {
-            attempt_id,
-            job_id: job_id.to_string(),
-            attempt_no: next_no,
-            worker_token,
-            pid,
-            started_at: now,
-            heartbeat_at: now,
-            finished_at: None,
-            exit_code: None,
-            error_message: None,
-        })
+        Ok((
+            JobAttempt {
+                attempt_id,
+                job_id: job_id.to_string(),
+                attempt_no: next_no,
+                worker_token,
+                pid,
+                started_at: now,
+                heartbeat_at: now,
+                finished_at: None,
+                exit_code: None,
+                error_message: None,
+            },
+            guard,
+        ))
     }
 
     /// Update job progress summary and attempt heartbeat.
@@ -569,9 +604,19 @@ impl JobsDatabase {
         Ok(())
     }
 
-    /// Inspect all jobs in live worker states (`Running`/`Pausing`/`Cancelling`/`Recovering`)
-    /// and transition any whose latest attempt OS lock is no longer held to `Interrupted`.
-    pub fn detect_interrupted_jobs(&self, lock_dir: &SafetyLockDir) -> DbResult<Vec<String>> {
+    /// Inspect live jobs (`Running`/`Pausing`/`Cancelling`/`Recovering`) scoped to the given
+    /// `(catalog_path, host_id)` and transition any whose latest attempt OS lock in `lock_dir` is
+    /// no longer held to `Interrupted`.
+    ///
+    /// Re-verifies both job state and latest `attempt_id` inside an `IMMEDIATE` write transaction
+    /// before updating so a concurrent pause/requeue/restart cannot cause a newer live attempt to
+    /// be marked interrupted based on an older attempt's released lock.
+    pub fn detect_interrupted_jobs(
+        &self,
+        catalog_path: &str,
+        host_id: &str,
+        lock_dir: &SafetyLockDir,
+    ) -> DbResult<Vec<String>> {
         let candidates: Vec<(String, Option<String>)> = {
             let mut stmt = self.conn.prepare(
                 "SELECT j.job_id,
@@ -579,9 +624,13 @@ impl JobsDatabase {
                          WHERE a.job_id = j.job_id
                          ORDER BY a.attempt_no DESC LIMIT 1)
                  FROM jobs j
-                 WHERE j.state IN ('running', 'pausing', 'cancelling', 'recovering')",
+                 WHERE j.catalog_path = ?1
+                   AND j.host_id = ?2
+                   AND j.state IN ('running', 'pausing', 'cancelling', 'recovering')",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = stmt.query_map(params![catalog_path, host_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);
@@ -590,28 +639,95 @@ impl JobsDatabase {
         };
 
         let mut interrupted = Vec::new();
-        for (job_id, latest_attempt) in candidates {
-            let alive = match latest_attempt.as_deref() {
-                Some(att_id) => lock_dir.is_attempt_alive(att_id).map_err(|e| {
-                    DbError::InvalidInput(format!("failed to probe attempt lock '{att_id}': {e}"))
-                })?,
-                None => false,
-            };
-            if !alive {
-                self.transition_state(
-                    &job_id,
-                    JobState::Interrupted,
-                    None,
-                    Some("worker attempt lock not held; marked interrupted"),
-                    Some("WORKER_INTERRUPTED"),
-                )?;
-                if let Some(att_id) = latest_attempt {
-                    let _ = self.finish_attempt(&att_id, None, Some("worker exited without closing attempt"));
-                }
+        for (job_id, expected_attempt) in candidates {
+            if self.try_mark_interrupted_if_matching(
+                &job_id,
+                expected_attempt.as_deref(),
+                lock_dir,
+            )? {
                 interrupted.push(job_id);
             }
         }
         Ok(interrupted)
+    }
+
+    /// Atomically verify inside an `IMMEDIATE` transaction that `job_id` is still in a live
+    /// worker state, still has `expected_attempt_id` as its latest attempt, and that its OS lock
+    /// is not held; if all hold, transition to `Interrupted` and close the attempt in the same tx.
+    pub(crate) fn try_mark_interrupted_if_matching(
+        &self,
+        job_id: &str,
+        expected_attempt_id: Option<&str>,
+        lock_dir: &SafetyLockDir,
+    ) -> DbResult<bool> {
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+
+        let current_raw: Option<String> = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current_raw) = current_raw else {
+            return Ok(false);
+        };
+        let current = JobState::parse(&current_raw)?;
+        if !current.is_live_worker_state() || !current.can_transition_to(JobState::Interrupted) {
+            return Ok(false);
+        }
+
+        let latest_attempt: Option<String> = tx
+            .query_row(
+                "SELECT attempt_id FROM job_attempts
+                 WHERE job_id = ?1
+                 ORDER BY attempt_no DESC LIMIT 1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if latest_attempt.as_deref() != expected_attempt_id {
+            return Ok(false);
+        }
+
+        let alive = match latest_attempt.as_deref() {
+            Some(att_id) => lock_dir.is_attempt_alive(att_id).map_err(|e| {
+                DbError::InvalidInput(format!("failed to probe attempt lock '{att_id}': {e}"))
+            })?,
+            None => false,
+        };
+        if alive {
+            return Ok(false);
+        }
+
+        tx.execute(
+            "UPDATE jobs
+             SET state = 'interrupted',
+                 pause_reason = NULL,
+                 message = 'worker attempt lock not held; marked interrupted',
+                 error_code = 'WORKER_INTERRUPTED',
+                 updated_at = ?1
+             WHERE job_id = ?2",
+            params![now, job_id],
+        )?;
+        if let Some(att_id) = latest_attempt.as_deref() {
+            let updated = tx.execute(
+                "UPDATE job_attempts
+                 SET finished_at = COALESCE(finished_at, ?1),
+                     heartbeat_at = ?1,
+                     error_message = COALESCE(error_message, 'worker exited without closing attempt')
+                 WHERE attempt_id = ?2",
+                params![now, att_id],
+            )?;
+            if updated == 0 {
+                return Err(DbError::InvalidInput(format!(
+                    "attempt_id '{att_id}' disappeared while marking job '{job_id}' interrupted"
+                )));
+            }
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn get_job(&self, job_id: &str) -> DbResult<Option<JobRecord>> {
@@ -629,7 +745,9 @@ impl JobsDatabase {
             )
             .optional()?;
         if let Some(ref mut rec) = job {
-            rec.resources = load_job_resources(&self.conn, &rec.job_id)?;
+            let mut res_map =
+                load_job_resources_batch(&self.conn, std::slice::from_ref(&rec.job_id))?;
+            rec.resources = res_map.remove(&rec.job_id).unwrap_or_default();
         }
         Ok(job)
     }
@@ -665,9 +783,12 @@ impl JobsDatabase {
         let rows = stmt.query_map(rusqlite::params_from_iter(binds), map_job_row)?;
         let mut out = Vec::new();
         for row in rows {
-            let mut rec = row?;
-            rec.resources = load_job_resources(&self.conn, &rec.job_id)?;
-            out.push(rec);
+            out.push(row?);
+        }
+        let job_ids: Vec<String> = out.iter().map(|j| j.job_id.clone()).collect();
+        let mut res_map = load_job_resources_batch(&self.conn, &job_ids)?;
+        for rec in &mut out {
+            rec.resources = res_map.remove(&rec.job_id).unwrap_or_default();
         }
         Ok(out)
     }

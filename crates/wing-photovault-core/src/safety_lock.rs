@@ -170,24 +170,58 @@ pub struct SafetyLockDir {
 
 impl SafetyLockDir {
     /// Compute the lock directory adjacent to `catalog_db_path`:
-    /// `<canonical_parent>/.<db_file_name>.locks`.
+    /// `<canonical_parent>/.<canonical_db_file_name>.locks`.
+    ///
+    /// When `catalog_db_path` already exists (including as a symlink to the real DB file),
+    /// resolves the target file itself via `fs::canonicalize` so both the real path and any
+    /// symlink alias share the exact same `.locks` directory.
     pub fn for_catalog_db(catalog_db_path: &Path) -> CoreResult<Self> {
-        let file_name = catalog_db_path
+        let resolved_db_path = match fs::symlink_metadata(catalog_db_path) {
+            Ok(_) => fs::canonicalize(catalog_db_path).map_err(|source| CoreError::Io {
+                path: catalog_db_path.to_path_buf(),
+                source,
+            })?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let file_name = catalog_db_path
+                    .file_name()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::ConfigInvalid(format!(
+                            "catalog db path must include a valid file name: {}",
+                            catalog_db_path.display()
+                        ))
+                    })?;
+                let parent = catalog_db_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let normalized_parent =
+                    fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                normalized_parent.join(file_name)
+            }
+            Err(source) => {
+                return Err(CoreError::Io {
+                    path: catalog_db_path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+
+        let file_name = resolved_db_path
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 CoreError::ConfigInvalid(format!(
-                    "catalog db path must include a valid file name: {}",
-                    catalog_db_path.display()
+                    "catalog db path must include a valid UTF-8 file name: {}",
+                    resolved_db_path.display()
                 ))
             })?;
-        let parent = catalog_db_path
+        let parent = resolved_db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let normalized_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        let lock_dir = normalized_parent.join(format!(".{file_name}.locks"));
+        let lock_dir = parent.join(format!(".{file_name}.locks"));
         Ok(Self { dir: lock_dir })
     }
 
