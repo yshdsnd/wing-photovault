@@ -219,22 +219,163 @@ fn start_attempt_holds_lock_before_commit_across_two_connections() {
     assert_eq!(attempts[0].attempt_id, att.attempt_id);
     assert!(attempts[0].finished_at.is_some());
 
-    // Interrupted -> Recovering -> Blocked -> Queued works per ADR 0013.
-    conn_monitor
+    // Raw transition_state into Recovering without an attempt lock must be refused.
+    assert!(conn_monitor
         .transition_state(&job.job_id, JobState::Recovering, None, None, None)
+        .is_err());
+
+    // Interrupted -> Recovering (with dedicated lock) -> Blocked -> Queued works per ADR 0013.
+    let (rec_att, rec_guard) = conn_worker
+        .start_recovery_attempt(&job.job_id, 1002, &lock_dir)
         .unwrap();
-    conn_monitor
-        .transition_state(
+    assert_eq!(rec_att.attempt_no, 2);
+
+    // While recovery guard is held, monitor must NOT mark Recovering back to Interrupted.
+    let interrupted_during_recovery = conn_monitor
+        .detect_interrupted_jobs(&cat_str, "host-win", &lock_dir)
+        .unwrap();
+    assert!(interrupted_during_recovery.is_empty());
+    assert_eq!(
+        conn_monitor.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Recovering
+    );
+
+    // Atomically finish recovery attempt and transition to Blocked, then release guard.
+    conn_worker
+        .finish_attempt_and_transition(
             &job.job_id,
+            &rec_att.attempt_id,
             JobState::Blocked,
             None,
+            Some(0),
             Some("storage offline"),
             Some("STORAGE_OFFLINE"),
         )
         .unwrap();
+    drop(rec_guard);
     conn_monitor
         .transition_state(&job.job_id, JobState::Queued, None, None, None)
         .unwrap();
+}
+
+#[test]
+fn recovery_attempt_crash_is_detected_after_guard_release_across_two_connections() {
+    let dir = tempdir().unwrap();
+    let cat_path = dir.path().join("catalog.db");
+    let cat_str = cat_path.to_string_lossy().into_owned();
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
+    let jobs_path = JobsDatabase::default_path_for_catalog(&cat_path);
+
+    let conn_worker = JobsDatabase::open_or_create(&jobs_path).unwrap();
+    let conn_monitor = JobsDatabase::open_or_create(&jobs_path).unwrap();
+
+    let job = conn_worker
+        .create_job(&sample_job_input(&cat_path, None))
+        .unwrap();
+    let (_att1, guard1) = conn_worker
+        .start_attempt(&job.job_id, 4001, &lock_dir)
+        .unwrap();
+    drop(guard1);
+
+    assert_eq!(
+        conn_monitor
+            .detect_interrupted_jobs(&cat_str, "host-win", &lock_dir)
+            .unwrap(),
+        vec![job.job_id.clone()]
+    );
+
+    // Start recovery with a fresh attempt + OS lock.
+    let (rec_att, rec_guard) = conn_worker
+        .start_recovery_attempt(&job.job_id, 4002, &lock_dir)
+        .unwrap();
+    assert_eq!(rec_att.attempt_no, 2);
+
+    // Alive while recovery guard is held.
+    assert!(conn_monitor
+        .detect_interrupted_jobs(&cat_str, "host-win", &lock_dir)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        conn_monitor.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Recovering
+    );
+
+    // Recovery worker crashes (guard released without closing attempt) -> detected as Interrupted.
+    drop(rec_guard);
+    assert_eq!(
+        conn_monitor
+            .detect_interrupted_jobs(&cat_str, "host-win", &lock_dir)
+            .unwrap(),
+        vec![job.job_id.clone()]
+    );
+    assert_eq!(
+        conn_monitor.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Interrupted
+    );
+    let attempts = conn_monitor.list_attempts(&job.job_id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts[1].finished_at.is_some());
+}
+
+#[test]
+fn stale_unfinished_attempt_cannot_overwrite_newer_attempt_progress() {
+    let dir = tempdir().unwrap();
+    let cat_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+
+    let job = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
+    let (att_a, guard_a) = jdb.start_attempt(&job.job_id, 5001, &lock_dir).unwrap();
+
+    // Simulate crash between Running -> Blocked transition and finish_attempt(att_a).
+    jdb.transition_state(&job.job_id, JobState::Blocked, None, Some("offline"), None)
+        .unwrap();
+    drop(guard_a);
+
+    // Progress update while in non-live state (Blocked) must be rejected even if att_a.finished_at IS NULL.
+    assert!(jdb
+        .update_progress(
+            &job.job_id,
+            &att_a.attempt_id,
+            &JobProgressUpdate {
+                progress_done: 99,
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+    // Requeue and start attempt B.
+    jdb.transition_state(&job.job_id, JobState::Queued, None, None, None)
+        .unwrap();
+    let (att_b, _guard_b) = jdb.start_attempt(&job.job_id, 5002, &lock_dir).unwrap();
+
+    jdb.update_progress(
+        &job.job_id,
+        &att_b.attempt_id,
+        &JobProgressUpdate {
+            progress_done: 42,
+            message: Some("attempt B progress".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Late progress update from stale attempt A must be rejected and leave attempt B's progress intact.
+    assert!(jdb
+        .update_progress(
+            &job.job_id,
+            &att_a.attempt_id,
+            &JobProgressUpdate {
+                progress_done: 1,
+                message: Some("stale attempt A".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+    let current = jdb.get_job(&job.job_id).unwrap().unwrap();
+    assert_eq!(current.progress_done, 42);
+    assert_eq!(current.message.as_deref(), Some("attempt B progress"));
 }
 
 #[test]
@@ -412,8 +553,7 @@ fn abnormal_state_transitions_and_read_only_open_follow_adr_0013() {
     );
     jdb.transition_state(&j2.job_id, JobState::Interrupted, None, None, None)
         .unwrap();
-    jdb.transition_state(&j2.job_id, JobState::Recovering, None, None, None)
-        .unwrap();
+    let (_rec_att, _rec_guard) = jdb.start_recovery_attempt(&j2.job_id, 103, &lock_dir).unwrap();
     jdb.transition_state(&j2.job_id, JobState::Interrupted, None, None, None)
         .unwrap();
 

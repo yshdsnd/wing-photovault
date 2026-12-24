@@ -295,11 +295,33 @@ impl JobsDatabase {
         pid: u32,
         lock_dir: &SafetyLockDir,
     ) -> DbResult<(JobAttempt, SafetyLockGuard)> {
+        self.start_attempt_for_state(job_id, pid, lock_dir, JobState::Running)
+    }
+
+    /// Transition an `Interrupted` job to `Recovering` with a dedicated attempt record and held
+    /// OS exclusive lock so `detect_interrupted_jobs` treats the live recovery worker as alive
+    /// while the guard is held and detects a crash once the guard is released.
+    pub fn start_recovery_attempt(
+        &self,
+        job_id: &str,
+        pid: u32,
+        lock_dir: &SafetyLockDir,
+    ) -> DbResult<(JobAttempt, SafetyLockGuard)> {
+        self.start_attempt_for_state(job_id, pid, lock_dir, JobState::Recovering)
+    }
+
+    fn start_attempt_for_state(
+        &self,
+        job_id: &str,
+        pid: u32,
+        lock_dir: &SafetyLockDir,
+        target_state: JobState,
+    ) -> DbResult<(JobAttempt, SafetyLockGuard)> {
         let now = now_utc_ns()?;
         let attempt_id = Uuid::now_v7().to_string();
         let worker_token = Uuid::now_v7().to_string();
 
-        // Acquire the attempt OS lock before publishing `running` to jobs.db.
+        // Acquire the attempt OS lock before publishing the live state to jobs.db.
         let guard = lock_dir
             .try_acquire(&LockRequest::new().with_attempt(&attempt_id))
             .map_err(|e| {
@@ -318,12 +340,24 @@ impl JobsDatabase {
             .optional()?
             .ok_or_else(|| DbError::InvalidInput(format!("unknown job_id '{job_id}'")))?;
         let state = JobState::parse(&current_state)?;
-        if !state.can_transition_to(JobState::Running) {
+        if !state.can_transition_to(target_state) {
             return Err(DbError::InvalidInput(format!(
-                "cannot start attempt for job '{job_id}' in state '{}'",
+                "cannot transition job '{job_id}' to '{}' from state '{}'",
+                target_state.as_str(),
                 state.as_str()
             )));
         }
+
+        // Close any stale unfinished prior attempt rows (e.g. if a previous worker crashed
+        // between state transition and finish_attempt) before inserting the new attempt.
+        tx.execute(
+            "UPDATE job_attempts
+             SET finished_at = ?1,
+                 heartbeat_at = ?1,
+                 error_message = COALESCE(error_message, 'superseded by newer attempt')
+             WHERE job_id = ?2 AND finished_at IS NULL",
+            params![now, job_id],
+        )?;
 
         let next_no: i64 = tx.query_row(
             "SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM job_attempts WHERE job_id = ?1",
@@ -333,13 +367,13 @@ impl JobsDatabase {
 
         tx.execute(
             "UPDATE jobs
-             SET state = 'running',
+             SET state = ?1,
                  pause_reason = NULL,
                  control_request = 'none',
-                 started_at = COALESCE(started_at, ?1),
-                 updated_at = ?1
-             WHERE job_id = ?2",
-            params![now, job_id],
+                 started_at = COALESCE(started_at, ?2),
+                 updated_at = ?2
+             WHERE job_id = ?3",
+            params![target_state.as_str(), now, job_id],
         )?;
         tx.execute(
             "INSERT INTO job_attempts (
@@ -368,7 +402,10 @@ impl JobsDatabase {
 
     /// Update job progress summary and attempt heartbeat.
     ///
-    /// Refuses stale updates if `attempt_id` does not match an active (unfinished) attempt for `job_id`.
+    /// Enforces inside a single `IMMEDIATE` transaction that:
+    /// 1. The job is currently in a live worker state (`Running`/`Pausing`/`Cancelling`/`Recovering`).
+    /// 2. `attempt_id` matches the job's **latest** attempt (`ORDER BY attempt_no DESC LIMIT 1`)
+    ///    and that attempt is still unfinished (`finished_at IS NULL`).
     pub fn update_progress(
         &self,
         job_id: &str,
@@ -377,17 +414,47 @@ impl JobsDatabase {
     ) -> DbResult<()> {
         let now = now_utc_ns()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let updated_attempt = tx.execute(
+        let current_raw: String = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::InvalidInput(format!("unknown job_id '{job_id}'")))?;
+        let current = JobState::parse(&current_raw)?;
+        if !current.is_live_worker_state() {
+            return Err(DbError::InvalidInput(format!(
+                "refusing progress update for job '{job_id}' in non-live state '{}'",
+                current.as_str()
+            )));
+        }
+
+        let latest_attempt: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT attempt_id, finished_at
+                 FROM job_attempts
+                 WHERE job_id = ?1
+                 ORDER BY attempt_no DESC LIMIT 1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match latest_attempt {
+            Some((latest_id, None)) if latest_id == attempt_id => {}
+            _ => {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing progress update: attempt '{attempt_id}' is not the latest active attempt for job '{job_id}'"
+                )));
+            }
+        }
+
+        tx.execute(
             "UPDATE job_attempts
              SET heartbeat_at = ?1
              WHERE attempt_id = ?2 AND job_id = ?3 AND finished_at IS NULL",
             params![now, attempt_id, job_id],
         )?;
-        if updated_attempt == 0 {
-            return Err(DbError::InvalidInput(format!(
-                "refusing progress update: attempt '{attempt_id}' is not active for job '{job_id}'"
-            )));
-        }
 
         tx.execute(
             "UPDATE jobs
@@ -506,6 +573,9 @@ impl JobsDatabase {
     }
 
     /// Transition a job to `next_state`, enforcing the ADR 0013 state transition matrix.
+    ///
+    /// Transitions into `Running` or `Recovering` require acquiring a dedicated attempt lock and
+    /// must go through `start_attempt` / `start_recovery_attempt`.
     pub fn transition_state(
         &self,
         job_id: &str,
@@ -514,6 +584,12 @@ impl JobsDatabase {
         message: Option<&str>,
         error_code: Option<&str>,
     ) -> DbResult<()> {
+        if matches!(next_state, JobState::Running | JobState::Recovering) {
+            return Err(DbError::InvalidInput(format!(
+                "cannot transition to '{}' via transition_state; use start_attempt / start_recovery_attempt to acquire an attempt lock",
+                next_state.as_str()
+            )));
+        }
         if next_state == JobState::Paused && pause_reason.is_none() {
             return Err(DbError::InvalidInput(
                 "transitioning to 'paused' requires an explicit pause_reason ('user' or 'preempted')"
@@ -523,6 +599,100 @@ impl JobsDatabase {
 
         let now = now_utc_ns()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        Self::apply_state_transition_in_tx(
+            &tx,
+            job_id,
+            next_state,
+            pause_reason,
+            message,
+            error_code,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically transition `job_id` to `next_state` and close `attempt_id` in the same
+    /// `IMMEDIATE` transaction, preventing an unfinished attempt row if the process crashes
+    /// between state transition and attempt finalization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_attempt_and_transition(
+        &self,
+        job_id: &str,
+        attempt_id: &str,
+        next_state: JobState,
+        pause_reason: Option<PauseReason>,
+        exit_code: Option<i32>,
+        message: Option<&str>,
+        error_code: Option<&str>,
+    ) -> DbResult<()> {
+        if matches!(next_state, JobState::Running | JobState::Recovering) {
+            return Err(DbError::InvalidInput(format!(
+                "cannot finish attempt while transitioning into live state '{}'",
+                next_state.as_str()
+            )));
+        }
+        if next_state == JobState::Paused && pause_reason.is_none() {
+            return Err(DbError::InvalidInput(
+                "transitioning to 'paused' requires an explicit pause_reason ('user' or 'preempted')"
+                    .into(),
+            ));
+        }
+
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let latest_attempt: Option<String> = tx
+            .query_row(
+                "SELECT attempt_id FROM job_attempts
+                 WHERE job_id = ?1
+                 ORDER BY attempt_no DESC LIMIT 1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if latest_attempt.as_deref() != Some(attempt_id) {
+            return Err(DbError::InvalidInput(format!(
+                "refusing finish_attempt_and_transition: attempt '{attempt_id}' is not the latest attempt for job '{job_id}'"
+            )));
+        }
+
+        Self::apply_state_transition_in_tx(
+            &tx,
+            job_id,
+            next_state,
+            pause_reason,
+            message,
+            error_code,
+            now,
+        )?;
+
+        let updated = tx.execute(
+            "UPDATE job_attempts
+             SET finished_at = COALESCE(finished_at, ?1),
+                 heartbeat_at = ?1,
+                 exit_code = COALESCE(?2, exit_code),
+                 error_message = COALESCE(?3, error_message)
+             WHERE attempt_id = ?4 AND job_id = ?5",
+            params![now, exit_code, message, attempt_id, job_id],
+        )?;
+        if updated == 0 {
+            return Err(DbError::InvalidInput(format!(
+                "unknown attempt_id '{attempt_id}' for job '{job_id}'"
+            )));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn apply_state_transition_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        job_id: &str,
+        next_state: JobState,
+        pause_reason: Option<PauseReason>,
+        message: Option<&str>,
+        error_code: Option<&str>,
+        now: i64,
+    ) -> DbResult<()> {
         let current_raw: String = tx
             .query_row(
                 "SELECT state FROM jobs WHERE job_id = ?1",
@@ -547,7 +717,12 @@ impl JobsDatabase {
         };
         let reset_control = matches!(
             next_state,
-            JobState::Queued | JobState::Paused | JobState::Completed | JobState::Cancelled | JobState::Failed
+            JobState::Queued
+                | JobState::Paused
+                | JobState::Completed
+                | JobState::Cancelled
+                | JobState::Failed
+                | JobState::Blocked
         );
         let finished_at = if next_state.is_terminal() {
             Some(now)
@@ -576,7 +751,6 @@ impl JobsDatabase {
                 job_id,
             ],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
