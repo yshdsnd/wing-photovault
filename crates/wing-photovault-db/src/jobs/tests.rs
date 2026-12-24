@@ -379,6 +379,56 @@ fn stale_unfinished_attempt_cannot_overwrite_newer_attempt_progress() {
 }
 
 #[test]
+fn duplicate_finish_attempt_and_transition_cannot_revert_requeued_job() {
+    let dir = tempdir().unwrap();
+    let cat_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+
+    let job = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
+    let (att_a, guard_a) = jdb.start_attempt(&job.job_id, 6001, &lock_dir).unwrap();
+
+    // Finish attempt A and transition to Blocked, then release guard and requeue.
+    jdb.finish_attempt_and_transition(
+        &job.job_id,
+        &att_a.attempt_id,
+        JobState::Blocked,
+        None,
+        Some(1),
+        Some("storage offline"),
+        Some("STORAGE_OFFLINE"),
+    )
+    .unwrap();
+    drop(guard_a);
+
+    jdb.transition_state(&job.job_id, JobState::Queued, None, None, None)
+        .unwrap();
+    assert_eq!(
+        jdb.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Queued
+    );
+
+    // Replaying the same finish notification for finished attempt A must be rejected
+    // and must keep the job in Queued state.
+    let err = jdb
+        .finish_attempt_and_transition(
+            &job.job_id,
+            &att_a.attempt_id,
+            JobState::Blocked,
+            None,
+            Some(1),
+            Some("duplicate finish"),
+            Some("STORAGE_OFFLINE"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, DbError::InvalidInput(_)));
+    assert_eq!(
+        jdb.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Queued
+    );
+}
+
+#[test]
 fn detect_interrupted_jobs_is_scoped_by_catalog_path_and_host_id() {
     let dir = tempdir().unwrap();
     let cat_a = dir.path().join("a.db");

@@ -641,19 +641,43 @@ impl JobsDatabase {
 
         let now = now_utc_ns()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let latest_attempt: Option<String> = tx
+        let current_raw: String = tx
             .query_row(
-                "SELECT attempt_id FROM job_attempts
-                 WHERE job_id = ?1
-                 ORDER BY attempt_no DESC LIMIT 1",
+                "SELECT state FROM jobs WHERE job_id = ?1",
                 params![job_id],
                 |r| r.get(0),
             )
-            .optional()?;
-        if latest_attempt.as_deref() != Some(attempt_id) {
+            .optional()?
+            .ok_or_else(|| DbError::InvalidInput(format!("unknown job_id '{job_id}'")))?;
+        let current = JobState::parse(&current_raw)?;
+        if !current.is_live_worker_state() {
             return Err(DbError::InvalidInput(format!(
-                "refusing finish_attempt_and_transition: attempt '{attempt_id}' is not the latest attempt for job '{job_id}'"
+                "refusing finish_attempt_and_transition for job '{job_id}' in non-live state '{}'",
+                current.as_str()
             )));
+        }
+
+        let latest_attempt: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT attempt_id, finished_at FROM job_attempts
+                 WHERE job_id = ?1
+                 ORDER BY attempt_no DESC LIMIT 1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match latest_attempt {
+            Some((latest_id, None)) if latest_id == attempt_id => {}
+            Some((latest_id, Some(_))) if latest_id == attempt_id => {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing finish_attempt_and_transition: attempt '{attempt_id}' is already finished for job '{job_id}'"
+                )));
+            }
+            _ => {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing finish_attempt_and_transition: attempt '{attempt_id}' is not the latest active attempt for job '{job_id}'"
+                )));
+            }
         }
 
         Self::apply_state_transition_in_tx(
@@ -668,16 +692,16 @@ impl JobsDatabase {
 
         let updated = tx.execute(
             "UPDATE job_attempts
-             SET finished_at = COALESCE(finished_at, ?1),
+             SET finished_at = ?1,
                  heartbeat_at = ?1,
                  exit_code = COALESCE(?2, exit_code),
                  error_message = COALESCE(?3, error_message)
-             WHERE attempt_id = ?4 AND job_id = ?5",
+             WHERE attempt_id = ?4 AND job_id = ?5 AND finished_at IS NULL",
             params![now, exit_code, message, attempt_id, job_id],
         )?;
         if updated == 0 {
             return Err(DbError::InvalidInput(format!(
-                "unknown attempt_id '{attempt_id}' for job '{job_id}'"
+                "attempt_id '{attempt_id}' is not active for job '{job_id}'"
             )));
         }
         tx.commit()?;
