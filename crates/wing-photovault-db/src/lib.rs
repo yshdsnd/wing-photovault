@@ -2,9 +2,14 @@
 
 mod database;
 pub mod error;
+pub mod jobs;
 pub mod model;
 mod repo;
 pub use database::Database;
+pub use jobs::{
+    ControlRequest, JobAttempt, JobFilter, JobPriority, JobProgressUpdate, JobRecord,
+    JobResourceSpec, JobState, JobsDatabase, NewJobInput, PauseReason, ResourceKind, ResumePolicy,
+};
 
 pub use error::{DbError, DbResult};
 pub use model::{

@@ -1,0 +1,1045 @@
+//! Dedicated job ledger (`jobs.db`), separate from the Catalog DB (Schema v11).
+//!
+//! Design contract: `docs/development/adr/0013-phase6-job-architecture.md` §2–§3.
+
+mod types;
+
+pub use types::{
+    ControlRequest, JobAttempt, JobFilter, JobPriority, JobProgressUpdate, JobRecord,
+    JobResourceSpec, JobState, NewJobInput, PauseReason, ResourceKind, ResumePolicy,
+};
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
+use uuid::Uuid;
+use wing_photovault_core::safety_lock::{LockMode, LockRequest, SafetyLockDir, SafetyLockGuard};
+
+use crate::error::{DbError, DbResult};
+use crate::repo::time::now_utc_ns;
+
+pub const JOBS_SCHEMA_VERSION: i64 = 1;
+const JOBS_MIGRATION_NAME: &str = "jobs_v1_initial";
+const JOBS_SCHEMA_SQL: &str = include_str!("jobs/schema.sql");
+
+fn configure_jobs_conn(conn: &Connection) -> DbResult<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
+}
+
+fn validate_jobs_schema(conn: &Connection) -> DbResult<()> {
+    let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if uv != JOBS_SCHEMA_VERSION {
+        return Err(DbError::UnsupportedSchema(format!(
+            "jobs.db user_version={uv}, expected {JOBS_SCHEMA_VERSION}"
+        )));
+    }
+    let migration_ok: Option<String> = conn
+        .query_row(
+            "SELECT name FROM schema_migrations WHERE version = ?1",
+            params![JOBS_SCHEMA_VERSION],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| DbError::UnsupportedSchema(format!("jobs.db missing schema_migrations: {e}")))?;
+    if migration_ok.as_deref() != Some(JOBS_MIGRATION_NAME) {
+        return Err(DbError::UnsupportedSchema(format!(
+            "jobs.db schema_migrations mismatch: got {:?}, expected {:?}",
+            migration_ok, JOBS_MIGRATION_NAME
+        )));
+    }
+    Ok(())
+}
+
+fn i64_to_u64(val: i64) -> u64 {
+    val.max(0) as u64
+}
+
+fn u64_to_i64(val: u64) -> i64 {
+    val.min(i64::MAX as u64) as i64
+}
+
+fn parse_lock_mode(raw: &str) -> DbResult<LockMode> {
+    match raw {
+        "shared" => Ok(LockMode::Shared),
+        "exclusive" => Ok(LockMode::Exclusive),
+        other => Err(DbError::InvalidInput(format!(
+            "unknown lock_mode: '{other}'"
+        ))),
+    }
+}
+
+fn map_job_row(r: &Row<'_>) -> rusqlite::Result<JobRecord> {
+    let state_raw: String = r.get(7)?;
+    let pause_raw: Option<String> = r.get(8)?;
+    let control_raw: String = r.get(9)?;
+    let priority_raw: String = r.get(10)?;
+    let resume_raw: String = r.get(11)?;
+
+    let to_sql_err = |e: DbError| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(e),
+        )
+    };
+
+    Ok(JobRecord {
+        job_id: r.get(0)?,
+        catalog_path: r.get(1)?,
+        catalog_id: r.get(2)?,
+        host_id: r.get(3)?,
+        op_type: r.get(4)?,
+        op_group_id: r.get(5)?,
+        args_json: r.get(6)?,
+        state: JobState::parse(&state_raw).map_err(to_sql_err)?,
+        pause_reason: match pause_raw {
+            Some(s) => Some(PauseReason::parse(&s).map_err(to_sql_err)?),
+            None => None,
+        },
+        control_request: ControlRequest::parse(&control_raw).map_err(to_sql_err)?,
+        priority: JobPriority::parse(&priority_raw).map_err(to_sql_err)?,
+        resume_policy: ResumePolicy::parse(&resume_raw).map_err(to_sql_err)?,
+        phase: r.get(12)?,
+        progress_done: i64_to_u64(r.get(13)?),
+        progress_total: r.get::<_, Option<i64>>(14)?.map(i64_to_u64),
+        progress_unit: r.get(15)?,
+        bytes_done: i64_to_u64(r.get(16)?),
+        bytes_total: r.get::<_, Option<i64>>(17)?.map(i64_to_u64),
+        rate_bps: r.get::<_, Option<i64>>(18)?.map(i64_to_u64),
+        eta_secs: r.get::<_, Option<i64>>(19)?.map(i64_to_u64),
+        message: r.get(20)?,
+        error_code: r.get(21)?,
+        created_at: r.get(22)?,
+        updated_at: r.get(23)?,
+        started_at: r.get(24)?,
+        finished_at: r.get(25)?,
+        resources: Vec::new(),
+    })
+}
+
+fn load_job_resources_batch(
+    conn: &Connection,
+    job_ids: &[String],
+) -> DbResult<HashMap<String, Vec<JobResourceSpec>>> {
+    let mut out: HashMap<String, Vec<JobResourceSpec>> = HashMap::new();
+    if job_ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in job_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT job_id, resource_kind, resource_id, lock_mode
+             FROM job_resources
+             WHERE job_id IN ({placeholders})
+             ORDER BY job_id ASC, resource_kind ASC, resource_id ASC"
+        );
+        let binds: Vec<rusqlite::types::Value> = chunk.iter().cloned().map(Into::into).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (jid, kind_raw, id, mode_raw) = row?;
+            out.entry(jid).or_default().push(JobResourceSpec {
+                kind: ResourceKind::parse(&kind_raw)?,
+                id,
+                mode: parse_lock_mode(&mode_raw)?,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Dedicated local SQLite WAL ledger for Phase 6 job orchestration.
+pub struct JobsDatabase {
+    conn: Connection,
+}
+
+impl JobsDatabase {
+    /// Default path for `jobs.db` adjacent to the given catalog DB path:
+    /// e.g. `.../wing-photovault.db` -> `.../wing-photovault-jobs.db`.
+    pub fn default_path_for_catalog(catalog_db_path: &Path) -> PathBuf {
+        let stem = catalog_db_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("wing-photovault");
+        let parent = catalog_db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        parent.join(format!("{stem}-jobs.db"))
+    }
+
+    /// Open an existing `jobs.db` or initialize a fresh empty one.
+    ///
+    /// Fails closed if `path` already contains tables from an unknown or incompatible schema
+    /// (such as a Catalog DB).
+    pub fn open_or_create(path: &Path) -> DbResult<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        configure_jobs_conn(&conn)?;
+
+        let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let table_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        if uv == 0 && table_count == 0 {
+            conn.execute_batch(JOBS_SCHEMA_SQL)?;
+        }
+        validate_jobs_schema(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Open an existing `jobs.db` in read-only mode (for monitoring commands).
+    pub fn open_read_only(path: &Path) -> DbResult<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        validate_jobs_schema(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Create a new job in `Queued` state along with its declared resources.
+    pub fn create_job(&self, input: &NewJobInput) -> DbResult<JobRecord> {
+        if input.catalog_path.trim().is_empty() {
+            return Err(DbError::InvalidInput("catalog_path must not be empty".into()));
+        }
+        if input.host_id.trim().is_empty() {
+            return Err(DbError::InvalidInput("host_id must not be empty".into()));
+        }
+        if input.op_type.trim().is_empty() {
+            return Err(DbError::InvalidInput("op_type must not be empty".into()));
+        }
+
+        let job_id = Uuid::now_v7().to_string();
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO jobs (
+                job_id, catalog_path, catalog_id, host_id, op_type, op_group_id,
+                args_json, state, pause_reason, control_request, priority, resume_policy,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', NULL, 'none', ?8, ?9, ?10, ?10)",
+            params![
+                job_id,
+                input.catalog_path,
+                input.catalog_id,
+                input.host_id,
+                input.op_type,
+                input.op_group_id,
+                input.args_json,
+                input.priority.as_str(),
+                input.resume_policy.as_str(),
+                now,
+            ],
+        )?;
+        {
+            let mut ins_res = tx.prepare_cached(
+                "INSERT INTO job_resources (job_id, resource_kind, resource_id, lock_mode)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(job_id, resource_kind, resource_id) DO UPDATE SET
+                     lock_mode = CASE
+                         WHEN excluded.lock_mode = 'exclusive' OR job_resources.lock_mode = 'exclusive'
+                         THEN 'exclusive'
+                         ELSE 'shared'
+                     END",
+            )?;
+            for r in &input.resources {
+                ins_res.execute(params![job_id, r.kind.as_str(), r.id, r.mode.as_str()])?;
+            }
+        }
+        tx.commit()?;
+        self.get_job(&job_id)?
+            .ok_or_else(|| DbError::InvalidInput(format!("created job '{job_id}' not found")))
+    }
+
+    /// Transition a `Queued` job to `Running` and record a new execution attempt with a fresh
+    /// `attempt_id` and `worker_token`.
+    ///
+    /// Acquires the attempt's OS exclusive lock **before** committing `running` to `jobs.db` so
+    /// another connection calling `detect_interrupted_jobs` immediately after commit can never
+    /// observe a `running` attempt without a held lock. Returns both the `JobAttempt` and the
+    /// `SafetyLockGuard` that the worker must keep alive until the attempt finishes.
+    pub fn start_attempt(
+        &self,
+        job_id: &str,
+        pid: u32,
+        lock_dir: &SafetyLockDir,
+    ) -> DbResult<(JobAttempt, SafetyLockGuard)> {
+        self.start_attempt_for_state(job_id, pid, lock_dir, JobState::Running)
+    }
+
+    /// Transition an `Interrupted` job to `Recovering` with a dedicated attempt record and held
+    /// OS exclusive lock so `detect_interrupted_jobs` treats the live recovery worker as alive
+    /// while the guard is held and detects a crash once the guard is released.
+    pub fn start_recovery_attempt(
+        &self,
+        job_id: &str,
+        pid: u32,
+        lock_dir: &SafetyLockDir,
+    ) -> DbResult<(JobAttempt, SafetyLockGuard)> {
+        self.start_attempt_for_state(job_id, pid, lock_dir, JobState::Recovering)
+    }
+
+    fn start_attempt_for_state(
+        &self,
+        job_id: &str,
+        pid: u32,
+        lock_dir: &SafetyLockDir,
+        target_state: JobState,
+    ) -> DbResult<(JobAttempt, SafetyLockGuard)> {
+        let now = now_utc_ns()?;
+        let attempt_id = Uuid::now_v7().to_string();
+        let worker_token = Uuid::now_v7().to_string();
+
+        // Acquire the attempt OS lock before publishing the live state to jobs.db.
+        let guard = lock_dir
+            .try_acquire(&LockRequest::new().with_attempt(&attempt_id))
+            .map_err(|e| {
+                DbError::InvalidInput(format!(
+                    "failed to acquire attempt lock for '{attempt_id}': {e}"
+                ))
+            })?;
+
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let current_state: String = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::InvalidInput(format!("unknown job_id '{job_id}'")))?;
+        let state = JobState::parse(&current_state)?;
+        if !state.can_transition_to(target_state) {
+            return Err(DbError::InvalidInput(format!(
+                "cannot transition job '{job_id}' to '{}' from state '{}'",
+                target_state.as_str(),
+                state.as_str()
+            )));
+        }
+
+        // Close any stale unfinished prior attempt rows (e.g. if a previous worker crashed
+        // between state transition and finish_attempt) before inserting the new attempt.
+        tx.execute(
+            "UPDATE job_attempts
+             SET finished_at = ?1,
+                 heartbeat_at = ?1,
+                 error_message = COALESCE(error_message, 'superseded by newer attempt')
+             WHERE job_id = ?2 AND finished_at IS NULL",
+            params![now, job_id],
+        )?;
+
+        let next_no: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM job_attempts WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )?;
+
+        tx.execute(
+            "UPDATE jobs
+             SET state = ?1,
+                 pause_reason = NULL,
+                 control_request = 'none',
+                 started_at = COALESCE(started_at, ?2),
+                 updated_at = ?2
+             WHERE job_id = ?3",
+            params![target_state.as_str(), now, job_id],
+        )?;
+        tx.execute(
+            "INSERT INTO job_attempts (
+                attempt_id, job_id, attempt_no, worker_token, pid, started_at, heartbeat_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![attempt_id, job_id, next_no, worker_token, pid as i64, now],
+        )?;
+        tx.commit()?;
+
+        Ok((
+            JobAttempt {
+                attempt_id,
+                job_id: job_id.to_string(),
+                attempt_no: next_no,
+                worker_token,
+                pid,
+                started_at: now,
+                heartbeat_at: now,
+                finished_at: None,
+                exit_code: None,
+                error_message: None,
+            },
+            guard,
+        ))
+    }
+
+    /// Update job progress summary and attempt heartbeat.
+    ///
+    /// Enforces inside a single `IMMEDIATE` transaction that:
+    /// 1. The job is currently in a live worker state (`Running`/`Pausing`/`Cancelling`/`Recovering`).
+    /// 2. `attempt_id` matches the job's **latest** attempt (`ORDER BY attempt_no DESC LIMIT 1`)
+    ///    and that attempt is still unfinished (`finished_at IS NULL`).
+    pub fn update_progress(
+        &self,
+        job_id: &str,
+        attempt_id: &str,
+        update: &JobProgressUpdate,
+    ) -> DbResult<()> {
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let current_raw: String = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::InvalidInput(format!("unknown job_id '{job_id}'")))?;
+        let current = JobState::parse(&current_raw)?;
+        if !current.is_live_worker_state() {
+            return Err(DbError::InvalidInput(format!(
+                "refusing progress update for job '{job_id}' in non-live state '{}'",
+                current.as_str()
+            )));
+        }
+
+        let latest_attempt: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT attempt_id, finished_at
+                 FROM job_attempts
+                 WHERE job_id = ?1
+                 ORDER BY attempt_no DESC LIMIT 1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match latest_attempt {
+            Some((latest_id, None)) if latest_id == attempt_id => {}
+            _ => {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing progress update: attempt '{attempt_id}' is not the latest active attempt for job '{job_id}'"
+                )));
+            }
+        }
+
+        tx.execute(
+            "UPDATE job_attempts
+             SET heartbeat_at = ?1
+             WHERE attempt_id = ?2 AND job_id = ?3 AND finished_at IS NULL",
+            params![now, attempt_id, job_id],
+        )?;
+
+        tx.execute(
+            "UPDATE jobs
+             SET phase = COALESCE(?1, phase),
+                 progress_done = ?2,
+                 progress_total = ?3,
+                 progress_unit = COALESCE(?4, progress_unit),
+                 bytes_done = ?5,
+                 bytes_total = ?6,
+                 rate_bps = ?7,
+                 eta_secs = ?8,
+                 message = COALESCE(?9, message),
+                 updated_at = ?10
+             WHERE job_id = ?11",
+            params![
+                update.phase,
+                u64_to_i64(update.progress_done),
+                update.progress_total.map(u64_to_i64),
+                update.progress_unit,
+                u64_to_i64(update.bytes_done),
+                update.bytes_total.map(u64_to_i64),
+                update.rate_bps.map(u64_to_i64),
+                update.eta_secs.map(u64_to_i64),
+                update.message,
+                now,
+                job_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Issue a cooperative control request (`Pause` or `Cancel`) for a job.
+    ///
+    /// Transitions `Running` -> `Pausing`/`Cancelling`, `Pausing` -> `Cancelling`,
+    /// or `Queued`/`Paused`/`Blocked` -> `Cancelled` directly when cancelling.
+    pub fn request_control(
+        &self,
+        job_id: &str,
+        request: ControlRequest,
+        pause_reason: Option<PauseReason>,
+    ) -> DbResult<JobState> {
+        if request == ControlRequest::None {
+            return Err(DbError::InvalidInput(
+                "control_request must be 'pause' or 'cancel'".into(),
+            ));
+        }
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let current_raw: String = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::InvalidInput(format!("unknown job_id '{job_id}'")))?;
+        let current = JobState::parse(&current_raw)?;
+
+        let next = match (current, request) {
+            (JobState::Running, ControlRequest::Pause) => JobState::Pausing,
+            (JobState::Running | JobState::Pausing, ControlRequest::Cancel) => {
+                JobState::Cancelling
+            }
+            (JobState::Queued | JobState::Paused | JobState::Blocked, ControlRequest::Cancel) => {
+                JobState::Cancelled
+            }
+            _ => {
+                return Err(DbError::InvalidInput(format!(
+                    "cannot request '{}' for job '{job_id}' in state '{}'",
+                    request.as_str(),
+                    current.as_str()
+                )));
+            }
+        };
+
+        let finished_at = if next.is_terminal() { Some(now) } else { None };
+        let stored_pause_reason = if request == ControlRequest::Pause {
+            Some(pause_reason.unwrap_or(PauseReason::User).as_str())
+        } else {
+            None
+        };
+
+        tx.execute(
+            "UPDATE jobs
+             SET state = ?1,
+                 control_request = ?2,
+                 pause_reason = CASE WHEN ?3 IS NOT NULL THEN ?3 ELSE pause_reason END,
+                 finished_at = COALESCE(?4, finished_at),
+                 updated_at = ?5
+             WHERE job_id = ?6",
+            params![
+                next.as_str(),
+                request.as_str(),
+                stored_pause_reason,
+                finished_at,
+                now,
+                job_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub fn read_control_request(&self, job_id: &str) -> DbResult<ControlRequest> {
+        let raw: String = self
+            .conn
+            .query_row(
+                "SELECT control_request FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::InvalidInput(format!("unknown job_id '{job_id}'")))?;
+        ControlRequest::parse(&raw)
+    }
+
+    /// Transition a job to `next_state`, enforcing the ADR 0013 state transition matrix.
+    ///
+    /// Transitions into `Running` or `Recovering` require acquiring a dedicated attempt lock and
+    /// must go through `start_attempt` / `start_recovery_attempt`.
+    pub fn transition_state(
+        &self,
+        job_id: &str,
+        next_state: JobState,
+        pause_reason: Option<PauseReason>,
+        message: Option<&str>,
+        error_code: Option<&str>,
+    ) -> DbResult<()> {
+        if matches!(next_state, JobState::Running | JobState::Recovering) {
+            return Err(DbError::InvalidInput(format!(
+                "cannot transition to '{}' via transition_state; use start_attempt / start_recovery_attempt to acquire an attempt lock",
+                next_state.as_str()
+            )));
+        }
+        if next_state == JobState::Paused && pause_reason.is_none() {
+            return Err(DbError::InvalidInput(
+                "transitioning to 'paused' requires an explicit pause_reason ('user' or 'preempted')"
+                    .into(),
+            ));
+        }
+
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        Self::apply_state_transition_in_tx(
+            &tx,
+            job_id,
+            next_state,
+            pause_reason,
+            message,
+            error_code,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically transition `job_id` to `next_state` and close `attempt_id` in the same
+    /// `IMMEDIATE` transaction, preventing an unfinished attempt row if the process crashes
+    /// between state transition and attempt finalization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_attempt_and_transition(
+        &self,
+        job_id: &str,
+        attempt_id: &str,
+        next_state: JobState,
+        pause_reason: Option<PauseReason>,
+        exit_code: Option<i32>,
+        message: Option<&str>,
+        error_code: Option<&str>,
+    ) -> DbResult<()> {
+        if next_state.is_live_worker_state() {
+            return Err(DbError::InvalidInput(format!(
+                "cannot finish attempt while transitioning into live state '{}'",
+                next_state.as_str()
+            )));
+        }
+        if next_state == JobState::Paused && pause_reason.is_none() {
+            return Err(DbError::InvalidInput(
+                "transitioning to 'paused' requires an explicit pause_reason ('user' or 'preempted')"
+                    .into(),
+            ));
+        }
+
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let current_raw: String = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::InvalidInput(format!("unknown job_id '{job_id}'")))?;
+        let current = JobState::parse(&current_raw)?;
+        if !current.is_live_worker_state() {
+            return Err(DbError::InvalidInput(format!(
+                "refusing finish_attempt_and_transition for job '{job_id}' in non-live state '{}'",
+                current.as_str()
+            )));
+        }
+
+        let latest_attempt: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT attempt_id, finished_at FROM job_attempts
+                 WHERE job_id = ?1
+                 ORDER BY attempt_no DESC LIMIT 1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match latest_attempt {
+            Some((latest_id, None)) if latest_id == attempt_id => {}
+            Some((latest_id, Some(_))) if latest_id == attempt_id => {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing finish_attempt_and_transition: attempt '{attempt_id}' is already finished for job '{job_id}'"
+                )));
+            }
+            _ => {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing finish_attempt_and_transition: attempt '{attempt_id}' is not the latest active attempt for job '{job_id}'"
+                )));
+            }
+        }
+
+        Self::apply_state_transition_in_tx(
+            &tx,
+            job_id,
+            next_state,
+            pause_reason,
+            message,
+            error_code,
+            now,
+        )?;
+
+        let updated = tx.execute(
+            "UPDATE job_attempts
+             SET finished_at = ?1,
+                 heartbeat_at = ?1,
+                 exit_code = COALESCE(?2, exit_code),
+                 error_message = COALESCE(?3, error_message)
+             WHERE attempt_id = ?4 AND job_id = ?5 AND finished_at IS NULL",
+            params![now, exit_code, message, attempt_id, job_id],
+        )?;
+        if updated == 0 {
+            return Err(DbError::InvalidInput(format!(
+                "attempt_id '{attempt_id}' is not active for job '{job_id}'"
+            )));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn apply_state_transition_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        job_id: &str,
+        next_state: JobState,
+        pause_reason: Option<PauseReason>,
+        message: Option<&str>,
+        error_code: Option<&str>,
+        now: i64,
+    ) -> DbResult<()> {
+        let current_raw: String = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::InvalidInput(format!("unknown job_id '{job_id}'")))?;
+        let current = JobState::parse(&current_raw)?;
+        if !current.can_transition_to(next_state) {
+            return Err(DbError::InvalidInput(format!(
+                "invalid job state transition for '{job_id}': '{}' -> '{}'",
+                current.as_str(),
+                next_state.as_str()
+            )));
+        }
+
+        let stored_pause_reason = if next_state == JobState::Paused {
+            pause_reason.map(PauseReason::as_str)
+        } else {
+            None
+        };
+        let reset_control = matches!(
+            next_state,
+            JobState::Queued
+                | JobState::Paused
+                | JobState::Completed
+                | JobState::Cancelled
+                | JobState::Failed
+                | JobState::Blocked
+        );
+        let finished_at = if next_state.is_terminal() {
+            Some(now)
+        } else {
+            None
+        };
+
+        tx.execute(
+            "UPDATE jobs
+             SET state = ?1,
+                 pause_reason = ?2,
+                 control_request = CASE WHEN ?3 THEN 'none' ELSE control_request END,
+                 message = COALESCE(?4, message),
+                 error_code = COALESCE(?5, error_code),
+                 finished_at = COALESCE(?6, finished_at),
+                 updated_at = ?7
+             WHERE job_id = ?8",
+            params![
+                next_state.as_str(),
+                stored_pause_reason,
+                reset_control,
+                message,
+                error_code,
+                finished_at,
+                now,
+                job_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_attempt(
+        &self,
+        attempt_id: &str,
+        exit_code: Option<i32>,
+        error_message: Option<&str>,
+    ) -> DbResult<()> {
+        let now = now_utc_ns()?;
+        let updated = self.conn.execute(
+            "UPDATE job_attempts
+             SET finished_at = COALESCE(finished_at, ?1),
+                 heartbeat_at = ?1,
+                 exit_code = COALESCE(?2, exit_code),
+                 error_message = COALESCE(?3, error_message)
+             WHERE attempt_id = ?4",
+            params![now, exit_code, error_message, attempt_id],
+        )?;
+        if updated == 0 {
+            return Err(DbError::InvalidInput(format!(
+                "unknown attempt_id '{attempt_id}'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Inspect live jobs (`Running`/`Pausing`/`Cancelling`/`Recovering`) scoped to the given
+    /// `(catalog_path, host_id)` and transition any whose latest attempt OS lock in `lock_dir` is
+    /// no longer held to `Interrupted`.
+    ///
+    /// Re-verifies both job state and latest `attempt_id` inside an `IMMEDIATE` write transaction
+    /// before updating so a concurrent pause/requeue/restart cannot cause a newer live attempt to
+    /// be marked interrupted based on an older attempt's released lock.
+    pub fn detect_interrupted_jobs(
+        &self,
+        catalog_path: &str,
+        host_id: &str,
+        lock_dir: &SafetyLockDir,
+    ) -> DbResult<Vec<String>> {
+        let candidates: Vec<(String, Option<String>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT j.job_id,
+                        (SELECT a.attempt_id FROM job_attempts a
+                         WHERE a.job_id = j.job_id
+                         ORDER BY a.attempt_no DESC LIMIT 1)
+                 FROM jobs j
+                 WHERE j.catalog_path = ?1
+                   AND j.host_id = ?2
+                   AND j.state IN ('running', 'pausing', 'cancelling', 'recovering')",
+            )?;
+            let rows = stmt.query_map(params![catalog_path, host_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let mut interrupted = Vec::new();
+        for (job_id, expected_attempt) in candidates {
+            if self.try_mark_interrupted_if_matching(
+                &job_id,
+                expected_attempt.as_deref(),
+                lock_dir,
+            )? {
+                interrupted.push(job_id);
+            }
+        }
+        Ok(interrupted)
+    }
+
+    /// Atomically verify inside an `IMMEDIATE` transaction that `job_id` is still in a live
+    /// worker state, still has `expected_attempt_id` as its latest attempt, and that its OS lock
+    /// is not held; if all hold, transition to `Interrupted` and close the attempt in the same tx.
+    pub(crate) fn try_mark_interrupted_if_matching(
+        &self,
+        job_id: &str,
+        expected_attempt_id: Option<&str>,
+        lock_dir: &SafetyLockDir,
+    ) -> DbResult<bool> {
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+
+        let current_raw: Option<String> = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current_raw) = current_raw else {
+            return Ok(false);
+        };
+        let current = JobState::parse(&current_raw)?;
+        if !current.is_live_worker_state() || !current.can_transition_to(JobState::Interrupted) {
+            return Ok(false);
+        }
+
+        let latest_attempt: Option<String> = tx
+            .query_row(
+                "SELECT attempt_id FROM job_attempts
+                 WHERE job_id = ?1
+                 ORDER BY attempt_no DESC LIMIT 1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if latest_attempt.as_deref() != expected_attempt_id {
+            return Ok(false);
+        }
+
+        let alive = match latest_attempt.as_deref() {
+            Some(att_id) => lock_dir.is_attempt_alive(att_id).map_err(|e| {
+                DbError::InvalidInput(format!("failed to probe attempt lock '{att_id}': {e}"))
+            })?,
+            None => false,
+        };
+        if alive {
+            return Ok(false);
+        }
+
+        tx.execute(
+            "UPDATE jobs
+             SET state = 'interrupted',
+                 pause_reason = NULL,
+                 message = 'worker attempt lock not held; marked interrupted',
+                 error_code = 'WORKER_INTERRUPTED',
+                 updated_at = ?1
+             WHERE job_id = ?2",
+            params![now, job_id],
+        )?;
+        if let Some(att_id) = latest_attempt.as_deref() {
+            let updated = tx.execute(
+                "UPDATE job_attempts
+                 SET finished_at = COALESCE(finished_at, ?1),
+                     heartbeat_at = ?1,
+                     error_message = COALESCE(error_message, 'worker exited without closing attempt')
+                 WHERE attempt_id = ?2",
+                params![now, att_id],
+            )?;
+            if updated == 0 {
+                return Err(DbError::InvalidInput(format!(
+                    "attempt_id '{att_id}' disappeared while marking job '{job_id}' interrupted"
+                )));
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn get_job(&self, job_id: &str) -> DbResult<Option<JobRecord>> {
+        let mut job = self
+            .conn
+            .query_row(
+                "SELECT job_id, catalog_path, catalog_id, host_id, op_type, op_group_id,
+                        args_json, state, pause_reason, control_request, priority, resume_policy,
+                        phase, progress_done, progress_total, progress_unit,
+                        bytes_done, bytes_total, rate_bps, eta_secs,
+                        message, error_code, created_at, updated_at, started_at, finished_at
+                 FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                map_job_row,
+            )
+            .optional()?;
+        if let Some(ref mut rec) = job {
+            let mut res_map =
+                load_job_resources_batch(&self.conn, std::slice::from_ref(&rec.job_id))?;
+            rec.resources = res_map.remove(&rec.job_id).unwrap_or_default();
+        }
+        Ok(job)
+    }
+
+    pub fn list_jobs(&self, filter: &JobFilter) -> DbResult<Vec<JobRecord>> {
+        let mut sql = String::from(
+            "SELECT job_id, catalog_path, catalog_id, host_id, op_type, op_group_id,
+                    args_json, state, pause_reason, control_request, priority, resume_policy,
+                    phase, progress_done, progress_total, progress_unit,
+                    bytes_done, bytes_total, rate_bps, eta_secs,
+                    message, error_code, created_at, updated_at, started_at, finished_at
+             FROM jobs WHERE 1=1",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(ref cp) = filter.catalog_path {
+            sql.push_str(" AND catalog_path = ?");
+            binds.push(cp.clone().into());
+        }
+        if !filter.states.is_empty() {
+            let placeholders = vec!["?"; filter.states.len()].join(", ");
+            sql.push_str(&format!(" AND state IN ({placeholders})"));
+            for st in &filter.states {
+                binds.push(st.as_str().to_string().into());
+            }
+        }
+        sql.push_str(" ORDER BY updated_at DESC, job_id DESC");
+        if let Some(limit) = filter.limit {
+            sql.push_str(" LIMIT ?");
+            binds.push((limit as i64).into());
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), map_job_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        let job_ids: Vec<String> = out.iter().map(|j| j.job_id.clone()).collect();
+        let mut res_map = load_job_resources_batch(&self.conn, &job_ids)?;
+        for rec in &mut out {
+            rec.resources = res_map.remove(&rec.job_id).unwrap_or_default();
+        }
+        Ok(out)
+    }
+
+    pub fn list_attempts(&self, job_id: &str) -> DbResult<Vec<JobAttempt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT attempt_id, job_id, attempt_no, worker_token, pid,
+                    started_at, heartbeat_at, finished_at, exit_code, error_message
+             FROM job_attempts
+             WHERE job_id = ?1
+             ORDER BY attempt_no ASC",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| {
+            Ok(JobAttempt {
+                attempt_id: r.get(0)?,
+                job_id: r.get(1)?,
+                attempt_no: r.get(2)?,
+                worker_token: r.get(3)?,
+                pid: r.get::<_, i64>(4)?.max(0) as u32,
+                started_at: r.get(5)?,
+                heartbeat_at: r.get(6)?,
+                finished_at: r.get(7)?,
+                exit_code: r.get(8)?,
+                error_message: r.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Purge old `Completed` / `Cancelled` jobs older than `older_than_ns`, always retaining
+    /// at least `keep_recent` most recently finished jobs. Never purges `Failed` or `Blocked` jobs.
+    pub fn purge_finished_jobs(&self, older_than_ns: i64, keep_recent: usize) -> DbResult<u64> {
+        let deleted = self.conn.execute(
+            "DELETE FROM jobs
+             WHERE state IN ('completed', 'cancelled')
+               AND finished_at IS NOT NULL
+               AND finished_at < ?1
+               AND job_id NOT IN (
+                   SELECT job_id FROM jobs
+                   WHERE state IN ('completed', 'cancelled')
+                     AND finished_at IS NOT NULL
+                   ORDER BY finished_at DESC, job_id DESC
+                   LIMIT ?2
+               )",
+            params![older_than_ns, keep_recent as i64],
+        )?;
+        Ok(deleted as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests;
