@@ -626,7 +626,7 @@ impl JobsDatabase {
         message: Option<&str>,
         error_code: Option<&str>,
     ) -> DbResult<()> {
-        if matches!(next_state, JobState::Running | JobState::Recovering) {
+        if next_state.is_live_worker_state() {
             return Err(DbError::InvalidInput(format!(
                 "cannot finish attempt while transitioning into live state '{}'",
                 next_state.as_str()

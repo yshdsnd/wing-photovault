@@ -429,6 +429,45 @@ fn duplicate_finish_attempt_and_transition_cannot_revert_requeued_job() {
 }
 
 #[test]
+fn finish_attempt_and_transition_rejects_live_target_states() {
+    let dir = tempdir().unwrap();
+    let cat_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+
+    let job = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
+    let (att, _guard) = jdb.start_attempt(&job.job_id, 7001, &lock_dir).unwrap();
+
+    for live_target in [
+        JobState::Running,
+        JobState::Pausing,
+        JobState::Cancelling,
+        JobState::Recovering,
+    ] {
+        let err = jdb
+            .finish_attempt_and_transition(
+                &job.job_id,
+                &att.attempt_id,
+                live_target,
+                None,
+                Some(0),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DbError::InvalidInput(_)));
+    }
+
+    assert_eq!(
+        jdb.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Running
+    );
+    let attempts = jdb.list_attempts(&job.job_id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert!(attempts[0].finished_at.is_none());
+}
+
+#[test]
 fn detect_interrupted_jobs_is_scoped_by_catalog_path_and_host_id() {
     let dir = tempdir().unwrap();
     let cat_a = dir.path().join("a.db");
