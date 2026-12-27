@@ -543,6 +543,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("jobs cancel", "job_id", UiLang::Ja) => Some("キャンセルを要求するジョブ ID"),
         ("jobs purge", "older_than_days", UiLang::Ja) => Some("指定日数より前に完了・キャンセルされたジョブを削除（既定: `[jobs].retention_days`）"),
         ("jobs purge", "keep", UiLang::Ja) => Some("直近の完了・キャンセル済みジョブを最低 N 件残す（既定: `[jobs].keep_recent`）"),
+        ("jobs purge", "all_catalogs", UiLang::Ja) => Some("同じ jobs.db 内の他カタログの完了・キャンセル済みジョブも削除対象に含める（既定: 現在のカタログのみ）"),
         ("jobs purge", "dry_run", UiLang::Ja) => Some("jobs.db を変更せずに削除対象件数のみプレビュー"),
 
         _ => None,

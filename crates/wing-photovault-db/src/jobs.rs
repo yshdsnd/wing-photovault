@@ -187,8 +187,9 @@ impl JobsDatabase {
 
     /// Open an existing `jobs.db` or initialize a fresh empty one.
     ///
-    /// Fails closed if `path` already contains tables from an unknown or incompatible schema
-    /// (such as a Catalog DB).
+    /// Fails closed **before** mutating persistent PRAGMAs (such as `journal_mode = WAL`) if
+    /// `path` already contains tables or a non-zero `user_version` from an unknown/incompatible
+    /// schema (such as a Catalog DB or unrelated SQLite file).
     pub fn open_or_create(path: &Path) -> DbResult<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -201,7 +202,7 @@ impl JobsDatabase {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        configure_jobs_conn(&conn)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
 
         let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let table_count: i64 = conn.query_row(
@@ -211,9 +212,28 @@ impl JobsDatabase {
         )?;
 
         if uv == 0 && table_count == 0 {
+            configure_jobs_conn(&conn)?;
             conn.execute_batch(JOBS_SCHEMA_SQL)?;
+            validate_jobs_schema(&conn)?;
+        } else {
+            validate_jobs_schema(&conn)?;
+            configure_jobs_conn(&conn)?;
         }
+        Ok(Self { conn })
+    }
+
+    /// Open an existing `jobs.db` for read-write control/maintenance **without** `SQLITE_OPEN_CREATE`.
+    ///
+    /// Validates the schema on the same connection before applying any persistent PRAGMAs
+    /// (e.g. `journal_mode = WAL`), so misconfigured non-jobs SQLite files are never mutated.
+    pub fn open_existing(path: &Path) -> DbResult<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         validate_jobs_schema(&conn)?;
+        configure_jobs_conn(&conn)?;
         Ok(Self { conn })
     }
 
@@ -1020,23 +1040,93 @@ impl JobsDatabase {
         Ok(out)
     }
 
+    /// Count `Completed` / `Cancelled` jobs eligible for purging under the exact same scope and
+    /// retention predicate as `purge_finished_jobs` (O(1) Rust memory; avoids materializing rows).
+    pub fn count_purgeable_finished_jobs(
+        &self,
+        catalog_path: Option<&str>,
+        older_than_ns: i64,
+        keep_recent: usize,
+    ) -> DbResult<u64> {
+        let count: i64 = match catalog_path {
+            Some(cp) => self.conn.query_row(
+                "SELECT COUNT(*) FROM jobs
+                 WHERE catalog_path = ?1
+                   AND state IN ('completed', 'cancelled')
+                   AND finished_at IS NOT NULL
+                   AND finished_at < ?2
+                   AND job_id NOT IN (
+                       SELECT job_id FROM jobs
+                       WHERE catalog_path = ?1
+                         AND state IN ('completed', 'cancelled')
+                         AND finished_at IS NOT NULL
+                       ORDER BY finished_at DESC, job_id DESC
+                       LIMIT ?3
+                   )",
+                params![cp, older_than_ns, keep_recent as i64],
+                |r| r.get(0),
+            )?,
+            None => self.conn.query_row(
+                "SELECT COUNT(*) FROM jobs
+                 WHERE state IN ('completed', 'cancelled')
+                   AND finished_at IS NOT NULL
+                   AND finished_at < ?1
+                   AND job_id NOT IN (
+                       SELECT job_id FROM jobs
+                       WHERE state IN ('completed', 'cancelled')
+                         AND finished_at IS NOT NULL
+                       ORDER BY finished_at DESC, job_id DESC
+                       LIMIT ?2
+                   )",
+                params![older_than_ns, keep_recent as i64],
+                |r| r.get(0),
+            )?,
+        };
+        Ok(i64_to_u64(count))
+    }
+
     /// Purge old `Completed` / `Cancelled` jobs older than `older_than_ns`, always retaining
-    /// at least `keep_recent` most recently finished jobs. Never purges `Failed` or `Blocked` jobs.
-    pub fn purge_finished_jobs(&self, older_than_ns: i64, keep_recent: usize) -> DbResult<u64> {
-        let deleted = self.conn.execute(
-            "DELETE FROM jobs
-             WHERE state IN ('completed', 'cancelled')
-               AND finished_at IS NOT NULL
-               AND finished_at < ?1
-               AND job_id NOT IN (
-                   SELECT job_id FROM jobs
-                   WHERE state IN ('completed', 'cancelled')
-                     AND finished_at IS NOT NULL
-                   ORDER BY finished_at DESC, job_id DESC
-                   LIMIT ?2
-               )",
-            params![older_than_ns, keep_recent as i64],
-        )?;
+    /// at least `keep_recent` most recently finished jobs within the given scope
+    /// (`Some(catalog_path)` for a single catalog, or `None` for the entire ledger).
+    /// Never purges `Failed` or `Blocked` jobs.
+    pub fn purge_finished_jobs(
+        &self,
+        catalog_path: Option<&str>,
+        older_than_ns: i64,
+        keep_recent: usize,
+    ) -> DbResult<u64> {
+        let deleted = match catalog_path {
+            Some(cp) => self.conn.execute(
+                "DELETE FROM jobs
+                 WHERE catalog_path = ?1
+                   AND state IN ('completed', 'cancelled')
+                   AND finished_at IS NOT NULL
+                   AND finished_at < ?2
+                   AND job_id NOT IN (
+                       SELECT job_id FROM jobs
+                       WHERE catalog_path = ?1
+                         AND state IN ('completed', 'cancelled')
+                         AND finished_at IS NOT NULL
+                       ORDER BY finished_at DESC, job_id DESC
+                       LIMIT ?3
+                   )",
+                params![cp, older_than_ns, keep_recent as i64],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM jobs
+                 WHERE state IN ('completed', 'cancelled')
+                   AND finished_at IS NOT NULL
+                   AND finished_at < ?1
+                   AND job_id NOT IN (
+                       SELECT job_id FROM jobs
+                       WHERE state IN ('completed', 'cancelled')
+                         AND finished_at IS NOT NULL
+                       ORDER BY finished_at DESC, job_id DESC
+                       LIMIT ?2
+                   )",
+                params![older_than_ns, keep_recent as i64],
+            )?,
+        };
         Ok(deleted as u64)
     }
 }

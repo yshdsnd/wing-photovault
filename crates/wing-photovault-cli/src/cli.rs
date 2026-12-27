@@ -465,6 +465,10 @@ pub(crate) enum JobsSubcommand {
         #[arg(long)]
         keep: Option<usize>,
 
+        /// Purge finished jobs across all catalogs in jobs.db (default: current catalog only)
+        #[arg(long = "all-catalogs")]
+        all_catalogs: bool,
+
         /// Preview how many finished jobs would be purged without modifying jobs.db
         #[arg(short = 'n', long)]
         dry_run: bool,

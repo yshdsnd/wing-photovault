@@ -3,13 +3,14 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use wing_photovault_core::config::Config;
 use wing_photovault_core::progress::{JobEvent, JobEventType};
 use wing_photovault_core::safety_lock::SafetyLockDir;
 use wing_photovault_db::{
-    ControlRequest, JobAttempt, JobFilter, JobRecord, JobState, JobsDatabase, PauseReason,
+    ControlRequest, Database, JobAttempt, JobFilter, JobRecord, JobState, JobsDatabase,
+    PauseReason,
 };
 
 use crate::cli::{JobsArgs, JobsSubcommand, OutputFormat};
@@ -24,11 +25,148 @@ pub(crate) fn resolve_jobs_db_path(cfg: &Config) -> PathBuf {
 }
 
 /// Normalize catalog path string consistently for `jobs.catalog_path` matching.
+///
+/// Mirrors `SafetyLockDir::for_catalog_db`: resolves existing paths (including symlinks) via
+/// `canonicalize`, and when the file does not exist yet canonicalizes its parent directory and
+/// appends the file name so paths stay consistent before and after DB creation.
 pub(crate) fn canonical_catalog_path_string(catalog_db_path: &Path) -> String {
     match std::fs::canonicalize(catalog_db_path) {
         Ok(p) => p.to_string_lossy().into_owned(),
-        Err(_) => catalog_db_path.to_string_lossy().into_owned(),
+        Err(_) => {
+            if let Some(file_name) = catalog_db_path.file_name().filter(|s| !s.is_empty()) {
+                let parent = catalog_db_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let normalized_parent =
+                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                normalized_parent
+                    .join(file_name)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                catalog_db_path.to_string_lossy().into_owned()
+            }
+        }
     }
+}
+
+fn require_non_empty_job_id(job_id: &str) -> Result<()> {
+    if job_id.trim().is_empty() {
+        anyhow::bail!("job_id must not be empty");
+    }
+    Ok(())
+}
+
+fn parse_state_filters(raw_states: &[String]) -> Result<Vec<JobState>> {
+    let mut states = Vec::new();
+    for raw in raw_states {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            states.push(JobState::parse(part)?);
+        }
+    }
+    Ok(states)
+}
+
+fn compute_purge_cutoff_ns(now: DateTime<Utc>, older_than_days: u32) -> Result<i64> {
+    let delta = TimeDelta::try_days(i64::from(older_than_days)).ok_or_else(|| {
+        anyhow::anyhow!(
+            "older-than-days / retention_days value {older_than_days} overflows timestamp duration"
+        )
+    })?;
+    let cutoff = now.checked_sub_signed(delta).ok_or_else(|| {
+        anyhow::anyhow!(
+            "older-than-days / retention_days value {older_than_days} is out of datetime range"
+        )
+    })?;
+    cutoff.timestamp_nanos_opt().ok_or_else(|| {
+        anyhow::anyhow!(
+            "older-than-days / retention_days value {older_than_days} is out of int64 nanosecond timestamp range"
+        )
+    })
+}
+
+/// Verify that `job` belongs to the current config's catalog and host, and enforce
+/// ADR 0013 §3 catalog identity & pending-journal checks before allowing resume (or
+/// catalog-id consistency on pause/cancel when the catalog is present).
+fn verify_job_scope_and_catalog(
+    cfg: &Config,
+    job: &JobRecord,
+    require_resume_checks: bool,
+) -> Result<()> {
+    let expected_catalog_path = canonical_catalog_path_string(&cfg.general.db_path);
+    if job.catalog_path != expected_catalog_path {
+        anyhow::bail!(
+            "refusing to control job '{}': belongs to catalog '{}', not current catalog '{}'",
+            job.job_id,
+            job.catalog_path,
+            expected_catalog_path
+        );
+    }
+    if job.host_id != cfg.host.id {
+        anyhow::bail!(
+            "refusing to control job '{}': belongs to host '{}', not current host '{}'",
+            job.job_id,
+            job.host_id,
+            cfg.host.id
+        );
+    }
+
+    if require_resume_checks {
+        if !cfg.general.db_path.exists() {
+            anyhow::bail!(
+                "refusing to resume job '{}': catalog database does not exist at '{}'",
+                job.job_id,
+                cfg.general.db_path.display()
+            );
+        }
+        let cat_db = Database::open_read_only(&cfg.general.db_path).with_context(|| {
+            format!(
+                "refusing to resume job '{}': failed to open catalog '{}'",
+                job.job_id,
+                cfg.general.db_path.display()
+            )
+        })?;
+        if let Some(expected_id) = job.catalog_id.as_deref() {
+            let actual_id = cat_db.catalog_id()?;
+            if actual_id.as_deref() != Some(expected_id) {
+                anyhow::bail!(
+                    "refusing to resume job '{}': catalog_id mismatch (job expects '{expected_id}', catalog has {:?})",
+                    job.job_id,
+                    actual_id
+                );
+            }
+        }
+        if let Some(op_group_id) = job.op_group_id.as_deref() {
+            let pending = cat_db.count_pending_journal_for_group(op_group_id)?;
+            if pending > 0 {
+                anyhow::bail!(
+                    "refusing to resume job '{}': {pending} pending journal entry(ies) remain for op_group_id '{op_group_id}'; run `wingpv journal --recover` first",
+                    job.job_id
+                );
+            }
+        }
+    } else if let Some(expected_id) = job.catalog_id.as_deref() {
+        if cfg.general.db_path.exists() {
+            let cat_db = Database::open_read_only(&cfg.general.db_path).with_context(|| {
+                format!(
+                    "refusing to control job '{}': failed to open catalog '{}' to verify catalog_id",
+                    job.job_id,
+                    cfg.general.db_path.display()
+                )
+            })?;
+            let actual_id = cat_db.catalog_id()?;
+            if actual_id.as_deref() != Some(expected_id) {
+                anyhow::bail!(
+                    "refusing to control job '{}': catalog_id mismatch (job expects '{expected_id}', catalog has {:?})",
+                    job.job_id,
+                    actual_id
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +185,7 @@ struct JobControlOutput {
 #[derive(Debug, Clone, Serialize)]
 struct JobPurgeOutput {
     dry_run: bool,
+    all_catalogs: bool,
     older_than_days: u32,
     keep_recent: usize,
     purged: u64,
@@ -63,27 +202,34 @@ pub(crate) fn cmd_jobs(
 
     match &args.subcommand {
         None => cmd_jobs_list(&cfg, &jobs_db_path, args, format),
-        Some(JobsSubcommand::Show { job_id }) => {
-            cmd_jobs_show(&jobs_db_path, job_id, format)
-        }
+        Some(JobsSubcommand::Show { job_id }) => cmd_jobs_show(&jobs_db_path, job_id, format),
         Some(JobsSubcommand::Follow {
             job_id,
             interval_ms,
         }) => cmd_jobs_follow(&jobs_db_path, job_id, *interval_ms, format),
         Some(JobsSubcommand::Pause { job_id }) => {
-            cmd_jobs_control(&jobs_db_path, job_id, ControlRequest::Pause, format)
+            cmd_jobs_control(&cfg, &jobs_db_path, job_id, ControlRequest::Pause, format)
         }
         Some(JobsSubcommand::Cancel { job_id }) => {
-            cmd_jobs_control(&jobs_db_path, job_id, ControlRequest::Cancel, format)
+            cmd_jobs_control(&cfg, &jobs_db_path, job_id, ControlRequest::Cancel, format)
         }
         Some(JobsSubcommand::Resume { job_id }) => {
-            cmd_jobs_resume(&jobs_db_path, job_id, format)
+            cmd_jobs_resume(&cfg, &jobs_db_path, job_id, format)
         }
         Some(JobsSubcommand::Purge {
             older_than_days,
             keep,
+            all_catalogs,
             dry_run,
-        }) => cmd_jobs_purge(&cfg, &jobs_db_path, *older_than_days, *keep, *dry_run, format),
+        }) => cmd_jobs_purge(
+            &cfg,
+            &jobs_db_path,
+            *older_than_days,
+            *keep,
+            *all_catalogs,
+            *dry_run,
+            format,
+        ),
     }
 }
 
@@ -93,27 +239,8 @@ fn cmd_jobs_list(
     args: &JobsArgs,
     format: OutputFormat,
 ) -> Result<()> {
-    if !jobs_db_path.exists() {
-        return emit_job_list(&[], format);
-    }
-
-    let catalog_path_str = canonical_catalog_path_string(&cfg.general.db_path);
-    let jdb = if args.detect_interrupted {
-        let lock_dir = SafetyLockDir::for_catalog_db(&cfg.general.db_path)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let db = JobsDatabase::open_or_create(jobs_db_path)?;
-        let _ = db.detect_interrupted_jobs(&catalog_path_str, &cfg.host.id, &lock_dir)?;
-        db
-    } else {
-        JobsDatabase::open_read_only(jobs_db_path)?
-    };
-
-    let mut states = Vec::new();
-    for raw in &args.state {
-        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            states.push(JobState::parse(part)?);
-        }
-    }
+    // Validate all filter arguments BEFORE touching or mutating jobs.db.
+    let mut states = parse_state_filters(&args.state)?;
     if states.is_empty() && !args.all {
         states = vec![
             JobState::Queued,
@@ -126,6 +253,21 @@ fn cmd_jobs_list(
             JobState::Blocked,
         ];
     }
+
+    if !jobs_db_path.exists() {
+        return emit_job_list(&[], format);
+    }
+
+    let catalog_path_str = canonical_catalog_path_string(&cfg.general.db_path);
+    let jdb = if args.detect_interrupted {
+        let lock_dir = SafetyLockDir::for_catalog_db(&cfg.general.db_path)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let db = JobsDatabase::open_existing(jobs_db_path)?;
+        let _ = db.detect_interrupted_jobs(&catalog_path_str, &cfg.host.id, &lock_dir)?;
+        db
+    } else {
+        JobsDatabase::open_read_only(jobs_db_path)?
+    };
 
     let filter = JobFilter {
         catalog_path: if args.all_catalogs {
@@ -196,6 +338,7 @@ fn emit_job_list(jobs: &[JobRecord], format: OutputFormat) -> Result<()> {
 }
 
 fn cmd_jobs_show(jobs_db_path: &Path, job_id: &str, format: OutputFormat) -> Result<()> {
+    require_non_empty_job_id(job_id)?;
     if !jobs_db_path.exists() {
         anyhow::bail!("job ledger does not exist yet: {}", jobs_db_path.display());
     }
@@ -293,6 +436,7 @@ fn cmd_jobs_follow(
     interval_ms: u64,
     format: OutputFormat,
 ) -> Result<()> {
+    require_non_empty_job_id(job_id)?;
     if !jobs_db_path.exists() {
         anyhow::bail!("job ledger does not exist yet: {}", jobs_db_path.display());
     }
@@ -356,15 +500,22 @@ fn cmd_jobs_follow(
 }
 
 fn cmd_jobs_control(
+    cfg: &Config,
     jobs_db_path: &Path,
     job_id: &str,
     request: ControlRequest,
     format: OutputFormat,
 ) -> Result<()> {
+    require_non_empty_job_id(job_id)?;
     if !jobs_db_path.exists() {
         anyhow::bail!("job ledger does not exist yet: {}", jobs_db_path.display());
     }
-    let jdb = JobsDatabase::open_or_create(jobs_db_path)?;
+    let jdb = JobsDatabase::open_existing(jobs_db_path)?;
+    let job = jdb
+        .get_job(job_id)?
+        .ok_or_else(|| anyhow::anyhow!("job not found: {job_id}"))?;
+    verify_job_scope_and_catalog(cfg, &job, false)?;
+
     let pause_reason = if request == ControlRequest::Pause {
         Some(PauseReason::User)
     } else {
@@ -379,14 +530,22 @@ fn cmd_jobs_control(
     emit_control_output(&out, format)
 }
 
-fn cmd_jobs_resume(jobs_db_path: &Path, job_id: &str, format: OutputFormat) -> Result<()> {
+fn cmd_jobs_resume(
+    cfg: &Config,
+    jobs_db_path: &Path,
+    job_id: &str,
+    format: OutputFormat,
+) -> Result<()> {
+    require_non_empty_job_id(job_id)?;
     if !jobs_db_path.exists() {
         anyhow::bail!("job ledger does not exist yet: {}", jobs_db_path.display());
     }
-    let jdb = JobsDatabase::open_or_create(jobs_db_path)?;
+    let jdb = JobsDatabase::open_existing(jobs_db_path)?;
     let job = jdb
         .get_job(job_id)?
         .ok_or_else(|| anyhow::anyhow!("job not found: {job_id}"))?;
+    verify_job_scope_and_catalog(cfg, &job, true)?;
+
     if !matches!(job.state, JobState::Paused | JobState::Blocked) {
         anyhow::bail!(
             "cannot resume job '{job_id}' in state '{}' (expected 'paused' or 'blocked')",
@@ -432,15 +591,18 @@ fn cmd_jobs_purge(
     jobs_db_path: &Path,
     older_than_days_opt: Option<u32>,
     keep_opt: Option<usize>,
+    all_catalogs: bool,
     dry_run: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let older_than_days = older_than_days_opt.unwrap_or(cfg.jobs.retention_days);
     let keep_recent = keep_opt.unwrap_or(cfg.jobs.keep_recent);
 
-    if !jobs_db_path.exists() {
+    // When `older_than_days` is omitted and config sets `retention_days = 0`, keep indefinitely.
+    if older_than_days_opt.is_none() && older_than_days == 0 {
         let out = JobPurgeOutput {
             dry_run,
+            all_catalogs,
             older_than_days,
             keep_recent,
             purged: 0,
@@ -448,39 +610,37 @@ fn cmd_jobs_purge(
         return emit_purge_output(&out, format);
     }
 
-    let cutoff_ns = (Utc::now() - chrono::Duration::days(i64::from(older_than_days)))
-        .timestamp_nanos_opt()
-        .unwrap_or(0);
+    // Validate timestamp bounds BEFORE opening or mutating jobs.db.
+    let cutoff_ns = compute_purge_cutoff_ns(Utc::now(), older_than_days)?;
+
+    if !jobs_db_path.exists() {
+        let out = JobPurgeOutput {
+            dry_run,
+            all_catalogs,
+            older_than_days,
+            keep_recent,
+            purged: 0,
+        };
+        return emit_purge_output(&out, format);
+    }
+
+    let scope = if all_catalogs {
+        None
+    } else {
+        Some(canonical_catalog_path_string(&cfg.general.db_path))
+    };
 
     let purged = if dry_run {
         let jdb = JobsDatabase::open_read_only(jobs_db_path)?;
-        let finished = jdb.list_jobs(&JobFilter {
-            catalog_path: None,
-            states: vec![JobState::Completed, JobState::Cancelled],
-            limit: None,
-        })?;
-        // Count finished jobs that would be eligible after retaining `keep_recent` most recently finished.
-        let mut by_finished: Vec<&JobRecord> = finished
-            .iter()
-            .filter(|j| j.finished_at.is_some())
-            .collect();
-        by_finished.sort_by(|a, b| {
-            b.finished_at
-                .cmp(&a.finished_at)
-                .then_with(|| b.job_id.cmp(&a.job_id))
-        });
-        by_finished
-            .into_iter()
-            .skip(keep_recent)
-            .filter(|j| j.finished_at.is_some_and(|ts| ts < cutoff_ns))
-            .count() as u64
+        jdb.count_purgeable_finished_jobs(scope.as_deref(), cutoff_ns, keep_recent)?
     } else {
-        let jdb = JobsDatabase::open_or_create(jobs_db_path)?;
-        jdb.purge_finished_jobs(cutoff_ns, keep_recent)?
+        let jdb = JobsDatabase::open_existing(jobs_db_path)?;
+        jdb.purge_finished_jobs(scope.as_deref(), cutoff_ns, keep_recent)?
     };
 
     let out = JobPurgeOutput {
         dry_run,
+        all_catalogs,
         older_than_days,
         keep_recent,
         purged,
@@ -496,14 +656,19 @@ fn emit_purge_output(out: &JobPurgeOutput, format: OutputFormat) -> Result<()> {
             Ok(())
         }
         OutputFormat::Text => {
+            let scope_label = if out.all_catalogs {
+                "all catalogs"
+            } else {
+                "current catalog"
+            };
             if out.dry_run {
                 println!(
-                    "[dry-run] Would purge {} finished job(s) older than {} day(s) (keeping recent {}).",
+                    "[dry-run] Would purge {} finished job(s) ({scope_label}) older than {} day(s) (keeping recent {}).",
                     out.purged, out.older_than_days, out.keep_recent
                 );
             } else {
                 println!(
-                    "Purged {} finished job(s) older than {} day(s) (kept recent {}).",
+                    "Purged {} finished job(s) ({scope_label}) older than {} day(s) (kept recent {}).",
                     out.purged, out.older_than_days, out.keep_recent
                 );
             }

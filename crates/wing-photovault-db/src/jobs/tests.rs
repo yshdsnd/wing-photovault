@@ -61,13 +61,43 @@ fn catalog_id_is_persisted_on_create_and_ensure() {
 }
 
 #[test]
-fn jobs_db_refuses_catalog_db_schema() {
+fn jobs_db_refuses_catalog_db_and_preserves_foreign_sqlite_journal_mode() {
     let dir = tempdir().unwrap();
     let cat_path = dir.path().join("catalog.db");
     let _cat = Database::create_new(&cat_path).unwrap();
 
     let err = JobsDatabase::open_or_create(&cat_path).err().unwrap();
     assert!(matches!(err, DbError::UnsupportedSchema(_)));
+
+    // Create a foreign SQLite DB with journal_mode = delete and ensure open_existing / open_or_create
+    // fail closed WITHOUT mutating its journal_mode to WAL.
+    let foreign_path = dir.path().join("foreign.db");
+    {
+        let conn = Connection::open(&foreign_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);",
+        )
+        .unwrap();
+    }
+    let before_bytes = std::fs::read(&foreign_path).unwrap();
+
+    assert!(matches!(
+        JobsDatabase::open_existing(&foreign_path),
+        Err(DbError::UnsupportedSchema(_))
+    ));
+    assert!(matches!(
+        JobsDatabase::open_or_create(&foreign_path),
+        Err(DbError::UnsupportedSchema(_))
+    ));
+
+    let after_bytes = std::fs::read(&foreign_path).unwrap();
+    assert_eq!(before_bytes, after_bytes);
+    let mode: String = Connection::open(&foreign_path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "delete");
 }
 
 #[test]
@@ -595,14 +625,45 @@ fn purge_finished_jobs_keeps_recent_and_preserves_failed_and_blocked() {
     jdb.transition_state(&blocked.job_id, JobState::Blocked, None, None, None)
         .unwrap();
 
-    // Purge everything finished before i64::MAX, keeping 1 most recent completed job.
-    let purged = jdb.purge_finished_jobs(i64::MAX, 1).unwrap();
+    let cat_b = dir.path().join("other.db");
+    let lock_dir_b = SafetyLockDir::for_catalog_db(&cat_b).unwrap();
+    let other_completed = jdb.create_job(&sample_job_input(&cat_b, None)).unwrap();
+    let (_att, _guard) = jdb
+        .start_attempt(&other_completed.job_id, 12, &lock_dir_b)
+        .unwrap();
+    jdb.transition_state(
+        &other_completed.job_id,
+        JobState::Completed,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Scoped purge for cat_path must leave cat_b's completed job untouched, and count matches delete.
+    let cat_a_str = cat_path.to_string_lossy().into_owned();
+    let expected_a = jdb
+        .count_purgeable_finished_jobs(Some(&cat_a_str), i64::MAX, 1)
+        .unwrap();
+    assert_eq!(expected_a, 2);
+    let purged = jdb
+        .purge_finished_jobs(Some(&cat_a_str), i64::MAX, 1)
+        .unwrap();
     assert_eq!(purged, 2);
 
     let remaining = jdb.list_jobs(&JobFilter::default()).unwrap();
-    assert_eq!(remaining.len(), 3); // 1 completed + 1 failed + 1 blocked
+    assert_eq!(remaining.len(), 4); // 1 completed(A) + 1 completed(B) + 1 failed + 1 blocked
+    assert!(jdb.get_job(&other_completed.job_id).unwrap().is_some());
     assert!(jdb.get_job(&failed.job_id).unwrap().is_some());
     assert!(jdb.get_job(&blocked.job_id).unwrap().is_some());
+
+    // Unscoped purge (None) removes finished jobs across all catalogs.
+    let expected_all = jdb
+        .count_purgeable_finished_jobs(None, i64::MAX, 0)
+        .unwrap();
+    assert_eq!(expected_all, 2);
+    assert_eq!(jdb.purge_finished_jobs(None, i64::MAX, 0).unwrap(), 2);
+    assert!(jdb.get_job(&other_completed.job_id).unwrap().is_none());
 }
 
 #[test]

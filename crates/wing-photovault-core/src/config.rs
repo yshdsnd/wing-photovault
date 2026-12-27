@@ -508,6 +508,17 @@ impl Config {
                 )));
             }
         }
+        if self.jobs.retention_days > 0 {
+            let valid_cutoff = chrono::TimeDelta::try_days(i64::from(self.jobs.retention_days))
+                .and_then(|d| chrono::Utc::now().checked_sub_signed(d))
+                .and_then(|dt| dt.timestamp_nanos_opt());
+            if valid_cutoff.is_none() {
+                return Err(CoreError::ConfigInvalid(format!(
+                    "jobs.retention_days={} is out of representable timestamp range",
+                    self.jobs.retention_days
+                )));
+            }
+        }
         Ok(())
     }
 

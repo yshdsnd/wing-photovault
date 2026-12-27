@@ -185,3 +185,15 @@ fn per_storage_io_workers_override_and_validation_works() {
     };
     assert!(cfg.validate().is_err());
 }
+
+#[test]
+fn rejects_overflowing_jobs_retention_days() {
+    let cfg = Config {
+        jobs: JobsConfig {
+            retention_days: u32::MAX,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(cfg.validate().is_err());
+}
