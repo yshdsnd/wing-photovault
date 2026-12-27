@@ -349,6 +349,7 @@ pub(crate) fn load_config_or_default(path: &Path) -> Result<Config> {
             exif: Default::default(),
             stats: Default::default(),
             trash: Default::default(),
+            jobs: Default::default(),
             storages: Vec::new(),
         })
     }

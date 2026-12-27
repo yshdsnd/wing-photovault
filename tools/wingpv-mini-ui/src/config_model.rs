@@ -300,6 +300,7 @@ impl Default for ConfigDraft {
             exif: ExifConfig::default(),
             stats: StatsConfig::default(),
             trash: Default::default(),
+            jobs: Default::default(),
             storages: vec![],
         };
         Self::from_config(&cfg, None)
@@ -421,6 +422,7 @@ impl ConfigDraft {
             },
             stats: self.stats.clone(),
             trash: Default::default(),
+            jobs: Default::default(),
             storages: self.storages.iter().map(StorageDraft::to_config).collect(),
         }
     }

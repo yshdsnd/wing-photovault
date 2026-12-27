@@ -11,6 +11,7 @@ fn rejects_external_backup_with_managed_access_mode() {
         exif: ExifConfig::default(),
         stats: StatsConfig::default(),
         trash: TrashConfig::default(),
+        jobs: JobsConfig::default(),
         storages: vec![StorageConfig {
             id: "nas_ext".into(),
             root: PathBuf::from(r"\\eagle\photos"),
@@ -85,6 +86,7 @@ fn rejects_negative_gear_prices_in_stats_config() {
         exif: ExifConfig::default(),
         stats,
         trash: TrashConfig::default(),
+        jobs: JobsConfig::default(),
         storages: vec![],
     };
     assert!(cfg.validate().is_err());
@@ -103,6 +105,7 @@ fn rejects_non_positive_crop_factor_in_stats_config() {
         exif: ExifConfig::default(),
         stats,
         trash: TrashConfig::default(),
+        jobs: JobsConfig::default(),
         storages: vec![],
     };
     assert!(cfg.validate().is_err());
@@ -177,6 +180,7 @@ fn per_storage_io_workers_override_and_validation_works() {
         exif: ExifConfig::default(),
         stats: StatsConfig::default(),
         trash: TrashConfig::default(),
+        jobs: JobsConfig::default(),
         storages: vec![bad],
     };
     assert!(cfg.validate().is_err());

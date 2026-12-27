@@ -529,6 +529,22 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("conflict", "dry_run", UiLang::Ja) => Some("実ファイルや DB を変更せずに解決プランのみプレビュー"),
         ("conflict", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行"),
 
+        // jobs
+        ("jobs", "all", UiLang::Ja) => Some("完了・キャンセル・失敗済みのジョブも含めて一覧表示"),
+        ("jobs", "all_catalogs", UiLang::Ja) => Some("同じ jobs.db 内の他カタログのジョブも含めて表示（既定: 現在のカタログのみ）"),
+        ("jobs", "state", UiLang::Ja) => Some("ジョブ状態で絞り込み（カンマ区切りまたは複数回指定可、例: `running,paused`）"),
+        ("jobs", "limit", UiLang::Ja) => Some("最大表示件数（0 で全件）"),
+        ("jobs", "detect_interrupted", UiLang::Ja) => Some("現在カタログ・ホストの試行ロックを検査し、異常終了した実行中ジョブを `interrupted` へ更新してから一覧表示"),
+        ("jobs show", "job_id", UiLang::Ja) => Some("詳細を表示するジョブ ID"),
+        ("jobs follow", "job_id", UiLang::Ja) => Some("進捗・状態変化を追従するジョブ ID"),
+        ("jobs follow", "interval_ms", UiLang::Ja) => Some("ポーリング間隔（ミリ秒、50〜10000）"),
+        ("jobs pause", "job_id", UiLang::Ja) => Some("一時停止を要求するジョブ ID"),
+        ("jobs resume", "job_id", UiLang::Ja) => Some("再開（再キュー投入）するジョブ ID"),
+        ("jobs cancel", "job_id", UiLang::Ja) => Some("キャンセルを要求するジョブ ID"),
+        ("jobs purge", "older_than_days", UiLang::Ja) => Some("指定日数より前に完了・キャンセルされたジョブを削除（既定: `[jobs].retention_days`）"),
+        ("jobs purge", "keep", UiLang::Ja) => Some("直近の完了・キャンセル済みジョブを最低 N 件残す（既定: `[jobs].keep_recent`）"),
+        ("jobs purge", "dry_run", UiLang::Ja) => Some("jobs.db を変更せずに削除対象件数のみプレビュー"),
+
         _ => None,
     }
 }
@@ -598,6 +614,20 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("move", UiLang::En) => Some("[expert] Verified Hot/Warm/Archive tier migration & oldest-first space freeing preserving Asset IDs"),
         ("benchmark", UiLang::Ja) => Some("[上級] ハッシュ・EXIF・大規模 DB クエリの性能測定"),
         ("benchmark", UiLang::En) => Some("[expert] Benchmark hashing, EXIF extraction, or large-scale DB queries"),
+        ("jobs", UiLang::Ja) => Some("[上級] ジョブ台帳（jobs.db）の一覧・詳細・追従・一時停止・再開・キャンセル・履歴整理"),
+        ("jobs", UiLang::En) => Some("[expert] Inspect, monitor, and control jobs recorded in jobs.db"),
+        ("jobs show", UiLang::Ja) => Some("指定ジョブの詳細・リソース宣言・試行履歴を表示"),
+        ("jobs show", UiLang::En) => Some("Show detailed status, resources, and attempt history for a job"),
+        ("jobs follow", UiLang::Ja) => Some("ジョブの状態と進捗変化を終了・停止までリアルタイム追従表示"),
+        ("jobs follow", UiLang::En) => Some("Follow a job's state and progress updates until it pauses, blocks, or finishes"),
+        ("jobs pause", UiLang::Ja) => Some("実行中ジョブへ安全なバッチ境界での一時停止を要求"),
+        ("jobs pause", UiLang::En) => Some("Request a cooperative pause at the next safe batch boundary"),
+        ("jobs resume", UiLang::Ja) => Some("`paused` / `blocked` のジョブを `queued` へ戻して再開可能にする"),
+        ("jobs resume", UiLang::En) => Some("Re-queue a paused or blocked job so it can be resumed"),
+        ("jobs cancel", UiLang::Ja) => Some("待機中・実行中・一時停止中・保留中ジョブのキャンセルを要求"),
+        ("jobs cancel", UiLang::En) => Some("Request cancellation of a queued, running, pausing, paused, or blocked job"),
+        ("jobs purge", UiLang::Ja) => Some("古い完了・キャンセル済みジョブ履歴を安全に整理（`failed`/`blocked` は保護）"),
+        ("jobs purge", UiLang::En) => Some("Purge old completed/cancelled job records (never purges failed or blocked)"),
         _ => None,
     }
 }

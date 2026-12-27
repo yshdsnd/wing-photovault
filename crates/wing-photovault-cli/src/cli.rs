@@ -209,6 +209,7 @@ pub(crate) enum Commands {
     },
 
     /// Inspect the operation journal, reconcile incomplete/failed entries, or clean stale `.wingpv-copy-*.tmp` files
+    #[command(alias = "j")]
     Journal {
         /// Optional target writable storage ID for `--cleanup-tmp` (e.g. `hdd_archive_f`)
         #[arg(value_name = "TARGET")]
@@ -386,6 +387,88 @@ pub(crate) enum Commands {
 
     /// Safely migrate folders across Hot / Warm / Archive tiers (preserving Asset IDs, sidecars, and backup/pin guards)
     Move(Box<MoveArgs>),
+
+    /// Inspect, monitor, and control background/foreground jobs recorded in jobs.db
+    Jobs(Box<JobsArgs>),
+}
+
+#[derive(Debug, Args)]
+#[command(infer_subcommands = true)]
+pub(crate) struct JobsArgs {
+    #[command(subcommand)]
+    pub(crate) subcommand: Option<JobsSubcommand>,
+
+    /// Include terminal jobs (`completed`, `cancelled`, `failed`) when listing
+    #[arg(long)]
+    pub(crate) all: bool,
+
+    /// Show jobs across all catalogs stored in the same jobs.db (default: current catalog only)
+    #[arg(long = "all-catalogs")]
+    pub(crate) all_catalogs: bool,
+
+    /// Filter by job state (comma-separated or repeatable, e.g. `running,paused`)
+    #[arg(long)]
+    pub(crate) state: Vec<String>,
+
+    /// Maximum number of jobs to display (0 = unlimited)
+    #[arg(long, default_value_t = 50)]
+    pub(crate) limit: usize,
+
+    /// Probe attempt OS locks for this catalog/host and mark crashed live jobs as `interrupted` before listing
+    #[arg(long = "detect-interrupted")]
+    pub(crate) detect_interrupted: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum JobsSubcommand {
+    /// Show detailed status, resources, and attempt history for a job
+    Show {
+        /// Target job ID
+        job_id: String,
+    },
+
+    /// Follow a job's state and progress updates until it pauses, blocks, or finishes
+    Follow {
+        /// Target job ID
+        job_id: String,
+
+        /// Polling interval in milliseconds (50..10000)
+        #[arg(long = "interval-ms", default_value_t = 500)]
+        interval_ms: u64,
+    },
+
+    /// Request a cooperative pause at the next safe batch boundary
+    Pause {
+        /// Target job ID
+        job_id: String,
+    },
+
+    /// Re-queue a `paused` or `blocked` job so it can be resumed
+    Resume {
+        /// Target job ID
+        job_id: String,
+    },
+
+    /// Request cancellation of a queued, running, pausing, paused, or blocked job
+    Cancel {
+        /// Target job ID
+        job_id: String,
+    },
+
+    /// Purge old `completed` / `cancelled` job records (never purges `failed` or `blocked`)
+    Purge {
+        /// Delete finished jobs older than N days (default: `[jobs].retention_days`)
+        #[arg(long = "older-than-days")]
+        older_than_days: Option<u32>,
+
+        /// Always retain at least N most recently finished jobs (default: `[jobs].keep_recent`)
+        #[arg(long)]
+        keep: Option<usize>,
+
+        /// Preview how many finished jobs would be purged without modifying jobs.db
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Args)]

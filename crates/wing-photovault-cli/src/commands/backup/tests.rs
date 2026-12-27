@@ -60,6 +60,7 @@ fn resolve_sync_workers_respects_dry_run_cooldown_and_media_parallelism() {
         exif: Default::default(),
         stats: Default::default(),
         trash: Default::default(),
+        jobs: Default::default(),
         storages: vec![],
     };
     let nvme = make_backup_storage("nvme_bk", MediaType::Nvme, Some("nvme"), Some(100), None);

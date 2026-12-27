@@ -12,6 +12,7 @@ pub mod manifest_emit;
 pub mod metadata;
 pub mod model;
 pub mod platform;
+pub mod progress;
 pub mod safety_lock;
 pub mod scanner;
 mod svg;
