@@ -679,6 +679,20 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// Count live pending operations in `journal_pending` belonging to `op_group_id`.
+    pub fn count_pending_journal_for_group(&self, op_group_id: &str) -> DbResult<i64> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM journal_pending p
+                 JOIN journal_history h ON h.id = p.id
+                 WHERE h.op_group_id = ?1",
+                params![op_group_id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
     /// List IDs of `failed` entries in `journal_history` for `op_group_id` (`id ASC`).
     pub fn list_failed_journal_ids_by_group(&self, op_group_id: &str) -> DbResult<Vec<i64>> {
         let mut stmt = self.conn.prepare(

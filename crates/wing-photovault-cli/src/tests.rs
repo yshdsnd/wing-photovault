@@ -453,6 +453,7 @@ fn check_report_and_default_import_target_work() {
         exif: Default::default(),
         stats: Default::default(),
         trash: Default::default(),
+        jobs: Default::default(),
         storages: vec![
             StorageConfig {
                 id: "ssd_warm_d".into(),

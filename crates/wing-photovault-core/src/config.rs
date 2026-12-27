@@ -26,6 +26,8 @@ pub struct Config {
     #[serde(default)]
     pub trash: TrashConfig,
     #[serde(default)]
+    pub jobs: JobsConfig,
+    #[serde(default)]
     pub storages: Vec<StorageConfig>,
 }
 
@@ -52,6 +54,51 @@ impl Default for TrashConfig {
 
 fn default_trash_retention_days() -> u32 {
     90
+}
+
+/// `[jobs]` configuration for Phase 6 job ledger, background opt-in, and history retention.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobsConfig {
+    /// Optional custom path for the dedicated job ledger SQLite DB (`jobs.db`).
+    /// Defaults to `<catalog_db_parent>/<catalog_db_stem>-jobs.db` when omitted.
+    #[serde(default)]
+    pub db_path: Option<PathBuf>,
+    /// Opt-in default background execution for interactive TTY invocations (always FG when false).
+    #[serde(default)]
+    pub default_background: bool,
+    /// Retention period in days for completed/cancelled job history (`0` = keep indefinitely).
+    #[serde(default = "default_jobs_retention_days")]
+    pub retention_days: u32,
+    /// Minimum number of most recent completed/cancelled jobs to always retain during purge.
+    #[serde(default = "default_jobs_keep_recent")]
+    pub keep_recent: usize,
+    /// Backpressure cap on queued jobs before rejecting new submissions (Fail Closed).
+    #[serde(default = "default_max_queued_jobs")]
+    pub max_queued_jobs: usize,
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self {
+            db_path: None,
+            default_background: false,
+            retention_days: default_jobs_retention_days(),
+            keep_recent: default_jobs_keep_recent(),
+            max_queued_jobs: default_max_queued_jobs(),
+        }
+    }
+}
+
+fn default_jobs_retention_days() -> u32 {
+    30
+}
+
+fn default_jobs_keep_recent() -> usize {
+    500
+}
+
+fn default_max_queued_jobs() -> usize {
+    10
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,6 +505,17 @@ impl Config {
             if !factor.is_finite() || factor <= 0.0 {
                 return Err(CoreError::ConfigInvalid(format!(
                     "stats.camera_crop_factors['{name}'] must be a finite positive number"
+                )));
+            }
+        }
+        if self.jobs.retention_days > 0 {
+            let valid_cutoff = chrono::TimeDelta::try_days(i64::from(self.jobs.retention_days))
+                .and_then(|d| chrono::Utc::now().checked_sub_signed(d))
+                .and_then(|dt| dt.timestamp_nanos_opt());
+            if valid_cutoff.is_none() {
+                return Err(CoreError::ConfigInvalid(format!(
+                    "jobs.retention_days={} is out of representable timestamp range",
+                    self.jobs.retention_days
                 )));
             }
         }

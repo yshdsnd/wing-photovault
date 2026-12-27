@@ -29,6 +29,7 @@ use commands::{
     find::{cmd_find, FindRequest},
     import::cmd_import,
     init::cmd_init,
+    jobs::cmd_jobs,
     journal::{cmd_journal, cmd_recover, RecoverOpts},
     manifest::{cmd_emit_manifest, cmd_export_manifest, cmd_import_manifest},
     missing::cmd_prune_missing,
@@ -468,6 +469,7 @@ fn run_main() -> Result<()> {
         },
         Commands::Trash(args) => cmd_trash(&config_path, &args, cli.quiet, cli.format),
         Commands::Move(args) => cmd_move_dispatch(&config_path, &args, cli.quiet, cli.format),
+        Commands::Jobs(args) => cmd_jobs(&config_path, &args, cli.format),
     }
 }
 

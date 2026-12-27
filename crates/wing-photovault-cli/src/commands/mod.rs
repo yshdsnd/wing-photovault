@@ -10,6 +10,7 @@ pub(crate) mod find;
 pub(crate) mod missing;
 pub(crate) mod verify;
 pub(crate) mod journal;
+pub(crate) mod jobs;
 pub(crate) mod conflict;
 pub(crate) mod move_cmd;
 pub(crate) mod import;
