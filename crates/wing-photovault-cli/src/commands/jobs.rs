@@ -9,12 +9,13 @@ use wing_photovault_core::config::Config;
 use wing_photovault_core::progress::{JobEvent, JobEventType};
 use wing_photovault_core::safety_lock::SafetyLockDir;
 use wing_photovault_db::{
-    ControlRequest, Database, JobAttempt, JobFilter, JobRecord, JobState, JobsDatabase,
-    PauseReason,
+    ControlRequest, Database, IdentityMatchState, JobAttempt, JobFilter, JobRecord, JobState,
+    JobsDatabase, PauseReason, ResourceKind,
 };
 
 use crate::cli::{JobsArgs, JobsSubcommand, OutputFormat};
 use crate::common::{human_bytes, print_json, print_json_lines};
+use crate::storage_guard::{ensure_storage_online, verify_storage_volume};
 
 /// Resolve the `jobs.db` path from `[jobs].db_path` or adjacent to `[general].db_path`.
 pub(crate) fn resolve_jobs_db_path(cfg: &Config) -> PathBuf {
@@ -127,15 +128,34 @@ fn verify_job_scope_and_catalog(
                 cfg.general.db_path.display()
             )
         })?;
-        if let Some(expected_id) = job.catalog_id.as_deref() {
-            let actual_id = cat_db.catalog_id()?;
-            if actual_id.as_deref() != Some(expected_id) {
-                anyhow::bail!(
-                    "refusing to resume job '{}': catalog_id mismatch (job expects '{expected_id}', catalog has {:?})",
-                    job.job_id,
-                    actual_id
-                );
-            }
+        let Some(expected_id) = job
+            .catalog_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            anyhow::bail!(
+                "refusing to resume job '{}': job has no recorded catalog_id to verify catalog identity",
+                job.job_id
+            );
+        };
+        let actual_id = cat_db.catalog_id()?;
+        let Some(actual_id) = actual_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            anyhow::bail!(
+                "refusing to resume job '{}': catalog '{}' has no recorded catalog_id",
+                job.job_id,
+                cfg.general.db_path.display()
+            );
+        };
+        if actual_id != expected_id {
+            anyhow::bail!(
+                "refusing to resume job '{}': catalog_id mismatch (job expects '{expected_id}', catalog has '{actual_id}')",
+                job.job_id
+            );
         }
         if let Some(op_group_id) = job.op_group_id.as_deref() {
             let pending = cat_db.count_pending_journal_for_group(op_group_id)?;
@@ -146,6 +166,7 @@ fn verify_job_scope_and_catalog(
                 );
             }
         }
+        verify_job_storage_resources_for_resume(cfg, &cat_db, job)?;
     } else if let Some(expected_id) = job.catalog_id.as_deref() {
         if cfg.general.db_path.exists() {
             let cat_db = Database::open_read_only(&cfg.general.db_path).with_context(|| {
@@ -166,6 +187,72 @@ fn verify_job_scope_and_catalog(
         }
     }
 
+    Ok(())
+}
+
+/// Verify every `Storage` resource declared by `job` against current config, online state,
+/// `.wing-volume-id` identity (config -> DB), and read-only `mount_probe` assessment.
+fn verify_job_storage_resources_for_resume(
+    cfg: &Config,
+    cat_db: &Database,
+    job: &JobRecord,
+) -> Result<()> {
+    for res in job
+        .resources
+        .iter()
+        .filter(|r| r.kind == ResourceKind::Storage)
+    {
+        let st = cfg
+            .storages
+            .iter()
+            .find(|s| s.id == res.id)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing to resume job '{}': declared storage '{}' is missing from config",
+                    job.job_id,
+                    res.id
+                )
+            })?;
+        ensure_storage_online(st, "resume target")?;
+        verify_storage_volume(cat_db, st, "resume target")?;
+
+        let assessment = cat_db
+            .probe_mount_live(&st.id, &cfg.host.id, true)
+            .with_context(|| {
+                format!(
+                    "refusing to resume job '{}': failed mount_probe for storage '{}' on host '{}'",
+                    job.job_id, st.id, cfg.host.id
+                )
+            })?;
+        if assessment.storage.retired {
+            anyhow::bail!(
+                "refusing to resume job '{}': storage '{}' is marked retired",
+                job.job_id,
+                st.id
+            );
+        }
+        if assessment.root_path.as_deref() != Some(st.root.as_path()) {
+            anyhow::bail!(
+                "refusing to resume job '{}': storage '{}' mount root mismatch (config '{}', DB {:?})",
+                job.job_id,
+                st.id,
+                st.root.display(),
+                assessment.root_path
+            );
+        }
+        match assessment.match_state {
+            IdentityMatchState::Verified { .. } | IdentityMatchState::Unregistered { .. } => {}
+            other => {
+                anyhow::bail!(
+                    "refusing to resume job '{}': storage '{}' mount_probe state is {:?} on host '{}'",
+                    job.job_id,
+                    st.id,
+                    other,
+                    cfg.host.id
+                );
+            }
+        }
+    }
     Ok(())
 }
 

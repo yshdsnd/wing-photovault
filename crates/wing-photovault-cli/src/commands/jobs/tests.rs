@@ -653,3 +653,252 @@ fn jobs_purge_rejects_overflowing_older_than_days_without_panic() {
     .unwrap_err();
     assert!(err.to_string().contains("overflow") || err.to_string().contains("range"));
 }
+
+#[test]
+fn jobs_resume_rejects_missing_catalog_id_on_job_or_catalog() {
+    let dir = tempdir().unwrap();
+    let (cfg_path, db_path) = write_test_config(dir.path(), "catalog.db", "host-test", None);
+    let _cat_db = Database::create_new(&db_path).unwrap();
+    let cfg = Config::load(&cfg_path).unwrap();
+    let jobs_db_path = resolve_jobs_db_path(&cfg);
+    let lock_dir = SafetyLockDir::for_catalog_db(&db_path).unwrap();
+    let jdb = JobsDatabase::open_or_create(&jobs_db_path).unwrap();
+
+    for bad_cid in [None, Some(String::new()), Some("   ".to_string())] {
+        let job = jdb
+            .create_job(&new_job(&db_path, bad_cid, "host-test", "backup", None))
+            .unwrap();
+        let (att, guard) = jdb.start_attempt(&job.job_id, 100, &lock_dir).unwrap();
+        jdb.finish_attempt_and_transition(
+            &job.job_id,
+            &att.attempt_id,
+            JobState::Blocked,
+            None,
+            Some(1),
+            Some("offline"),
+            None,
+        )
+        .unwrap();
+        drop(guard);
+
+        let err = cmd_jobs(
+            &cfg_path,
+            &JobsArgs {
+                subcommand: Some(JobsSubcommand::Resume {
+                    job_id: job.job_id.clone(),
+                }),
+                ..default_list_args()
+            },
+            OutputFormat::Json,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("catalog_id"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            jdb.get_job(&job.job_id).unwrap().unwrap().state,
+            JobState::Blocked
+        );
+    }
+}
+
+#[test]
+fn jobs_resume_validates_declared_storage_config_mount_probe_and_volume_id() {
+    use wing_photovault_core::config::StorageConfig;
+    use wing_photovault_core::model::{
+        AccessMode, BackupMode, MediaType, StorageStatus, StorageTier,
+    };
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("catalog.db");
+    let storage_root = dir.path().join("vault_disk");
+    std::fs::create_dir_all(&storage_root).unwrap();
+    std::fs::write(storage_root.join(".wing-volume-id"), "vol-expected-001\n").unwrap();
+
+    let cfg_path = dir.path().join("wing-photovault.toml");
+    let toml_body = format!(
+        r#"[host]
+id = "host-test"
+name = "Test Host"
+
+[general]
+db_path = "{}"
+
+[[storages]]
+id = "vault_disk"
+root = "{}"
+media = "ssd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+volume_id = "vol-expected-001"
+"#,
+        db_path.to_string_lossy().replace('\\', "/"),
+        storage_root.to_string_lossy().replace('\\', "/")
+    );
+    std::fs::write(&cfg_path, toml_body).unwrap();
+
+    let cat_db = Database::create_new(&db_path).unwrap();
+    let catalog_id = cat_db.ensure_catalog_id().unwrap();
+    cat_db.upsert_host("host-test", "Test Host", "windows").unwrap();
+    let st_cfg = StorageConfig {
+        id: "vault_disk".into(),
+        root: storage_root.clone(),
+        media: MediaType::Ssd,
+        tier: StorageTier::Hot,
+        access_mode: AccessMode::Managed,
+        backup_mode: BackupMode::None,
+        failure_domain: None,
+        backup_domain: None,
+        sealed: false,
+        min_free_gb: None,
+        volume_id: Some("vol-expected-001".into()),
+        priority: None,
+        io_workers: None,
+        exclude_paths: vec![],
+    };
+    cat_db
+        .upsert_storage(&st_cfg, "host-test", StorageStatus::Online)
+        .unwrap();
+    drop(cat_db);
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let jobs_db_path = resolve_jobs_db_path(&cfg);
+    let lock_dir = SafetyLockDir::for_catalog_db(&db_path).unwrap();
+    let jdb = JobsDatabase::open_or_create(&jobs_db_path).unwrap();
+
+    // 1. Declared storage missing from config must be rejected and stay Blocked.
+    let missing_job = jdb
+        .create_job(&NewJobInput {
+            catalog_path: canonical_catalog_path_string(&db_path),
+            catalog_id: Some(catalog_id.clone()),
+            host_id: "host-test".into(),
+            op_type: "backup".into(),
+            op_group_id: None,
+            args_json: r#"["backup"]"#.into(),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![JobResourceSpec {
+                kind: ResourceKind::Storage,
+                id: "removed_disk".into(),
+                mode: LockMode::Exclusive,
+            }],
+        })
+        .unwrap();
+    let (att_m, g_m) = jdb
+        .start_attempt(&missing_job.job_id, 200, &lock_dir)
+        .unwrap();
+    jdb.finish_attempt_and_transition(
+        &missing_job.job_id,
+        &att_m.attempt_id,
+        JobState::Blocked,
+        None,
+        Some(1),
+        Some("missing"),
+        None,
+    )
+    .unwrap();
+    drop(g_m);
+    assert!(cmd_jobs(
+        &cfg_path,
+        &JobsArgs {
+            subcommand: Some(JobsSubcommand::Resume {
+                job_id: missing_job.job_id.clone(),
+            }),
+            ..default_list_args()
+        },
+        OutputFormat::Json
+    )
+    .is_err());
+    assert_eq!(
+        jdb.get_job(&missing_job.job_id).unwrap().unwrap().state,
+        JobState::Blocked
+    );
+
+    // 2. Job targeting configured storage `vault_disk`.
+    let job = jdb
+        .create_job(&NewJobInput {
+            catalog_path: canonical_catalog_path_string(&db_path),
+            catalog_id: Some(catalog_id),
+            host_id: "host-test".into(),
+            op_type: "backup".into(),
+            op_group_id: None,
+            args_json: r#"["backup"]"#.into(),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![JobResourceSpec {
+                kind: ResourceKind::Storage,
+                id: "vault_disk".into(),
+                mode: LockMode::Exclusive,
+            }],
+        })
+        .unwrap();
+    let (att, g) = jdb.start_attempt(&job.job_id, 201, &lock_dir).unwrap();
+    jdb.finish_attempt_and_transition(
+        &job.job_id,
+        &att.attempt_id,
+        JobState::Blocked,
+        None,
+        Some(1),
+        Some("offline"),
+        None,
+    )
+    .unwrap();
+    drop(g);
+
+    // 2a. Volume ID mismatch must be rejected and stay Blocked.
+    std::fs::write(storage_root.join(".wing-volume-id"), "vol-wrong-999\n").unwrap();
+    assert!(cmd_jobs(
+        &cfg_path,
+        &JobsArgs {
+            subcommand: Some(JobsSubcommand::Resume {
+                job_id: job.job_id.clone(),
+            }),
+            ..default_list_args()
+        },
+        OutputFormat::Json
+    )
+    .is_err());
+    assert_eq!(
+        jdb.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Blocked
+    );
+
+    // 2b. Offline (missing root directory) must be rejected and stay Blocked.
+    std::fs::remove_dir_all(&storage_root).unwrap();
+    assert!(cmd_jobs(
+        &cfg_path,
+        &JobsArgs {
+            subcommand: Some(JobsSubcommand::Resume {
+                job_id: job.job_id.clone(),
+            }),
+            ..default_list_args()
+        },
+        OutputFormat::Json
+    )
+    .is_err());
+    assert_eq!(
+        jdb.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Blocked
+    );
+
+    // 2c. Online + matching volume_id succeeds and transitions Blocked -> Queued.
+    std::fs::create_dir_all(&storage_root).unwrap();
+    std::fs::write(storage_root.join(".wing-volume-id"), "vol-expected-001\n").unwrap();
+    cmd_jobs(
+        &cfg_path,
+        &JobsArgs {
+            subcommand: Some(JobsSubcommand::Resume {
+                job_id: job.job_id.clone(),
+            }),
+            ..default_list_args()
+        },
+        OutputFormat::Json,
+    )
+    .unwrap();
+    assert_eq!(
+        jdb.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Queued
+    );
+}
