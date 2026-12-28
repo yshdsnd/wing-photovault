@@ -863,3 +863,183 @@ fn jobs_run_rejects_missing_storage_declaration_and_weaker_lock_mode() {
     assert_eq!(after_weaker.state, JobState::Blocked);
     assert_eq!(after_weaker.error_code.as_deref(), Some("INVALID_RESOURCES"));
 }
+
+#[test]
+fn jobs_run_blocks_backup_with_omitted_from_when_dynamic_source_volume_id_mismatches() {
+    let vault = TestVault::new("jobs-run-backup-dyn-src-vol");
+    let rel = "2026/2026_06_01/IMG_0001.JPG";
+    vault.write_file("ssd_hot", rel, b"hot-source-payload");
+    fs::write(vault.ssd_hot.join(".wing-volume-id"), "VOL-SSD-HOT-ORIGINAL\n")
+        .expect("write initial .wing-volume-id");
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    // Simulate a volume swap on the dynamically discovered source storage.
+    fs::write(vault.ssd_hot.join(".wing-volume-id"), "VOL-SSD-HOT-SWAPPED\n")
+        .expect("swap .wing-volume-id");
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = catalog_id_for(&vault.db_path);
+
+    let job = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path,
+            catalog_id: Some(cat_id),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "backup".to_string(),
+            op_group_id: None,
+            args_json: queued_args_json(&["backup", "--to", "nas_backup"]),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![
+                catalog_resource(),
+                storage_resource("nas_backup", LockMode::Exclusive),
+            ],
+        })
+        .unwrap();
+
+    let report = vault.run_json(&["jobs", "run", "--once"]);
+    assert_eq!(report["dispatched"], 1, "worker spawned: {report}");
+
+    let after = jobs_db.get_job(&job.job_id).unwrap().unwrap();
+    assert_eq!(after.state, JobState::Blocked);
+    assert_eq!(after.error_code.as_deref(), Some("PRECHECK_FAILED"));
+    assert!(
+        !vault.nas_backup.join(rel).exists(),
+        "swapped dynamic backup source must not be copied to destination"
+    );
+}
+
+#[test]
+fn jobs_run_rejects_multi_destination_backup_and_multi_batch_move_before_first_write() {
+    // Subcase A: multi-destination backup (`backup` without `--to` with 2 distinct domains)
+    {
+        let vault = TestVault::new("jobs-run-multi-dst-backup");
+        let nas_backup_2 = vault.root_dir.join("nas_backup_2");
+        fs::create_dir_all(&nas_backup_2).unwrap();
+        let extra_cfg = format!(
+            r#"
+[[storages]]
+id = "nas_backup_2"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-managed-2"
+"#,
+            nas_backup_2.display()
+        );
+        let mut cfg_text = fs::read_to_string(&vault.config_path).unwrap();
+        cfg_text.push_str(&extra_cfg);
+        fs::write(&vault.config_path, cfg_text).unwrap();
+
+        let rel = "2026/2026_06_02/IMG_0002.JPG";
+        vault.write_file("ssd_hot", rel, b"hot-multi-backup");
+        vault.run_ok(&["scan", "ssd_hot"]);
+
+        let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+        let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+        let cat_path = canonical_path_str(&vault.db_path);
+        let cat_id = catalog_id_for(&vault.db_path);
+
+        let job = jobs_db
+            .create_job(&NewJobInput {
+                catalog_path: cat_path,
+                catalog_id: Some(cat_id),
+                host_id: "e2e-test-host".to_string(),
+                op_type: "backup".to_string(),
+                op_group_id: None,
+                args_json: queued_args_json(&["backup"]),
+                priority: JobPriority::Normal,
+                resume_policy: ResumePolicy::Auto,
+                resources: vec![
+                    catalog_resource(),
+                    storage_resource("ssd_hot", LockMode::Shared),
+                    storage_resource("nas_backup", LockMode::Exclusive),
+                ],
+            })
+            .unwrap();
+
+        let r1 = vault.run_json(&["jobs", "run", "--once"]);
+        assert_eq!(r1["dispatched"], 1, "worker spawned: {r1}");
+        let after = jobs_db.get_job(&job.job_id).unwrap().unwrap();
+        assert_eq!(after.state, JobState::Blocked);
+        assert_eq!(
+            after.error_code.as_deref(),
+            Some("UNSUPPORTED_MULTI_SESSION")
+        );
+        assert!(
+            !vault.nas_backup.join(rel).exists(),
+            "first backup destination must not receive writes"
+        );
+        assert!(
+            !nas_backup_2.join(rel).exists(),
+            "second undeclared backup destination must not receive writes"
+        );
+    }
+
+    // Subcase B: multi-batch move (`move --older-than-days 0 --demote 1 --allow-unbacked --yes`)
+    {
+        let vault = TestVault::new("jobs-run-multi-batch-move");
+        let rel_hot = "2026/2026_06_03/IMG_0003.JPG";
+        let rel_warm = "2026/2026_06_04/IMG_0004.JPG";
+        vault.write_file("ssd_hot", rel_hot, b"hot-multi-move");
+        vault.write_file("ssd_warm", rel_warm, b"warm-multi-move");
+        vault.run_ok(&["scan", "ssd_hot"]);
+        vault.run_ok(&["scan", "ssd_warm"]);
+
+        let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+        let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+        let cat_path = canonical_path_str(&vault.db_path);
+        let cat_id = catalog_id_for(&vault.db_path);
+
+        let job = jobs_db
+            .create_job(&NewJobInput {
+                catalog_path: cat_path,
+                catalog_id: Some(cat_id),
+                host_id: "e2e-test-host".to_string(),
+                op_type: "move".to_string(),
+                op_group_id: None,
+                args_json: queued_args_json(&[
+                    "move",
+                    "--older-than-days",
+                    "0",
+                    "--demote",
+                    "1",
+                    "--allow-unbacked",
+                    "--yes",
+                ]),
+                priority: JobPriority::Normal,
+                resume_policy: ResumePolicy::Manual,
+                resources: vec![
+                    catalog_resource(),
+                    storage_resource("ssd_hot", LockMode::Exclusive),
+                    storage_resource("ssd_warm", LockMode::Exclusive),
+                ],
+            })
+            .unwrap();
+
+        let r1 = vault.run_json(&["jobs", "run", "--once"]);
+        assert_eq!(r1["dispatched"], 1, "worker spawned: {r1}");
+        let after = jobs_db.get_job(&job.job_id).unwrap().unwrap();
+        assert_eq!(after.state, JobState::Blocked);
+        assert_eq!(
+            after.error_code.as_deref(),
+            Some("UNSUPPORTED_MULTI_SESSION")
+        );
+        assert!(
+            vault.ssd_hot.join(rel_hot).exists(),
+            "original hot file must remain untouched"
+        );
+        assert!(
+            vault.ssd_warm.join(rel_warm).exists(),
+            "original warm file must remain untouched"
+        );
+        assert!(
+            !vault.hdd_archive.join(rel_warm).exists(),
+            "hdd_archive must not receive writes from rejected multi-batch move"
+        );
+    }
+}

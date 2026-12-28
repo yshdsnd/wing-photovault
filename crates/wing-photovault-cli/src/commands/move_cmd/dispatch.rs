@@ -431,6 +431,17 @@ pub(crate) fn cmd_move_dispatch(
         return render_empty_multi_move_report(args.dry_run, format);
     }
 
+    if !args.dry_run
+        && planned_batches.len() > 1
+        && crate::common::job_session::has_adopted_job()
+    {
+        crate::common::job_session::reject_adopted_job(
+            &cfg,
+            "queued worker adoption does not support multi-batch move; specify a single source and destination storage",
+            "UNSUPPORTED_MULTI_SESSION",
+        )?;
+    }
+
     let aggregate_json = matches!(format, OutputFormat::Json) && planned_batches.len() > 1;
     let mut collected_reports: Vec<MoveReport> = Vec::with_capacity(planned_batches.len());
 

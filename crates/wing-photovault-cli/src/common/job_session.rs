@@ -60,6 +60,43 @@ pub(crate) fn has_adopted_job() -> bool {
     ADOPTED_JOB.with(|slot| slot.borrow().is_some())
 }
 
+/// Consume the thread-local adopted job context and reject execution before opening any writable
+/// catalog connection. If the job in `jobs.db` is still `Queued` in this `(catalog_path, host_id)`
+/// scope (and matches `invoked_argv` when present), conditionally transitions it to `Blocked`
+/// with `error_code` so the dispatcher does not respawn it indefinitely.
+pub(crate) fn reject_adopted_job(cfg: &Config, reason: &str, error_code: &str) -> Result<()> {
+    let Some(ctx) = take_adopted_job() else {
+        return Ok(());
+    };
+    let catalog_path = canonical_catalog_path_string(&cfg.general.db_path);
+    let jobs_db_path = resolve_jobs_db_path(cfg);
+    if let Ok(jobs_db) = JobsDatabase::open_existing(&jobs_db_path) {
+        if let Ok(Some(existing)) = jobs_db.get_job(&ctx.job_id) {
+            let scope_matches = existing.state == JobState::Queued
+                && existing.catalog_path == catalog_path
+                && existing.host_id == cfg.host.id;
+            let argv_matches = match ctx.invoked_argv.as_ref() {
+                Some(actual_argv) => {
+                    QueuedJobArgs::parse_and_validate(&existing.args_json, &existing.op_type)
+                        .is_ok_and(|parsed| &parsed.argv == actual_argv)
+                }
+                None => true,
+            };
+            if scope_matches && argv_matches {
+                if let Ok(expected_no) = jobs_db.latest_attempt_no(&ctx.job_id) {
+                    let _ = jobs_db.block_queued_job_if_unchanged(
+                        &ctx.job_id,
+                        expected_no,
+                        reason,
+                        Some(error_code),
+                    );
+                }
+            }
+        }
+    }
+    anyhow::bail!("{reason}");
+}
+
 fn take_adopted_job() -> Option<AdoptedJobContext> {
     ADOPTED_JOB.with(|slot| slot.borrow_mut().take())
 }

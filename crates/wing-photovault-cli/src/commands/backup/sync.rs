@@ -366,8 +366,8 @@ pub(crate) fn cmd_sync_backup(
                 return Err(err);
             }
             let mut guards = Vec::with_capacity(src_ids.len());
-            for sid in src_ids {
-                match session.acquire_storage_lock(&sid, LockMode::Shared) {
+            for sid in &src_ids {
+                match session.acquire_storage_lock(sid, LockMode::Shared) {
                     Ok(g) => {
                         guards.push(g);
                     }
@@ -380,6 +380,24 @@ pub(crate) fn cmd_sync_backup(
                         }
                         return Err(err);
                     }
+                }
+            }
+            // Verify dynamically discovered source storages after acquiring their Shared locks and
+            // before starting the scan run or copying any file (Fail Closed).
+            for sid in &src_ids {
+                if let Err(err) = crate::commands::jobs::verify_single_storage_for_resume(
+                    &cfg,
+                    &db,
+                    sid,
+                    "backup source",
+                ) {
+                    let msg = err.to_string();
+                    drop(guards);
+                    drop(db);
+                    if let Some(s) = job_session.take() {
+                        s.finish_blocked(Some(&msg), Some("PRECHECK_FAILED"));
+                    }
+                    return Err(err);
                 }
             }
             guards
