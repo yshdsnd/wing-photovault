@@ -850,3 +850,46 @@ fn rereview2_truncated_or_copied_wal_shm_rejected_without_mutating_shm() {
     drop(reader);
     drop(writer);
 }
+
+#[test]
+fn concurrent_wal_writer_and_read_only_open_succeed_without_spurious_sidecar_errors() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("concurrent-wal.db");
+    make_standalone_catalog(&db_path);
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_w = std::sync::Arc::clone(&stop);
+    let writer_path = db_path.clone();
+    let writer = std::thread::spawn(move || {
+        for i in 0..40 {
+            let db = Database::open(&writer_path).expect("concurrent writer open");
+            db.conn()
+                .execute(
+                    "INSERT INTO hosts(id, name, os, created_at, updated_at)
+                     VALUES (?1, ?2, 'windows', ?3, ?3)",
+                    rusqlite::params![format!("h-{i}"), format!("PC-{i}"), 1000 + i],
+                )
+                .expect("concurrent writer insert");
+            if i % 5 == 0 {
+                let _ = db.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            drop(db);
+        }
+        stop_w.store(true, std::sync::atomic::Ordering::Release);
+    });
+
+    let mut reads = 0usize;
+    while !stop.load(std::sync::atomic::Ordering::Acquire) || reads < 10 {
+        let ro = Database::open_read_only(&db_path).expect("concurrent open_read_only");
+        assert_eq!(ro.schema_version().unwrap(), SCHEMA_VERSION);
+        drop(ro);
+
+        let prev = Database::open_preview(&db_path).expect("concurrent open_preview");
+        assert_eq!(prev.schema_version().unwrap(), SCHEMA_VERSION);
+        drop(prev);
+
+        reads += 1;
+    }
+
+    writer.join().expect("writer thread panicked");
+}

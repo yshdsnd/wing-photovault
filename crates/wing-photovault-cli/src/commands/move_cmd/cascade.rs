@@ -97,6 +97,16 @@ pub(crate) fn cmd_move_cascade(
         return Ok(());
     }
 
+    if crate::common::job_session::has_adopted_job()
+        && (!plan.archive_evictions.is_empty() || plan.steps.len() > 1)
+    {
+        crate::common::job_session::reject_adopted_job(
+            cfg,
+            "queued worker adoption does not support multi-step cascade move",
+            "UNSUPPORTED_MULTI_SESSION",
+        )?;
+    }
+
     // Confirm execution & ARCHIVE eviction consistently across ALL output formats (Fail Closed).
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     match evaluate_cascade_authorization(

@@ -310,3 +310,9 @@ pub struct JobFilter {
     pub states: Vec<JobState>,
     pub limit: Option<usize>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulableJob {
+    pub job: JobRecord,
+    pub latest_attempt_no: i64,
+}

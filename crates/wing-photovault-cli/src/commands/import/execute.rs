@@ -157,6 +157,11 @@ pub(crate) fn cmd_ingest(
 
     // Enforce volume_id identity on destination storage if configured/recorded
     verify_storage_volume(&db, dst_storage, "destination")?;
+    let op_group_id = job_session
+        .as_ref()
+        .and_then(|s| s.op_group_id())
+        .map(str::to_string)
+        .unwrap_or(op_group_id);
 
     // Ensure destination storage row exists in DB before inserting journal entries (FK constraint)
     if !opts.dry_run {

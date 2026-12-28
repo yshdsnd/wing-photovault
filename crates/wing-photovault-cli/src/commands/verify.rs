@@ -122,6 +122,11 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
     };
 
     let mut reports: Vec<VerifyStorageReport> = Vec::new();
+    let op_group_id = job_session
+        .as_ref()
+        .and_then(|s| s.op_group_id())
+        .map(str::to_string)
+        .unwrap_or(op_group_id);
     let mut stopped_by_control: Option<ControlRequest> = None;
 
     for storage in targets {

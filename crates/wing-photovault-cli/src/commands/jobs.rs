@@ -1,3 +1,6 @@
+mod runner;
+pub(crate) use runner::QueuedJobArgs;
+
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -90,7 +93,7 @@ fn compute_purge_cutoff_ns(now: DateTime<Utc>, older_than_days: u32) -> Result<i
 /// Verify that `job` belongs to the current config's catalog and host, and enforce
 /// ADR 0013 §3 catalog identity & pending-journal checks before allowing resume (or
 /// catalog-id consistency on pause/cancel when the catalog is present).
-fn verify_job_scope_and_catalog(
+pub(crate) fn verify_job_scope_and_catalog(
     cfg: &Config,
     job: &JobRecord,
     require_resume_checks: bool,
@@ -190,9 +193,65 @@ fn verify_job_scope_and_catalog(
     Ok(())
 }
 
+/// Verify a single storage against current config, online state, `.wing-volume-id` identity
+/// (config -> DB), and read-only `mount_probe` assessment.
+pub(crate) fn verify_single_storage_for_resume(
+    cfg: &Config,
+    cat_db: &Database,
+    storage_id: &str,
+    context_label: &str,
+) -> Result<()> {
+    let st = cfg
+        .storages
+        .iter()
+        .find(|s| s.id == storage_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing {context_label}: storage '{storage_id}' is missing from config"
+            )
+        })?;
+    ensure_storage_online(st, context_label)?;
+    verify_storage_volume(cat_db, st, context_label)?;
+
+    let assessment = cat_db
+        .probe_mount_live(&st.id, &cfg.host.id, true)
+        .with_context(|| {
+            format!(
+                "refusing {context_label}: failed mount_probe for storage '{}' on host '{}'",
+                st.id, cfg.host.id
+            )
+        })?;
+    if assessment.storage.retired {
+        anyhow::bail!(
+            "refusing {context_label}: storage '{}' is marked retired",
+            st.id
+        );
+    }
+    if assessment.root_path.as_deref() != Some(st.root.as_path()) {
+        anyhow::bail!(
+            "refusing {context_label}: storage '{}' mount root mismatch (config '{}', DB {:?})",
+            st.id,
+            st.root.display(),
+            assessment.root_path
+        );
+    }
+    match assessment.match_state {
+        IdentityMatchState::Verified { .. } | IdentityMatchState::Unregistered { .. } => {}
+        other => {
+            anyhow::bail!(
+                "refusing {context_label}: storage '{}' mount_probe state is {:?} on host '{}'",
+                st.id,
+                other,
+                cfg.host.id
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Verify every `Storage` resource declared by `job` against current config, online state,
 /// `.wing-volume-id` identity (config -> DB), and read-only `mount_probe` assessment.
-fn verify_job_storage_resources_for_resume(
+pub(crate) fn verify_job_storage_resources_for_resume(
     cfg: &Config,
     cat_db: &Database,
     job: &JobRecord,
@@ -202,56 +261,8 @@ fn verify_job_storage_resources_for_resume(
         .iter()
         .filter(|r| r.kind == ResourceKind::Storage)
     {
-        let st = cfg
-            .storages
-            .iter()
-            .find(|s| s.id == res.id)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "refusing to resume job '{}': declared storage '{}' is missing from config",
-                    job.job_id,
-                    res.id
-                )
-            })?;
-        ensure_storage_online(st, "resume target")?;
-        verify_storage_volume(cat_db, st, "resume target")?;
-
-        let assessment = cat_db
-            .probe_mount_live(&st.id, &cfg.host.id, true)
-            .with_context(|| {
-                format!(
-                    "refusing to resume job '{}': failed mount_probe for storage '{}' on host '{}'",
-                    job.job_id, st.id, cfg.host.id
-                )
-            })?;
-        if assessment.storage.retired {
-            anyhow::bail!(
-                "refusing to resume job '{}': storage '{}' is marked retired",
-                job.job_id,
-                st.id
-            );
-        }
-        if assessment.root_path.as_deref() != Some(st.root.as_path()) {
-            anyhow::bail!(
-                "refusing to resume job '{}': storage '{}' mount root mismatch (config '{}', DB {:?})",
-                job.job_id,
-                st.id,
-                st.root.display(),
-                assessment.root_path
-            );
-        }
-        match assessment.match_state {
-            IdentityMatchState::Verified { .. } | IdentityMatchState::Unregistered { .. } => {}
-            other => {
-                anyhow::bail!(
-                    "refusing to resume job '{}': storage '{}' mount_probe state is {:?} on host '{}'",
-                    job.job_id,
-                    st.id,
-                    other,
-                    cfg.host.id
-                );
-            }
-        }
+        verify_single_storage_for_resume(cfg, cat_db, &res.id, "resume target")
+            .with_context(|| format!("refusing to resume job '{}'", job.job_id))?;
     }
     Ok(())
 }
@@ -317,6 +328,9 @@ pub(crate) fn cmd_jobs(
             *dry_run,
             format,
         ),
+        Some(JobsSubcommand::Run { once, interval_ms }) => {
+            runner::cmd_jobs_run(config_path, &cfg, &jobs_db_path, *once, *interval_ms, format)
+        }
     }
 }
 

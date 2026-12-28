@@ -119,6 +119,17 @@ pub(crate) fn cmd_backup(
         );
     }
 
+    if !args.dry_run
+        && online_targets.len() > 1
+        && crate::common::job_session::has_adopted_job()
+    {
+        crate::common::job_session::reject_adopted_job(
+            &cfg,
+            "queued worker adoption does not support multi-destination backup; specify a single destination with --to <STORAGE>",
+            "UNSUPPORTED_MULTI_SESSION",
+        )?;
+    }
+
     let (domain_order, by_domain) = group_online_backup_shards(online_targets);
 
     // Non-destructive append-only backup: run directly (preview only when `-n/--dry-run` is specified)

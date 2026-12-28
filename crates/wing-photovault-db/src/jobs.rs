@@ -7,6 +7,7 @@ mod types;
 pub use types::{
     ControlRequest, JobAttempt, JobFilter, JobPriority, JobProgressUpdate, JobRecord,
     JobResourceSpec, JobState, NewJobInput, PauseReason, ResourceKind, ResumePolicy,
+    SchedulableJob,
 };
 
 use std::collections::HashMap;
@@ -1338,35 +1339,50 @@ impl JobsDatabase {
             .ok_or_else(|| DbError::InvalidInput(format!("created job '{job_id}' not found")))
     }
 
-    /// Return all active, queued, and paused jobs for `(catalog_path, host_id)` in FIFO order
-    /// (`created_at ASC, job_id ASC`) with batch-loaded resources.
+    /// Return all active, queued, and auto-requeueable `Paused(Preempted)` jobs for
+    /// `(catalog_path, host_id)` in FIFO order (`created_at ASC, job_id ASC`) along with each
+    /// job's `latest_attempt_no` captured in the same SQL snapshot and batch-loaded resources.
+    ///
+    /// Excludes `Paused(User)` rows at the query level so large numbers of user-paused jobs never
+    /// cause extra per-tick queries or memory pressure in the dispatcher.
     pub fn list_schedulable_jobs(
         &self,
         catalog_path: &str,
         host_id: &str,
-    ) -> DbResult<Vec<JobRecord>> {
+    ) -> DbResult<Vec<SchedulableJob>> {
         let mut stmt = self.conn.prepare(
-            "SELECT job_id, catalog_path, catalog_id, host_id, op_type, op_group_id,
-                    args_json, state, pause_reason, control_request, priority, resume_policy,
-                    phase, progress_done, progress_total, progress_unit,
-                    bytes_done, bytes_total, rate_bps, eta_secs,
-                    message, error_code, created_at, updated_at, started_at, finished_at
-             FROM jobs
-             WHERE catalog_path = ?1
-               AND host_id = ?2
-               AND state IN ('queued', 'running', 'pausing', 'cancelling', 'recovering', 'paused')
-             ORDER BY created_at ASC, job_id ASC",
+            "SELECT j.job_id, j.catalog_path, j.catalog_id, j.host_id, j.op_type, j.op_group_id,
+                    j.args_json, j.state, j.pause_reason, j.control_request, j.priority, j.resume_policy,
+                    j.phase, j.progress_done, j.progress_total, j.progress_unit,
+                    j.bytes_done, j.bytes_total, j.rate_bps, j.eta_secs,
+                    j.message, j.error_code, j.created_at, j.updated_at, j.started_at, j.finished_at,
+                    COALESCE((SELECT MAX(a.attempt_no) FROM job_attempts a WHERE a.job_id = j.job_id), 0) AS latest_attempt_no
+             FROM jobs j
+             WHERE j.catalog_path = ?1
+               AND j.host_id = ?2
+               AND (
+                   j.state IN ('queued', 'running', 'pausing', 'cancelling', 'recovering')
+                   OR (j.state = 'paused' AND j.pause_reason = 'preempted')
+               )
+             ORDER BY j.created_at ASC, j.job_id ASC",
         )?;
-        let rows = stmt.query_map(params![catalog_path, host_id], map_job_row)?;
+        let rows = stmt.query_map(params![catalog_path, host_id], |r| {
+            let job = map_job_row(r)?;
+            let latest_attempt_no: i64 = r.get(26)?;
+            Ok(SchedulableJob {
+                job,
+                latest_attempt_no,
+            })
+        })?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
         }
-        let job_ids: Vec<String> = out.iter().map(|j| j.job_id.clone()).collect();
+        let job_ids: Vec<String> = out.iter().map(|entry| entry.job.job_id.clone()).collect();
         let mut res_map = load_job_resources_batch(&self.conn, &job_ids)?;
-        for job in &mut out {
-            if let Some(res) = res_map.remove(&job.job_id) {
-                job.resources = res;
+        for entry in &mut out {
+            if let Some(res) = res_map.remove(&entry.job.job_id) {
+                entry.job.resources = res;
             }
         }
         Ok(out)
@@ -1430,6 +1446,283 @@ impl JobsDatabase {
             Some("re-queued after preemption"),
             None,
             now,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Return the latest `attempt_no` recorded for `job_id`, or `0` if no attempt exists yet.
+    pub fn latest_attempt_no(&self, job_id: &str) -> DbResult<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(attempt_no), 0) FROM job_attempts WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    /// Atomically adopt a `Queued` job at `expected_latest_attempt_no`:
+    /// verify state and attempt generation, resolve/persist `op_group_id` (preserving any existing
+    /// non-empty value), merge `additional_resources`, close any stale unfinished attempt rows,
+    /// transition to `Running`, and insert the new attempt row — all inside one `IMMEDIATE`
+    /// transaction after acquiring the attempt's OS lock.
+    ///
+    /// Returns `(attempt, attempt_guard, effective_op_group_id)`.
+    pub fn adopt_queued_attempt(
+        &self,
+        job_id: &str,
+        expected_latest_attempt_no: i64,
+        pid: u32,
+        lock_dir: &SafetyLockDir,
+        candidate_op_group_id: Option<&str>,
+        additional_resources: &[JobResourceSpec],
+    ) -> DbResult<(JobAttempt, SafetyLockGuard, Option<String>)> {
+        let now = now_utc_ns()?;
+        let attempt_id = Uuid::now_v7().to_string();
+        let worker_token = Uuid::now_v7().to_string();
+        let candidate_gid = candidate_op_group_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Acquire the attempt OS lock before publishing the live state to jobs.db.
+        let guard = lock_dir
+            .try_acquire(&LockRequest::new().with_attempt(&attempt_id))
+            .map_err(|e| {
+                DbError::InvalidInput(format!(
+                    "failed to acquire attempt lock for '{attempt_id}': {e}"
+                ))
+            })?;
+
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT state, op_group_id FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((current_raw, existing_gid_raw)) = row else {
+            return Err(DbError::InvalidInput(format!("unknown job_id '{job_id}'")));
+        };
+        let state = JobState::parse(&current_raw)?;
+        if state != JobState::Queued {
+            return Err(DbError::InvalidInput(format!(
+                "refusing to adopt job '{job_id}': expected state 'queued', got '{}'",
+                state.as_str()
+            )));
+        }
+
+        let latest_no: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(attempt_no), 0) FROM job_attempts WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )?;
+        if latest_no != expected_latest_attempt_no {
+            return Err(DbError::InvalidInput(format!(
+                "refusing to adopt job '{job_id}': attempt generation changed (expected {expected_latest_attempt_no}, got {latest_no})"
+            )));
+        }
+
+        let effective_op_group_id: Option<String> = existing_gid_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| candidate_gid.map(str::to_string));
+
+        if !additional_resources.is_empty() {
+            let mut ins_res = tx.prepare_cached(
+                "INSERT INTO job_resources (job_id, resource_kind, resource_id, lock_mode)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(job_id, resource_kind, resource_id) DO UPDATE SET
+                     lock_mode = CASE
+                         WHEN excluded.lock_mode = 'exclusive' OR job_resources.lock_mode = 'exclusive'
+                         THEN 'exclusive'
+                         ELSE 'shared'
+                     END",
+            )?;
+            for r in additional_resources {
+                ins_res.execute(params![job_id, r.kind.as_str(), r.id, r.mode.as_str()])?;
+            }
+        }
+
+        // Close any stale unfinished prior attempt rows before inserting the new attempt.
+        tx.execute(
+            "UPDATE job_attempts
+             SET finished_at = ?1,
+                 heartbeat_at = ?1,
+                 error_message = COALESCE(error_message, 'superseded by newer attempt')
+             WHERE job_id = ?2 AND finished_at IS NULL",
+            params![now, job_id],
+        )?;
+
+        let next_no = latest_no + 1;
+        tx.execute(
+            "UPDATE jobs
+             SET state = 'running',
+                 pause_reason = NULL,
+                 control_request = 'none',
+                 op_group_id = ?1,
+                 started_at = COALESCE(started_at, ?2),
+                 updated_at = ?2
+             WHERE job_id = ?3",
+            params![effective_op_group_id, now, job_id],
+        )?;
+        tx.execute(
+            "INSERT INTO job_attempts (
+                attempt_id, job_id, attempt_no, worker_token, pid, started_at, heartbeat_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![attempt_id, job_id, next_no, worker_token, pid as i64, now],
+        )?;
+        tx.commit()?;
+
+        Ok((
+            JobAttempt {
+                attempt_id,
+                job_id: job_id.to_string(),
+                attempt_no: next_no,
+                worker_token,
+                pid,
+                started_at: now,
+                heartbeat_at: now,
+                finished_at: None,
+                exit_code: None,
+                error_message: None,
+            },
+            guard,
+            effective_op_group_id,
+        ))
+    }
+
+    /// Persist `op_group_id` on `job_id` only if it is currently `NULL` or blank, and return the
+    /// actual persisted `op_group_id` value from inside the same `IMMEDIATE` transaction.
+    pub fn set_op_group_id_if_null(&self, job_id: &str, op_group_id: &str) -> DbResult<String> {
+        let trimmed = op_group_id.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidInput("op_group_id must not be empty".into()));
+        }
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE jobs
+             SET op_group_id = CASE
+                     WHEN op_group_id IS NULL OR TRIM(op_group_id) = '' THEN ?1
+                     ELSE op_group_id
+                 END,
+                 updated_at = ?2
+             WHERE job_id = ?3",
+            params![trimmed, now, job_id],
+        )?;
+        if updated == 0 {
+            return Err(DbError::InvalidInput(format!("unknown job_id '{job_id}'")));
+        }
+        let persisted: String = tx.query_row(
+            "SELECT op_group_id FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(persisted)
+    }
+
+    /// Conditionally transition `job_id` from `Queued` to `Blocked` only if it is still `Queued`
+    /// and its latest `attempt_no` matches `expected_latest_attempt_no`.
+    ///
+    /// Returns `Ok(true)` if the row was updated, or `Ok(false)` if another worker/dispatcher
+    /// already changed the job state or attempt generation.
+    pub fn block_queued_job_if_unchanged(
+        &self,
+        job_id: &str,
+        expected_latest_attempt_no: i64,
+        message: &str,
+        error_code: Option<&str>,
+    ) -> DbResult<bool> {
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let state_raw: Option<String> = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(state_raw) = state_raw else {
+            return Ok(false);
+        };
+        if JobState::parse(&state_raw)? != JobState::Queued {
+            return Ok(false);
+        }
+        let latest_no: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(attempt_no), 0) FROM job_attempts WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )?;
+        if latest_no != expected_latest_attempt_no {
+            return Ok(false);
+        }
+        Self::apply_state_transition_in_tx(
+            &tx,
+            job_id,
+            JobState::Blocked,
+            None,
+            Some(message),
+            error_code,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Conditionally transition `job_id` from `Paused(Preempted)` to `Blocked` when pre-check
+    /// fails before auto-requeueing, only if it is still `Paused(Preempted)` and its latest
+    /// `attempt_no` matches `expected_latest_attempt_no`.
+    ///
+    /// Never touches `Paused(User)` or live worker states.
+    pub fn block_preempted_job_if_unchanged(
+        &self,
+        job_id: &str,
+        expected_latest_attempt_no: i64,
+        message: &str,
+        error_code: Option<&str>,
+    ) -> DbResult<bool> {
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT state, pause_reason FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((state_raw, pause_raw)) = row else {
+            return Ok(false);
+        };
+        let state = JobState::parse(&state_raw)?;
+        let pause_reason = match pause_raw {
+            Some(s) => Some(PauseReason::parse(&s)?),
+            None => None,
+        };
+        if state != JobState::Paused || pause_reason != Some(PauseReason::Preempted) {
+            return Ok(false);
+        }
+        let latest_no: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(attempt_no), 0) FROM job_attempts WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )?;
+        if latest_no != expected_latest_attempt_no {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE jobs
+             SET state = 'blocked',
+                 pause_reason = NULL,
+                 control_request = 'none',
+                 message = ?1,
+                 error_code = ?2,
+                 updated_at = ?3
+             WHERE job_id = ?4",
+            params![message, error_code, now, job_id],
         )?;
         tx.commit()?;
         Ok(true)

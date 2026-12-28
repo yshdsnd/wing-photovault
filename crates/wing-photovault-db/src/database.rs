@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 
 fn configure_connection(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;",
     )?;
     Ok(())
@@ -184,6 +184,9 @@ impl Database {
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        // Connection-local busy_timeout before validating schema so concurrent writers do not
+        // spuriously fail open() with SQLITE_BUSY.
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         // Re-validate on the opened handle before mutating any connection PRAGMAs
         // to defend against file replacement between preflight and open.
         validate_schema(&conn)?;
@@ -691,6 +694,31 @@ fn open_standalone_immutable_conn(path: &Path) -> DbResult<Connection> {
     }
 }
 
+const WAL_RACE_RETRY_DELAYS_MS: &[u64] = &[10, 15, 20, 30, 40, 50, 75, 100];
+
+fn is_transient_wal_race_error(err: &DbError) -> bool {
+    match err {
+        DbError::Io(e) => {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+            ) || matches!(e.raw_os_error(), Some(32 | 33))
+        }
+        DbError::Sqlite(rusqlite::Error::SqliteFailure(ffi_err, _)) => matches!(
+            ffi_err.code,
+            rusqlite::ffi::ErrorCode::DatabaseBusy
+                | rusqlite::ffi::ErrorCode::DatabaseLocked
+                | rusqlite::ffi::ErrorCode::FileLockingProtocolFailed
+                | rusqlite::ffi::ErrorCode::CannotOpen
+        ),
+        _ => false,
+    }
+}
+
 /// Open an existing SQLite file strictly read-only and validate it against the catalog schema without
 /// mutating input bytes or creating/expanding `-wal`/`-shm`/`-journal` sidecar files.
 ///
@@ -698,22 +726,65 @@ fn open_standalone_immutable_conn(path: &Path) -> DbResult<Connection> {
 /// - Active WAL sessions (initialized `-shm` >= 32 KiB with valid header + valid `-wal`) are
 ///   inspected read-only with `query_only=ON` so committed WAL frames are never ignored.
 /// - Unrecovered/partial/uninitialized sidecars are rejected BEFORE calling SQLite.
+/// - Bounded retries handle transient concurrent WAL initialization / checkpoint races on Windows
+///   and POSIX while preserving full sidecar and schema validation on every attempt.
 fn open_validated_read_only_conn(path: &Path) -> DbResult<Connection> {
     ensure_existing_regular_file(path)?;
 
-    let ro_conn = match inspect_sidecars(path)? {
-        SidecarState::Standalone => open_standalone_immutable_conn(path)?,
-        SidecarState::ActiveWal => open_ro_query_only(path)?,
-        SidecarState::Unrecovered(reason) => {
-            return Err(DbError::InvalidInput(format!(
-                "cannot inspect database '{}' read-only without side-effects: {reason}",
-                path.display()
-            )));
-        }
-    };
+    let mut attempt = 0usize;
+    loop {
+        let sidecar_state = match inspect_sidecars(path) {
+            Ok(state) => state,
+            Err(err)
+                if attempt < WAL_RACE_RETRY_DELAYS_MS.len()
+                    && is_transient_wal_race_error(&err) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    WAL_RACE_RETRY_DELAYS_MS[attempt],
+                ));
+                attempt += 1;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
 
-    validate_schema(&ro_conn)?;
-    Ok(ro_conn)
+        let open_res: DbResult<Connection> = match sidecar_state {
+            SidecarState::Standalone => open_standalone_immutable_conn(path),
+            SidecarState::ActiveWal => open_ro_query_only(path),
+            SidecarState::Unrecovered(reason) => {
+                if attempt < WAL_RACE_RETRY_DELAYS_MS.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        WAL_RACE_RETRY_DELAYS_MS[attempt],
+                    ));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(DbError::InvalidInput(format!(
+                    "cannot inspect database '{}' read-only without side-effects: {reason}",
+                    path.display()
+                )));
+            }
+        };
+
+        let conn_res = open_res.and_then(|conn| {
+            validate_schema(&conn)?;
+            Ok(conn)
+        });
+
+        match conn_res {
+            Ok(conn) => return Ok(conn),
+            Err(err)
+                if attempt < WAL_RACE_RETRY_DELAYS_MS.len()
+                    && is_transient_wal_race_error(&err) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    WAL_RACE_RETRY_DELAYS_MS[attempt],
+                ));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn open_ro_query_only(path: &Path) -> DbResult<Connection> {

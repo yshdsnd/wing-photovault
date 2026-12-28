@@ -175,6 +175,7 @@ fn localized_global_arg_help(arg_id: &str, lang: UiLang) -> Option<&'static str>
         ("_version", UiLang::Ja) => Some("バージョンとビルド時の Git コミットハッシュを表示"),
         ("_version", UiLang::En) => Some("Print version and build git commit hash"),
         ("mini_ui_protocol", UiLang::Ja) => Some("Mini UI の通信仕様を指定する"),
+        ("adopt_job_id", UiLang::Ja) => Some("内部ワーカー用: jobs.db 上の既存 queued ジョブを引き継ぐ"),
         ("config", UiLang::Ja) => Some("TOML 設定ファイルのパス"),
         ("config", UiLang::En) => Some("Path to TOML configuration file"),
         ("format", UiLang::Ja) => Some("出力形式（text / json / jsonl）"),
@@ -545,6 +546,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("jobs purge", "keep", UiLang::Ja) => Some("直近の完了・キャンセル済みジョブを最低 N 件残す（既定: `[jobs].keep_recent`）"),
         ("jobs purge", "all_catalogs", UiLang::Ja) => Some("同じ jobs.db 内の他カタログの完了・キャンセル済みジョブも削除対象に含める（既定: 現在のカタログのみ）"),
         ("jobs purge", "dry_run", UiLang::Ja) => Some("jobs.db を変更せずに削除対象件数のみプレビュー"),
+        ("jobs run", "once", UiLang::Ja) => Some("キュー全体を消化せず 1 tick 分のみスケジュール実行"),
+        ("jobs run", "interval_ms", UiLang::Ja) => Some("実行中ワーカーの監視ポーリング間隔（ミリ秒、50〜5000）"),
 
         _ => None,
     }
@@ -629,6 +632,8 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("jobs cancel", UiLang::En) => Some("Request cancellation of a queued, running, pausing, paused, or blocked job"),
         ("jobs purge", UiLang::Ja) => Some("古い完了・キャンセル済みジョブ履歴を安全に整理（`failed`/`blocked` は保護）"),
         ("jobs purge", UiLang::En) => Some("Purge old completed/cancelled job records (never purges failed or blocked)"),
+        ("jobs run", UiLang::Ja) => Some("優先度・同時実行上限・デバイス/io_group 調停に従って待機ジョブをディスパッチ実行"),
+        ("jobs run", UiLang::En) => Some("Dispatch queued jobs according to priority, concurrency, and device/io_group rules"),
         _ => None,
     }
 }
