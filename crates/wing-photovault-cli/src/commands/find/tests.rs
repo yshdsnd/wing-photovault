@@ -107,6 +107,7 @@ fn find_paging_across_boundaries_has_no_duplicates_or_omissions_and_handles_empt
         tier: StorageTier::Hot,
         priority: Some(10),
         io_workers: Some(1),
+        io_group: None,
         access_mode: AccessMode::Managed,
         backup_mode: BackupMode::None,
         failure_domain: None,

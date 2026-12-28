@@ -15,6 +15,7 @@ pub mod platform;
 pub mod progress;
 pub mod safety_lock;
 pub mod scanner;
+pub mod scheduler;
 mod svg;
 pub mod timeline_svg;
 pub mod volume;

@@ -593,6 +593,7 @@ impl Database {
             volume_id: None,
             priority: None,
             io_workers: None,
+            io_group: None,
             exclude_paths: vec![],
         };
         let nas = StorageConfig {
@@ -609,6 +610,7 @@ impl Database {
             volume_id: None,
             priority: None,
             io_workers: None,
+            io_group: None,
             exclude_paths: vec![],
         };
         self.upsert_storage(&hot, "bench-host", StorageStatus::Online)?;

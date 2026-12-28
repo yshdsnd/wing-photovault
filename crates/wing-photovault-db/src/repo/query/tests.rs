@@ -494,6 +494,7 @@ fn review_p2_storage_config_add_and_tier_change_invalidate_standard_summary_cach
         priority: Some(100),
         min_free_gb: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: Vec::new(),
         sealed: false,
     };

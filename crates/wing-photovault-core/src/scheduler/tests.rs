@@ -1,0 +1,264 @@
+use std::path::PathBuf;
+
+use super::*;
+use crate::config::StorageConfig;
+use crate::model::{AccessMode, BackupMode, StorageTier};
+
+fn res(kind: SchedulerResourceKind, id: &str, mode: LockMode) -> SchedulerResource {
+    SchedulerResource {
+        kind,
+        id: id.to_string(),
+        mode,
+    }
+}
+
+fn job(
+    job_id: &str,
+    op_type: &str,
+    priority: SchedulerPriority,
+    created_at: i64,
+    resources: Vec<SchedulerResource>,
+) -> ScheduledJobView {
+    ScheduledJobView {
+        job_id: job_id.to_string(),
+        op_type: op_type.to_string(),
+        priority,
+        preemptible: is_op_preemptible(op_type),
+        created_at,
+        resources,
+        is_draining: false,
+    }
+}
+
+fn mk_storage(id: &str, media: MediaType, io_group: Option<&str>) -> StorageConfig {
+    StorageConfig {
+        id: id.to_string(),
+        root: PathBuf::from(format!("/mnt/{id}")),
+        media,
+        tier: StorageTier::Archive,
+        access_mode: AccessMode::Managed,
+        backup_mode: BackupMode::None,
+        failure_domain: None,
+        backup_domain: None,
+        sealed: false,
+        min_free_gb: None,
+        volume_id: None,
+        priority: None,
+        io_workers: None,
+        io_group: io_group.map(str::to_string),
+        exclude_paths: vec![],
+    }
+}
+
+#[test]
+fn preemptible_classification_fails_closed() {
+    assert!(is_op_preemptible("scan"));
+    assert!(is_op_preemptible("verify"));
+    assert!(is_op_preemptible("backup"));
+    assert!(!is_op_preemptible("import"));
+    assert!(!is_op_preemptible("move"));
+    assert!(!is_op_preemptible("backup-restore"));
+    assert!(!is_op_preemptible("archive-evict"));
+    assert!(!is_op_preemptible("db-restore"));
+    assert!(!is_op_preemptible("unknown-future-op"));
+}
+
+#[test]
+fn verify_on_hdd_and_import_on_nvme_run_concurrently() {
+    let cfg = Config {
+        storages: vec![
+            mk_storage("hdd1", MediaType::Hdd, None),
+            mk_storage("nvme1", MediaType::Nvme, None),
+        ],
+        ..Default::default()
+    };
+    let verify_res = expand_resources_with_io_groups(
+        &cfg,
+        &[
+            res(SchedulerResourceKind::Catalog, "catalog", LockMode::Shared),
+            res(SchedulerResourceKind::Storage, "hdd1", LockMode::Shared),
+        ],
+    );
+    let import_res = expand_resources_with_io_groups(
+        &cfg,
+        &[
+            res(SchedulerResourceKind::Catalog, "catalog", LockMode::Shared),
+            res(SchedulerResourceKind::Storage, "nvme1", LockMode::Exclusive),
+        ],
+    );
+
+    let active = vec![job("verify-1", "verify", SchedulerPriority::Low, 1, verify_res)];
+    let queued = vec![job("import-1", "import", SchedulerPriority::High, 2, import_res)];
+
+    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active, &queued, &[]);
+    assert_eq!(decision.dispatch_job_ids, vec!["import-1"]);
+    assert!(decision.preempt_job_ids.is_empty());
+}
+
+#[test]
+fn different_storages_sharing_hdd_io_group_are_serialized() {
+    let cfg = Config {
+        storages: vec![
+            mk_storage("hdd_part1", MediaType::Hdd, Some("disk-a")),
+            mk_storage("hdd_part2", MediaType::Hdd, Some("disk-a")),
+        ],
+        ..Default::default()
+    };
+    let r1 = expand_resources_with_io_groups(
+        &cfg,
+        &[res(SchedulerResourceKind::Storage, "hdd_part1", LockMode::Shared)],
+    );
+    let r2 = expand_resources_with_io_groups(
+        &cfg,
+        &[res(SchedulerResourceKind::Storage, "hdd_part2", LockMode::Shared)],
+    );
+    assert!(resources_conflict(&r1, &r2));
+
+    let decision = evaluate_schedule(
+        &SchedulerConfig { max_concurrent_jobs: 2 },
+        &[job("v1", "verify", SchedulerPriority::Low, 1, r1)],
+        &[job("v2", "verify", SchedulerPriority::Low, 2, r2)],
+        &[],
+    );
+    assert!(decision.dispatch_job_ids.is_empty());
+    assert!(decision.preempt_job_ids.is_empty());
+}
+
+#[test]
+fn ssd_shared_reads_do_not_conflict_on_io_group() {
+    let cfg = Config {
+        storages: vec![
+            mk_storage("nvme_a", MediaType::Nvme, Some("nvme0")),
+            mk_storage("nvme_b", MediaType::Nvme, Some("nvme0")),
+        ],
+        ..Default::default()
+    };
+    let r1 = expand_resources_with_io_groups(
+        &cfg,
+        &[res(SchedulerResourceKind::Storage, "nvme_a", LockMode::Shared)],
+    );
+    let r2 = expand_resources_with_io_groups(
+        &cfg,
+        &[res(SchedulerResourceKind::Storage, "nvme_b", LockMode::Shared)],
+    );
+    assert!(!resources_conflict(&r1, &r2));
+}
+
+#[test]
+fn priority_ordering_and_fifo_tie_break() {
+    let decision = evaluate_schedule(
+        &SchedulerConfig { max_concurrent_jobs: 4 },
+        &[],
+        &[
+            job("low-1", "scan", SchedulerPriority::Low, 1, vec![]),
+            job("normal-2", "backup", SchedulerPriority::Normal, 3, vec![]),
+            job("high-2", "import", SchedulerPriority::High, 5, vec![]),
+            job("high-1", "import", SchedulerPriority::High, 2, vec![]),
+            job("normal-1", "backup", SchedulerPriority::Normal, 1, vec![]),
+        ],
+        &[],
+    );
+    assert_eq!(
+        decision.dispatch_job_ids,
+        vec!["high-1", "high-2", "normal-1", "normal-2"]
+    );
+}
+
+#[test]
+fn high_priority_preempts_conflicting_low_and_blocks_priority_inversion() {
+    let hdd_shared = vec![
+        res(SchedulerResourceKind::Storage, "hdd1", LockMode::Shared),
+        res(SchedulerResourceKind::IoGroup, "hdd1", LockMode::Exclusive),
+    ];
+    let hdd_excl = vec![
+        res(SchedulerResourceKind::Storage, "hdd1", LockMode::Exclusive),
+        res(SchedulerResourceKind::IoGroup, "hdd1", LockMode::Exclusive),
+    ];
+    let active = vec![job("verify-low", "verify", SchedulerPriority::Low, 1, hdd_shared.clone())];
+    let queued = vec![
+        job("import-high", "import", SchedulerPriority::High, 2, hdd_excl),
+        job("scan-normal", "scan", SchedulerPriority::Normal, 3, hdd_shared),
+    ];
+
+    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active, &queued, &[]);
+    assert!(decision.dispatch_job_ids.is_empty());
+    assert_eq!(decision.preempt_job_ids, vec!["verify-low"]);
+
+    // Already-draining job must not emit duplicate preemption request.
+    let mut draining = active.clone();
+    draining[0].is_draining = true;
+    let d2 = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &draining, &queued, &[]);
+    assert!(d2.preempt_job_ids.is_empty());
+}
+
+#[test]
+fn non_preemptible_active_job_is_never_preempted() {
+    let hdd_excl = vec![res(SchedulerResourceKind::Storage, "hdd1", LockMode::Exclusive)];
+    let active = vec![job("move-normal", "move", SchedulerPriority::Normal, 1, hdd_excl.clone())];
+    let queued = vec![job("import-high", "import", SchedulerPriority::High, 2, hdd_excl)];
+
+    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active, &queued, &[]);
+    assert!(decision.dispatch_job_ids.is_empty());
+    assert!(decision.preempt_job_ids.is_empty());
+}
+
+#[test]
+fn max_concurrent_cap_preempts_lowest_priority_preemptible_victim() {
+    let active = vec![
+        job(
+            "scan-low-old",
+            "scan",
+            SchedulerPriority::Low,
+            1,
+            vec![res(SchedulerResourceKind::Storage, "s1", LockMode::Exclusive)],
+        ),
+        job(
+            "verify-low-new",
+            "verify",
+            SchedulerPriority::Low,
+            2,
+            vec![res(SchedulerResourceKind::Storage, "s2", LockMode::Shared)],
+        ),
+    ];
+    let queued = vec![job(
+        "import-high",
+        "import",
+        SchedulerPriority::High,
+        3,
+        vec![res(SchedulerResourceKind::Storage, "s3", LockMode::Exclusive)],
+    )];
+
+    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active, &queued, &[]);
+    assert!(decision.dispatch_job_ids.is_empty());
+    // Tie on Low priority picks newest created_at (verify-low-new).
+    assert_eq!(decision.preempt_job_ids, vec!["verify-low-new"]);
+}
+
+#[test]
+fn paused_preempted_requeues_only_when_no_conflict_with_active_or_higher_queued() {
+    let hdd_shared = vec![res(SchedulerResourceKind::Storage, "hdd1", LockMode::Shared)];
+    let hdd_excl = vec![res(SchedulerResourceKind::Storage, "hdd1", LockMode::Exclusive)];
+    let paused = vec![job("verify-paused", "verify", SchedulerPriority::Low, 1, hdd_shared)];
+
+    // Held while High job is active on hdd1.
+    let d_active = evaluate_schedule(
+        &SchedulerConfig { max_concurrent_jobs: 2 },
+        &[job("import-high", "import", SchedulerPriority::High, 2, hdd_excl.clone())],
+        &[],
+        &paused,
+    );
+    assert!(d_active.requeue_preempted_job_ids.is_empty());
+
+    // Held while High job is waiting on hdd1 (e.g. blocked behind non-preemptible or cap).
+    let d_queued = evaluate_schedule(
+        &SchedulerConfig { max_concurrent_jobs: 1 },
+        &[job("move-other", "move", SchedulerPriority::Normal, 1, vec![])],
+        &[job("import-high", "import", SchedulerPriority::High, 2, hdd_excl)],
+        &paused,
+    );
+    assert!(d_queued.requeue_preempted_job_ids.is_empty());
+
+    // Requeued once conflicting High job is gone.
+    let d_clear = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &[], &[], &paused);
+    assert_eq!(d_clear.requeue_preempted_job_ids, vec!["verify-paused"]);
+}

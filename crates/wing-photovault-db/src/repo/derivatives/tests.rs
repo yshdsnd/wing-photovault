@@ -27,6 +27,7 @@ fn setup_hot_db() -> (Database, i64) {
         min_free_gb: None,
         volume_id: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&hot, "h1", StorageStatus::Online)

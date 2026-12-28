@@ -46,6 +46,7 @@ fn seed_storage(
         volume_id: Some(vid.to_string()),
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     let sk = db.upsert_storage_config(&cfg, false).unwrap();

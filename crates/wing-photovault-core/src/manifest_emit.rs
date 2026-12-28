@@ -208,6 +208,7 @@ where
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: opts.exclude_paths.clone(),
     };
 

@@ -75,6 +75,9 @@ pub struct JobsConfig {
     /// Backpressure cap on queued jobs before rejecting new submissions (Fail Closed).
     #[serde(default = "default_max_queued_jobs")]
     pub max_queued_jobs: usize,
+    /// Maximum number of background/scheduled jobs running concurrently.
+    #[serde(default = "default_max_concurrent_jobs")]
+    pub max_concurrent_jobs: usize,
 }
 
 impl Default for JobsConfig {
@@ -85,6 +88,7 @@ impl Default for JobsConfig {
             retention_days: default_jobs_retention_days(),
             keep_recent: default_jobs_keep_recent(),
             max_queued_jobs: default_max_queued_jobs(),
+            max_concurrent_jobs: default_max_concurrent_jobs(),
         }
     }
 }
@@ -99,6 +103,10 @@ fn default_jobs_keep_recent() -> usize {
 
 fn default_max_queued_jobs() -> usize {
     10
+}
+
+fn default_max_concurrent_jobs() -> usize {
+    2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,6 +386,10 @@ pub struct StorageConfig {
     /// When omitted, falls back to `[performance]`'s media-type default (`workers_for(media)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_workers: Option<usize>,
+    /// Optional shared physical I/O contention group (e.g. two partitions on one HDD or two shares
+    /// on one NAS). Defaults to the storage `id` when omitted or blank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_group: Option<String>,
     #[serde(default)]
     pub exclude_paths: Vec<PathBuf>,
 }
@@ -416,6 +428,15 @@ impl StorageConfig {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
+            .unwrap_or(self.id.as_str())
+    }
+
+    /// Effective physical I/O contention group (`io_group` when non-empty, else `id`).
+    pub fn effective_io_group(&self) -> &str {
+        self.io_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or(self.id.as_str())
     }
 
@@ -507,6 +528,16 @@ impl Config {
                     "stats.camera_crop_factors['{name}'] must be a finite positive number"
                 )));
             }
+        }
+        if self.jobs.max_queued_jobs == 0 {
+            return Err(CoreError::ConfigInvalid(
+                "jobs.max_queued_jobs must be >= 1".into(),
+            ));
+        }
+        if self.jobs.max_concurrent_jobs == 0 {
+            return Err(CoreError::ConfigInvalid(
+                "jobs.max_concurrent_jobs must be >= 1".into(),
+            ));
         }
         if self.jobs.retention_days > 0 {
             let valid_cutoff = chrono::TimeDelta::try_days(i64::from(self.jobs.retention_days))

@@ -44,6 +44,7 @@ pub(crate) fn cmd_benchmark(
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: Vec::new(),
     };
 

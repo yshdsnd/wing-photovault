@@ -768,3 +768,110 @@ fn list_jobs_query_plans_avoid_temp_btree_for_latest_queries() {
         "unexpected temp B-tree in catalog-filtered list_jobs plan: {plan_by_catalog:?}"
     );
 }
+
+#[test]
+fn enqueue_job_with_limit_enforces_scope_and_frees_slot_on_start_or_cancel() {
+    let dir = tempdir().unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+    let lock_dir = SafetyLockDir::from_dir(dir.path().join(".locks"));
+    let cat_a_path = dir.path().join("a.db");
+    let cat_b_path = dir.path().join("b.db");
+    let cat_a = cat_a_path.to_string_lossy().into_owned();
+
+    assert!(jdb.enqueue_job_with_limit(&sample_job_input(&cat_a_path, None), 0).is_err());
+
+    let j1 = jdb.enqueue_job_with_limit(&sample_job_input(&cat_a_path, None), 2).unwrap();
+    let j2 = jdb.enqueue_job_with_limit(&sample_job_input(&cat_a_path, None), 2).unwrap();
+    assert_eq!(jdb.count_queued_jobs(&cat_a, "host-win").unwrap(), 2);
+
+    // Queue full for (cat_a, test-host)
+    assert!(jdb.enqueue_job_with_limit(&sample_job_input(&cat_a_path, None), 2).is_err());
+    // Separate catalog is independent
+    let _jb = jdb.enqueue_job_with_limit(&sample_job_input(&cat_b_path, None), 2).unwrap();
+
+    // Starting j1 frees a slot
+    let (_att1, _g1) = jdb.start_attempt(&j1.job_id, 100, &lock_dir).unwrap();
+    assert_eq!(jdb.count_queued_jobs(&cat_a, "host-win").unwrap(), 1);
+    let _j3 = jdb.enqueue_job_with_limit(&sample_job_input(&cat_a_path, None), 2).unwrap();
+    assert_eq!(jdb.count_queued_jobs(&cat_a, "host-win").unwrap(), 2);
+
+    // Cancelling j2 also frees a slot
+    jdb.request_control(&j2.job_id, ControlRequest::Cancel, None).unwrap();
+    assert_eq!(jdb.count_queued_jobs(&cat_a, "host-win").unwrap(), 1);
+    let _j4 = jdb.enqueue_job_with_limit(&sample_job_input(&cat_a_path, None), 2).unwrap();
+    assert_eq!(jdb.count_queued_jobs(&cat_a, "host-win").unwrap(), 2);
+}
+
+#[test]
+fn list_schedulable_jobs_and_requeue_preempted_job_enforce_contract() {
+    let dir = tempdir().unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+    let lock_dir = SafetyLockDir::from_dir(dir.path().join(".locks"));
+    let cat_a_path = dir.path().join("a.db");
+    let cat_a = cat_a_path.to_string_lossy().into_owned();
+
+    // Queued (included)
+    let j_queued = jdb.create_job(&sample_job_input(&cat_a_path, None)).unwrap();
+
+    // Paused(Preempted) (included, auto-requeue allowed)
+    let j_preempted = jdb.create_job(&sample_job_input(&cat_a_path, None)).unwrap();
+    let (att_p, g_p) = jdb.start_attempt(&j_preempted.job_id, 10, &lock_dir).unwrap();
+    jdb.request_control(&j_preempted.job_id, ControlRequest::Pause, Some(PauseReason::Preempted))
+        .unwrap();
+    jdb.finish_attempt_and_transition(
+        &j_preempted.job_id,
+        &att_p.attempt_id,
+        JobState::Paused,
+        Some(PauseReason::Preempted),
+        Some(0),
+        Some("preempted"),
+        None,
+    )
+    .unwrap();
+    drop(g_p);
+
+    // Paused(User) (included, auto-requeue MUST be refused)
+    let j_user_paused = jdb.create_job(&sample_job_input(&cat_a_path, None)).unwrap();
+    let (att_u, g_u) = jdb.start_attempt(&j_user_paused.job_id, 11, &lock_dir).unwrap();
+    jdb.request_control(&j_user_paused.job_id, ControlRequest::Pause, Some(PauseReason::User))
+        .unwrap();
+    jdb.finish_attempt_and_transition(
+        &j_user_paused.job_id,
+        &att_u.attempt_id,
+        JobState::Paused,
+        Some(PauseReason::User),
+        Some(0),
+        Some("user paused"),
+        None,
+    )
+    .unwrap();
+    drop(g_u);
+
+    // Completed & Cancelled & Failed & Blocked (excluded)
+    let j_done = jdb.create_job(&sample_job_input(&cat_a_path, None)).unwrap();
+    let (att_d, g_d) = jdb.start_attempt(&j_done.job_id, 12, &lock_dir).unwrap();
+    jdb.finish_attempt_and_transition(&j_done.job_id, &att_d.attempt_id, JobState::Completed, None, Some(0), None, None).unwrap();
+    drop(g_d);
+
+    let j_cancel = jdb.create_job(&sample_job_input(&cat_a_path, None)).unwrap();
+    jdb.request_control(&j_cancel.job_id, ControlRequest::Cancel, None).unwrap();
+
+    let j_blocked = jdb.create_job(&sample_job_input(&cat_a_path, None)).unwrap();
+    jdb.transition_state(&j_blocked.job_id, JobState::Blocked, None, Some("offline"), None).unwrap();
+
+    let sched = jdb.list_schedulable_jobs(&cat_a, "host-win").unwrap();
+    assert_eq!(sched.len(), 3);
+    assert_eq!(sched[0].job_id, j_queued.job_id);
+    assert_eq!(sched[1].job_id, j_preempted.job_id);
+    assert_eq!(sched[2].job_id, j_user_paused.job_id);
+    assert!(sched.iter().all(|j| j.resources.len() == 2));
+
+    // Requeue rejects Queued and Paused(User), accepts Paused(Preempted)
+    assert!(jdb.requeue_preempted_job(&j_queued.job_id).is_err());
+    assert!(jdb.requeue_preempted_job(&j_user_paused.job_id).is_err());
+    jdb.requeue_preempted_job(&j_preempted.job_id).unwrap();
+    let after = jdb.get_job(&j_preempted.job_id).unwrap().unwrap();
+    assert_eq!(after.state, JobState::Queued);
+    assert_eq!(after.pause_reason, None);
+    assert_eq!(after.control_request, ControlRequest::None);
+}
