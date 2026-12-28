@@ -16,10 +16,13 @@ use wing_photovault_core::hashing::hash_file;
 use wing_photovault_core::model::{
     Presence, StorageStatus,
 };
+use wing_photovault_core::safety_lock::LockMode;
+use crate::common::job_session::{JobSession, JobSessionSpec};
 use crate::storage_guard::resolve_expected_volume_id;
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
-    JournalEntryInput, JournalOpType, JournalState,
+    ControlRequest, JobPriority, JobProgressUpdate, JournalEntryInput, JournalOpType, JournalState,
+    ResumePolicy,
 };
 
 pub(crate) struct VerifyOpts<'a> {
@@ -85,9 +88,69 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
 
     let mut db = catalog::preview_or_register_host(&cfg, opts.dry_run)?;
 
+    let mut job_session: Option<JobSession> = if !opts.dry_run {
+        let declared_resources = JobSessionSpec::declare_resources(
+            LockMode::Shared,
+            targets.iter().map(|s| (s.id.clone(), LockMode::Shared)),
+        );
+        let initial_storage_locks = if opts.storage_filter.is_some() {
+            vec![(targets[0].id.clone(), LockMode::Shared)]
+        } else {
+            Vec::new()
+        };
+        Some(JobSession::start(
+            &cfg,
+            &db,
+            JobSessionSpec {
+                op_type: "verify".to_string(),
+                op_group_id: Some(op_group_id.clone()),
+                args_json: serde_json::json!({
+                    "storage": opts.storage_filter,
+                    "path_prefix": opts.path_prefix,
+                    "older_than_days": opts.older_than_days,
+                    "limit": opts.limit,
+                })
+                .to_string(),
+                priority: JobPriority::Low,
+                resume_policy: ResumePolicy::Auto,
+                catalog_lock: LockMode::Shared,
+                initial_storage_locks,
+                declared_resources,
+                progress_unit: "files".to_string(),
+            },
+        )?)
+    } else {
+        None
+    };
+
     let mut reports: Vec<VerifyStorageReport> = Vec::new();
+    let mut stopped_by_control: Option<ControlRequest> = None;
 
     for storage in targets {
+        let _storage_lock = if let Some(session) = job_session.as_mut() {
+            let ctrl = session.poll_control_now();
+            if ctrl != ControlRequest::None {
+                stopped_by_control = Some(ctrl);
+                break;
+            }
+            if opts.storage_filter.is_none() {
+                match session.acquire_storage_lock(&storage.id, LockMode::Shared) {
+                    Ok(g) => Some(g),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if let Some(s) = job_session.take() {
+                            s.finish_blocked(Some(&msg), Some("LOCK_BUSY"));
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let started = Instant::now();
         // Offline != Missing invariant: never mark files missing if storage root is unreachable.
         if !storage.root.is_dir() {
@@ -396,6 +459,28 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
             let mb_s = (bytes_read_total as f64 / 1_000_000.0) / secs;
             pb.set_message(format!("{}, {:.1} MB/s", human_bytes(bytes_read_total), mb_s));
 
+            let checked_so_far =
+                ok_count + corrupted_count + modified_count + missing_count + io_error_count;
+            if let Some(session) = job_session.as_mut() {
+                session.report_progress(JobProgressUpdate {
+                    phase: Some(format!("verifying:{}", storage.id)),
+                    progress_done: checked_so_far,
+                    progress_total: Some(total),
+                    progress_unit: Some("files".to_string()),
+                    bytes_done: bytes_read_total,
+                    bytes_total: None,
+                    rate_bps: (secs > 0.05 && bytes_read_total > 0)
+                        .then(|| (bytes_read_total as f64 / secs) as u64),
+                    eta_secs: None,
+                    message: None,
+                });
+                let ctrl = session.poll_control_now();
+                if ctrl != ControlRequest::None {
+                    stopped_by_control = Some(ctrl);
+                    break;
+                }
+            }
+
             if opts.cooldown_every > 0 && opts.cooldown_secs > 0 && cand_iter.len() > 0 {
                 pb.set_message(format!("cooling down {}s", opts.cooldown_secs));
                 thread::sleep(Duration::from_secs(opts.cooldown_secs));
@@ -404,11 +489,13 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
 
         pb.finish_and_clear();
 
+        let checked_total =
+            ok_count + corrupted_count + modified_count + missing_count + io_error_count;
         reports.push(VerifyStorageReport {
             storage_id: storage.id.clone(),
             skipped_offline: false,
             dry_run: opts.dry_run,
-            checked: total,
+            checked: checked_total,
             ok: ok_count,
             corrupted: corrupted_count,
             modified: modified_count,
@@ -418,6 +505,10 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
             elapsed_ms: started.elapsed().as_millis(),
             anomalies,
         });
+
+        if stopped_by_control.is_some() {
+            break;
+        }
     }
 
     match format {
@@ -458,6 +549,14 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                     );
                 }
             }
+        }
+    }
+
+    if let Some(session) = job_session {
+        if let Some(ctrl) = stopped_by_control {
+            session.finish_control(ctrl, Some("verify stopped by control request"));
+        } else {
+            session.finish_completed(None);
         }
     }
 

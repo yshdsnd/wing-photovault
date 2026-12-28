@@ -17,11 +17,13 @@ use wing_photovault_core::metadata::MetadataSession;
 use wing_photovault_core::model::{
     is_sidecar_extension, FileRole, ScanManifestRecord, StorageStatus,
 };
+use wing_photovault_core::safety_lock::LockMode;
 use wing_photovault_core::scanner::{walk_storage_files, DiscoveredFile};
+use crate::common::job_session::{JobSession, JobSessionSpec};
 use crate::storage_guard::resolve_expected_volume_id;
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
-    ScanRunSummary, UpsertFileInput,
+    ControlRequest, JobPriority, JobProgressUpdate, ResumePolicy, ScanRunSummary, UpsertFileInput,
 };
 
 pub(crate) struct PauseGate {
@@ -114,6 +116,37 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         anyhow::bail!("no matching storages found in {}", config_path.display());
     }
 
+    let declared_resources = JobSessionSpec::declare_resources(
+        LockMode::Shared,
+        targets.iter().map(|s| (s.id.clone(), LockMode::Exclusive)),
+    );
+    let initial_storage_locks = if storage_filter.is_some() {
+        vec![(targets[0].id.clone(), LockMode::Exclusive)]
+    } else {
+        Vec::new()
+    };
+    let mut job_session = JobSession::start(
+        &cfg,
+        &db,
+        JobSessionSpec {
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: serde_json::json!({
+                "storage": storage_filter,
+                "full": full,
+                "export_jsonl": export_jsonl,
+                "max_files": max_files,
+            })
+            .to_string(),
+            priority: JobPriority::Low,
+            resume_policy: ResumePolicy::Auto,
+            catalog_lock: LockMode::Shared,
+            initial_storage_locks,
+            declared_resources,
+            progress_unit: "files".to_string(),
+        },
+    )?;
+
     let mut summaries = Vec::new();
     let mode = if full || !cfg.scan.incremental {
         "full"
@@ -122,8 +155,28 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
     };
     let total_targets = targets.len();
     let stderr_is_tty = io::stderr().is_terminal();
+    let mut stopped_by_control: Option<ControlRequest> = None;
 
     for (target_idx, storage) in targets.into_iter().enumerate() {
+        let ctrl = job_session.poll_control_now();
+        if ctrl != ControlRequest::None {
+            stopped_by_control = Some(ctrl);
+            break;
+        }
+        // For multi-storage scans, lock one storage at a time so scanning HDD never blocks
+        // concurrent imports to NVMe.
+        let _storage_lock = if storage_filter.is_none() {
+            match job_session.acquire_storage_lock(&storage.id, LockMode::Exclusive) {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    job_session.finish_blocked(Some(&err.to_string()), Some("LOCK_BUSY"));
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
         let storage_pos = target_idx + 1;
         if !quiet {
             eprintln!(
@@ -402,6 +455,8 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             let mut processed_total: u64 = 0;
             let mut last_progress_emit = Instant::now();
             let emit_plain_progress = !quiet && !stderr_is_tty;
+            let job_session_ref = &mut job_session;
+            let stopped_ref = &mut stopped_by_control;
 
             let drain_res: Result<()> = (|| {
                 for msg in done_rx {
@@ -477,6 +532,29 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                         );
                     }
 
+                    let done_bytes_now = bytes_counter.load(Ordering::Relaxed);
+                    let secs_now = proc_started.elapsed().as_secs_f64();
+                    let rate_bps = (secs_now > 0.05 && done_bytes_now > 0)
+                        .then(|| (done_bytes_now as f64 / secs_now) as u64);
+                    job_session_ref.report_progress(JobProgressUpdate {
+                        phase: Some(format!("scanning:{}", storage.id)),
+                        progress_done: summary.files_skipped + processed_total,
+                        progress_total: None,
+                        progress_unit: Some("files".to_string()),
+                        bytes_done: summary.bytes_hashed,
+                        bytes_total: None,
+                        rate_bps,
+                        eta_secs: None,
+                        message: None,
+                    });
+
+                    let ctrl = job_session_ref.poll_control();
+                    if ctrl != ControlRequest::None {
+                        *stopped_ref = Some(ctrl);
+                        gate_ref.stop();
+                        break;
+                    }
+
                     if cooldown_enabled && processed_since_cooldown >= cooldown_every {
                         if !batch_inputs.is_empty() {
                             let report = db.upsert_scanned_batch(&batch_inputs, scan_run_id)?;
@@ -531,6 +609,18 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         scan_pb.finish_and_clear();
         pipeline_result?;
         summary.files_scanned = discovered_counter.load(Ordering::Relaxed);
+
+        if let Some(ctrl) = stopped_by_control {
+            // Safety invariant: never run reconcile_scan / mark unseen files missing on pause/cancel.
+            summary.status = match ctrl {
+                ControlRequest::Pause => "paused".into(),
+                ControlRequest::Cancel => "cancelled".into(),
+                ControlRequest::None => "failed".into(),
+            };
+            db.finish_scan_run(&summary, Some("stopped by job control request"))?;
+            summaries.push(summary);
+            break;
+        }
 
         if summary.error_count != 0 {
             summary.status = "failed".into();
@@ -644,6 +734,15 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         }
     }
 
-    anyhow::ensure!(summaries.iter().all(|s| s.error_count == 0), "incomplete scan");
-    Ok(())
+    if let Some(ctrl) = stopped_by_control {
+        job_session.finish_control(ctrl, Some("scan stopped by control request"));
+        return Ok(());
+    }
+    if summaries.iter().all(|s| s.error_count == 0) {
+        job_session.finish_completed(None);
+        Ok(())
+    } else {
+        job_session.finish_failed(Some("incomplete scan"), Some("SCAN_ERRORS"));
+        anyhow::bail!("incomplete scan");
+    }
 }

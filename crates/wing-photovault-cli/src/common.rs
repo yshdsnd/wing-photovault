@@ -1,4 +1,5 @@
 pub(crate) mod catalog;
+pub(crate) mod job_session;
 
 use std::path::Path;
 

@@ -8,9 +8,14 @@ use rayon::prelude::*;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::{safe_join_rel_path, verified_copy_file, CopyStatus, VerifiedCopyResult};
 use wing_photovault_core::model::{HashAlgorithm, StorageStatus, StorageTier};
-use wing_photovault_db::{JournalEntryInput, JournalOpType, JournalState};
+use wing_photovault_core::safety_lock::LockMode;
+use wing_photovault_db::{
+    ControlRequest, JobPriority, JobProgressUpdate, JournalEntryInput, JournalOpType, JournalState,
+    ResumePolicy,
+};
 
 use crate::cli::OutputFormat;
+use crate::common::job_session::{JobSession, JobSessionSpec};
 use crate::common::{
     catalog, human_bytes, parse_hash_algo_str, prune_empty_parent_dirs, refresh_summaries_with_spinner,
 };
@@ -154,6 +159,34 @@ pub(crate) fn execute_move_plan(
         .context("failed to build move worker pool")?;
 
     let op_group_id = format!("move-{}", chrono::Utc::now().timestamp_millis());
+    let storage_locks = vec![
+        (src_storage.id.clone(), LockMode::Exclusive),
+        (dst_storage.id.clone(), LockMode::Exclusive),
+    ];
+    let declared_resources =
+        JobSessionSpec::declare_resources(LockMode::Shared, storage_locks.clone());
+    let mut job_session = JobSession::start(
+        cfg,
+        &db,
+        JobSessionSpec {
+            op_type: "move".to_string(),
+            op_group_id: Some(op_group_id.clone()),
+            args_json: serde_json::json!({
+                "from_storage_id": src_storage.id,
+                "to_storage_id": dst_storage.id,
+                "selected_folders": report.selected_folders,
+                "actionable_files": actionable.len(),
+            })
+            .to_string(),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Manual,
+            catalog_lock: LockMode::Shared,
+            initial_storage_locks: storage_locks,
+            declared_resources,
+            progress_unit: "files".to_string(),
+        },
+    )?;
+
     let total = actionable.len() as u64;
     let pb = if exec_opts.quiet || total == 0 {
         ProgressBar::hidden()
@@ -171,6 +204,13 @@ pub(crate) fn execute_move_plan(
     let bytes_moved_atomic = AtomicU64::new(0);
     let moved_count_atomic = AtomicU64::new(0);
 
+    struct MovePlanned {
+        cand: wing_photovault_db::MoveCandidateRow,
+        src_abs: PathBuf,
+        dst_abs: PathBuf,
+        algo: HashAlgorithm,
+    }
+
     struct MoveJob {
         cand: wing_photovault_db::MoveCandidateRow,
         journal_id: i64,
@@ -179,7 +219,7 @@ pub(crate) fn execute_move_plan(
         algo: HashAlgorithm,
     }
 
-    let mut jobs: Vec<MoveJob> = Vec::with_capacity(actionable.len());
+    let mut planned: Vec<MovePlanned> = Vec::with_capacity(actionable.len());
     for cand in actionable {
         let src_abs = match safe_join_rel_path(&src_storage.root, &cand.rel_path, false) {
             Ok(p) => p,
@@ -211,43 +251,60 @@ pub(crate) fn execute_move_plan(
                 continue;
             }
         };
-        let jid = db.insert_journal_entry(&JournalEntryInput {
-            op_group_id: op_group_id.clone(),
-            op_type: JournalOpType::Move,
-            state: JournalState::Planned,
-            host_id: Some(cfg.host.id.clone()),
-            asset_id: cand.asset_id,
-            file_id: Some(cand.file_id),
-            src_storage_id: Some(src_storage.id.clone()),
-            src_rel_path: Some(cand.rel_path.clone()),
-            dst_storage_id: Some(dst_storage.id.clone()),
-            dst_rel_path: Some(cand.rel_path.clone()),
-            expected_algo: Some(cand.hash_algo.clone()),
-            expected_hash: cand.hash_hex.clone(),
-            actual_hash: None,
-            byte_size: Some(cand.byte_size),
-            error_message: None,
-        })?;
         let algo = match cand.hash_algo.as_str() {
             "sha256" => HashAlgorithm::Sha256,
             _ => HashAlgorithm::Blake3,
         };
-        jobs.push(MoveJob {
+        planned.push(MovePlanned {
             cand,
-            journal_id: jid,
             src_abs,
             dst_abs,
             algo,
         });
     }
 
-    // Process in bounded chunks so DB commits & source removals stay incremental and resumable
+    // Process in bounded chunks so DB commits, journal entries, and source removals stay
+    // incremental and resumable. Inserting `Planned` journal rows per chunk ensures pausing
+    // between chunks leaves zero pending `Planned` rows for unstarted files (ADR 0013 §3).
     let chunk_size = 64usize;
-    let mut job_iter = jobs.into_iter();
+    let mut planned_iter = planned.into_iter();
+    let mut stopped_by_control: Option<ControlRequest> = None;
     loop {
-        let chunk: Vec<MoveJob> = job_iter.by_ref().take(chunk_size).collect();
-        if chunk.is_empty() {
+        let ctrl = job_session.poll_control_now();
+        if ctrl != ControlRequest::None {
+            stopped_by_control = Some(ctrl);
             break;
+        }
+        let chunk_planned: Vec<MovePlanned> = planned_iter.by_ref().take(chunk_size).collect();
+        if chunk_planned.is_empty() {
+            break;
+        }
+        let mut chunk: Vec<MoveJob> = Vec::with_capacity(chunk_planned.len());
+        for p in chunk_planned {
+            let jid = db.insert_journal_entry(&JournalEntryInput {
+                op_group_id: op_group_id.clone(),
+                op_type: JournalOpType::Move,
+                state: JournalState::Planned,
+                host_id: Some(cfg.host.id.clone()),
+                asset_id: p.cand.asset_id,
+                file_id: Some(p.cand.file_id),
+                src_storage_id: Some(src_storage.id.clone()),
+                src_rel_path: Some(p.cand.rel_path.clone()),
+                dst_storage_id: Some(dst_storage.id.clone()),
+                dst_rel_path: Some(p.cand.rel_path.clone()),
+                expected_algo: Some(p.cand.hash_algo.clone()),
+                expected_hash: p.cand.hash_hex.clone(),
+                actual_hash: None,
+                byte_size: Some(p.cand.byte_size),
+                error_message: None,
+            })?;
+            chunk.push(MoveJob {
+                cand: p.cand,
+                journal_id: jid,
+                src_abs: p.src_abs,
+                dst_abs: p.dst_abs,
+                algo: p.algo,
+            });
         }
         let copied_chunk: Vec<(MoveJob, VerifiedCopyResult)> = pool.install(|| {
             chunk
@@ -440,6 +497,19 @@ pub(crate) fn execute_move_plan(
                 }
             }
         }
+
+        let done_count = (report.moved + report.conflicts + report.errors) as u64;
+        job_session.report_progress(JobProgressUpdate {
+            phase: Some(format!("moving:{}->{}", src_storage.id, dst_storage.id)),
+            progress_done: done_count,
+            progress_total: Some(total),
+            progress_unit: Some("files".to_string()),
+            bytes_done: report.moved_bytes,
+            bytes_total: Some(actionable_bytes),
+            rate_bps: None,
+            eta_secs: None,
+            message: None,
+        });
     }
     pb.finish_and_clear();
 
@@ -448,6 +518,16 @@ pub(crate) fn execute_move_plan(
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
+    if let Some(ctrl) = stopped_by_control {
+        job_session.finish_control(ctrl, Some("move stopped by control request"));
+    } else if report.errors > 0 || report.conflicts > 0 {
+        job_session.finish_failed(
+            Some("move completed with errors or conflicts"),
+            Some("MOVE_ERRORS"),
+        );
+    } else {
+        job_session.finish_completed(None);
+    }
     if print_report {
         print_move_report(&report, format)?;
     }

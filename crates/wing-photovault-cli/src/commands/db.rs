@@ -16,6 +16,7 @@ use wing_photovault_core::model::{
 use wing_photovault_core::platform::{
     default_app_paths, META_BACKUP_DIR_NAME,
 };
+use wing_photovault_core::safety_lock::{LockMode, LockRequest, SafetyLockDir};
 use wing_photovault_db::Database;
 
 pub(crate) fn cmd_normalize_lenses(config_path: &Path, dry_run: bool, format: OutputFormat) -> Result<()> {
@@ -435,6 +436,17 @@ pub(crate) fn cmd_db_restore(
             Config::load(config_path)?;
         }
     }
+    // Acquire Catalog Exclusive Safety Lock for real restores so any concurrent DB writer
+    // (or another restore) fails closed. Dry-run never acquires locks or creates `.locks/`.
+    let _catalog_lock = if !opts.dry_run {
+        Some(
+            SafetyLockDir::for_catalog_db(&target_db)?
+                .try_acquire(&LockRequest::new().with_catalog(LockMode::Exclusive))
+                .context("refusing to restore database: catalog safety lock is busy")?,
+        )
+    } else {
+        None
+    };
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut side=target_db.as_os_str().to_owned();
