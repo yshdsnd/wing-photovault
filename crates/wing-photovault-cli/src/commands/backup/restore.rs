@@ -5,10 +5,15 @@ use serde::Serialize;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::{safe_join_rel_path, verified_copy_file, CopyStatus};
 use wing_photovault_core::model::{BackupMode, StorageTier};
-use wing_photovault_db::{JournalEntryInput, JournalOpType, JournalState};
+use wing_photovault_core::safety_lock::LockMode;
+use wing_photovault_db::{
+    ControlRequest, JobPriority, JobProgressUpdate, JournalEntryInput, JournalOpType, JournalState,
+    ResumePolicy,
+};
 
 use crate::cli::{BackupArgs, OutputFormat};
 use crate::commands::move_cmd::{parse_tier_keyword, select_writable_storages_for_tier};
+use crate::common::job_session::{JobSession, JobSessionSpec};
 use crate::common::{
     catalog, human_bytes, refresh_summaries_with_spinner, resolve_cli_date_range,
     resolve_storage_and_path_target,
@@ -200,10 +205,11 @@ pub(crate) fn cmd_backup_restore(
     check_storage_policy(dst_st, StoragePolicy::ManagedWrite, "destination")?;
     ensure_storage_online(dst_st, "destination")?;
 
-    let mut db = catalog::preview_or_register_host(&cfg, args.dry_run)?;
-
-    verify_storage_volume(&db, backup_st, "backup")?;
-    verify_storage_volume(&db, dst_st, "destination")?;
+    {
+        let db_pre = catalog::preview(&cfg)?;
+        verify_storage_volume(&db_pre, backup_st, "backup")?;
+        verify_storage_volume(&db_pre, dst_st, "destination")?;
+    }
 
     if !args.dry_run && !args.yes && !candidates.is_empty() && matches!(format, OutputFormat::Text)
     {
@@ -221,6 +227,54 @@ pub(crate) fn cmd_backup_restore(
     }
 
     let op_group_id = format!("backup-restore-{}", chrono::Utc::now().timestamp_millis());
+    let (mut job_session, mut db): (Option<JobSession>, _) = if !args.dry_run && !candidates.is_empty()
+    {
+        let storage_locks = vec![
+            (backup_st.id.clone(), LockMode::Shared),
+            (dst_st.id.clone(), LockMode::Exclusive),
+        ];
+        let declared_resources =
+            JobSessionSpec::declare_resources(LockMode::Shared, storage_locks.clone());
+        let (session, db) = JobSession::start(
+            &cfg,
+            JobSessionSpec {
+                op_type: "backup-restore".to_string(),
+                op_group_id: Some(op_group_id.clone()),
+                args_json: serde_json::json!({
+                    "backup_storage_id": backup_st.id,
+                    "dst_storage_id": dst_st.id,
+                    "path_prefix": path_prefix,
+                    "limit": limit,
+                })
+                .to_string(),
+                priority: JobPriority::Normal,
+                resume_policy: ResumePolicy::Manual,
+                catalog_lock: LockMode::Shared,
+                initial_storage_locks: storage_locks,
+                declared_resources,
+                progress_unit: "files".to_string(),
+            },
+        )?;
+        // Re-verify policies, online status, and volume identities AFTER acquiring locks and
+        // returning from any interactive confirmation prompt (Fail Closed).
+        check_storage_policy(dst_st, StoragePolicy::ManagedWrite, "destination")?;
+        ensure_storage_online(backup_st, "backup")?;
+        ensure_storage_online(dst_st, "destination")?;
+        verify_storage_volume(&db, backup_st, "backup")?;
+        verify_storage_volume(&db, dst_st, "destination")?;
+        (Some(session), db)
+    } else {
+        (None, catalog::preview(&cfg)?)
+    };
+
+    let total_candidates = candidates.len() as u64;
+    let mut stopped_by_control: Option<ControlRequest> = None;
+    if let Some(session) = job_session.as_mut() {
+        let ctrl = session.poll_control_now();
+        if ctrl != ControlRequest::None {
+            stopped_by_control = Some(ctrl);
+        }
+    }
     let mut report = BackupRestoreReport {
         dry_run: args.dry_run,
         backup_storage_id: backup_st.id.clone(),
@@ -236,7 +290,15 @@ pub(crate) fn cmd_backup_restore(
         items: Vec::with_capacity(candidates.len()),
     };
 
-    for cand in candidates {
+    if stopped_by_control.is_none() {
+        for cand in candidates {
+            if let Some(session) = job_session.as_mut() {
+                let ctrl = session.poll_control();
+                if ctrl != ControlRequest::None {
+                    stopped_by_control = Some(ctrl);
+                    break;
+                }
+            }
         let src_abs = match safe_join_rel_path(&backup_st.root, &cand.rel_path, false) {
             Ok(p) => p,
             Err(err) => {
@@ -380,16 +442,50 @@ pub(crate) fn cmd_backup_restore(
                 });
             }
         }
+
+        if let Some(session) = job_session.as_mut() {
+            let done_count =
+                (report.restored + report.skipped_identical + report.conflicts + report.errors)
+                    as u64;
+            session.report_progress(JobProgressUpdate {
+                phase: Some(format!("restoring:{}", dst_st.id)),
+                progress_done: done_count,
+                progress_total: Some(total_candidates),
+                progress_unit: Some("files".to_string()),
+                bytes_done: report.bytes_restored,
+                bytes_total: None,
+                rate_bps: None,
+                eta_secs: None,
+                message: None,
+            });
+        }
+        }
     }
 
     if !args.dry_run && (report.restored > 0 || report.skipped_identical > 0) {
         refresh_summaries_with_spinner(&db, quiet);
     }
 
+    // Close the SQLite catalog connection before releasing Catalog(Shared).
+    drop(db);
+
+    if let Some(session) = job_session {
+        if let Some(ctrl) = stopped_by_control {
+            session.finish_control(ctrl, Some("backup-restore stopped by control request"));
+        } else if report.conflicts > 0 || report.errors > 0 {
+            session.finish_failed(
+                Some("backup restore incomplete"),
+                Some("BACKUP_RESTORE_INCOMPLETE"),
+            );
+        } else {
+            session.finish_completed(None);
+        }
+    }
+
     render_backup_restore_report(&report, format)?;
 
     anyhow::ensure!(
-        args.dry_run || (report.conflicts == 0 && report.errors == 0),
+        args.dry_run || stopped_by_control.is_some() || (report.conflicts == 0 && report.errors == 0),
         "backup restore incomplete"
     );
     Ok(())

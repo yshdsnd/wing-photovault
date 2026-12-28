@@ -8,9 +8,14 @@ use rayon::prelude::*;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::{safe_join_rel_path, verified_copy_file, CopyStatus, VerifiedCopyResult};
 use wing_photovault_core::model::{HashAlgorithm, StorageStatus, StorageTier};
-use wing_photovault_db::{JournalEntryInput, JournalOpType, JournalState};
+use wing_photovault_core::safety_lock::{LockMode, SafetyLockGuard};
+use wing_photovault_db::{
+    ControlRequest, JobPriority, JobProgressUpdate, JobResourceSpec, JobState, JournalEntryInput,
+    JournalOpType, JournalState, ResourceKind, ResumePolicy,
+};
 
 use crate::cli::OutputFormat;
+use crate::common::job_session::{JobSession, JobSessionSpec};
 use crate::common::{
     catalog, human_bytes, parse_hash_algo_str, prune_empty_parent_dirs, refresh_summaries_with_spinner,
 };
@@ -72,15 +77,12 @@ pub(crate) fn execute_move_plan(
         ensure_storage_online(st, label)?;
     }
 
-    let mut db = catalog::preview_or_register_host(cfg, exec_opts.dry_run)?;
-    if !exec_opts.dry_run {
-        db.upsert_storage(src_storage, &cfg.host.id, StorageStatus::Online)?;
-        db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
-    }
-
-    // Enforce volume_id identity on BOTH source and destination storages (Fail Closed).
-    for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
-        verify_storage_volume(&db, st, label)?;
+    // Pre-flight read-only volume identity check before interactive confirmation / dry-run output.
+    {
+        let db_pre = catalog::preview(cfg)?;
+        for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
+            verify_storage_volume(&db_pre, st, label)?;
+        }
     }
 
     let actionable_bytes = plan.actionable_bytes();
@@ -99,6 +101,7 @@ pub(crate) fn execute_move_plan(
         conflicts: 0,
         errors: 0,
         elapsed_ms: 0,
+        stopped_by_control: false,
         items: Vec::new(),
     };
 
@@ -154,6 +157,43 @@ pub(crate) fn execute_move_plan(
         .context("failed to build move worker pool")?;
 
     let op_group_id = format!("move-{}", chrono::Utc::now().timestamp_millis());
+    let storage_locks = vec![
+        (src_storage.id.clone(), LockMode::Exclusive),
+        (dst_storage.id.clone(), LockMode::Exclusive),
+    ];
+    let declared_resources =
+        JobSessionSpec::declare_resources(LockMode::Shared, storage_locks.clone());
+    let (mut job_session, mut db) = JobSession::start(
+        cfg,
+        JobSessionSpec {
+            op_type: "move".to_string(),
+            op_group_id: Some(op_group_id.clone()),
+            args_json: serde_json::json!({
+                "from_storage_id": src_storage.id,
+                "to_storage_id": dst_storage.id,
+                "selected_folders": report.selected_folders,
+                "actionable_files": actionable.len(),
+            })
+            .to_string(),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Manual,
+            catalog_lock: LockMode::Shared,
+            initial_storage_locks: storage_locks,
+            declared_resources,
+            progress_unit: "files".to_string(),
+        },
+    )?;
+
+    // Fail Closed: re-verify policy, online state, and volume_id AFTER acquiring locks and
+    // returning from any interactive confirmation prompt, before any DB mutation or journal write.
+    for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
+        check_storage_policy(st, StoragePolicy::TierMove, label)?;
+        ensure_storage_online(st, label)?;
+        verify_storage_volume(&db, st, label)?;
+    }
+    db.upsert_storage(src_storage, &cfg.host.id, StorageStatus::Online)?;
+    db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
+
     let total = actionable.len() as u64;
     let pb = if exec_opts.quiet || total == 0 {
         ProgressBar::hidden()
@@ -171,6 +211,13 @@ pub(crate) fn execute_move_plan(
     let bytes_moved_atomic = AtomicU64::new(0);
     let moved_count_atomic = AtomicU64::new(0);
 
+    struct MovePlanned {
+        cand: wing_photovault_db::MoveCandidateRow,
+        src_abs: PathBuf,
+        dst_abs: PathBuf,
+        algo: HashAlgorithm,
+    }
+
     struct MoveJob {
         cand: wing_photovault_db::MoveCandidateRow,
         journal_id: i64,
@@ -179,7 +226,7 @@ pub(crate) fn execute_move_plan(
         algo: HashAlgorithm,
     }
 
-    let mut jobs: Vec<MoveJob> = Vec::with_capacity(actionable.len());
+    let mut planned: Vec<MovePlanned> = Vec::with_capacity(actionable.len());
     for cand in actionable {
         let src_abs = match safe_join_rel_path(&src_storage.root, &cand.rel_path, false) {
             Ok(p) => p,
@@ -211,43 +258,60 @@ pub(crate) fn execute_move_plan(
                 continue;
             }
         };
-        let jid = db.insert_journal_entry(&JournalEntryInput {
-            op_group_id: op_group_id.clone(),
-            op_type: JournalOpType::Move,
-            state: JournalState::Planned,
-            host_id: Some(cfg.host.id.clone()),
-            asset_id: cand.asset_id,
-            file_id: Some(cand.file_id),
-            src_storage_id: Some(src_storage.id.clone()),
-            src_rel_path: Some(cand.rel_path.clone()),
-            dst_storage_id: Some(dst_storage.id.clone()),
-            dst_rel_path: Some(cand.rel_path.clone()),
-            expected_algo: Some(cand.hash_algo.clone()),
-            expected_hash: cand.hash_hex.clone(),
-            actual_hash: None,
-            byte_size: Some(cand.byte_size),
-            error_message: None,
-        })?;
         let algo = match cand.hash_algo.as_str() {
             "sha256" => HashAlgorithm::Sha256,
             _ => HashAlgorithm::Blake3,
         };
-        jobs.push(MoveJob {
+        planned.push(MovePlanned {
             cand,
-            journal_id: jid,
             src_abs,
             dst_abs,
             algo,
         });
     }
 
-    // Process in bounded chunks so DB commits & source removals stay incremental and resumable
+    // Process in bounded chunks so DB commits, journal entries, and source removals stay
+    // incremental and resumable. Inserting `Planned` journal rows per chunk ensures pausing
+    // between chunks leaves zero pending `Planned` rows for unstarted files (ADR 0013 §3).
     let chunk_size = 64usize;
-    let mut job_iter = jobs.into_iter();
+    let mut planned_iter = planned.into_iter();
+    let mut stopped_by_control: Option<ControlRequest> = None;
     loop {
-        let chunk: Vec<MoveJob> = job_iter.by_ref().take(chunk_size).collect();
-        if chunk.is_empty() {
+        let ctrl = job_session.poll_control_now();
+        if ctrl != ControlRequest::None {
+            stopped_by_control = Some(ctrl);
             break;
+        }
+        let chunk_planned: Vec<MovePlanned> = planned_iter.by_ref().take(chunk_size).collect();
+        if chunk_planned.is_empty() {
+            break;
+        }
+        let mut chunk: Vec<MoveJob> = Vec::with_capacity(chunk_planned.len());
+        for p in chunk_planned {
+            let jid = db.insert_journal_entry(&JournalEntryInput {
+                op_group_id: op_group_id.clone(),
+                op_type: JournalOpType::Move,
+                state: JournalState::Planned,
+                host_id: Some(cfg.host.id.clone()),
+                asset_id: p.cand.asset_id,
+                file_id: Some(p.cand.file_id),
+                src_storage_id: Some(src_storage.id.clone()),
+                src_rel_path: Some(p.cand.rel_path.clone()),
+                dst_storage_id: Some(dst_storage.id.clone()),
+                dst_rel_path: Some(p.cand.rel_path.clone()),
+                expected_algo: Some(p.cand.hash_algo.clone()),
+                expected_hash: p.cand.hash_hex.clone(),
+                actual_hash: None,
+                byte_size: Some(p.cand.byte_size),
+                error_message: None,
+            })?;
+            chunk.push(MoveJob {
+                cand: p.cand,
+                journal_id: jid,
+                src_abs: p.src_abs,
+                dst_abs: p.dst_abs,
+                algo: p.algo,
+            });
         }
         let copied_chunk: Vec<(MoveJob, VerifiedCopyResult)> = pool.install(|| {
             chunk
@@ -440,6 +504,19 @@ pub(crate) fn execute_move_plan(
                 }
             }
         }
+
+        let done_count = (report.moved + report.conflicts + report.errors) as u64;
+        job_session.report_progress(JobProgressUpdate {
+            phase: Some(format!("moving:{}->{}", src_storage.id, dst_storage.id)),
+            progress_done: done_count,
+            progress_total: Some(total),
+            progress_unit: Some("files".to_string()),
+            bytes_done: report.moved_bytes,
+            bytes_total: Some(actionable_bytes),
+            rate_bps: None,
+            eta_secs: None,
+            message: None,
+        });
     }
     pb.finish_and_clear();
 
@@ -448,24 +525,86 @@ pub(crate) fn execute_move_plan(
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
+
+    // Close the SQLite catalog connection before releasing Catalog(Shared).
+    drop(db);
+
+    let final_state = if let Some(ctrl) = stopped_by_control {
+        job_session.finish_control(ctrl, Some("move stopped by control request"))
+    } else if report.errors > 0 || report.conflicts > 0 {
+        job_session.finish_failed(
+            Some("move completed with errors or conflicts"),
+            Some("MOVE_ERRORS"),
+        )
+    } else {
+        job_session.finish_completed(None)
+    };
+    // Propagate stop if either a loop poll stopped execution, a concurrent Cancel won during
+    // finalization (e.g. during refresh_summaries_with_spinner), or finalization failed.
+    report.stopped_by_control = stopped_by_control.is_some()
+        || matches!(
+            final_state,
+            None | Some(JobState::Paused | JobState::Cancelled)
+        );
     if print_report {
         print_move_report(&report, format)?;
     }
     Ok(report)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArchiveEvictOutcome {
+    pub(crate) removed: usize,
+    pub(crate) freed_bytes: u64,
+    pub(crate) stopped_by_control: bool,
+}
+
 pub(crate) fn evict_backed_archive_folder(
     cfg: &Config,
     storage: &StorageConfig,
     folder: &str,
-) -> Result<(usize, u64)> {
+) -> Result<ArchiveEvictOutcome> {
     check_storage_policy(storage, StoragePolicy::ArchiveEvict, "archive")?;
     ensure_storage_online(storage, "archive")?;
-    let mut db = catalog::open(cfg)?;
+
+    let op_group_id = format!("cascade-evict-{}", chrono::Utc::now().timestamp_millis());
+    let storage_locks = vec![(storage.id.clone(), LockMode::Exclusive)];
+    let declared_resources =
+        JobSessionSpec::declare_resources(LockMode::Shared, storage_locks.clone());
+    let (mut job_session, mut db) = JobSession::start_with_db_opener(
+        cfg,
+        JobSessionSpec {
+            op_type: "archive-evict".to_string(),
+            op_group_id: Some(op_group_id.clone()),
+            args_json: serde_json::json!({
+                "storage_id": storage.id,
+                "folder": folder,
+            })
+            .to_string(),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Manual,
+            catalog_lock: LockMode::Shared,
+            initial_storage_locks: storage_locks,
+            declared_resources,
+            progress_unit: "files".to_string(),
+        },
+        catalog::open,
+    )?;
+
+    ensure_storage_online(storage, "archive")?;
     verify_storage_volume(&db, storage, "archive")?;
     let cands = db.select_move_candidates_range(&storage.id, Some(folder), None, None, None)?;
     if cands.is_empty() {
-        return Ok((0, 0));
+        drop(db);
+        let final_state = job_session.finish_completed(None);
+        return Ok(ArchiveEvictOutcome {
+            removed: 0,
+            freed_bytes: 0,
+            stopped_by_control: matches!(
+                final_state,
+                None | Some(JobState::Paused | JobState::Cancelled)
+            ),
+        });
     }
     let arch_root_canon = std::fs::canonicalize(&storage.root).with_context(|| {
         format!(
@@ -477,6 +616,9 @@ pub(crate) fn evict_backed_archive_folder(
     // Phase 1 (Pre-verification): verify EVERY file in the folder BEFORE deleting anything.
     // Never rely solely on catalog `is_backed_up`; confirm live backup readability, volume identity,
     // byte size, and full content hash match, AND confirm the archive file itself was not externally modified.
+    // Acquire and persist Shared locks for every backup storage inspected during verification.
+    let mut backup_locks: std::collections::HashMap<String, SafetyLockGuard> =
+        std::collections::HashMap::new();
     let mut backup_vid_cache: std::collections::HashMap<String, Result<(), String>> =
         std::collections::HashMap::new();
     struct VerifiedEvictTarget {
@@ -488,7 +630,31 @@ pub(crate) fn evict_backed_archive_folder(
     }
     let mut verified_targets: Vec<VerifiedEvictTarget> = Vec::with_capacity(cands.len());
 
+    let ctrl = job_session.poll_control_now();
+    if ctrl != ControlRequest::None {
+        drop(db);
+        drop(backup_locks);
+        let _ = job_session.finish_control(ctrl, Some("archive-evict stopped by control request"));
+        return Ok(ArchiveEvictOutcome {
+            removed: 0,
+            freed_bytes: 0,
+            stopped_by_control: true,
+        });
+    }
+
     for c in cands {
+        let ctrl = job_session.poll_control();
+        if ctrl != ControlRequest::None {
+            drop(db);
+            drop(backup_locks);
+            let _ =
+                job_session.finish_control(ctrl, Some("archive-evict stopped by control request"));
+            return Ok(ArchiveEvictOutcome {
+                removed: 0,
+                freed_bytes: 0,
+                stopped_by_control: true,
+            });
+        }
         if !c.is_backed_up {
             anyhow::bail!(
                 "refusing to evict unbacked archive file '{}:{}' (Fail Closed)",
@@ -596,6 +762,32 @@ pub(crate) fn evict_backed_archive_folder(
                     continue;
                 }
             }
+            if !backup_locks.contains_key(&bk_st.id) {
+                // Persist the backup storage BEFORE acquiring its lock so even a LockBusy Blocked
+                // job retains it for `jobs resume` validation.
+                if let Err(err) = job_session.record_resources(&[JobResourceSpec {
+                    kind: ResourceKind::Storage,
+                    id: bk_st.id.clone(),
+                    mode: LockMode::Shared,
+                }]) {
+                    let msg = err.to_string();
+                    drop(backup_locks);
+                    drop(db);
+                    job_session.finish_failed(Some(&msg), Some("JOB_LEDGER_ERROR"));
+                    return Err(err);
+                }
+                let guard = match job_session.acquire_storage_lock(&bk_st.id, LockMode::Shared) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        drop(backup_locks);
+                        drop(db);
+                        job_session.finish_blocked(Some(&msg), Some("LOCK_BUSY"));
+                        return Err(err);
+                    }
+                };
+                backup_locks.insert(bk_st.id.clone(), guard);
+            }
             let vid_ok = backup_vid_cache
                 .entry(bk_st.id.clone())
                 .or_insert_with(|| {
@@ -690,10 +882,21 @@ pub(crate) fn evict_backed_archive_folder(
     }
 
     // Phase 2 (Execution): all files in the folder have verified healthy backups; proceed with journaled removal.
-    let op_group_id = format!("cascade-evict-{}", chrono::Utc::now().timestamp_millis());
     let mut removed = 0usize;
     let mut freed_bytes = 0u64;
     for t in verified_targets {
+        let ctrl = job_session.poll_control_now();
+        if ctrl != ControlRequest::None {
+            drop(db);
+            drop(backup_locks);
+            let _ =
+                job_session.finish_control(ctrl, Some("archive-evict stopped by control request"));
+            return Ok(ArchiveEvictOutcome {
+                removed,
+                freed_bytes,
+                stopped_by_control: true,
+            });
+        }
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
             op_type: JournalOpType::ArchiveEvict,
@@ -742,7 +945,17 @@ pub(crate) fn evict_backed_archive_folder(
         removed += 1;
         freed_bytes = freed_bytes.saturating_add(t.verified_size);
     }
-    Ok((removed, freed_bytes))
+    drop(db);
+    drop(backup_locks);
+    let final_state = job_session.finish_completed(None);
+    Ok(ArchiveEvictOutcome {
+        removed,
+        freed_bytes,
+        stopped_by_control: matches!(
+            final_state,
+            None | Some(JobState::Paused | JobState::Cancelled)
+        ),
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

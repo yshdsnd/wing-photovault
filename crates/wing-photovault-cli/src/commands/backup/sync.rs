@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,11 +14,14 @@ use wing_photovault_core::copy::{
 };
 use wing_photovault_core::model::{FileRole, StorageStatus};
 use wing_photovault_core::platform::available_disk_bytes;
+use wing_photovault_core::safety_lock::{LockMode, SafetyLockGuard};
 use wing_photovault_db::{
-    Database, JournalEntryInput, JournalOpType, JournalState, ScanRunSummary, UpsertFileInput,
+    ControlRequest, Database, JobPriority, JobProgressUpdate, JobResourceSpec, JournalEntryInput,
+    JournalOpType, JournalState, ResourceKind, ResumePolicy, ScanRunSummary, UpsertFileInput,
 };
 
 use crate::cli::OutputFormat;
+use crate::common::job_session::{JobSession, JobSessionSpec};
 use crate::common::{catalog, human_bytes, refresh_summaries_with_spinner};
 use crate::storage_guard::{
     check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
@@ -193,7 +198,57 @@ pub(crate) fn cmd_sync_backup(
     check_storage_policy(dst_storage, StoragePolicy::BackupWrite, "destination")?;
     ensure_storage_online(dst_storage, "destination backup")?;
 
-    let mut db = catalog::preview_or_register_host(&cfg, opts.dry_run)?;
+    let op_group_id = format!("backup-{}", chrono::Utc::now().timestamp_millis());
+    let (mut job_session, mut db): (Option<JobSession>, _) = if !opts.dry_run {
+        let mut initial_storage_locks = vec![(dst_storage.id.clone(), LockMode::Exclusive)];
+        let mut declared_resources = vec![
+            JobResourceSpec {
+                kind: ResourceKind::Catalog,
+                id: "catalog".to_string(),
+                mode: LockMode::Shared,
+            },
+            JobResourceSpec {
+                kind: ResourceKind::Storage,
+                id: dst_storage.id.clone(),
+                mode: LockMode::Exclusive,
+            },
+        ];
+        if let Some(from_id) = opts.from_storage_id {
+            if from_id != dst_storage.id {
+                initial_storage_locks.push((from_id.to_string(), LockMode::Shared));
+                declared_resources.push(JobResourceSpec {
+                    kind: ResourceKind::Storage,
+                    id: from_id.to_string(),
+                    mode: LockMode::Shared,
+                });
+            }
+        }
+        let (session, db) = JobSession::start(
+            &cfg,
+            JobSessionSpec {
+                op_type: "backup".to_string(),
+                op_group_id: Some(op_group_id.clone()),
+                args_json: serde_json::json!({
+                    "dst_storage_id": dst_storage.id,
+                    "from_storage_id": opts.from_storage_id,
+                    "from_path_prefix": opts.from_path_prefix,
+                    "include_sidecars": opts.include_sidecars,
+                    "skip_exported": opts.skip_exported,
+                    "limit": opts.limit,
+                })
+                .to_string(),
+                priority: JobPriority::Normal,
+                resume_policy: ResumePolicy::Auto,
+                catalog_lock: LockMode::Shared,
+                initial_storage_locks,
+                declared_resources,
+                progress_unit: "files".to_string(),
+            },
+        )?;
+        (Some(session), db)
+    } else {
+        (None, catalog::preview(&cfg)?)
+    };
 
     verify_storage_volume(&db, dst_storage, "destination backup")?;
 
@@ -251,7 +306,6 @@ pub(crate) fn cmd_sync_backup(
         p
     };
 
-    let op_group_id = format!("backup-{}", chrono::Utc::now().timestamp_millis());
     let mut report = SyncBackupReport {
         dry_run: opts.dry_run,
         dst_storage_id: dst_storage.id.clone(),
@@ -278,6 +332,58 @@ pub(crate) fn cmd_sync_backup(
         &pb,
         &mut report,
     );
+
+    // When `from_storage_id` was omitted, lock discovered source storages (Shared) in sorted order
+    // before spawning worker threads.
+    let _src_storage_locks: Vec<SafetyLockGuard> = if opts.from_storage_id.is_none() {
+        if let Some(session) = job_session.as_ref() {
+            let src_ids: BTreeSet<String> = tasks
+                .iter()
+                .map(|t| t.cand.src_storage_id.clone())
+                .filter(|id| id != &dst_storage.id)
+                .collect();
+            let src_specs: Vec<JobResourceSpec> = src_ids
+                .iter()
+                .map(|sid| JobResourceSpec {
+                    kind: ResourceKind::Storage,
+                    id: sid.clone(),
+                    mode: LockMode::Shared,
+                })
+                .collect();
+            // Persist ALL discovered source storages BEFORE acquiring locks so even a `LockBusy`
+            // Blocked job retains them for `jobs resume` validation.
+            if let Err(err) = session.record_resources(&src_specs) {
+                let msg = err.to_string();
+                drop(db);
+                if let Some(s) = job_session.take() {
+                    s.finish_failed(Some(&msg), Some("JOB_LEDGER_ERROR"));
+                }
+                return Err(err);
+            }
+            let mut guards = Vec::with_capacity(src_ids.len());
+            for sid in src_ids {
+                match session.acquire_storage_lock(&sid, LockMode::Shared) {
+                    Ok(g) => {
+                        guards.push(g);
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        drop(guards);
+                        drop(db);
+                        if let Some(s) = job_session.take() {
+                            s.finish_blocked(Some(&msg), Some("LOCK_BUSY"));
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            guards
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
 
     let workers = resolve_sync_workers(
         &cfg,
@@ -325,12 +431,20 @@ pub(crate) fn cmd_sync_backup(
     let (tx, rx) = mpsc::sync_channel::<(SyncTask, VerifiedCopyResult)>(workers * 4);
     let task_queue = Mutex::new(std::collections::VecDeque::from(tasks));
     let dry_run_flag = opts.dry_run;
+    let stop_requested = AtomicBool::new(false);
+    let mut stopped_by_control: Option<ControlRequest> = None;
+    let job_session_ref = &mut job_session;
+    let stopped_ref = &mut stopped_by_control;
 
     let scope_res: Result<()> = thread::scope(|s| {
         for _ in 0..workers {
             let tx_w = tx.clone();
             let q_ref = &task_queue;
+            let stop_ref = &stop_requested;
             s.spawn(move || loop {
+                if stop_ref.load(Ordering::Acquire) {
+                    break;
+                }
                 let next_task = {
                     let mut guard = q_ref.lock().unwrap();
                     guard.pop_front()
@@ -489,10 +603,42 @@ pub(crate) fn cmd_sync_backup(
                 mbps
             ));
 
+            if let Some(session) = job_session_ref.as_mut() {
+                let done_count = report.copied
+                    + report.skipped_identical
+                    + report.conflicts
+                    + report.errors
+                    + report.skipped_source_offline
+                    + report.skipped_min_free_gb;
+                session.report_progress(JobProgressUpdate {
+                    phase: Some(format!("backing_up:{}", dst_storage.id)),
+                    progress_done: done_count,
+                    progress_total: Some(total),
+                    progress_unit: Some("files".to_string()),
+                    bytes_done: report.bytes_copied,
+                    bytes_total: None,
+                    rate_bps: (elapsed_s > 0.05 && report.bytes_copied > 0)
+                        .then(|| (report.bytes_copied as f64 / elapsed_s) as u64),
+                    eta_secs: None,
+                    message: None,
+                });
+                if stopped_ref.is_none() {
+                    let ctrl = session.poll_control();
+                    if ctrl != ControlRequest::None {
+                        *stopped_ref = Some(ctrl);
+                        stop_requested.store(true, Ordering::Release);
+                        if let Ok(mut guard) = task_queue.lock() {
+                            guard.clear();
+                        }
+                    }
+                }
+            }
+
             since_cooldown += 1;
             if opts.cooldown_every > 0
                 && opts.cooldown_secs > 0
                 && since_cooldown >= opts.cooldown_every
+                && stopped_ref.is_none()
             {
                 thread::sleep(Duration::from_secs(opts.cooldown_secs));
                 since_cooldown = 0;
@@ -514,18 +660,19 @@ pub(crate) fn cmd_sync_backup(
         )?;
         if let Some(rid) = scan_run_id {
             let _ = db.link_sidecar_files(&dst_storage.id)?;
+            let run_status = match stopped_by_control {
+                Some(ControlRequest::Pause) => "paused",
+                Some(ControlRequest::Cancel) => "cancelled",
+                _ if report.has_failures() || report.stopped_min_free_gb => "failed",
+                _ => "completed",
+            };
             db.finish_scan_run(
                 &ScanRunSummary {
                     relocations: Vec::new(),
                     scan_run_id: rid,
                     storage_id: dst_storage.id.clone(),
                     mode: "sync-backup".to_string(),
-                    status: if report.has_failures() || report.stopped_min_free_gb {
-                        "failed"
-                    } else {
-                        "completed"
-                    }
-                    .into(),
+                    status: run_status.into(),
                     files_scanned: report.candidates,
                     files_added: total_db_added,
                     files_updated: total_db_updated,
@@ -537,7 +684,7 @@ pub(crate) fn cmd_sync_backup(
                     error_count: report.errors + report.conflicts,
                     raw_jpeg_merged: 0,
                 },
-                None,
+                stopped_by_control.map(|_| "stopped by job control request"),
             )?;
             if total_db_added + total_db_updated > 0 {
                 refresh_summaries_with_spinner(&db, opts.quiet);
@@ -546,6 +693,22 @@ pub(crate) fn cmd_sync_backup(
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
+
+    // Close the SQLite catalog connection before releasing Catalog(Shared).
+    drop(db);
+
+    if let Some(session) = job_session {
+        if let Some(ctrl) = stopped_by_control {
+            session.finish_control(ctrl, Some("backup stopped by control request"));
+        } else if report.has_failures() || report.stopped_min_free_gb {
+            session.finish_failed(
+                Some("backup completed with failures or stopped at min_free_gb"),
+                Some("BACKUP_INCOMPLETE"),
+            );
+        } else {
+            session.finish_completed(None);
+        }
+    }
 
     if opts.emit_output {
         render_sync_backup_report(&report, format)?;

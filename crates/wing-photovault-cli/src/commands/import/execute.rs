@@ -13,12 +13,15 @@ use wing_photovault_core::hashing::partial_hash_file;
 use wing_photovault_core::ingest::{sanitize_subdir_suffix, IngestDateLayout};
 use wing_photovault_core::metadata::MetadataSession;
 use wing_photovault_core::model::{FileRole, StorageStatus};
+use wing_photovault_core::safety_lock::LockMode;
 use wing_photovault_core::scanner::DiscoveredFile;
 use wing_photovault_db::{
-    JournalEntryInput, JournalOpType, JournalState, ScanRunSummary, UpsertFileInput,
+    ControlRequest, JobPriority, JobProgressUpdate, JournalEntryInput, JournalOpType, JournalState,
+    ResumePolicy, ScanRunSummary, UpsertFileInput,
 };
 
 use crate::cli::OutputFormat;
+use crate::common::job_session::{JobSession, JobSessionSpec};
 use crate::common::{catalog, human_bytes, refresh_summaries_with_spinner};
 use crate::storage_guard::{
     check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
@@ -119,7 +122,38 @@ pub(crate) fn cmd_ingest(
     if opts.dry_run && !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = catalog::preview_or_register_host(&cfg, opts.dry_run)?;
+    let op_group_id = format!("ingest-{}", chrono::Utc::now().timestamp_millis());
+    let (mut job_session, db): (Option<JobSession>, _) = if !opts.dry_run {
+        let declared_resources = JobSessionSpec::declare_resources(
+            LockMode::Shared,
+            vec![(dst_storage.id.clone(), LockMode::Exclusive)],
+        );
+        let (session, db) = JobSession::start(
+            &cfg,
+            JobSessionSpec {
+                op_type: "import".to_string(),
+                op_group_id: Some(op_group_id.clone()),
+                args_json: serde_json::json!({
+                    "source": opts.source.to_string_lossy(),
+                    "dst_storage_id": dst_storage.id,
+                    "date_layout": opts.date_layout_raw,
+                    "subdir": opts.subdir,
+                    "preserve_camera_dir": opts.preserve_camera_dir,
+                    "include_sidecars": opts.include_sidecars,
+                })
+                .to_string(),
+                priority: JobPriority::High,
+                resume_policy: ResumePolicy::Manual,
+                catalog_lock: LockMode::Shared,
+                initial_storage_locks: vec![(dst_storage.id.clone(), LockMode::Exclusive)],
+                declared_resources,
+                progress_unit: "files".to_string(),
+            },
+        )?;
+        (Some(session), db)
+    } else {
+        (None, catalog::preview(&cfg)?)
+    };
 
     // Enforce volume_id identity on destination storage if configured/recorded
     verify_storage_volume(&db, dst_storage, "destination")?;
@@ -147,7 +181,6 @@ pub(crate) fn cmd_ingest(
     };
 
     let meta_session = MetadataSession::new(cfg.exif.clone());
-    let op_group_id = format!("ingest-{}", chrono::Utc::now().timestamp_millis());
     let mut report = IngestReport {
         dry_run: opts.dry_run,
         source: opts.source.to_string_lossy().into_owned(),
@@ -232,7 +265,16 @@ pub(crate) fn cmd_ingest(
     };
 
     let mut remaining = card_files.into_iter();
+    let mut stopped_by_control: Option<ControlRequest> = None;
     loop {
+        if let Some(session) = job_session.as_mut() {
+            let ctrl = session.poll_control_now();
+            if ctrl != ControlRequest::None {
+                stopped_by_control = Some(ctrl);
+                break;
+            }
+        }
+
         let chunk: Vec<DiscoveredFile> = remaining.by_ref().take(batch_size).collect();
         if chunk.is_empty() {
             break;
@@ -481,6 +523,24 @@ pub(crate) fn cmd_ingest(
                     updated_total += report.updated;
                 }
             }
+            if let Some(session) = job_session.as_mut() {
+                let done_count = report.copied
+                    + report.skipped_in_catalog
+                    + report.skipped_identical
+                    + report.conflicts
+                    + report.errors;
+                session.report_progress(JobProgressUpdate {
+                    phase: Some(format!("importing:{}", dst_storage.id)),
+                    progress_done: done_count,
+                    progress_total: Some(total),
+                    progress_unit: Some("files".to_string()),
+                    bytes_done: report.bytes_copied,
+                    bytes_total: None,
+                    rate_bps: None,
+                    eta_secs: None,
+                    message: None,
+                });
+            }
         }
     }
     pb.finish_and_clear();
@@ -493,13 +553,18 @@ pub(crate) fn cmd_ingest(
             report.raw_jpeg_merged = pr.pairs_merged;
             report.sidecars_linked = sr.linked;
         }
+        let scan_status = match stopped_by_control {
+            Some(ControlRequest::Pause) => "paused",
+            Some(ControlRequest::Cancel) => "cancelled",
+            _ => "completed",
+        };
         db.finish_scan_run(
             &ScanRunSummary {
                 relocations: Vec::new(),
                 scan_run_id: sid,
                 storage_id: dst_storage.id.clone(),
                 mode: "ingest".to_string(),
-                status: "completed".to_string(),
+                status: scan_status.to_string(),
                 files_scanned: report.discovered,
                 files_added: added_total,
                 files_updated: updated_total,
@@ -509,7 +574,7 @@ pub(crate) fn cmd_ingest(
                 error_count: report.errors + report.conflicts,
                 raw_jpeg_merged: report.raw_jpeg_merged,
             },
-            None,
+            stopped_by_control.map(|_| "stopped by job control request"),
         )?;
         if added_total + updated_total > 0 {
             refresh_summaries_with_spinner(&db, opts.quiet);
@@ -517,6 +582,19 @@ pub(crate) fn cmd_ingest(
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
+
+    // Close the SQLite catalog connection before releasing Catalog(Shared).
+    drop(db);
+
+    if let Some(session) = job_session {
+        if let Some(ctrl) = stopped_by_control {
+            session.finish_control(ctrl, Some("import stopped by control request"));
+        } else if report.errors > 0 || report.conflicts > 0 {
+            session.finish_failed(Some("import completed with errors or conflicts"), Some("IMPORT_ERRORS"));
+        } else {
+            session.finish_completed(None);
+        }
+    }
 
     if opts.emit_output {
         render_ingest_report(&report, format)?;

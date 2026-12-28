@@ -458,8 +458,12 @@ pub(crate) fn cmd_move_dispatch(
             format,
             !aggregate_json,
         )?;
+        let stopped = report.stopped_by_control;
         if aggregate_json {
             collected_reports.push(report);
+        }
+        if stopped {
+            break;
         }
     }
 
