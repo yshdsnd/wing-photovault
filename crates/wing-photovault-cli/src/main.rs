@@ -64,6 +64,7 @@ fn run_main() -> Result<()> {
         print!("{}", cmd.render_long_help());
         return Ok(());
     }
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let matches = cmd.get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
     if let Some(ref job_id) = cli.adopt_job_id {
@@ -84,7 +85,8 @@ fn run_main() -> Result<()> {
                 "--job-id is only supported for worker commands (scan, verify, backup, move, import)"
             );
         }
-        common::job_session::set_adopted_job_id(Some(trimmed.to_string()));
+        let worker_argv = extract_worker_argv(&raw_args);
+        common::job_session::set_adopted_job(trimmed.to_string(), Some(worker_argv));
     }
     ui::init(cli.format, cli.no_color, cli.no_pager);
     init_logging(cli.verbose, cli.quiet);
@@ -491,5 +493,51 @@ fn run_main() -> Result<()> {
         Commands::Move(args) => cmd_move_dispatch(&config_path, &args, cli.quiet, cli.format),
         Commands::Jobs(args) => cmd_jobs(&config_path, &args, cli.format),
     }
+}
+
+/// Extract the worker subcommand and its arguments by skipping known global flags appearing
+/// before the subcommand token.
+fn extract_worker_argv(raw_args: &[String]) -> Vec<String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--config",
+        "-c",
+        "--job-id",
+        "--format",
+        "--lang",
+        "--mini-ui-protocol",
+    ];
+    const BOOL_FLAGS: &[&str] = &[
+        "--help-expert",
+        "--verbose",
+        "--quiet",
+        "-q",
+        "--no-pager",
+        "--no-color",
+    ];
+    let mut i = 0;
+    while i < raw_args.len() {
+        let tok = raw_args[i].as_str();
+        if tok == "--" {
+            return raw_args[i + 1..].to_vec();
+        }
+        if BOOL_FLAGS.contains(&tok) {
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&tok) {
+            i += 2;
+            continue;
+        }
+        if VALUE_FLAGS
+            .iter()
+            .any(|f| tok.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))
+            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
+        {
+            i += 1;
+            continue;
+        }
+        return raw_args[i..].to_vec();
+    }
+    Vec::new()
 }
 

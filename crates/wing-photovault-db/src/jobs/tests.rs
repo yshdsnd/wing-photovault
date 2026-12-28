@@ -925,3 +925,92 @@ fn requeue_preempted_job_respects_max_queued_jobs_and_keeps_paused_when_full() {
     let a_queued = jdb.get_job(&a.job_id).unwrap().unwrap();
     assert_eq!(a_queued.state, JobState::Queued);
 }
+
+#[test]
+fn conditional_block_helpers_preserve_concurrent_and_user_paused_states() {
+    let dir = tempdir().unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+    let lock_dir = SafetyLockDir::from_dir(dir.path().join(".locks"));
+    let cat_a_path = dir.path().join("a.db");
+
+    // 1. Queued job blocked when attempt_no matches, preserved when stale or already Running.
+    let q = jdb.create_job(&sample_job_input(&cat_a_path, None)).unwrap();
+    assert_eq!(jdb.latest_attempt_no(&q.job_id).unwrap(), 0);
+    assert!(!jdb
+        .block_queued_job_if_unchanged(&q.job_id, 1, "stale", Some("STALE"))
+        .unwrap());
+    assert_eq!(jdb.get_job(&q.job_id).unwrap().unwrap().state, JobState::Queued);
+
+    let (_att_q, _g_q) = jdb.start_attempt(&q.job_id, 10, &lock_dir).unwrap();
+    assert!(!jdb
+        .block_queued_job_if_unchanged(&q.job_id, 0, "lost race", Some("RACE"))
+        .unwrap());
+    assert_eq!(
+        jdb.get_job(&q.job_id).unwrap().unwrap().state,
+        JobState::Running,
+        "conditional block must never overwrite a Running worker"
+    );
+
+    let q2 = jdb.create_job(&sample_job_input(&cat_a_path, None)).unwrap();
+    assert!(jdb
+        .block_queued_job_if_unchanged(&q2.job_id, 0, "offline", Some("PRECHECK_FAILED"))
+        .unwrap());
+    assert_eq!(
+        jdb.get_job(&q2.job_id).unwrap().unwrap().state,
+        JobState::Blocked
+    );
+
+    // 2. Paused(Preempted) blocked conditionally; Paused(User) and Running are untouched.
+    let p_user = jdb.create_job(&sample_job_input(&cat_a_path, None)).unwrap();
+    let (att_u, g_u) = jdb.start_attempt(&p_user.job_id, 11, &lock_dir).unwrap();
+    jdb.request_control(&p_user.job_id, ControlRequest::Pause, Some(PauseReason::User))
+        .unwrap();
+    jdb.finish_attempt_and_transition(
+        &p_user.job_id,
+        &att_u.attempt_id,
+        JobState::Paused,
+        Some(PauseReason::User),
+        Some(0),
+        None,
+        None,
+    )
+    .unwrap();
+    drop(g_u);
+    assert!(!jdb
+        .block_preempted_job_if_unchanged(&p_user.job_id, 1, "bad", Some("PRECHECK_FAILED"))
+        .unwrap());
+    assert_eq!(
+        jdb.get_job(&p_user.job_id).unwrap().unwrap().state,
+        JobState::Paused
+    );
+
+    let p_pre = jdb.create_job(&sample_job_input(&cat_a_path, None)).unwrap();
+    let (att_p, g_p) = jdb.start_attempt(&p_pre.job_id, 12, &lock_dir).unwrap();
+    jdb.request_control(
+        &p_pre.job_id,
+        ControlRequest::Pause,
+        Some(PauseReason::Preempted),
+    )
+    .unwrap();
+    jdb.finish_attempt_and_transition(
+        &p_pre.job_id,
+        &att_p.attempt_id,
+        JobState::Paused,
+        Some(PauseReason::Preempted),
+        Some(0),
+        None,
+        None,
+    )
+    .unwrap();
+    drop(g_p);
+    assert!(!jdb
+        .block_preempted_job_if_unchanged(&p_pre.job_id, 0, "stale", Some("PRECHECK_FAILED"))
+        .unwrap());
+    assert!(jdb
+        .block_preempted_job_if_unchanged(&p_pre.job_id, 1, "catalog mismatch", Some("PRECHECK_FAILED"))
+        .unwrap());
+    let blocked_pre = jdb.get_job(&p_pre.job_id).unwrap().unwrap();
+    assert_eq!(blocked_pre.state, JobState::Blocked);
+    assert_eq!(blocked_pre.pause_reason, None);
+    assert_eq!(blocked_pre.control_request, ControlRequest::None);
+}

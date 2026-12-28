@@ -251,6 +251,11 @@ pub(crate) fn cmd_sync_backup(
     };
 
     verify_storage_volume(&db, dst_storage, "destination backup")?;
+    let op_group_id = job_session
+        .as_ref()
+        .and_then(|s| s.op_group_id())
+        .map(str::to_string)
+        .unwrap_or(op_group_id);
 
     if !opts.dry_run {
         db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;

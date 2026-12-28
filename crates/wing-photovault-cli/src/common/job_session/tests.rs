@@ -272,16 +272,17 @@ fn adopt_queued_job_reuses_row_and_rejects_mismatches() {
         .expect("create queued job");
 
     // 1. Mismatched op_type fails closed and leaves job Queued.
-    set_adopted_job_id(Some(queued.job_id.clone()));
+    set_adopted_job(queued.job_id.clone(), None);
     let mismatch = JobSession::start(&cfg, make_spec("scan", vec![]));
     assert!(mismatch.is_err(), "op_type mismatch must be rejected");
     let after_mismatch = jobs_db.get_job(&queued.job_id).expect("get").expect("row");
     assert_eq!(after_mismatch.state, JobState::Queued);
 
     // 2. Valid adoption reuses the exact same job_id without creating a duplicate row.
-    set_adopted_job_id(Some(queued.job_id.clone()));
+    set_adopted_job(queued.job_id.clone(), Some(vec!["verify".to_string()]));
     let (session, db) = JobSession::start(&cfg, make_spec("verify", vec![])).expect("adopt");
     assert_eq!(session.job_id(), queued.job_id);
+    assert_eq!(session.op_group_id(), Some("adopt-group-1"));
     drop(db);
     assert_eq!(
         session.finish_completed(Some("adopted done")),
@@ -295,7 +296,7 @@ fn adopt_queued_job_reuses_row_and_rejects_mismatches() {
     assert_eq!(all_jobs[0].state, JobState::Completed);
 
     // 3. Re-adopting a non-Queued (Completed) job fails closed.
-    set_adopted_job_id(Some(queued.job_id.clone()));
+    set_adopted_job(queued.job_id.clone(), None);
     assert!(JobSession::start(&cfg, make_spec("verify", vec![])).is_err());
-    set_adopted_job_id(None);
+    clear_adopted_job();
 }

@@ -268,6 +268,11 @@ pub(crate) fn cmd_backup_restore(
     };
 
     let total_candidates = candidates.len() as u64;
+    let op_group_id = job_session
+        .as_ref()
+        .and_then(|s| s.op_group_id())
+        .map(str::to_string)
+        .unwrap_or(op_group_id);
     let mut stopped_by_control: Option<ControlRequest> = None;
     if let Some(session) = job_session.as_mut() {
         let ctrl = session.poll_control_now();

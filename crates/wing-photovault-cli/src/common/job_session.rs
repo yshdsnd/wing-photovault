@@ -24,22 +24,40 @@ use wing_photovault_db::{
 
 use crate::commands::jobs::{
     canonical_catalog_path_string, resolve_jobs_db_path, verify_job_storage_resources_for_resume,
+    QueuedJobArgs,
 };
 use crate::common::catalog;
 
-thread_local! {
-    static ADOPTED_JOB_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+#[derive(Debug, Clone)]
+struct AdoptedJobContext {
+    job_id: String,
+    invoked_argv: Option<Vec<String>>,
 }
 
-/// Register a `job_id` passed via `--job-id` for the next [`JobSession::start`] call on this thread.
-pub(crate) fn set_adopted_job_id(job_id: Option<String>) {
-    ADOPTED_JOB_ID.with(|slot| {
-        *slot.borrow_mut() = job_id;
+thread_local! {
+    static ADOPTED_JOB: RefCell<Option<AdoptedJobContext>> = const { RefCell::new(None) };
+}
+
+/// Register a `job_id` (and optional invoked worker argv) passed via `--job-id` for the next
+/// [`JobSession::start`] call on this thread.
+pub(crate) fn set_adopted_job(job_id: String, invoked_argv: Option<Vec<String>>) {
+    ADOPTED_JOB.with(|slot| {
+        *slot.borrow_mut() = Some(AdoptedJobContext {
+            job_id,
+            invoked_argv,
+        });
     });
 }
 
-fn take_adopted_job_id() -> Option<String> {
-    ADOPTED_JOB_ID.with(|slot| slot.borrow_mut().take())
+#[cfg(test)]
+pub(crate) fn clear_adopted_job() {
+    ADOPTED_JOB.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn take_adopted_job() -> Option<AdoptedJobContext> {
+    ADOPTED_JOB.with(|slot| slot.borrow_mut().take())
 }
 
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
@@ -86,6 +104,7 @@ pub(crate) struct JobSession {
     jobs_db: JobsDatabase,
     lock_dir: SafetyLockDir,
     job_id: String,
+    op_group_id: Option<String>,
     attempt: JobAttempt,
     _resource_guard: SafetyLockGuard,
     _attempt_guard: SafetyLockGuard,
@@ -153,117 +172,177 @@ impl JobSession {
             )
         })?;
 
-        let adopted_id = take_adopted_job_id();
-        let catalog_db = open_db(cfg)?;
-        let catalog_id = catalog_db
-            .ensure_catalog_id()
-            .context("failed to read or initialize catalog_id")?;
+        let adopted_ctx = take_adopted_job();
         let catalog_path = canonical_catalog_path_string(&cfg.general.db_path);
         let jobs_db_path = resolve_jobs_db_path(cfg);
 
-        let (jobs_db, job_id) = if let Some(adopt_id) = adopted_id {
-            let jobs_db = JobsDatabase::open_existing(&jobs_db_path).with_context(|| {
-                format!(
-                    "refusing to adopt job '{adopt_id}': job ledger database '{}' does not exist",
-                    jobs_db_path.display()
-                )
-            })?;
-            let existing = jobs_db
-                .get_job(&adopt_id)?
-                .ok_or_else(|| anyhow::anyhow!("refusing to adopt unknown job '{adopt_id}'"))?;
-            if existing.state != JobState::Queued {
-                anyhow::bail!(
-                    "refusing to adopt job '{adopt_id}': expected state 'queued', got '{}'",
-                    existing.state.as_str()
-                );
-            }
-            if existing.catalog_path != catalog_path {
-                anyhow::bail!(
-                    "refusing to adopt job '{adopt_id}': belongs to catalog '{}', not '{catalog_path}'",
-                    existing.catalog_path
-                );
-            }
-            if existing.host_id != cfg.host.id {
-                anyhow::bail!(
-                    "refusing to adopt job '{adopt_id}': belongs to host '{}', not '{}'",
-                    existing.host_id,
-                    cfg.host.id
-                );
-            }
-            if existing.op_type != spec.op_type {
-                anyhow::bail!(
-                    "refusing to adopt job '{adopt_id}': op_type mismatch (job '{}', worker '{}')",
-                    existing.op_type,
-                    spec.op_type
-                );
-            }
-
-            let precheck = (|| -> Result<()> {
-                let Some(expected_cat_id) = existing
-                    .catalog_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
+        // If adopting an existing `Queued` job, validate BOTH `jobs.db` and the read-only catalog
+        // **before** opening a writable catalog connection so rejected adoptions never register
+        // hosts or mutate `catalog_meta`.
+        let (jobs_db, job_id, effective_op_group_id, catalog_db) =
+            if let Some(ctx) = adopted_ctx {
+                let adopt_id = ctx.job_id;
+                let jobs_db = JobsDatabase::open_existing(&jobs_db_path).with_context(|| {
+                    format!(
+                        "refusing to adopt job '{adopt_id}': job ledger database '{}' does not exist",
+                        jobs_db_path.display()
+                    )
+                })?;
+                let existing = jobs_db.get_job(&adopt_id)?.ok_or_else(|| {
+                    anyhow::anyhow!("refusing to adopt unknown job '{adopt_id}'")
+                })?;
+                if existing.state != JobState::Queued {
                     anyhow::bail!(
-                        "job '{adopt_id}' has no recorded catalog_id to verify catalog identity"
-                    );
-                };
-                if expected_cat_id != catalog_id {
-                    anyhow::bail!(
-                        "catalog_id mismatch (job expects '{expected_cat_id}', catalog has '{catalog_id}')"
+                        "refusing to adopt job '{adopt_id}': expected state 'queued', got '{}'",
+                        existing.state.as_str()
                     );
                 }
-                if let Some(op_group_id) = existing.op_group_id.as_deref() {
-                    let pending = catalog_db.count_pending_journal_for_group(op_group_id)?;
-                    if pending > 0 {
+                if existing.catalog_path != catalog_path {
+                    anyhow::bail!(
+                        "refusing to adopt job '{adopt_id}': belongs to catalog '{}', not '{catalog_path}'",
+                        existing.catalog_path
+                    );
+                }
+                if existing.host_id != cfg.host.id {
+                    anyhow::bail!(
+                        "refusing to adopt job '{adopt_id}': belongs to host '{}', not '{}'",
+                        existing.host_id,
+                        cfg.host.id
+                    );
+                }
+                if existing.op_type != spec.op_type {
+                    anyhow::bail!(
+                        "refusing to adopt job '{adopt_id}': op_type mismatch (job '{}', worker '{}')",
+                        existing.op_type,
+                        spec.op_type
+                    );
+                }
+                let parsed_args =
+                    QueuedJobArgs::parse_and_validate(&existing.args_json, &existing.op_type)
+                        .with_context(|| {
+                            format!(
+                                "refusing to adopt job '{adopt_id}': persisted args_json is not a valid QueuedJobArgs"
+                            )
+                        })?;
+                if let Some(ref actual_argv) = ctx.invoked_argv {
+                    if actual_argv != &parsed_args.argv {
                         anyhow::bail!(
-                            "{pending} pending journal entry(ies) remain for op_group_id '{op_group_id}'"
+                            "refusing to adopt job '{adopt_id}': invoked argv {:?} does not match persisted argv {:?}",
+                            actual_argv,
+                            parsed_args.argv
                         );
                     }
                 }
-                verify_job_storage_resources_for_resume(cfg, &catalog_db, &existing)?;
-                Ok(())
-            })();
-            if let Err(err) = precheck {
-                let msg = format!("worker pre-check failed: {err}");
-                let _ = jobs_db.transition_state(
-                    &adopt_id,
-                    JobState::Blocked,
-                    None,
-                    Some(&msg),
-                    Some("PRECHECK_FAILED"),
-                );
-                drop(catalog_db);
-                return Err(err);
-            }
+                // Ensure worker targets do not widen beyond the job's declared storage set.
+                let declared_storages: std::collections::HashSet<&str> = existing
+                    .resources
+                    .iter()
+                    .filter(|r| r.kind == ResourceKind::Storage)
+                    .map(|r| r.id.as_str())
+                    .collect();
+                if !declared_storages.is_empty() {
+                    for res in spec
+                        .declared_resources
+                        .iter()
+                        .filter(|r| r.kind == ResourceKind::Storage)
+                    {
+                        if !declared_storages.contains(res.id.as_str()) {
+                            anyhow::bail!(
+                                "refusing to adopt job '{adopt_id}': storage '{}' is not in the job's declared resources",
+                                res.id
+                            );
+                        }
+                    }
+                }
 
-            jobs_db
-                .add_job_resources(&adopt_id, &spec.declared_resources)
-                .with_context(|| format!("failed to merge resources for job '{adopt_id}'"))?;
-            (jobs_db, adopt_id)
-        } else {
-            let jobs_db = JobsDatabase::open_or_create(&jobs_db_path).with_context(|| {
-                format!(
-                    "failed to open job ledger database '{}'",
-                    jobs_db_path.display()
-                )
-            })?;
-            let job = jobs_db
-                .create_job(&NewJobInput {
-                    catalog_path,
-                    catalog_id: Some(catalog_id),
-                    host_id: cfg.host.id.clone(),
-                    op_type: spec.op_type,
-                    op_group_id: spec.op_group_id,
-                    args_json: spec.args_json,
-                    priority: spec.priority,
-                    resume_policy: spec.resume_policy,
-                    resources: spec.declared_resources,
-                })
-                .context("failed to create job record in jobs.db")?;
-            (jobs_db, job.job_id)
-        };
+                let expected_attempt_no = jobs_db.latest_attempt_no(&adopt_id)?;
+                let precheck = (|| -> Result<()> {
+                    let cat_ro = Database::open_read_only(&cfg.general.db_path)?;
+                    let Some(expected_cat_id) = existing
+                        .catalog_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        anyhow::bail!(
+                            "job '{adopt_id}' has no recorded catalog_id to verify catalog identity"
+                        );
+                    };
+                    let actual_cat_id = cat_ro.catalog_id()?;
+                    if actual_cat_id.as_deref() != Some(expected_cat_id) {
+                        anyhow::bail!(
+                            "catalog_id mismatch (job expects '{expected_cat_id}', catalog has {actual_cat_id:?})"
+                        );
+                    }
+                    if let Some(op_group_id) = existing.op_group_id.as_deref() {
+                        let pending = cat_ro.count_pending_journal_for_group(op_group_id)?;
+                        if pending > 0 {
+                            anyhow::bail!(
+                                "{pending} pending journal entry(ies) remain for op_group_id '{op_group_id}'"
+                            );
+                        }
+                    }
+                    verify_job_storage_resources_for_resume(cfg, &cat_ro, &existing)?;
+                    Ok(())
+                })();
+                if let Err(err) = precheck {
+                    let msg = format!("worker pre-check failed: {err}");
+                    let _ = jobs_db.block_queued_job_if_unchanged(
+                        &adopt_id,
+                        expected_attempt_no,
+                        &msg,
+                        Some("PRECHECK_FAILED"),
+                    );
+                    return Err(err);
+                }
+
+                // All read-only adoption checks passed; open writable catalog DB now.
+                let catalog_db = open_db(cfg)?;
+                let effective_op_group_id = match existing
+                    .op_group_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(gid) => Some(gid.to_string()),
+                    None => {
+                        if let Some(ref new_gid) = spec.op_group_id {
+                            jobs_db.set_op_group_id_if_null(&adopt_id, new_gid)?;
+                        }
+                        spec.op_group_id.clone()
+                    }
+                };
+                jobs_db
+                    .add_job_resources(&adopt_id, &spec.declared_resources)
+                    .with_context(|| format!("failed to merge resources for job '{adopt_id}'"))?;
+                (jobs_db, adopt_id, effective_op_group_id, catalog_db)
+            } else {
+                let catalog_db = open_db(cfg)?;
+                let catalog_id = catalog_db
+                    .ensure_catalog_id()
+                    .context("failed to read or initialize catalog_id")?;
+                let jobs_db = JobsDatabase::open_or_create(&jobs_db_path).with_context(|| {
+                    format!(
+                        "failed to open job ledger database '{}'",
+                        jobs_db_path.display()
+                    )
+                })?;
+                let effective_op_group_id = spec.op_group_id.clone();
+                let job = jobs_db
+                    .create_job(&NewJobInput {
+                        catalog_path,
+                        catalog_id: Some(catalog_id),
+                        host_id: cfg.host.id.clone(),
+                        op_type: spec.op_type,
+                        op_group_id: spec.op_group_id,
+                        args_json: spec.args_json,
+                        priority: spec.priority,
+                        resume_policy: spec.resume_policy,
+                        resources: spec.declared_resources,
+                    })
+                    .context("failed to create job record in jobs.db")?;
+                (jobs_db, job.job_id, effective_op_group_id, catalog_db)
+            };
 
         let (attempt, attempt_guard) = jobs_db
             .start_attempt(&job_id, std::process::id(), &lock_dir)
@@ -274,6 +353,7 @@ impl JobSession {
                 jobs_db,
                 lock_dir,
                 job_id,
+                op_group_id: effective_op_group_id,
                 attempt,
                 _resource_guard: resource_guard,
                 _attempt_guard: attempt_guard,
@@ -291,6 +371,10 @@ impl JobSession {
     #[cfg(test)]
     pub(crate) fn job_id(&self) -> &str {
         &self.job_id
+    }
+
+    pub(crate) fn op_group_id(&self) -> Option<&str> {
+        self.op_group_id.as_deref()
     }
 
     /// Persist additional dynamically acquired resource declarations in `job_resources`.

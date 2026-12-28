@@ -6,9 +6,13 @@
 //! - Uses direct `Command::new(current_exe)` argument arrays (zero shell invocation).
 //! - Validates persisted `args_json` (`QueuedJobArgs`, `schema_version = 1`) against an explicit
 //!   subcommand allowlist and forbidden-option blocklist before spawning.
-//! - Re-validates catalog identity, pending journals, and declared storage health/volume/mount
-//!   via `verify_job_scope_and_catalog` before dispatching or auto-requeueing.
-//! - Workers remain solely responsible for Safety Lock enforcement and data integrity.
+//! - Never preempts jobs whose persisted `args_json` cannot be safely re-dispatched (e.g. normal
+//!   foreground invocations).
+//! - Uses conditional CAS transitions (`block_queued_job_if_unchanged` /
+//!   `block_preempted_job_if_unchanged`) so stale snapshots never overwrite live workers or
+//!   `Paused(User)` jobs.
+//! - Handles pre-adoption child exits uniformly in both `--once` and drain modes, with backoff
+//!   for transient failures and blocking on permanent argument errors.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -49,6 +53,8 @@ const FORBIDDEN_WORKER_FLAGS: &[&str] = &[
     "-h",
     "--help-expert",
 ];
+
+const MAX_PRE_ADOPTION_RETRIES: u32 = 3;
 
 /// Versioned argument envelope stored in `jobs.args_json` for queued worker dispatch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,11 +134,16 @@ fn to_scheduler_view(cfg: &Config, job: &JobRecord) -> ScheduledJobView {
         JobPriority::Normal => SchedulerPriority::Normal,
         JobPriority::High => SchedulerPriority::High,
     };
+    // Only preempt active jobs whose persisted args_json can actually be re-dispatched as a
+    // QueuedJobArgs worker. Ordinary foreground jobs use operation-specific metadata JSON and
+    // must never be preempted into an unresumable Paused(Preempted) state.
+    let preemptible = is_op_preemptible(&job.op_type)
+        && QueuedJobArgs::parse_and_validate(&job.args_json, &job.op_type).is_ok();
     ScheduledJobView {
         job_id: job.job_id.clone(),
         op_type: job.op_type.clone(),
         priority,
-        preemptible: is_op_preemptible(&job.op_type),
+        preemptible,
         created_at: job.created_at,
         resources,
         is_draining: matches!(job.state, JobState::Pausing | JobState::Cancelling),
@@ -171,40 +182,95 @@ fn render_job_run_report(report: &JobRunReport, format: OutputFormat) -> Result<
     Ok(())
 }
 
-fn reap_finished_children(
-    in_flight: &mut HashMap<String, Child>,
+fn record_blocked(report: &mut JobRunReport, job_id: &str) {
+    report.blocked += 1;
+    report.blocked_job_ids.push(job_id.to_string());
+}
+
+fn handle_finished_child(
+    jid: &str,
+    expected_attempt_no: i64,
+    exit_code: Option<i32>,
     jobs_db: &JobsDatabase,
+    report: &mut JobRunReport,
+    backoff: &mut HashMap<String, (u32, Instant)>,
 ) {
-    let mut done_ids: Vec<(String, Option<i32>)> = Vec::new();
-    for (jid, child) in in_flight.iter_mut() {
+    // Exit code 2 indicates clap rejected the worker arguments before JobSession could adopt.
+    if exit_code == Some(2) {
+        match jobs_db.block_queued_job_if_unchanged(
+            jid,
+            expected_attempt_no,
+            "worker exited with invalid arguments (exit code 2)",
+            Some("INVALID_ARGS"),
+        ) {
+            Ok(true) => {
+                backoff.remove(jid);
+                record_blocked(report, jid);
+            }
+            Ok(false) => {
+                backoff.remove(jid);
+            }
+            Err(err) => {
+                warn!(job_id = %jid, error = %err, "failed to block invalid-arg queued job");
+            }
+        }
+        return;
+    }
+
+    if exit_code != Some(0) {
+        let still_same_queued = jobs_db
+            .get_job(jid)
+            .ok()
+            .flatten()
+            .is_some_and(|j| j.state == JobState::Queued)
+            && jobs_db
+                .latest_attempt_no(jid)
+                .is_ok_and(|n| n == expected_attempt_no);
+        if still_same_queued {
+            let retries = backoff.get(jid).map(|(c, _)| *c + 1).unwrap_or(1);
+            if retries >= MAX_PRE_ADOPTION_RETRIES {
+                if let Ok(true) = jobs_db.block_queued_job_if_unchanged(
+                    jid,
+                    expected_attempt_no,
+                    "worker failed repeatedly before adopting job",
+                    Some("WORKER_START_FAILED"),
+                ) {
+                    record_blocked(report, jid);
+                }
+                backoff.remove(jid);
+            } else {
+                let delay = Duration::from_millis(500 * u64::from(retries));
+                backoff.insert(jid.to_string(), (retries, Instant::now() + delay));
+            }
+            return;
+        }
+    }
+
+    backoff.remove(jid);
+}
+
+fn reap_finished_children(
+    in_flight: &mut HashMap<String, (Child, i64)>,
+    jobs_db: &JobsDatabase,
+    report: &mut JobRunReport,
+    backoff: &mut HashMap<String, (u32, Instant)>,
+) {
+    let mut done_ids: Vec<(String, i64, Option<i32>)> = Vec::new();
+    for (jid, (child, attempt_no)) in in_flight.iter_mut() {
         match child.try_wait() {
             Ok(Some(status)) => {
-                done_ids.push((jid.clone(), status.code()));
+                done_ids.push((jid.clone(), *attempt_no, status.code()));
             }
             Ok(None) => {}
             Err(err) => {
                 warn!(job_id = %jid, error = %err, "failed to poll worker child process");
-                done_ids.push((jid.clone(), None));
+                done_ids.push((jid.clone(), *attempt_no, None));
             }
         }
     }
-    for (jid, code) in done_ids {
+    for (jid, attempt_no, code) in done_ids {
         in_flight.remove(&jid);
-        // If clap rejected the worker arguments (exit code 2) before JobSession started,
-        // transition Queued -> Failed so the dispatcher does not spin-loop.
-        if code == Some(2) {
-            if let Ok(Some(job)) = jobs_db.get_job(&jid) {
-                if job.state == JobState::Queued {
-                    let _ = jobs_db.transition_state(
-                        &jid,
-                        JobState::Failed,
-                        None,
-                        Some("worker exited with invalid arguments (exit code 2)"),
-                        Some("INVALID_ARGS"),
-                    );
-                }
-            }
-        }
+        handle_finished_child(&jid, attempt_no, code, jobs_db, report, backoff);
     }
 }
 
@@ -246,11 +312,12 @@ pub(crate) fn cmd_jobs_run(
         max_queued_jobs: cfg.jobs.max_queued_jobs,
     };
 
-    let mut in_flight: HashMap<String, Child> = HashMap::new();
+    let mut in_flight: HashMap<String, (Child, i64)> = HashMap::new();
+    let mut backoff: HashMap<String, (u32, Instant)> = HashMap::new();
 
     loop {
         report.ticks += 1;
-        reap_finished_children(&mut in_flight, &jobs_db);
+        reap_finished_children(&mut in_flight, &jobs_db, &mut report, &mut backoff);
 
         if let Err(err) = jobs_db.detect_interrupted_jobs(&catalog_path, &cfg.host.id, &lock_dir) {
             warn!(error = %err, "failed to detect interrupted jobs during dispatch tick");
@@ -261,20 +328,61 @@ pub(crate) fn cmd_jobs_run(
             .iter()
             .map(|j| (j.job_id.as_str(), j))
             .collect();
+        let mut attempt_nos: HashMap<&str, i64> = HashMap::with_capacity(schedulable.len());
+        for job in &schedulable {
+            let n = jobs_db.latest_attempt_no(&job.job_id).unwrap_or(0);
+            attempt_nos.insert(job.job_id.as_str(), n);
+        }
 
+        let now = Instant::now();
         let mut active_views = Vec::new();
         let mut queued_views = Vec::new();
         let mut paused_preempted_views = Vec::new();
+        let mut has_backed_off_queued = false;
 
         for job in &schedulable {
             let view = to_scheduler_view(cfg, job);
             if job.state.is_live_worker_state() || in_flight.contains_key(&job.job_id) {
                 active_views.push(view);
             } else if job.state == JobState::Queued {
+                if backoff
+                    .get(&job.job_id)
+                    .is_some_and(|(_, next_try)| now < *next_try)
+                {
+                    has_backed_off_queued = true;
+                    continue;
+                }
                 queued_views.push(view);
             } else if job.state == JobState::Paused
                 && job.pause_reason == Some(PauseReason::Preempted)
             {
+                // Pre-filter unresumable Paused(Preempted) jobs BEFORE evaluate_schedule so they
+                // transition to Blocked instead of reserving resources forever.
+                let precheck = QueuedJobArgs::parse_and_validate(&job.args_json, &job.op_type)
+                    .and_then(|_| verify_job_scope_and_catalog(cfg, job, true));
+                if let Err(err) = precheck {
+                    let msg = format!("pre-requeue check failed: {err}");
+                    let expected_no = attempt_nos.get(job.job_id.as_str()).copied().unwrap_or(0);
+                    match jobs_db.block_preempted_job_if_unchanged(
+                        &job.job_id,
+                        expected_no,
+                        &msg,
+                        Some("PRECHECK_FAILED"),
+                    ) {
+                        Ok(true) => {
+                            record_blocked(&mut report, &job.job_id);
+                        }
+                        Ok(false) => {}
+                        Err(db_err) => {
+                            warn!(
+                                job_id = %job.job_id,
+                                error = %db_err,
+                                "failed to block unresumable preempted job"
+                            );
+                        }
+                    }
+                    continue;
+                }
                 paused_preempted_views.push(view);
             }
         }
@@ -288,17 +396,6 @@ pub(crate) fn cmd_jobs_run(
 
         let mut requeued_this_tick = 0u64;
         for jid in &decision.requeue_preempted_job_ids {
-            let Some(job) = job_map.get(jid.as_str()) else {
-                continue;
-            };
-            if let Err(err) = verify_job_scope_and_catalog(cfg, job, true) {
-                warn!(
-                    job_id = %jid,
-                    error = %err,
-                    "skipping auto-requeue of preempted job because pre-check failed"
-                );
-                continue;
-            }
             match jobs_db.requeue_preempted_job(jid, cfg.jobs.max_queued_jobs) {
                 Ok(true) => {
                     requeued_this_tick += 1;
@@ -330,34 +427,35 @@ pub(crate) fn cmd_jobs_run(
             let Some(job) = job_map.get(jid.as_str()) else {
                 continue;
             };
+            let expected_no = attempt_nos.get(jid.as_str()).copied().unwrap_or(0);
             let parsed_args = match QueuedJobArgs::parse_and_validate(&job.args_json, &job.op_type)
             {
                 Ok(args) => args,
                 Err(err) => {
                     let msg = format!("invalid queued job arguments: {err}");
-                    let _ = jobs_db.transition_state(
+                    if let Ok(true) = jobs_db.block_queued_job_if_unchanged(
                         jid,
-                        JobState::Blocked,
-                        None,
-                        Some(&msg),
+                        expected_no,
+                        &msg,
                         Some("INVALID_ARGS"),
-                    );
-                    report.blocked += 1;
-                    report.blocked_job_ids.push(jid.clone());
+                    ) {
+                        backoff.remove(jid);
+                        record_blocked(&mut report, jid);
+                    }
                     continue;
                 }
             };
             if let Err(err) = verify_job_scope_and_catalog(cfg, job, true) {
                 let msg = format!("dispatch pre-check failed: {err}");
-                let _ = jobs_db.transition_state(
+                if let Ok(true) = jobs_db.block_queued_job_if_unchanged(
                     jid,
-                    JobState::Blocked,
-                    None,
-                    Some(&msg),
+                    expected_no,
+                    &msg,
                     Some("PRECHECK_FAILED"),
-                );
-                report.blocked += 1;
-                report.blocked_job_ids.push(jid.clone());
+                ) {
+                    backoff.remove(jid);
+                    record_blocked(&mut report, jid);
+                }
                 continue;
             }
 
@@ -376,29 +474,51 @@ pub(crate) fn cmd_jobs_run(
 
             match cmd.spawn() {
                 Ok(child) => {
-                    in_flight.insert(jid.clone(), child);
+                    in_flight.insert(jid.clone(), (child, expected_no));
                     dispatched_this_tick += 1;
                     report.dispatched += 1;
                     report.dispatched_job_ids.push(jid.clone());
                 }
                 Err(err) => {
                     let msg = format!("failed to spawn worker process: {err}");
-                    let _ = jobs_db.transition_state(
+                    if let Ok(true) = jobs_db.block_queued_job_if_unchanged(
                         jid,
-                        JobState::Failed,
-                        None,
-                        Some(&msg),
+                        expected_no,
+                        &msg,
                         Some("SPAWN_FAILED"),
-                    );
+                    ) {
+                        backoff.remove(jid);
+                        record_blocked(&mut report, jid);
+                    }
                     warn!(job_id = %jid, error = %err, "failed to spawn worker process");
                 }
             }
         }
 
         if once {
-            for (jid, mut child) in in_flight.drain() {
-                if let Err(err) = child.wait() {
-                    warn!(job_id = %jid, error = %err, "failed waiting for spawned worker");
+            for (jid, (mut child, attempt_no)) in in_flight.drain() {
+                match child.wait() {
+                    Ok(status) => {
+                        handle_finished_child(
+                            &jid,
+                            attempt_no,
+                            status.code(),
+                            &jobs_db,
+                            &mut report,
+                            &mut backoff,
+                        );
+                    }
+                    Err(err) => {
+                        warn!(job_id = %jid, error = %err, "failed waiting for spawned worker");
+                        handle_finished_child(
+                            &jid,
+                            attempt_no,
+                            None,
+                            &jobs_db,
+                            &mut report,
+                            &mut backoff,
+                        );
+                    }
                 }
             }
             break;
@@ -407,6 +527,7 @@ pub(crate) fn cmd_jobs_run(
         if in_flight.is_empty()
             && active_views.is_empty()
             && queued_views.is_empty()
+            && !has_backed_off_queued
             && requeued_this_tick == 0
             && dispatched_this_tick == 0
         {

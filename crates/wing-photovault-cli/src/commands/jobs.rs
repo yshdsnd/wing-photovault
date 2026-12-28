@@ -1,4 +1,5 @@
 mod runner;
+pub(crate) use runner::QueuedJobArgs;
 
 use std::path::{Path, PathBuf};
 use std::thread;

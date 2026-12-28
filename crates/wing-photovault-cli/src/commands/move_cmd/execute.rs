@@ -193,6 +193,10 @@ pub(crate) fn execute_move_plan(
     }
     db.upsert_storage(src_storage, &cfg.host.id, StorageStatus::Online)?;
     db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
+    let op_group_id = job_session
+        .op_group_id()
+        .map(str::to_string)
+        .unwrap_or(op_group_id);
 
     let total = actionable.len() as u64;
     let pb = if exec_opts.quiet || total == 0 {
