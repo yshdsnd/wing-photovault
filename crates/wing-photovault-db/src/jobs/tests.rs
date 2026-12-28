@@ -866,12 +866,62 @@ fn list_schedulable_jobs_and_requeue_preempted_job_enforce_contract() {
     assert_eq!(sched[2].job_id, j_user_paused.job_id);
     assert!(sched.iter().all(|j| j.resources.len() == 2));
 
-    // Requeue rejects Queued and Paused(User), accepts Paused(Preempted)
-    assert!(jdb.requeue_preempted_job(&j_queued.job_id).is_err());
-    assert!(jdb.requeue_preempted_job(&j_user_paused.job_id).is_err());
-    jdb.requeue_preempted_job(&j_preempted.job_id).unwrap();
+    // Requeue rejects max_queued_jobs=0, Queued, and Paused(User), accepts Paused(Preempted)
+    assert!(jdb.requeue_preempted_job(&j_preempted.job_id, 0).is_err());
+    assert!(jdb.requeue_preempted_job(&j_queued.job_id, 10).is_err());
+    assert!(jdb.requeue_preempted_job(&j_user_paused.job_id, 10).is_err());
+    assert!(jdb.requeue_preempted_job(&j_preempted.job_id, 10).unwrap());
     let after = jdb.get_job(&j_preempted.job_id).unwrap().unwrap();
     assert_eq!(after.state, JobState::Queued);
     assert_eq!(after.pause_reason, None);
     assert_eq!(after.control_request, ControlRequest::None);
+}
+
+#[test]
+fn requeue_preempted_job_respects_max_queued_jobs_and_keeps_paused_when_full() {
+    let dir = tempdir().unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+    let lock_dir = SafetyLockDir::from_dir(dir.path().join(".locks"));
+    let cat_a_path = dir.path().join("a.db");
+    let cat_a = cat_a_path.to_string_lossy().into_owned();
+
+    // Enqueue A with limit 1, start it, and pause it as Preempted.
+    let a = jdb
+        .enqueue_job_with_limit(&sample_job_input(&cat_a_path, None), 1)
+        .unwrap();
+    let (att_a, guard_a) = jdb.start_attempt(&a.job_id, 1, &lock_dir).unwrap();
+    jdb.request_control(&a.job_id, ControlRequest::Pause, Some(PauseReason::Preempted))
+        .unwrap();
+    jdb.finish_attempt_and_transition(
+        &a.job_id,
+        &att_a.attempt_id,
+        JobState::Paused,
+        Some(PauseReason::Preempted),
+        Some(0),
+        Some("preempted"),
+        None,
+    )
+    .unwrap();
+    drop(guard_a);
+
+    // Fill the queue (limit 1) with job B.
+    let b = jdb
+        .enqueue_job_with_limit(&sample_job_input(&cat_a_path, None), 1)
+        .unwrap();
+    assert_eq!(jdb.count_queued_jobs(&cat_a, "host-win").unwrap(), 1);
+
+    // Requeueing A while full must return Ok(false) and keep A in Paused(Preempted).
+    assert!(!jdb.requeue_preempted_job(&a.job_id, 1).unwrap());
+    assert_eq!(jdb.count_queued_jobs(&cat_a, "host-win").unwrap(), 1);
+    let a_still_paused = jdb.get_job(&a.job_id).unwrap().unwrap();
+    assert_eq!(a_still_paused.state, JobState::Paused);
+    assert_eq!(a_still_paused.pause_reason, Some(PauseReason::Preempted));
+
+    // Cancelling B frees the slot; requeueing A now succeeds.
+    jdb.request_control(&b.job_id, ControlRequest::Cancel, None)
+        .unwrap();
+    assert!(jdb.requeue_preempted_job(&a.job_id, 1).unwrap());
+    assert_eq!(jdb.count_queued_jobs(&cat_a, "host-win").unwrap(), 1);
+    let a_queued = jdb.get_job(&a.job_id).unwrap().unwrap();
+    assert_eq!(a_queued.state, JobState::Queued);
 }

@@ -1372,21 +1372,33 @@ impl JobsDatabase {
         Ok(out)
     }
 
-    /// Re-queue a job that is strictly in `Paused` state with `pause_reason = 'preempted'`.
+    /// Re-queue a job that is strictly in `Paused` state with `pause_reason = 'preempted'`,
+    /// atomically enforcing `max_queued_jobs` within the job's `(catalog_path, host_id)` scope.
     ///
+    /// Returns `Ok(true)` when the job transitioned back to `Queued`, or `Ok(false)` when the
+    /// queue is currently full (leaving the job in `Paused(Preempted)`).
     /// Fail Closed: refuses `Paused(User)` and any non-paused state so user-requested pauses are
     /// never auto-resumed by the scheduler.
-    pub fn requeue_preempted_job(&self, job_id: &str) -> DbResult<()> {
+    pub fn requeue_preempted_job(
+        &self,
+        job_id: &str,
+        max_queued_jobs: usize,
+    ) -> DbResult<bool> {
+        if max_queued_jobs == 0 {
+            return Err(DbError::InvalidInput(
+                "max_queued_jobs must be >= 1".into(),
+            ));
+        }
         let now = now_utc_ns()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let row: Option<(String, Option<String>)> = tx
+        let row: Option<(String, String, String, Option<String>)> = tx
             .query_row(
-                "SELECT state, pause_reason FROM jobs WHERE job_id = ?1",
+                "SELECT catalog_path, host_id, state, pause_reason FROM jobs WHERE job_id = ?1",
                 params![job_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((state_raw, pause_raw)) = row else {
+        let Some((catalog_path, host_id, state_raw, pause_raw)) = row else {
             return Err(DbError::InvalidInput(format!("unknown job_id '{job_id}'")));
         };
         let state = JobState::parse(&state_raw)?;
@@ -1401,6 +1413,15 @@ impl JobsDatabase {
                 pause_reason.map(PauseReason::as_str)
             )));
         }
+        let queued_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM jobs
+             WHERE catalog_path = ?1 AND host_id = ?2 AND state = 'queued'",
+            params![catalog_path, host_id],
+            |r| r.get(0),
+        )?;
+        if queued_count.max(0) as usize >= max_queued_jobs {
+            return Ok(false);
+        }
         Self::apply_state_transition_in_tx(
             &tx,
             job_id,
@@ -1411,7 +1432,7 @@ impl JobsDatabase {
             now,
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Purge old `Completed` / `Cancelled` jobs older than `older_than_ns`, always retaining

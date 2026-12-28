@@ -149,11 +149,13 @@ pub fn resources_conflict(a: &[SchedulerResource], b: &[SchedulerResource]) -> b
 /// Guarantees:
 /// - Dispatches strictly in `(priority DESC, created_at ASC, job_id ASC)` order.
 /// - Respects `max_concurrent_jobs` (clamped to `>= 1`).
-/// - Prevents lower-priority queued jobs from bypassing a higher-priority waiting job on
-///   conflicting resources (priority inversion / starvation guard).
+/// - Prevents starvation / priority inversion via transitive resource reservations across both
+///   higher-priority and earlier same-priority waiting jobs.
+/// - Accounts for draining / already-preempted slots so waiting jobs never preempt more workers
+///   than can actually run concurrently after preemption finishes.
 /// - Preempts only non-draining active jobs with strictly lower priority and `preemptible == true`.
 /// - Re-queues `Paused(Preempted)` jobs only when they do not conflict with active/dispatched jobs
-///   or higher-priority queued jobs waiting to start.
+///   or waiting jobs of equal or higher priority.
 pub fn evaluate_schedule(
     cfg: &SchedulerConfig,
     active: &[ScheduledJobView],
@@ -173,14 +175,20 @@ pub fn evaluate_schedule(
 
     let active_ids: BTreeSet<&str> = active.iter().map(|j| j.job_id.as_str()).collect();
     let mut simulated_active: Vec<&ScheduledJobView> = active.iter().collect();
-    let mut reserved_by_higher_queued: Vec<&ScheduledJobView> = Vec::new();
+    let mut reserved_waiting: Vec<&ScheduledJobView> = Vec::new();
     let mut preempt_set: BTreeSet<String> = BTreeSet::new();
+    let mut draining_or_preempted: usize = active.iter().filter(|a| a.is_draining).count();
+    let mut future_reserved_slots: usize = 0;
 
     for q in sorted_queued {
-        let blocked_by_higher = reserved_by_higher_queued
+        // Reserve transitively against ALL earlier waiting jobs (both higher priority and earlier
+        // same-priority FIFO jobs) so readers cannot starve writers and blocked mid-priority jobs
+        // still reserve their resources against lower-priority jobs.
+        let blocked_by_earlier_waiter = reserved_waiting
             .iter()
-            .any(|h| h.priority > q.priority && resources_conflict(&h.resources, &q.resources));
-        if blocked_by_higher {
+            .any(|w| resources_conflict(&w.resources, &q.resources));
+        if blocked_by_earlier_waiter {
+            reserved_waiting.push(q);
             continue;
         }
 
@@ -195,27 +203,37 @@ pub fn evaluate_schedule(
                 decision.dispatch_job_ids.push(q.job_id.clone());
                 simulated_active.push(q);
             } else {
-                // At concurrency cap: if a lower-priority preemptible active job exists,
-                // preempt the lowest-priority (newest on tie) victim to make room.
-                let victim = active
-                    .iter()
-                    .filter(|a| {
-                        !a.is_draining
-                            && a.preemptible
-                            && a.priority < q.priority
-                            && !preempt_set.contains(&a.job_id)
-                    })
-                    .min_by(|a, b| {
-                        a.priority
-                            .cmp(&b.priority)
-                            .then_with(|| b.created_at.cmp(&a.created_at))
-                            .then_with(|| b.job_id.cmp(&a.job_id))
-                    });
-                if let Some(v) = victim {
-                    preempt_set.insert(v.job_id.clone());
-                    decision.preempt_job_ids.push(v.job_id.clone());
+                // At concurrency cap: account for draining / already-preempted slots before
+                // asking another active worker to stop.
+                let future_live_slots = simulated_active
+                    .len()
+                    .saturating_sub(draining_or_preempted)
+                    + future_reserved_slots;
+                if future_live_slots < max_concurrent {
+                    future_reserved_slots += 1;
+                } else {
+                    let victim = active
+                        .iter()
+                        .filter(|a| {
+                            !a.is_draining
+                                && a.preemptible
+                                && a.priority < q.priority
+                                && !preempt_set.contains(&a.job_id)
+                        })
+                        .min_by(|a, b| {
+                            a.priority
+                                .cmp(&b.priority)
+                                .then_with(|| b.created_at.cmp(&a.created_at))
+                                .then_with(|| b.job_id.cmp(&a.job_id))
+                        });
+                    if let Some(v) = victim {
+                        preempt_set.insert(v.job_id.clone());
+                        decision.preempt_job_ids.push(v.job_id.clone());
+                        draining_or_preempted += 1;
+                        future_reserved_slots += 1;
+                    }
                 }
-                reserved_by_higher_queued.push(q);
+                reserved_waiting.push(q);
             }
         } else {
             let can_preempt_all = conflicts.iter().all(|a| {
@@ -225,10 +243,12 @@ pub fn evaluate_schedule(
                 for a in conflicts {
                     if !a.is_draining && preempt_set.insert(a.job_id.clone()) {
                         decision.preempt_job_ids.push(a.job_id.clone());
+                        draining_or_preempted += 1;
                     }
                 }
+                future_reserved_slots += 1;
             }
-            reserved_by_higher_queued.push(q);
+            reserved_waiting.push(q);
         }
     }
 
@@ -247,10 +267,10 @@ pub fn evaluate_schedule(
         if conflicts_active {
             continue;
         }
-        let conflicts_higher_queued = reserved_by_higher_queued
+        let conflicts_waiter = reserved_waiting
             .iter()
-            .any(|h| h.priority > p.priority && resources_conflict(&p.resources, &h.resources));
-        if conflicts_higher_queued {
+            .any(|w| w.priority >= p.priority && resources_conflict(&p.resources, &w.resources));
+        if conflicts_waiter {
             continue;
         }
         decision.requeue_preempted_job_ids.push(p.job_id.clone());
