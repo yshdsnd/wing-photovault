@@ -90,7 +90,7 @@ fn verify_on_hdd_and_import_on_nvme_run_concurrently() {
     let active = vec![job("verify-1", "verify", SchedulerPriority::Low, 1, verify_res)];
     let queued = vec![job("import-1", "import", SchedulerPriority::High, 2, import_res)];
 
-    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active, &queued, &[]);
+    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() }, &active, &queued, &[]);
     assert_eq!(decision.dispatch_job_ids, vec!["import-1"]);
     assert!(decision.preempt_job_ids.is_empty());
 }
@@ -115,7 +115,7 @@ fn different_storages_sharing_hdd_io_group_are_serialized() {
     assert!(resources_conflict(&r1, &r2));
 
     let decision = evaluate_schedule(
-        &SchedulerConfig { max_concurrent_jobs: 2 },
+        &SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() },
         &[job("v1", "verify", SchedulerPriority::Low, 1, r1)],
         &[job("v2", "verify", SchedulerPriority::Low, 2, r2)],
         &[],
@@ -147,7 +147,7 @@ fn ssd_shared_reads_do_not_conflict_on_io_group() {
 #[test]
 fn priority_ordering_and_fifo_tie_break() {
     let decision = evaluate_schedule(
-        &SchedulerConfig { max_concurrent_jobs: 4 },
+        &SchedulerConfig { max_concurrent_jobs: 4, ..Default::default() },
         &[],
         &[
             job("low-1", "scan", SchedulerPriority::Low, 1, vec![]),
@@ -180,14 +180,14 @@ fn high_priority_preempts_conflicting_low_and_blocks_priority_inversion() {
         job("scan-normal", "scan", SchedulerPriority::Normal, 3, hdd_shared),
     ];
 
-    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active, &queued, &[]);
+    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() }, &active, &queued, &[]);
     assert!(decision.dispatch_job_ids.is_empty());
     assert_eq!(decision.preempt_job_ids, vec!["verify-low"]);
 
     // Already-draining job must not emit duplicate preemption request.
     let mut draining = active.clone();
     draining[0].is_draining = true;
-    let d2 = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &draining, &queued, &[]);
+    let d2 = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() }, &draining, &queued, &[]);
     assert!(d2.preempt_job_ids.is_empty());
 }
 
@@ -197,7 +197,7 @@ fn non_preemptible_active_job_is_never_preempted() {
     let active = vec![job("move-normal", "move", SchedulerPriority::Normal, 1, hdd_excl.clone())];
     let queued = vec![job("import-high", "import", SchedulerPriority::High, 2, hdd_excl)];
 
-    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active, &queued, &[]);
+    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() }, &active, &queued, &[]);
     assert!(decision.dispatch_job_ids.is_empty());
     assert!(decision.preempt_job_ids.is_empty());
 }
@@ -228,7 +228,7 @@ fn max_concurrent_cap_preempts_lowest_priority_preemptible_victim() {
         vec![res(SchedulerResourceKind::Storage, "s3", LockMode::Exclusive)],
     )];
 
-    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active, &queued, &[]);
+    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() }, &active, &queued, &[]);
     assert!(decision.dispatch_job_ids.is_empty());
     // Tie on Low priority picks newest created_at (verify-low-new).
     assert_eq!(decision.preempt_job_ids, vec!["verify-low-new"]);
@@ -242,7 +242,7 @@ fn paused_preempted_requeues_only_when_no_conflict_with_active_or_higher_queued(
 
     // Held while High job is active on hdd1.
     let d_active = evaluate_schedule(
-        &SchedulerConfig { max_concurrent_jobs: 2 },
+        &SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() },
         &[job("import-high", "import", SchedulerPriority::High, 2, hdd_excl.clone())],
         &[],
         &paused,
@@ -251,7 +251,7 @@ fn paused_preempted_requeues_only_when_no_conflict_with_active_or_higher_queued(
 
     // Held while High job is waiting on hdd1 (e.g. blocked behind non-preemptible or cap).
     let d_queued = evaluate_schedule(
-        &SchedulerConfig { max_concurrent_jobs: 1 },
+        &SchedulerConfig { max_concurrent_jobs: 1, ..Default::default() },
         &[job("move-other", "move", SchedulerPriority::Normal, 1, vec![])],
         &[job("import-high", "import", SchedulerPriority::High, 2, hdd_excl)],
         &paused,
@@ -259,7 +259,7 @@ fn paused_preempted_requeues_only_when_no_conflict_with_active_or_higher_queued(
     assert!(d_queued.requeue_preempted_job_ids.is_empty());
 
     // Requeued once conflicting High job is gone.
-    let d_clear = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &[], &[], &paused);
+    let d_clear = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() }, &[], &[], &paused);
     assert_eq!(d_clear.requeue_preempted_job_ids, vec!["verify-paused"]);
 }
 
@@ -289,14 +289,14 @@ fn draining_active_slot_prevents_preempting_second_worker_for_one_high_job() {
         vec![res(SchedulerResourceKind::Storage, "s3", LockMode::Exclusive)],
     )];
 
-    let d1 = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active_1, &queued, &[]);
+    let d1 = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() }, &active_1, &queued, &[]);
     assert!(d1.dispatch_job_ids.is_empty());
     assert_eq!(d1.preempt_job_ids, vec!["low-b"]);
 
     // On the next tick while low-b is still draining, low-a must NOT be preempted.
     let mut active_2 = active_1;
     active_2[1].is_draining = true;
-    let d2 = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active_2, &queued, &[]);
+    let d2 = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() }, &active_2, &queued, &[]);
     assert!(d2.dispatch_job_ids.is_empty());
     assert!(d2.preempt_job_ids.is_empty());
 }
@@ -336,7 +336,7 @@ fn mutually_conflicting_high_jobs_preempt_only_one_slot() {
         ),
     ];
 
-    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active, &queued, &[]);
+    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() }, &active, &queued, &[]);
     assert!(decision.dispatch_job_ids.is_empty());
     assert_eq!(
         decision.preempt_job_ids,
@@ -356,7 +356,7 @@ fn same_priority_later_shared_reader_cannot_starve_earlier_exclusive_writer() {
         job("reader-2", "verify", SchedulerPriority::Normal, 3, ssd_shared),
     ];
 
-    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2 }, &active, &queued, &[]);
+    let decision = evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 2, ..Default::default() }, &active, &queued, &[]);
     assert!(
         decision.dispatch_job_ids.is_empty(),
         "later same-priority reader must not bypass earlier conflicting writer"
@@ -378,7 +378,7 @@ fn transitive_reservation_blocks_low_priority_dispatch_and_requeue() {
     let paused = vec![job("paused-low-z", "verify", SchedulerPriority::Low, 0, vec![z])];
 
     let decision =
-        evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 4 }, &active, &queued, &paused);
+        evaluate_schedule(&SchedulerConfig { max_concurrent_jobs: 4, ..Default::default() }, &active, &queued, &paused);
     assert!(
         decision.dispatch_job_ids.is_empty(),
         "low-z must not bypass normal-yz which is transitively blocked by high-xy"
@@ -387,4 +387,45 @@ fn transitive_reservation_blocks_low_priority_dispatch_and_requeue() {
         decision.requeue_preempted_job_ids.is_empty(),
         "paused-low-z must not auto-requeue while normal-yz transitively reserves z"
     );
+}
+
+#[test]
+fn preempted_higher_priority_job_is_requeued_before_lower_priority_queued_job() {
+    let x = res(SchedulerResourceKind::Storage, "x", LockMode::Exclusive);
+    let paused = vec![job("backup-normal", "backup", SchedulerPriority::Normal, 1, vec![x.clone()])];
+    let queued = vec![job("scan-low", "scan", SchedulerPriority::Low, 3, vec![x])];
+    let cfg = SchedulerConfig {
+        max_concurrent_jobs: 2,
+        max_queued_jobs: 10,
+    };
+
+    // Tick 1: backup-normal must be requeued and reserve X so scan-low cannot jump ahead.
+    let d1 = evaluate_schedule(&cfg, &[], &queued, &paused);
+    assert_eq!(d1.requeue_preempted_job_ids, vec!["backup-normal"]);
+    assert!(
+        d1.dispatch_job_ids.is_empty(),
+        "low-priority scan must not dispatch ahead of higher-priority preempted backup"
+    );
+
+    // Tick 2: once backup-normal is back in queued, it dispatches first.
+    let mut queued_after = paused;
+    queued_after.extend(queued);
+    let d2 = evaluate_schedule(&cfg, &[], &queued_after, &[]);
+    assert_eq!(d2.dispatch_job_ids, vec!["backup-normal"]);
+}
+
+#[test]
+fn full_queue_does_not_deadlock_queued_job_behind_paused_preempted() {
+    let x = res(SchedulerResourceKind::Storage, "x", LockMode::Exclusive);
+    let paused = vec![job("backup-normal", "backup", SchedulerPriority::Normal, 1, vec![x.clone()])];
+    let queued = vec![job("scan-low", "scan", SchedulerPriority::Low, 3, vec![x])];
+    let cfg = SchedulerConfig {
+        max_concurrent_jobs: 2,
+        max_queued_jobs: 1,
+    };
+
+    // Queue is already full (1/1): backup-normal cannot be requeued now, so it must not block scan-low.
+    let d = evaluate_schedule(&cfg, &[], &queued, &paused);
+    assert!(d.requeue_preempted_job_ids.is_empty());
+    assert_eq!(d.dispatch_job_ids, vec!["scan-low"]);
 }

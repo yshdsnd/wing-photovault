@@ -53,12 +53,14 @@ pub struct ScheduledJobView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerConfig {
     pub max_concurrent_jobs: usize,
+    pub max_queued_jobs: usize,
 }
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
             max_concurrent_jobs: 2,
+            max_queued_jobs: 10,
         }
     }
 }
@@ -147,26 +149,41 @@ pub fn resources_conflict(a: &[SchedulerResource], b: &[SchedulerResource]) -> b
 /// Evaluate one scheduling tick across currently active, queued, and `Paused(Preempted)` jobs.
 ///
 /// Guarantees:
-/// - Dispatches strictly in `(priority DESC, created_at ASC, job_id ASC)` order.
+/// - Dispatches strictly in `(priority DESC, created_at ASC, job_id ASC)` order across both
+///   `Queued` and eligible `Paused(Preempted)` jobs (respecting `max_queued_jobs` headroom so a
+///   full queue never deadlocks waiting jobs).
 /// - Respects `max_concurrent_jobs` (clamped to `>= 1`).
 /// - Prevents starvation / priority inversion via transitive resource reservations across both
-///   higher-priority and earlier same-priority waiting jobs.
+///   higher-priority and earlier same-priority waiting jobs (including newly requeued jobs).
 /// - Accounts for draining / already-preempted slots so waiting jobs never preempt more workers
 ///   than can actually run concurrently after preemption finishes.
 /// - Preempts only non-draining active jobs with strictly lower priority and `preemptible == true`.
-/// - Re-queues `Paused(Preempted)` jobs only when they do not conflict with active/dispatched jobs
-///   or waiting jobs of equal or higher priority.
 pub fn evaluate_schedule(
     cfg: &SchedulerConfig,
     active: &[ScheduledJobView],
     queued: &[ScheduledJobView],
     paused_preempted: &[ScheduledJobView],
 ) -> SchedulerDecision {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CandidateKind {
+        Queued,
+        PausedPreempted,
+    }
+
     let max_concurrent = cfg.max_concurrent_jobs.max(1);
+    let max_queued = cfg.max_queued_jobs.max(1);
+    let mut remaining_requeue_slots = max_queued.saturating_sub(queued.len());
     let mut decision = SchedulerDecision::default();
 
-    let mut sorted_queued: Vec<&ScheduledJobView> = queued.iter().collect();
-    sorted_queued.sort_by(|a, b| {
+    let mut candidates: Vec<(CandidateKind, &ScheduledJobView)> =
+        Vec::with_capacity(queued.len() + paused_preempted.len());
+    for q in queued {
+        candidates.push((CandidateKind::Queued, q));
+    }
+    for p in paused_preempted {
+        candidates.push((CandidateKind::PausedPreempted, p));
+    }
+    candidates.sort_by(|(_, a), (_, b)| {
         b.priority
             .cmp(&a.priority)
             .then_with(|| a.created_at.cmp(&b.created_at))
@@ -180,7 +197,32 @@ pub fn evaluate_schedule(
     let mut draining_or_preempted: usize = active.iter().filter(|a| a.is_draining).count();
     let mut future_reserved_slots: usize = 0;
 
-    for q in sorted_queued {
+    for (kind, q) in candidates {
+        if kind == CandidateKind::PausedPreempted {
+            // Avoid deadlocking queued jobs when no queue headroom exists for re-queueing.
+            if remaining_requeue_slots == 0 {
+                continue;
+            }
+            let conflicts_active = simulated_active
+                .iter()
+                .any(|a| resources_conflict(&q.resources, &a.resources));
+            if conflicts_active {
+                continue;
+            }
+            let conflicts_waiter = reserved_waiting
+                .iter()
+                .any(|w| resources_conflict(&q.resources, &w.resources));
+            if conflicts_waiter {
+                continue;
+            }
+            decision.requeue_preempted_job_ids.push(q.job_id.clone());
+            remaining_requeue_slots -= 1;
+            // Reserve the resources of the newly requeued job so lower-priority or later
+            // same-priority queued jobs cannot bypass it in the same tick.
+            reserved_waiting.push(q);
+            continue;
+        }
+
         // Reserve transitively against ALL earlier waiting jobs (both higher priority and earlier
         // same-priority FIFO jobs) so readers cannot starve writers and blocked mid-priority jobs
         // still reserve their resources against lower-priority jobs.
@@ -250,30 +292,6 @@ pub fn evaluate_schedule(
             }
             reserved_waiting.push(q);
         }
-    }
-
-    let mut sorted_paused: Vec<&ScheduledJobView> = paused_preempted.iter().collect();
-    sorted_paused.sort_by(|a, b| {
-        b.priority
-            .cmp(&a.priority)
-            .then_with(|| a.created_at.cmp(&b.created_at))
-            .then_with(|| a.job_id.cmp(&b.job_id))
-    });
-
-    for p in sorted_paused {
-        let conflicts_active = simulated_active
-            .iter()
-            .any(|a| resources_conflict(&p.resources, &a.resources));
-        if conflicts_active {
-            continue;
-        }
-        let conflicts_waiter = reserved_waiting
-            .iter()
-            .any(|w| w.priority >= p.priority && resources_conflict(&p.resources, &w.resources));
-        if conflicts_waiter {
-            continue;
-        }
-        decision.requeue_preempted_job_ids.push(p.job_id.clone());
     }
 
     decision
