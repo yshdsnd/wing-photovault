@@ -18,6 +18,7 @@ fn seed_storage(db: &Database, id: &str) -> i64 {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage_config(&cfg, false).unwrap()

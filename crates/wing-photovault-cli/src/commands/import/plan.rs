@@ -86,6 +86,7 @@ pub(super) fn discover_ingest_files(
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: Vec::new(),
     };
     let allowed_exts = cfg.normalized_extensions();

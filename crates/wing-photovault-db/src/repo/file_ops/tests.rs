@@ -107,6 +107,7 @@ fn safe_cleanup_owned_tmp_verifies_mount_and_identity() {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage_config(&cfg, false).unwrap();

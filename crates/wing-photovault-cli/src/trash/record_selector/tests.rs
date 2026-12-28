@@ -34,6 +34,7 @@ fn seed_db_with_records() -> (tempfile::TempDir, Database, i64, i64) {
         volume_id: None,
         priority: Some(100),
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&cfg, "h1", StorageStatus::Online).unwrap();

@@ -18,15 +18,31 @@
 
 | ID | 工程 | 主な内容 | 優先度 |
 |---|---|---|---|
-| **6-0** | アーキテクチャ設計（ADR） | 常駐モデル（CLI デタッチ vs 常駐マネージャー＋CLI ワーカー）、ジョブ台帳の DB 配置（専用 DB 分離 vs Schema v12 昇格）、通信方式（CLI+JSON → ローカル IPC への段階進化）、状態遷移、リソース管理モデルを確定する | 最優先 |
-| **6-1** | ジョブ台帳＆構造化進捗 | `jobs` 台帳と `wingpv jobs`（一覧・進捗・速度・ETA・`--format json`・`--follow`）、CLI 共通の構造化進捗イベント、同一ストレージ競合の Fail-Closed ガードを実装。フォアグラウンド実行も台帳へ記録し外部から監視可能にする | 高 |
-| **6-2** | 実行・リソース管理 | ワーカー実行、キュー上限（`[performance].max_queued_jobs`）、優先度、物理デバイス・読み書き・DB 更新を考慮したリソース調停を実装する | 高 |
+| **6-0** | アーキテクチャ設計（ADR） | **完了**（[ADR 0013](adr/0013-phase6-job-architecture.md)、PR #188）。常駐モデル、専用 `jobs.db` 分離、通信方式の段階進化、状態遷移、Safety Lock / Resource Scheduler 分離を定義 | 完了 |
+| **6-1** | ジョブ台帳＆構造化進捗 | **完了**（6-1a〜6-1c、PR #189〜#191）。`jobs.db`、Safety Lock、`wingpv jobs`、構造化進捗イベント、フォアグラウンド CLI への `JobSession`・協調制御統合を実装 | 完了 |
+| **6-2** | 実行・リソース管理 | ワーカー実行、キュー上限（`[jobs].max_queued_jobs`）、同時実行上限（`[jobs].max_concurrent_jobs`）、優先度、物理デバイス / `[[storages]].io_group` 読み書き調停、常駐マネージャー＋ローカル IPC を段階実装する | 高 |
 | **6-3** | バックグラウンド実行 | `-b` / `--background`、`-f` / `--foreground`、`[jobs].default_background`、起動時のカード抜去注意メッセージを実装する | 高 |
 | **6-4** | Mini UI・常駐監視 | `wingpv-mini-ui` を拡張し（UI/Core 分離原則を維持、`--mini-ui-protocol` を更新）、実行中／待機中／完了ジョブのプログレスバー・速度・ETA・安全な協調制御（`child.kill()` からの移行）、タスクトレイ常駐バッジ、完了・失敗時の OS 標準通知（ヘッドレス自動スキップ）、二重起動防止を実装する | 高 |
 | **6-5** | 中断・復旧・再開 | ファイル／バッチ境界での安全な `pause` / `resume` / `cancel`（既存の `PauseGate` を横展開）と、OS ログオン時スタートアップ連携 `wingpv jobs --resume-interrupted` を実装。PID 再利用検知・設定/カタログ/ストレージ識別子の再検査・`journal_history` / `journal_pending` 回復・`mount_probe` オンライン確認後の冪等再開を `scan`/`verify` → `backup` → `move`/`import` の順で段階対応する（カード取り込み系は `manual`、オフラインは `Blocked` 保留の Fail Closed） | 高 |
 | **6-6** | 定期実行・時間バジェット・割り込み | 定期実行ポリシー（`scan` / `verify` / `backup` / DB バックアップ / 期限確認）、時間バジェット（`--max-duration` で日次 `verify` を少しずつ消化、`scan` 打ち切り時は `missing` 判定をスキップ）、電源連動（`--ac-power-only`）、スリープ復帰後の自動レジューム、長時間 `verify` / `scan` への `import` / `backup` 協調的割り込み一時停止＆自動再開を実装する | 中 |
 | **6-7** | NAS ローカルスキャン SSH キック | SMB ボトルネックを避け、SSH 経由で NAS ローカルの `wingpv` / `wingpv-agent` を起動〜自動 `manifest import` 連携。`wingpv-agent` への構造化進捗出力追加、公開鍵認証・ホスト鍵検証（`StrictHostKeyChecking=yes` / `BatchMode=yes`）・最小権限・コマンドインジェクション対策を必須とする | 中 |
 | **6-8** | 統合試験・性能評価 | ストレージ切断・プロセス強制終了の障害注入、競合試験、実データ性能確認、Phase 7 接続要件（検索応答維持・GUI 終了後もジョブ継続）を検証する | 高 |
+
+### 6-1 / 6-2 詳細分割
+
+#### 6-1（完了）
+| ID | 状態 | 主な内容 |
+|---|---|---|
+| **6-1a** | 完了（PR #189） | OS Safety Lock（`SafetyLockDir`）、専用ジョブ台帳（`jobs.db`）、`catalog_meta.catalog_id` |
+| **6-1b** | 完了（PR #190） | 構造化進捗イベント（`JobEvent`）、`[jobs]` 設定、`wingpv jobs` CLI |
+| **6-1c** | 完了（PR #191） | フォアグラウンド CLI（`scan` / `verify` / `backup` / `move` / `archive-evict` / `import` / `db restore`）への `JobSession`・協調制御・競合テスト統合 |
+
+#### 6-2（実行・リソース管理 — 段階実装）
+| ID | 状態 | 主な内容 |
+|---|---|---|
+| **6-2a** | 実装中（PR #192） | `[jobs].max_concurrent_jobs`・`[[storages]].io_group` 設定拡張、純粋リソーススケジューラ（優先度・デバイス / `io_group` 調停・協調プリエンプション・`Paused(Preempted)` 自動再キュー判定）、キュー上限・再キュー台帳 API |
+| **6-2b** | 次工程 | 既存 `Queued` ジョブをワーカーが引き継ぐ採用実行（`--job-id`）、キュー実行ディスパッチャ（ワーカー起動時の事前再検証・`Paused(Preempted)` 再キュー実行・`max_queued_jobs` / `max_concurrent_jobs` 適用）、実プロセスによる並行・プリエンプション統合試験 |
+| **6-2c** | 予定 | 常駐ジョブマネージャー（`wingpvd` / `wingpv daemon`）、二重起動防止、アイドル時低負荷待機、ローカル IPC（Windows Named Pipe / Unix Domain Socket、現ユーザー限定 ACL、スナップショット＋差分購読） |
 
 ### 完了条件案（目標）
 

@@ -25,6 +25,7 @@ fn mk_storage(
         volume_id: volume_id.map(str::to_string),
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     }
 }

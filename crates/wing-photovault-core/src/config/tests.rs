@@ -26,6 +26,7 @@ fn rejects_external_backup_with_managed_access_mode() {
             volume_id: None,
             priority: None,
             io_workers: None,
+            io_group: None,
             exclude_paths: vec![],
         }],
     };
@@ -48,6 +49,7 @@ fn enforces_read_only_and_backup_invariants() {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     assert!(!ext.allows_mutation());
@@ -67,6 +69,7 @@ fn enforces_read_only_and_backup_invariants() {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     assert!(managed_backup.allows_mutation());
@@ -131,6 +134,7 @@ fn per_storage_io_workers_override_and_validation_works() {
         volume_id: None,
         priority: None,
         io_workers: Some(6),
+        io_group: None,
         exclude_paths: vec![],
     };
     let saturn = StorageConfig {
@@ -147,6 +151,7 @@ fn per_storage_io_workers_override_and_validation_works() {
         volume_id: None,
         priority: None,
         io_workers: Some(1),
+        io_group: None,
         exclude_paths: vec![],
     };
     let default_nas = StorageConfig {
@@ -163,6 +168,7 @@ fn per_storage_io_workers_override_and_validation_works() {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     assert_eq!(perf.workers_for_storage(&eagle), 6);
@@ -196,4 +202,48 @@ fn rejects_overflowing_jobs_retention_days() {
         ..Default::default()
     };
     assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn validates_jobs_queue_and_concurrency_limits_and_effective_io_group() {
+    let cfg_zero_conc = Config {
+        jobs: JobsConfig {
+            max_concurrent_jobs: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(cfg_zero_conc.validate().is_err());
+
+    let cfg_zero_queue = Config {
+        jobs: JobsConfig {
+            max_queued_jobs: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(cfg_zero_queue.validate().is_err());
+
+    let mut st = StorageConfig {
+        id: "hdd_part1".into(),
+        root: PathBuf::from("/mnt/hdd1"),
+        media: MediaType::Hdd,
+        tier: StorageTier::Archive,
+        access_mode: AccessMode::Managed,
+        backup_mode: BackupMode::None,
+        failure_domain: None,
+        backup_domain: None,
+        sealed: false,
+        min_free_gb: None,
+        volume_id: None,
+        priority: None,
+        io_workers: None,
+        io_group: None,
+        exclude_paths: vec![],
+    };
+    assert_eq!(st.effective_io_group(), "hdd_part1");
+    st.io_group = Some("   ".into());
+    assert_eq!(st.effective_io_group(), "hdd_part1");
+    st.io_group = Some("  hdd-disk-a ".into());
+    assert_eq!(st.effective_io_group(), "hdd-disk-a");
 }

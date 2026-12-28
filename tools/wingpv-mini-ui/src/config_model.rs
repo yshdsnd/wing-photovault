@@ -195,6 +195,7 @@ impl StorageDraft {
             volume_id,
             priority,
             io_workers,
+            io_group: None,
             exclude_paths,
         }
     }

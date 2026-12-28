@@ -469,6 +469,7 @@ fn check_report_and_default_import_target_work() {
                 volume_id: None,
                 priority: Some(65),
                 io_workers: None,
+                io_group: None,
                 exclude_paths: vec![],
             },
             StorageConfig {
@@ -485,6 +486,7 @@ fn check_report_and_default_import_target_work() {
                 volume_id: None,
                 priority: Some(110),
                 io_workers: None,
+                io_group: None,
                 exclude_paths: vec![],
             },
             StorageConfig {
@@ -501,6 +503,7 @@ fn check_report_and_default_import_target_work() {
                 volume_id: None,
                 priority: Some(20),
                 io_workers: Some(4),
+                io_group: None,
                 exclude_paths: vec![],
             },
         ],
@@ -653,6 +656,7 @@ fn recover_holds_unverified_entries_and_preserves_unowned_tmp() {
                 volume_id: None,
                 priority: None,
                 io_workers: None,
+                io_group: None,
                 exclude_paths: vec![],
             },
             StorageConfig {
@@ -669,6 +673,7 @@ fn recover_holds_unverified_entries_and_preserves_unowned_tmp() {
                 volume_id: None,
                 priority: None,
                 io_workers: None,
+                io_group: None,
                 exclude_paths: vec![],
             },
         ],
@@ -989,6 +994,7 @@ fn db_backup_mirror_and_restore_work_with_read_only_protection() {
                 volume_id: None,
                 priority: None,
                 io_workers: None,
+                io_group: None,
                 exclude_paths: vec![],
             },
             StorageConfig {
@@ -1005,6 +1011,7 @@ fn db_backup_mirror_and_restore_work_with_read_only_protection() {
                 volume_id: None,
                 priority: None,
                 io_workers: None,
+                io_group: None,
                 exclude_paths: vec![],
             },
         ],
@@ -2085,6 +2092,7 @@ fn cli_v2_target_parser_and_subcommand_inference_work() {
             volume_id: None,
             priority: Some(20),
             io_workers: None,
+            io_group: None,
             exclude_paths: vec![],
         },
         StorageConfig {
@@ -2101,6 +2109,7 @@ fn cli_v2_target_parser_and_subcommand_inference_work() {
             volume_id: None,
             priority: Some(10),
             io_workers: None,
+            io_group: None,
             exclude_paths: vec![],
         },
     ];

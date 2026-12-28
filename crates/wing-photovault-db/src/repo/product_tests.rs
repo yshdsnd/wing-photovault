@@ -71,6 +71,7 @@ fn path_wildcards_and_regex_work_consistently_across_sql_and_rust() {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&st, "h1", StorageStatus::Online).unwrap();
@@ -189,6 +190,7 @@ fn links_retouched_jpegs_safely_with_fail_closed_guards() {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     let nas = StorageConfig {
@@ -205,6 +207,7 @@ fn links_retouched_jpegs_safely_with_fail_closed_guards() {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&hot, "h1", StorageStatus::Online)
@@ -619,6 +622,7 @@ fn links_lightroom_enhanced_dng_derivatives_and_preserves_native_dng() {
         min_free_gb: None,
         volume_id: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&hot, "h1", StorageStatus::Online)
@@ -799,6 +803,7 @@ fn computes_yearly_stats_and_chronological_gear_history_ignoring_malformed_dates
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&nas, "eagle", StorageStatus::Online)
@@ -944,6 +949,7 @@ fn find_duplicates_protects_backups_and_detects_managed_and_internal_duplicates(
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     let nas = StorageConfig {
@@ -960,6 +966,7 @@ fn find_duplicates_protects_backups_and_detects_managed_and_internal_duplicates(
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&hot, "pc", StorageStatus::Online)
@@ -1139,6 +1146,7 @@ fn focal_distribution_computes_35mm_equivalent_for_non_full_frame_cameras() {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&st, "h1", StorageStatus::Online).unwrap();
@@ -1241,6 +1249,7 @@ fn keyset_pagination_traverses_ties_and_nulls_without_duplicates_or_gaps() {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&st, "pc", StorageStatus::Online).unwrap();
@@ -1337,6 +1346,7 @@ fn find_filters_by_focal_iso_aperture_path_asset_unbacked_and_resolves_companion
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     let nas = StorageConfig {
@@ -1353,6 +1363,7 @@ fn find_filters_by_focal_iso_aperture_path_asset_unbacked_and_resolves_companion
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&hot, "pc", StorageStatus::Online)
@@ -1640,6 +1651,7 @@ fn pairing_preserves_all_files_and_contents_across_reruns() {
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     db.upsert_storage(&hot, "main-pc", StorageStatus::Online)

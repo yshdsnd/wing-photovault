@@ -756,6 +756,7 @@ volume_id = "vol-expected-001"
         volume_id: Some("vol-expected-001".into()),
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     };
     cat_db

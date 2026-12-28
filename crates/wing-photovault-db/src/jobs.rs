@@ -1249,6 +1249,192 @@ impl JobsDatabase {
         Ok(i64_to_u64(count))
     }
 
+    /// Count currently queued jobs scoped to `(catalog_path, host_id)`.
+    pub fn count_queued_jobs(&self, catalog_path: &str, host_id: &str) -> DbResult<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs
+             WHERE catalog_path = ?1 AND host_id = ?2 AND state = 'queued'",
+            params![catalog_path, host_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Atomically enforce the per-`(catalog_path, host_id)` queued job limit and insert a new
+    /// `Queued` job (with its `job_resources`) in a single `IMMEDIATE` transaction.
+    pub fn enqueue_job_with_limit(
+        &self,
+        input: &NewJobInput,
+        max_queued_jobs: usize,
+    ) -> DbResult<JobRecord> {
+        if max_queued_jobs == 0 {
+            return Err(DbError::InvalidInput(
+                "max_queued_jobs must be >= 1".into(),
+            ));
+        }
+        if input.catalog_path.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                "catalog_path must not be empty".into(),
+            ));
+        }
+        if input.host_id.trim().is_empty() {
+            return Err(DbError::InvalidInput("host_id must not be empty".into()));
+        }
+        if input.op_type.trim().is_empty() {
+            return Err(DbError::InvalidInput("op_type must not be empty".into()));
+        }
+
+        let job_id = Uuid::now_v7().to_string();
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let queued_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM jobs
+             WHERE catalog_path = ?1 AND host_id = ?2 AND state = 'queued'",
+            params![input.catalog_path, input.host_id],
+            |r| r.get(0),
+        )?;
+        if queued_count.max(0) as usize >= max_queued_jobs {
+            return Err(DbError::InvalidInput(format!(
+                "job queue is full ({queued_count}/{max_queued_jobs}); wait for queued jobs to finish or raise [jobs].max_queued_jobs"
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO jobs (
+                job_id, catalog_path, catalog_id, host_id, op_type, op_group_id,
+                args_json, state, pause_reason, control_request, priority, resume_policy,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', NULL, 'none', ?8, ?9, ?10, ?10)",
+            params![
+                job_id,
+                input.catalog_path,
+                input.catalog_id,
+                input.host_id,
+                input.op_type,
+                input.op_group_id,
+                input.args_json,
+                input.priority.as_str(),
+                input.resume_policy.as_str(),
+                now,
+            ],
+        )?;
+        {
+            let mut ins_res = tx.prepare_cached(
+                "INSERT INTO job_resources (job_id, resource_kind, resource_id, lock_mode)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(job_id, resource_kind, resource_id) DO UPDATE SET
+                     lock_mode = CASE
+                         WHEN excluded.lock_mode = 'exclusive' OR job_resources.lock_mode = 'exclusive'
+                         THEN 'exclusive'
+                         ELSE 'shared'
+                     END",
+            )?;
+            for r in &input.resources {
+                ins_res.execute(params![job_id, r.kind.as_str(), r.id, r.mode.as_str()])?;
+            }
+        }
+        tx.commit()?;
+        self.get_job(&job_id)?
+            .ok_or_else(|| DbError::InvalidInput(format!("created job '{job_id}' not found")))
+    }
+
+    /// Return all active, queued, and paused jobs for `(catalog_path, host_id)` in FIFO order
+    /// (`created_at ASC, job_id ASC`) with batch-loaded resources.
+    pub fn list_schedulable_jobs(
+        &self,
+        catalog_path: &str,
+        host_id: &str,
+    ) -> DbResult<Vec<JobRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT job_id, catalog_path, catalog_id, host_id, op_type, op_group_id,
+                    args_json, state, pause_reason, control_request, priority, resume_policy,
+                    phase, progress_done, progress_total, progress_unit,
+                    bytes_done, bytes_total, rate_bps, eta_secs,
+                    message, error_code, created_at, updated_at, started_at, finished_at
+             FROM jobs
+             WHERE catalog_path = ?1
+               AND host_id = ?2
+               AND state IN ('queued', 'running', 'pausing', 'cancelling', 'recovering', 'paused')
+             ORDER BY created_at ASC, job_id ASC",
+        )?;
+        let rows = stmt.query_map(params![catalog_path, host_id], map_job_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        let job_ids: Vec<String> = out.iter().map(|j| j.job_id.clone()).collect();
+        let mut res_map = load_job_resources_batch(&self.conn, &job_ids)?;
+        for job in &mut out {
+            if let Some(res) = res_map.remove(&job.job_id) {
+                job.resources = res;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Re-queue a job that is strictly in `Paused` state with `pause_reason = 'preempted'`,
+    /// atomically enforcing `max_queued_jobs` within the job's `(catalog_path, host_id)` scope.
+    ///
+    /// Returns `Ok(true)` when the job transitioned back to `Queued`, or `Ok(false)` when the
+    /// queue is currently full (leaving the job in `Paused(Preempted)`).
+    /// Fail Closed: refuses `Paused(User)` and any non-paused state so user-requested pauses are
+    /// never auto-resumed by the scheduler.
+    pub fn requeue_preempted_job(
+        &self,
+        job_id: &str,
+        max_queued_jobs: usize,
+    ) -> DbResult<bool> {
+        if max_queued_jobs == 0 {
+            return Err(DbError::InvalidInput(
+                "max_queued_jobs must be >= 1".into(),
+            ));
+        }
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT catalog_path, host_id, state, pause_reason FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((catalog_path, host_id, state_raw, pause_raw)) = row else {
+            return Err(DbError::InvalidInput(format!("unknown job_id '{job_id}'")));
+        };
+        let state = JobState::parse(&state_raw)?;
+        let pause_reason = match pause_raw {
+            Some(s) => Some(PauseReason::parse(&s)?),
+            None => None,
+        };
+        if state != JobState::Paused || pause_reason != Some(PauseReason::Preempted) {
+            return Err(DbError::InvalidInput(format!(
+                "refusing to auto-requeue job '{job_id}': expected state='paused' and pause_reason='preempted', got state='{}' pause_reason={:?}",
+                state.as_str(),
+                pause_reason.map(PauseReason::as_str)
+            )));
+        }
+        let queued_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM jobs
+             WHERE catalog_path = ?1 AND host_id = ?2 AND state = 'queued'",
+            params![catalog_path, host_id],
+            |r| r.get(0),
+        )?;
+        if queued_count.max(0) as usize >= max_queued_jobs {
+            return Ok(false);
+        }
+        Self::apply_state_transition_in_tx(
+            &tx,
+            job_id,
+            JobState::Queued,
+            None,
+            Some("re-queued after preemption"),
+            None,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Purge old `Completed` / `Cancelled` jobs older than `older_than_ns`, always retaining
     /// at least `keep_recent` most recently finished jobs within the given scope
     /// (`Some(catalog_path)` for a single catalog, or `None` for the entire ledger).

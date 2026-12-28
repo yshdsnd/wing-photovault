@@ -29,6 +29,7 @@ fn mk_storage(id: &str, root: PathBuf, tier: StorageTier, bm: BackupMode) -> Sto
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     }
 }

@@ -221,6 +221,7 @@ fn wizard_add_storage(cfg: &Config) -> Result<Option<StorageConfig>> {
         volume_id: None,
         priority: None,
         io_workers,
+        io_group: None,
         exclude_paths: vec![],
     }))
 }
@@ -252,6 +253,7 @@ fn wizard_edit_storage(cfg: &Config, idx: usize) -> Result<Option<StorageConfig>
         volume_id: orig.volume_id.clone(),
         priority: orig.priority,
         io_workers,
+        io_group: orig.io_group.clone(),
         exclude_paths: orig.exclude_paths.clone(),
     }))
 }

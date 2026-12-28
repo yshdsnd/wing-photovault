@@ -25,6 +25,7 @@ fn mk_storage(id: &str, tier: StorageTier, backup_mode: BackupMode) -> StorageCo
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     }
 }

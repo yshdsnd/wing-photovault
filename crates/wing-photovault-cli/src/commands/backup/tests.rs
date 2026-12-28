@@ -29,6 +29,7 @@ fn make_backup_storage(
         volume_id: None,
         priority,
         io_workers,
+        io_group: None,
         exclude_paths: vec![],
     }
 }

@@ -20,6 +20,7 @@ fn mk_storage(id: &str, root: &str, purpose: StoragePurpose, media: MediaType) -
         volume_id: None,
         priority: None,
         io_workers: None,
+        io_group: None,
         exclude_paths: vec![],
     }
 }
