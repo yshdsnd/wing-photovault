@@ -281,34 +281,49 @@ impl JobSession {
     }
 
     /// Finish the job as `Completed` (atomically resolving to `Cancelled` if a cancel request
-    /// raced with completion).
-    pub(crate) fn finish_completed(mut self, message: Option<&str>) {
-        self.finish_inner(JobState::Completed, None, Some(0), message, None);
+    /// raced with completion). Returns the committed final state, or `None` if finalization failed.
+    pub(crate) fn finish_completed(mut self, message: Option<&str>) -> Option<JobState> {
+        self.finish_inner(JobState::Completed, None, Some(0), message, None)
     }
 
     /// Finish the job as `Paused`, preserving the recorded `pause_reason` (default `User`) and
     /// atomically resolving to `Cancelled` if a cancel request arrived after polling `Pause`.
-    pub(crate) fn finish_paused(mut self, message: Option<&str>) {
-        self.finish_inner(JobState::Paused, None, Some(0), message, None);
+    /// Returns the committed final state, or `None` if finalization failed.
+    pub(crate) fn finish_paused(mut self, message: Option<&str>) -> Option<JobState> {
+        self.finish_inner(JobState::Paused, None, Some(0), message, None)
     }
 
-    /// Finish the job as `Cancelled`.
-    pub(crate) fn finish_cancelled(mut self, message: Option<&str>) {
-        self.finish_inner(JobState::Cancelled, None, Some(0), message, None);
+    /// Finish the job as `Cancelled`. Returns the committed final state, or `None` if failed.
+    pub(crate) fn finish_cancelled(mut self, message: Option<&str>) -> Option<JobState> {
+        self.finish_inner(JobState::Cancelled, None, Some(0), message, None)
     }
 
     /// Finish the job as `Blocked` (e.g., lock contention or missing prerequisite).
-    pub(crate) fn finish_blocked(mut self, message: Option<&str>, error_code: Option<&str>) {
-        self.finish_inner(JobState::Blocked, None, Some(1), message, error_code);
+    /// Returns the committed final state, or `None` if finalization failed.
+    pub(crate) fn finish_blocked(
+        mut self,
+        message: Option<&str>,
+        error_code: Option<&str>,
+    ) -> Option<JobState> {
+        self.finish_inner(JobState::Blocked, None, Some(1), message, error_code)
     }
 
-    /// Finish the job as `Failed`.
-    pub(crate) fn finish_failed(mut self, message: Option<&str>, error_code: Option<&str>) {
-        self.finish_inner(JobState::Failed, None, Some(1), message, error_code);
+    /// Finish the job as `Failed`. Returns the committed final state, or `None` if failed.
+    pub(crate) fn finish_failed(
+        mut self,
+        message: Option<&str>,
+        error_code: Option<&str>,
+    ) -> Option<JobState> {
+        self.finish_inner(JobState::Failed, None, Some(1), message, error_code)
     }
 
     /// Dispatch a cooperative stop control request to the corresponding terminal/paused transition.
-    pub(crate) fn finish_control(self, ctrl: ControlRequest, message: Option<&str>) {
+    /// Returns the committed final state, or `None` if finalization failed.
+    pub(crate) fn finish_control(
+        self,
+        ctrl: ControlRequest,
+        message: Option<&str>,
+    ) -> Option<JobState> {
         match ctrl {
             ControlRequest::Pause => self.finish_paused(message),
             ControlRequest::Cancel => self.finish_cancelled(message),
@@ -332,9 +347,9 @@ impl JobSession {
         exit_code: Option<i32>,
         message: Option<&str>,
         error_code: Option<&str>,
-    ) {
+    ) -> Option<JobState> {
         if self.finished {
-            return;
+            return None;
         }
         if let Some(pending) = self.pending_progress.take() {
             self.force_report_progress(pending);
@@ -348,8 +363,9 @@ impl JobSession {
             message,
             error_code,
         ) {
-            Ok(_) => {
+            Ok(effective_state) => {
                 self.finished = true;
+                Some(effective_state)
             }
             Err(err) => {
                 warn!(
@@ -358,6 +374,7 @@ impl JobSession {
                     error = %err,
                     "failed to finalize job state in jobs.db"
                 );
+                None
             }
         }
     }

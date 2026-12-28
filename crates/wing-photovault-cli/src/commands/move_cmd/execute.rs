@@ -10,7 +10,7 @@ use wing_photovault_core::copy::{safe_join_rel_path, verified_copy_file, CopySta
 use wing_photovault_core::model::{HashAlgorithm, StorageStatus, StorageTier};
 use wing_photovault_core::safety_lock::{LockMode, SafetyLockGuard};
 use wing_photovault_db::{
-    ControlRequest, JobPriority, JobProgressUpdate, JobResourceSpec, JournalEntryInput,
+    ControlRequest, JobPriority, JobProgressUpdate, JobResourceSpec, JobState, JournalEntryInput,
     JournalOpType, JournalState, ResourceKind, ResumePolicy,
 };
 
@@ -525,32 +525,45 @@ pub(crate) fn execute_move_plan(
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
-    report.stopped_by_control = stopped_by_control.is_some();
 
     // Close the SQLite catalog connection before releasing Catalog(Shared).
     drop(db);
 
-    if let Some(ctrl) = stopped_by_control {
-        job_session.finish_control(ctrl, Some("move stopped by control request"));
+    let final_state = if let Some(ctrl) = stopped_by_control {
+        job_session.finish_control(ctrl, Some("move stopped by control request"))
     } else if report.errors > 0 || report.conflicts > 0 {
         job_session.finish_failed(
             Some("move completed with errors or conflicts"),
             Some("MOVE_ERRORS"),
-        );
+        )
     } else {
-        job_session.finish_completed(None);
-    }
+        job_session.finish_completed(None)
+    };
+    // Propagate stop if either a loop poll stopped execution, a concurrent Cancel won during
+    // finalization (e.g. during refresh_summaries_with_spinner), or finalization failed.
+    report.stopped_by_control = stopped_by_control.is_some()
+        || matches!(
+            final_state,
+            None | Some(JobState::Paused | JobState::Cancelled)
+        );
     if print_report {
         print_move_report(&report, format)?;
     }
     Ok(report)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArchiveEvictOutcome {
+    pub(crate) removed: usize,
+    pub(crate) freed_bytes: u64,
+    pub(crate) stopped_by_control: bool,
+}
+
 pub(crate) fn evict_backed_archive_folder(
     cfg: &Config,
     storage: &StorageConfig,
     folder: &str,
-) -> Result<(usize, u64)> {
+) -> Result<ArchiveEvictOutcome> {
     check_storage_policy(storage, StoragePolicy::ArchiveEvict, "archive")?;
     ensure_storage_online(storage, "archive")?;
 
@@ -558,7 +571,7 @@ pub(crate) fn evict_backed_archive_folder(
     let storage_locks = vec![(storage.id.clone(), LockMode::Exclusive)];
     let declared_resources =
         JobSessionSpec::declare_resources(LockMode::Shared, storage_locks.clone());
-    let (job_session, mut db) = JobSession::start_with_db_opener(
+    let (mut job_session, mut db) = JobSession::start_with_db_opener(
         cfg,
         JobSessionSpec {
             op_type: "archive-evict".to_string(),
@@ -583,8 +596,15 @@ pub(crate) fn evict_backed_archive_folder(
     let cands = db.select_move_candidates_range(&storage.id, Some(folder), None, None, None)?;
     if cands.is_empty() {
         drop(db);
-        job_session.finish_completed(None);
-        return Ok((0, 0));
+        let final_state = job_session.finish_completed(None);
+        return Ok(ArchiveEvictOutcome {
+            removed: 0,
+            freed_bytes: 0,
+            stopped_by_control: matches!(
+                final_state,
+                None | Some(JobState::Paused | JobState::Cancelled)
+            ),
+        });
     }
     let arch_root_canon = std::fs::canonicalize(&storage.root).with_context(|| {
         format!(
@@ -610,7 +630,31 @@ pub(crate) fn evict_backed_archive_folder(
     }
     let mut verified_targets: Vec<VerifiedEvictTarget> = Vec::with_capacity(cands.len());
 
+    let ctrl = job_session.poll_control_now();
+    if ctrl != ControlRequest::None {
+        drop(db);
+        drop(backup_locks);
+        let _ = job_session.finish_control(ctrl, Some("archive-evict stopped by control request"));
+        return Ok(ArchiveEvictOutcome {
+            removed: 0,
+            freed_bytes: 0,
+            stopped_by_control: true,
+        });
+    }
+
     for c in cands {
+        let ctrl = job_session.poll_control();
+        if ctrl != ControlRequest::None {
+            drop(db);
+            drop(backup_locks);
+            let _ =
+                job_session.finish_control(ctrl, Some("archive-evict stopped by control request"));
+            return Ok(ArchiveEvictOutcome {
+                removed: 0,
+                freed_bytes: 0,
+                stopped_by_control: true,
+            });
+        }
         if !c.is_backed_up {
             anyhow::bail!(
                 "refusing to evict unbacked archive file '{}:{}' (Fail Closed)",
@@ -719,6 +763,19 @@ pub(crate) fn evict_backed_archive_folder(
                 }
             }
             if !backup_locks.contains_key(&bk_st.id) {
+                // Persist the backup storage BEFORE acquiring its lock so even a LockBusy Blocked
+                // job retains it for `jobs resume` validation.
+                if let Err(err) = job_session.record_resources(&[JobResourceSpec {
+                    kind: ResourceKind::Storage,
+                    id: bk_st.id.clone(),
+                    mode: LockMode::Shared,
+                }]) {
+                    let msg = err.to_string();
+                    drop(backup_locks);
+                    drop(db);
+                    job_session.finish_failed(Some(&msg), Some("JOB_LEDGER_ERROR"));
+                    return Err(err);
+                }
                 let guard = match job_session.acquire_storage_lock(&bk_st.id, LockMode::Shared) {
                     Ok(g) => g,
                     Err(err) => {
@@ -729,18 +786,6 @@ pub(crate) fn evict_backed_archive_folder(
                         return Err(err);
                     }
                 };
-                if let Err(err) = job_session.record_resources(&[JobResourceSpec {
-                    kind: ResourceKind::Storage,
-                    id: bk_st.id.clone(),
-                    mode: LockMode::Shared,
-                }]) {
-                    let msg = err.to_string();
-                    drop(guard);
-                    drop(backup_locks);
-                    drop(db);
-                    job_session.finish_failed(Some(&msg), Some("JOB_LEDGER_ERROR"));
-                    return Err(err);
-                }
                 backup_locks.insert(bk_st.id.clone(), guard);
             }
             let vid_ok = backup_vid_cache
@@ -840,6 +885,18 @@ pub(crate) fn evict_backed_archive_folder(
     let mut removed = 0usize;
     let mut freed_bytes = 0u64;
     for t in verified_targets {
+        let ctrl = job_session.poll_control_now();
+        if ctrl != ControlRequest::None {
+            drop(db);
+            drop(backup_locks);
+            let _ =
+                job_session.finish_control(ctrl, Some("archive-evict stopped by control request"));
+            return Ok(ArchiveEvictOutcome {
+                removed,
+                freed_bytes,
+                stopped_by_control: true,
+            });
+        }
         let jid = db.insert_journal_entry(&JournalEntryInput {
             op_group_id: op_group_id.clone(),
             op_type: JournalOpType::ArchiveEvict,
@@ -890,8 +947,15 @@ pub(crate) fn evict_backed_archive_folder(
     }
     drop(db);
     drop(backup_locks);
-    job_session.finish_completed(None);
-    Ok((removed, freed_bytes))
+    let final_state = job_session.finish_completed(None);
+    Ok(ArchiveEvictOutcome {
+        removed,
+        freed_bytes,
+        stopped_by_control: matches!(
+            final_state,
+            None | Some(JobState::Paused | JobState::Cancelled)
+        ),
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

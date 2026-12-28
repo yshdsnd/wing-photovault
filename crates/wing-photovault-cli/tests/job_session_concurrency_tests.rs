@@ -342,3 +342,50 @@ fn backup_without_from_persists_discovered_source_and_resume_validates_it() {
     );
 }
 
+#[test]
+fn backup_lock_busy_persists_discovered_source_and_resume_rejects_offline() {
+    let vault = TestVault::new("backup-lock-busy-source-resources");
+    vault.write_file("hdd_archive", "2026/2026_07_07/IMG_7001.JPG", b"dummy-jpg-7001");
+    vault.run_ok(&["scan", "hdd_archive"]);
+
+    let lock_dir = SafetyLockDir::for_catalog_db(&vault.db_path).expect("lock dir");
+    let held_guard = lock_dir
+        .try_acquire(&LockRequest::new().with_storage("hdd_archive", LockMode::Exclusive))
+        .expect("hold hdd_archive exclusive lock");
+
+    let backup_out = vault.run(&["backup", "--to", "nas_backup"]);
+    assert!(
+        !backup_out.status.success(),
+        "backup without --from must fail when discovered source hdd_archive is exclusively locked"
+    );
+
+    let jobs_json = vault.run_json(&["jobs", "--all"]);
+    let jobs = jobs_json.as_array().expect("jobs json array");
+    let blocked_job = jobs
+        .iter()
+        .find(|j| j["op_type"] == "backup" && j["state"] == "blocked")
+        .unwrap_or_else(|| panic!("expected blocked backup job, got: {jobs_json}"));
+    let blocked_job_id = blocked_job["job_id"].as_str().expect("job_id");
+    let resources = blocked_job["resources"]
+        .as_array()
+        .expect("blocked backup resources array");
+    assert!(
+        resources.iter().any(|r| r["kind"] == "storage"
+            && r["id"] == "hdd_archive"
+            && r["mode"] == "shared"),
+        "blocked backup job must persist discovered source hdd_archive (shared), got: {resources:?}"
+    );
+
+    // Release the lock, take hdd_archive offline, and confirm `jobs resume` rejects the blocked job.
+    drop(held_guard);
+    let offline_path = vault.root_dir.join("hdd_archive_offline");
+    fs::rename(&vault.hdd_archive, &offline_path).expect("take hdd_archive offline");
+
+    let resume_out = vault.run(&["jobs", "resume", blocked_job_id]);
+    assert!(
+        !resume_out.status.success(),
+        "jobs resume must reject blocked backup job when persisted source hdd_archive is offline"
+    );
+}
+
+

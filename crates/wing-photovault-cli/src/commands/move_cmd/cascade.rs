@@ -137,14 +137,19 @@ pub(crate) fn cmd_move_cascade(
             .iter()
             .find(|s| s.id == ev.storage_id)
             .with_context(|| format!("archive storage '{}' not found", ev.storage_id))?;
-        let (cnt, freed) = evict_backed_archive_folder(cfg, st, &ev.folder)?;
-        if matches!(format, OutputFormat::Text) {
+        let ev_outcome = evict_backed_archive_folder(cfg, st, &ev.folder)?;
+        if (!ev_outcome.stopped_by_control || ev_outcome.removed > 0)
+            && matches!(format, OutputFormat::Text)
+        {
             println!(
                 "Released backed-up archive folder {} ({} files, {} freed)",
                 fmt_vault_path(&ev.storage_id, &ev.folder),
-                cnt,
-                human_bytes(freed)
+                ev_outcome.removed,
+                human_bytes(ev_outcome.freed_bytes)
             );
+        }
+        if ev_outcome.stopped_by_control {
+            return Ok(());
         }
     }
 

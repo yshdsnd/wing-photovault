@@ -3736,9 +3736,10 @@ failure_domain = "nas-1"
     //         then re-plan with full ARCHIVE -> Fail Closed shortfall (will NOT evict unbacked 2021)!
     drop(db);
     let arch_st = cfg.storages.iter().find(|s| s.id == "hdd_archive").unwrap();
-    let (cnt, freed) = evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").unwrap();
-    assert_eq!(cnt, 1);
-    assert_eq!(freed, 1000);
+    let ev_res = evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").unwrap();
+    assert!(!ev_res.stopped_by_control);
+    assert_eq!(ev_res.removed, 1);
+    assert_eq!(ev_res.freed_bytes, 1000);
     assert!(!p_arch_backed.exists());
     assert!(p_arch_backed_nas.is_file());
     assert!(p_arch_unbacked.is_file());
@@ -4167,9 +4168,10 @@ volume_id = "VOL_BAK_01"
     }
 
     // 6. Healthy live backup + matching volume_id + unmodified archive: eviction succeeds cleanly
-    let (cnt, freed) = evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").unwrap();
-    assert_eq!(cnt, 2);
-    assert_eq!(freed, 34);
+    let ev_res = evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").unwrap();
+    assert!(!ev_res.stopped_by_control);
+    assert_eq!(ev_res.removed, 2);
+    assert_eq!(ev_res.freed_bytes, 34);
     assert!(!p_arch_1.exists());
     assert!(!p_arch_2.exists());
     assert!(p_bak_1.is_file());

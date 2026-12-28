@@ -58,7 +58,7 @@ fn start_progress_and_finish_completed_releases_locks() {
         message: Some("halfway".to_string()),
     });
     drop(db);
-    session.finish_completed(Some("done"));
+    assert_eq!(session.finish_completed(Some("done")), Some(JobState::Completed));
 
     // After finish, exclusive lock succeeds and jobs.db records Completed.
     let _g = lock_dir
@@ -152,7 +152,10 @@ fn pause_poll_then_concurrent_cancel_commits_cancelled_atomically() {
         .expect("request cancel");
 
     drop(db);
-    session.finish_control(ControlRequest::Pause, Some("paused then cancelled"));
+    assert_eq!(
+        session.finish_control(ControlRequest::Pause, Some("paused then cancelled")),
+        Some(JobState::Cancelled)
+    );
 
     let job = ctrl_db.get_job(&job_id).expect("get").expect("row");
     assert_eq!(job.state, JobState::Cancelled);
@@ -176,7 +179,10 @@ fn finish_completed_respects_concurrent_cancel_request() {
         .expect("cancel");
 
     drop(db);
-    session.finish_completed(Some("raced with cancel"));
+    assert_eq!(
+        session.finish_completed(Some("raced with cancel")),
+        Some(JobState::Cancelled)
+    );
     let job = ctrl_db.get_job(&job_id).expect("get").expect("row");
     assert_eq!(job.state, JobState::Cancelled);
     let attempts = ctrl_db.list_attempts(&job_id).expect("list attempts");

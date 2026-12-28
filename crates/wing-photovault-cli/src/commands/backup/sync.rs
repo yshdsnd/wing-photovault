@@ -342,17 +342,29 @@ pub(crate) fn cmd_sync_backup(
                 .map(|t| t.cand.src_storage_id.clone())
                 .filter(|id| id != &dst_storage.id)
                 .collect();
+            let src_specs: Vec<JobResourceSpec> = src_ids
+                .iter()
+                .map(|sid| JobResourceSpec {
+                    kind: ResourceKind::Storage,
+                    id: sid.clone(),
+                    mode: LockMode::Shared,
+                })
+                .collect();
+            // Persist ALL discovered source storages BEFORE acquiring locks so even a `LockBusy`
+            // Blocked job retains them for `jobs resume` validation.
+            if let Err(err) = session.record_resources(&src_specs) {
+                let msg = err.to_string();
+                drop(db);
+                if let Some(s) = job_session.take() {
+                    s.finish_failed(Some(&msg), Some("JOB_LEDGER_ERROR"));
+                }
+                return Err(err);
+            }
             let mut guards = Vec::with_capacity(src_ids.len());
-            let mut src_specs = Vec::with_capacity(src_ids.len());
             for sid in src_ids {
                 match session.acquire_storage_lock(&sid, LockMode::Shared) {
                     Ok(g) => {
                         guards.push(g);
-                        src_specs.push(JobResourceSpec {
-                            kind: ResourceKind::Storage,
-                            id: sid,
-                            mode: LockMode::Shared,
-                        });
                     }
                     Err(err) => {
                         let msg = err.to_string();
@@ -364,15 +376,6 @@ pub(crate) fn cmd_sync_backup(
                         return Err(err);
                     }
                 }
-            }
-            if let Err(err) = session.record_resources(&src_specs) {
-                let msg = err.to_string();
-                drop(guards);
-                drop(db);
-                if let Some(s) = job_session.take() {
-                    s.finish_failed(Some(&msg), Some("JOB_LEDGER_ERROR"));
-                }
-                return Err(err);
             }
             guards
         } else {
