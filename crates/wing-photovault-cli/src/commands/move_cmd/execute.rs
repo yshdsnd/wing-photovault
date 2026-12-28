@@ -106,6 +106,38 @@ pub(crate) fn execute_move_plan(
     };
 
     if exec_opts.dry_run || actionable.is_empty() {
+        if !exec_opts.dry_run && actionable.is_empty() && crate::common::job_session::has_adopted_job()
+        {
+            let op_group_id = format!("move-{}", chrono::Utc::now().timestamp_millis());
+            let storage_locks = vec![
+                (src_storage.id.clone(), LockMode::Exclusive),
+                (dst_storage.id.clone(), LockMode::Exclusive),
+            ];
+            let declared_resources =
+                JobSessionSpec::declare_resources(LockMode::Shared, storage_locks.clone());
+            let (job_session, db) = JobSession::start(
+                cfg,
+                JobSessionSpec {
+                    op_type: "move".to_string(),
+                    op_group_id: Some(op_group_id),
+                    args_json: serde_json::json!({
+                        "from_storage_id": src_storage.id,
+                        "to_storage_id": dst_storage.id,
+                        "selected_folders": report.selected_folders,
+                        "actionable_files": 0usize,
+                    })
+                    .to_string(),
+                    priority: JobPriority::Normal,
+                    resume_policy: ResumePolicy::Manual,
+                    catalog_lock: LockMode::Shared,
+                    initial_storage_locks: storage_locks,
+                    declared_resources,
+                    progress_unit: "files".to_string(),
+                },
+            )?;
+            drop(db);
+            job_session.finish_completed(Some("no actionable files to move"));
+        }
         for c in &actionable {
             report.items.push(MoveItemResult {
                 file_id: c.file_id,

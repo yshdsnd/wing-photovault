@@ -736,3 +736,130 @@ fn broken_preempted_job_is_blocked_without_starving_healthy_queued_job() {
         JobState::Completed
     );
 }
+
+#[test]
+fn jobs_run_once_adopts_and_completes_empty_move_without_respawning() {
+    let vault = TestVault::new("jobs-run-empty-move");
+    vault.write_file("ssd_hot", "2026/2026_01_01/IMG_0001.JPG", b"hot-1");
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = catalog_id_for(&vault.db_path);
+
+    let empty_move = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path,
+            catalog_id: Some(cat_id),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "move".to_string(),
+            op_group_id: None,
+            args_json: queued_args_json(&[
+                "move",
+                "ssd_hot:/2026/2026_12_06",
+                "--to",
+                "ssd_warm",
+                "--yes",
+            ]),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Manual,
+            resources: vec![
+                catalog_resource(),
+                storage_resource("ssd_hot", LockMode::Exclusive),
+                storage_resource("ssd_warm", LockMode::Exclusive),
+            ],
+        })
+        .unwrap();
+
+    let r1 = vault.run_json(&["jobs", "run", "--once"]);
+    assert_eq!(r1["dispatched"], 1, "expected 1 dispatched: {r1}");
+    assert_eq!(r1["blocked"], 0, "empty move should complete, not block: {r1}");
+    let after = jobs_db.get_job(&empty_move.job_id).unwrap().unwrap();
+    assert_eq!(after.state, JobState::Completed);
+
+    let r2 = vault.run_json(&["jobs", "run", "--once"]);
+    assert_eq!(r2["dispatched"], 0, "completed job must not respawn: {r2}");
+}
+
+#[test]
+fn jobs_run_rejects_missing_storage_declaration_and_weaker_lock_mode() {
+    let vault = TestVault::new("jobs-run-invalid-resources");
+    vault.write_file("ssd_hot", "2026/2026_05_08/IMG_0001.JPG", b"hot-1");
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = catalog_id_for(&vault.db_path);
+
+    // 1. Catalog(Shared) only (0 declared storages): dispatcher blocks before spawning, and
+    //    direct `--job-id` invocation also rejects.
+    let no_storage = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path.clone(),
+            catalog_id: Some(cat_id.clone()),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: queued_args_json(&["scan", "ssd_hot"]),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![catalog_resource()],
+        })
+        .unwrap();
+
+    let direct = vault.run(&["--job-id", &no_storage.job_id, "scan", "ssd_hot"]);
+    assert!(
+        !direct.status.success(),
+        "direct adoption with 0 declared storages must fail closed"
+    );
+    let after_direct = jobs_db.get_job(&no_storage.job_id).unwrap().unwrap();
+    assert_eq!(after_direct.state, JobState::Blocked);
+    assert_eq!(after_direct.error_code.as_deref(), Some("INVALID_RESOURCES"));
+
+    // Also verify dispatcher itself blocks a queued 0-storage job before spawning.
+    let no_storage_dispatch = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path.clone(),
+            catalog_id: Some(cat_id.clone()),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: queued_args_json(&["scan", "ssd_hot"]),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![catalog_resource()],
+        })
+        .unwrap();
+
+    let r1 = vault.run_json(&["jobs", "run", "--once"]);
+    assert_eq!(r1["dispatched"], 0, "0-storage job must not spawn: {r1}");
+    assert_eq!(r1["blocked"], 1, "0-storage job must be blocked: {r1}");
+    let after_r1 = jobs_db.get_job(&no_storage_dispatch.job_id).unwrap().unwrap();
+    assert_eq!(after_r1.state, JobState::Blocked);
+    assert_eq!(after_r1.error_code.as_deref(), Some("INVALID_RESOURCES"));
+
+    // 2. Storage declared as Shared when `scan` requires Exclusive: worker rejects and blocks.
+    let weaker_lock = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path,
+            catalog_id: Some(cat_id),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: queued_args_json(&["scan", "ssd_hot"]),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![
+                catalog_resource(),
+                storage_resource("ssd_hot", LockMode::Shared),
+            ],
+        })
+        .unwrap();
+
+    let r2 = vault.run_json(&["jobs", "run", "--once"]);
+    assert_eq!(r2["dispatched"], 1, "weaker-lock job spawns worker to validate: {r2}");
+    let after_weaker = jobs_db.get_job(&weaker_lock.job_id).unwrap().unwrap();
+    assert_eq!(after_weaker.state, JobState::Blocked);
+    assert_eq!(after_weaker.error_code.as_deref(), Some("INVALID_RESOURCES"));
+}

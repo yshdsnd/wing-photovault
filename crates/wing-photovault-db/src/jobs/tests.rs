@@ -860,11 +860,12 @@ fn list_schedulable_jobs_and_requeue_preempted_job_enforce_contract() {
     jdb.transition_state(&j_blocked.job_id, JobState::Blocked, None, Some("offline"), None).unwrap();
 
     let sched = jdb.list_schedulable_jobs(&cat_a, "host-win").unwrap();
-    assert_eq!(sched.len(), 3);
-    assert_eq!(sched[0].job_id, j_queued.job_id);
-    assert_eq!(sched[1].job_id, j_preempted.job_id);
-    assert_eq!(sched[2].job_id, j_user_paused.job_id);
-    assert!(sched.iter().all(|j| j.resources.len() == 2));
+    assert_eq!(sched.len(), 2, "Paused(User) must be excluded at query level");
+    assert_eq!(sched[0].job.job_id, j_queued.job_id);
+    assert_eq!(sched[0].latest_attempt_no, 0);
+    assert_eq!(sched[1].job.job_id, j_preempted.job_id);
+    assert_eq!(sched[1].latest_attempt_no, 1);
+    assert!(sched.iter().all(|entry| entry.job.resources.len() == 2));
 
     // Requeue rejects max_queued_jobs=0, Queued, and Paused(User), accepts Paused(Preempted)
     assert!(jdb.requeue_preempted_job(&j_preempted.job_id, 0).is_err());
@@ -1013,4 +1014,96 @@ fn conditional_block_helpers_preserve_concurrent_and_user_paused_states() {
     assert_eq!(blocked_pre.state, JobState::Blocked);
     assert_eq!(blocked_pre.pause_reason, None);
     assert_eq!(blocked_pre.control_request, ControlRequest::None);
+}
+
+#[test]
+fn set_op_group_id_if_null_returns_persisted_value_and_adopt_queued_attempt_is_atomic() {
+    let dir = tempdir().unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+    let lock_dir = SafetyLockDir::from_dir(dir.path().join(".locks"));
+    let cat_a_path = dir.path().join("a.db");
+
+    // 1. set_op_group_id_if_null sets once and returns the winning value on subsequent races.
+    let mut gid_input = sample_job_input(&cat_a_path, None);
+    gid_input.op_group_id = None;
+    let job_gid = jdb.create_job(&gid_input).unwrap();
+    assert_eq!(
+        jdb.set_op_group_id_if_null(&job_gid.job_id, "group-A")
+            .unwrap(),
+        "group-A"
+    );
+    assert_eq!(
+        jdb.set_op_group_id_if_null(&job_gid.job_id, "group-B")
+            .unwrap(),
+        "group-A"
+    );
+    assert_eq!(
+        jdb.get_job(&job_gid.job_id)
+            .unwrap()
+            .unwrap()
+            .op_group_id
+            .as_deref(),
+        Some("group-A")
+    );
+
+    // 2. adopt_queued_attempt rejects stale attempt generation without mutating job state,
+    //    op_group_id, or job_resources.
+    let mut queued_input = sample_job_input(&cat_a_path, None);
+    queued_input.op_group_id = None;
+    let queued = jdb.create_job(&queued_input).unwrap();
+    let extra_res = vec![JobResourceSpec {
+        kind: ResourceKind::Storage,
+        id: "extra_storage".to_string(),
+        mode: LockMode::Exclusive,
+    }];
+    assert!(jdb
+        .adopt_queued_attempt(
+            &queued.job_id,
+            99,
+            100,
+            &lock_dir,
+            Some("stale-gid"),
+            &extra_res,
+        )
+        .is_err());
+    let still_queued = jdb.get_job(&queued.job_id).unwrap().unwrap();
+    assert_eq!(still_queued.state, JobState::Queued);
+    assert_eq!(still_queued.op_group_id, None);
+    assert_eq!(still_queued.resources.len(), 2);
+
+    // 3. First adopter wins atomically and sets op_group_id + merges resources; second adopter
+    //    is rejected without mutating op_group_id or resources.
+    let (att1, guard1, eff1) = jdb
+        .adopt_queued_attempt(
+            &queued.job_id,
+            0,
+            101,
+            &lock_dir,
+            Some("winner-gid"),
+            &extra_res,
+        )
+        .unwrap();
+    assert_eq!(att1.attempt_no, 1);
+    assert_eq!(eff1.as_deref(), Some("winner-gid"));
+    let second_res = vec![JobResourceSpec {
+        kind: ResourceKind::Storage,
+        id: "loser_storage".to_string(),
+        mode: LockMode::Exclusive,
+    }];
+    assert!(jdb
+        .adopt_queued_attempt(
+            &queued.job_id,
+            0,
+            102,
+            &lock_dir,
+            Some("loser-gid"),
+            &second_res,
+        )
+        .is_err());
+    let running = jdb.get_job(&queued.job_id).unwrap().unwrap();
+    assert_eq!(running.state, JobState::Running);
+    assert_eq!(running.op_group_id.as_deref(), Some("winner-gid"));
+    assert_eq!(running.resources.len(), 3);
+    assert!(running.resources.iter().all(|r| r.id != "loser_storage"));
+    drop(guard1);
 }

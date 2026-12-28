@@ -31,7 +31,7 @@ use wing_photovault_core::scheduler::{
 };
 use wing_photovault_db::{
     ControlRequest, JobPriority, JobRecord, JobResourceSpec, JobState, JobsDatabase, PauseReason,
-    ResourceKind,
+    ResourceKind, SchedulableJob,
 };
 
 use crate::cli::OutputFormat;
@@ -187,6 +187,17 @@ fn record_blocked(report: &mut JobRunReport, job_id: &str) {
     report.blocked_job_ids.push(job_id.to_string());
 }
 
+fn verify_worker_declared_resources(job: &JobRecord) -> Result<()> {
+    if !job.resources.iter().any(|r| r.kind == ResourceKind::Storage) {
+        anyhow::bail!(
+            "queued job '{}' (op_type='{}') must declare at least one storage resource",
+            job.job_id,
+            job.op_type
+        );
+    }
+    Ok(())
+}
+
 fn handle_finished_child(
     jid: &str,
     expected_attempt_no: i64,
@@ -217,33 +228,49 @@ fn handle_finished_child(
         return;
     }
 
-    if exit_code != Some(0) {
-        let still_same_queued = jobs_db
-            .get_job(jid)
-            .ok()
-            .flatten()
-            .is_some_and(|j| j.state == JobState::Queued)
-            && jobs_db
-                .latest_attempt_no(jid)
-                .is_ok_and(|n| n == expected_attempt_no);
-        if still_same_queued {
-            let retries = backoff.get(jid).map(|(c, _)| *c + 1).unwrap_or(1);
-            if retries >= MAX_PRE_ADOPTION_RETRIES {
-                if let Ok(true) = jobs_db.block_queued_job_if_unchanged(
-                    jid,
-                    expected_attempt_no,
-                    "worker failed repeatedly before adopting job",
-                    Some("WORKER_START_FAILED"),
-                ) {
-                    record_blocked(report, jid);
+    let still_same_queued = jobs_db
+        .get_job(jid)
+        .ok()
+        .flatten()
+        .is_some_and(|j| j.state == JobState::Queued)
+        && jobs_db
+            .latest_attempt_no(jid)
+            .is_ok_and(|n| n == expected_attempt_no);
+
+    if still_same_queued {
+        if exit_code == Some(0) {
+            match jobs_db.block_queued_job_if_unchanged(
+                jid,
+                expected_attempt_no,
+                "worker exited cleanly without adopting job",
+                Some("WORKER_DID_NOT_ADOPT"),
+            ) {
+                Ok(true) => record_blocked(report, jid),
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(job_id = %jid, error = %err, "failed to block unadopted exit-0 queued job");
                 }
-                backoff.remove(jid);
-            } else {
-                let delay = Duration::from_millis(500 * u64::from(retries));
-                backoff.insert(jid.to_string(), (retries, Instant::now() + delay));
             }
+            backoff.remove(jid);
             return;
         }
+
+        let retries = backoff.get(jid).map(|(c, _)| *c + 1).unwrap_or(1);
+        if retries >= MAX_PRE_ADOPTION_RETRIES {
+            if let Ok(true) = jobs_db.block_queued_job_if_unchanged(
+                jid,
+                expected_attempt_no,
+                "worker failed repeatedly before adopting job",
+                Some("WORKER_START_FAILED"),
+            ) {
+                record_blocked(report, jid);
+            }
+            backoff.remove(jid);
+        } else {
+            let delay = Duration::from_millis(500 * u64::from(retries));
+            backoff.insert(jid.to_string(), (retries, Instant::now() + delay));
+        }
+        return;
     }
 
     backoff.remove(jid);
@@ -323,16 +350,12 @@ pub(crate) fn cmd_jobs_run(
             warn!(error = %err, "failed to detect interrupted jobs during dispatch tick");
         }
 
-        let schedulable = jobs_db.list_schedulable_jobs(&catalog_path, &cfg.host.id)?;
-        let job_map: HashMap<&str, &JobRecord> = schedulable
+        let schedulable: Vec<SchedulableJob> =
+            jobs_db.list_schedulable_jobs(&catalog_path, &cfg.host.id)?;
+        let job_map: HashMap<&str, (&JobRecord, i64)> = schedulable
             .iter()
-            .map(|j| (j.job_id.as_str(), j))
+            .map(|entry| (entry.job.job_id.as_str(), (&entry.job, entry.latest_attempt_no)))
             .collect();
-        let mut attempt_nos: HashMap<&str, i64> = HashMap::with_capacity(schedulable.len());
-        for job in &schedulable {
-            let n = jobs_db.latest_attempt_no(&job.job_id).unwrap_or(0);
-            attempt_nos.insert(job.job_id.as_str(), n);
-        }
 
         let now = Instant::now();
         let mut active_views = Vec::new();
@@ -340,7 +363,9 @@ pub(crate) fn cmd_jobs_run(
         let mut paused_preempted_views = Vec::new();
         let mut has_backed_off_queued = false;
 
-        for job in &schedulable {
+        for entry in &schedulable {
+            let job = &entry.job;
+            let expected_no = entry.latest_attempt_no;
             let view = to_scheduler_view(cfg, job);
             if job.state.is_live_worker_state() || in_flight.contains_key(&job.job_id) {
                 active_views.push(view);
@@ -358,11 +383,30 @@ pub(crate) fn cmd_jobs_run(
             {
                 // Pre-filter unresumable Paused(Preempted) jobs BEFORE evaluate_schedule so they
                 // transition to Blocked instead of reserving resources forever.
+                if let Err(err) = verify_worker_declared_resources(job) {
+                    let msg = format!("pre-requeue check failed: {err}");
+                    match jobs_db.block_preempted_job_if_unchanged(
+                        &job.job_id,
+                        expected_no,
+                        &msg,
+                        Some("INVALID_RESOURCES"),
+                    ) {
+                        Ok(true) => record_blocked(&mut report, &job.job_id),
+                        Ok(false) => {}
+                        Err(db_err) => {
+                            warn!(
+                                job_id = %job.job_id,
+                                error = %db_err,
+                                "failed to block preempted job with invalid resources"
+                            );
+                        }
+                    }
+                    continue;
+                }
                 let precheck = QueuedJobArgs::parse_and_validate(&job.args_json, &job.op_type)
                     .and_then(|_| verify_job_scope_and_catalog(cfg, job, true));
                 if let Err(err) = precheck {
                     let msg = format!("pre-requeue check failed: {err}");
-                    let expected_no = attempt_nos.get(job.job_id.as_str()).copied().unwrap_or(0);
                     match jobs_db.block_preempted_job_if_unchanged(
                         &job.job_id,
                         expected_no,
@@ -424,10 +468,9 @@ pub(crate) fn cmd_jobs_run(
 
         let mut dispatched_this_tick = 0u64;
         for jid in &decision.dispatch_job_ids {
-            let Some(job) = job_map.get(jid.as_str()) else {
+            let Some(&(job, expected_no)) = job_map.get(jid.as_str()) else {
                 continue;
             };
-            let expected_no = attempt_nos.get(jid.as_str()).copied().unwrap_or(0);
             let parsed_args = match QueuedJobArgs::parse_and_validate(&job.args_json, &job.op_type)
             {
                 Ok(args) => args,
@@ -445,6 +488,19 @@ pub(crate) fn cmd_jobs_run(
                     continue;
                 }
             };
+            if let Err(err) = verify_worker_declared_resources(job) {
+                let msg = format!("dispatch pre-check failed: {err}");
+                if let Ok(true) = jobs_db.block_queued_job_if_unchanged(
+                    jid,
+                    expected_no,
+                    &msg,
+                    Some("INVALID_RESOURCES"),
+                ) {
+                    backoff.remove(jid);
+                    record_blocked(&mut report, jid);
+                }
+                continue;
+            }
             if let Err(err) = verify_job_scope_and_catalog(cfg, job, true) {
                 let msg = format!("dispatch pre-check failed: {err}");
                 if let Ok(true) = jobs_db.block_queued_job_if_unchanged(

@@ -227,8 +227,9 @@ pub(crate) fn cmd_backup_restore(
     }
 
     let op_group_id = format!("backup-restore-{}", chrono::Utc::now().timestamp_millis());
-    let (mut job_session, mut db): (Option<JobSession>, _) = if !args.dry_run && !candidates.is_empty()
-    {
+    let (mut job_session, mut db): (Option<JobSession>, _) =
+        if !args.dry_run && (!candidates.is_empty() || crate::common::job_session::has_adopted_job())
+        {
         let storage_locks = vec![
             (backup_st.id.clone(), LockMode::Shared),
             (dst_st.id.clone(), LockMode::Exclusive),

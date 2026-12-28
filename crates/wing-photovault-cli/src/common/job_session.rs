@@ -56,8 +56,16 @@ pub(crate) fn clear_adopted_job() {
     });
 }
 
+pub(crate) fn has_adopted_job() -> bool {
+    ADOPTED_JOB.with(|slot| slot.borrow().is_some())
+}
+
 fn take_adopted_job() -> Option<AdoptedJobContext> {
     ADOPTED_JOB.with(|slot| slot.borrow_mut().take())
+}
+
+fn lock_mode_covers(declared: LockMode, required: LockMode) -> bool {
+    declared == LockMode::Exclusive || required == LockMode::Shared
 }
 
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
@@ -179,7 +187,7 @@ impl JobSession {
         // If adopting an existing `Queued` job, validate BOTH `jobs.db` and the read-only catalog
         // **before** opening a writable catalog connection so rejected adoptions never register
         // hosts or mutate `catalog_meta`.
-        let (jobs_db, job_id, effective_op_group_id, catalog_db) =
+        let (jobs_db, job_id, effective_op_group_id, attempt, attempt_guard, catalog_db) =
             if let Some(ctx) = adopted_ctx {
                 let adopt_id = ctx.job_id;
                 let jobs_db = JobsDatabase::open_existing(&jobs_db_path).with_context(|| {
@@ -233,29 +241,62 @@ impl JobSession {
                         );
                     }
                 }
-                // Ensure worker targets do not widen beyond the job's declared storage set.
-                let declared_storages: std::collections::HashSet<&str> = existing
-                    .resources
+                let expected_attempt_no = jobs_db.latest_attempt_no(&adopt_id)?;
+
+                // Require every static Catalog and Storage resource needed by the worker to be
+                // explicitly declared in `job_resources` with sufficient lock strength (even when
+                // the persisted job declared 0 storages).
+                let mut declared_modes: std::collections::HashMap<(ResourceKind, &str), LockMode> =
+                    std::collections::HashMap::new();
+                for res in &existing.resources {
+                    if matches!(res.kind, ResourceKind::Catalog | ResourceKind::Storage) {
+                        declared_modes
+                            .entry((res.kind, res.id.as_str()))
+                            .and_modify(|m| {
+                                if res.mode == LockMode::Exclusive {
+                                    *m = LockMode::Exclusive;
+                                }
+                            })
+                            .or_insert(res.mode);
+                    }
+                }
+                for req in spec
+                    .declared_resources
                     .iter()
-                    .filter(|r| r.kind == ResourceKind::Storage)
-                    .map(|r| r.id.as_str())
-                    .collect();
-                if !declared_storages.is_empty() {
-                    for res in spec
-                        .declared_resources
-                        .iter()
-                        .filter(|r| r.kind == ResourceKind::Storage)
+                    .filter(|r| matches!(r.kind, ResourceKind::Catalog | ResourceKind::Storage))
+                {
+                    let res_check = match declared_modes.get(&(req.kind, req.id.as_str())).copied()
                     {
-                        if !declared_storages.contains(res.id.as_str()) {
-                            anyhow::bail!(
-                                "refusing to adopt job '{adopt_id}': storage '{}' is not in the job's declared resources",
-                                res.id
+                        None => Err(format!(
+                            "refusing to adopt job '{adopt_id}': required {} resource '{}' ({}) is not declared in job_resources",
+                            req.kind.as_str(),
+                            req.id,
+                            req.mode.as_str()
+                        )),
+                        Some(declared_mode) if !lock_mode_covers(declared_mode, req.mode) => Err(
+                            format!(
+                                "refusing to adopt job '{adopt_id}': declared {} resource '{}' has mode '{}', weaker than required '{}'",
+                                req.kind.as_str(),
+                                req.id,
+                                declared_mode.as_str(),
+                                req.mode.as_str()
+                            ),
+                        ),
+                        Some(_) => Ok(()),
+                    };
+                    if let Err(msg) = res_check {
+                        if ctx.invoked_argv.is_some() {
+                            let _ = jobs_db.block_queued_job_if_unchanged(
+                                &adopt_id,
+                                expected_attempt_no,
+                                &msg,
+                                Some("INVALID_RESOURCES"),
                             );
                         }
+                        anyhow::bail!("{msg}");
                     }
                 }
 
-                let expected_attempt_no = jobs_db.latest_attempt_no(&adopt_id)?;
                 let precheck = (|| -> Result<()> {
                     let cat_ro = Database::open_read_only(&cfg.general.db_path)?;
                     let Some(expected_cat_id) = existing
@@ -298,24 +339,24 @@ impl JobSession {
 
                 // All read-only adoption checks passed; open writable catalog DB now.
                 let catalog_db = open_db(cfg)?;
-                let effective_op_group_id = match existing
-                    .op_group_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(gid) => Some(gid.to_string()),
-                    None => {
-                        if let Some(ref new_gid) = spec.op_group_id {
-                            jobs_db.set_op_group_id_if_null(&adopt_id, new_gid)?;
-                        }
-                        spec.op_group_id.clone()
-                    }
-                };
-                jobs_db
-                    .add_job_resources(&adopt_id, &spec.declared_resources)
-                    .with_context(|| format!("failed to merge resources for job '{adopt_id}'"))?;
-                (jobs_db, adopt_id, effective_op_group_id, catalog_db)
+                let (attempt, attempt_guard, effective_op_group_id) = jobs_db
+                    .adopt_queued_attempt(
+                        &adopt_id,
+                        expected_attempt_no,
+                        std::process::id(),
+                        &lock_dir,
+                        spec.op_group_id.as_deref(),
+                        &spec.declared_resources,
+                    )
+                    .with_context(|| format!("failed to atomically adopt job '{adopt_id}'"))?;
+                (
+                    jobs_db,
+                    adopt_id,
+                    effective_op_group_id,
+                    attempt,
+                    attempt_guard,
+                    catalog_db,
+                )
             } else {
                 let catalog_db = open_db(cfg)?;
                 let catalog_id = catalog_db
@@ -341,12 +382,18 @@ impl JobSession {
                         resources: spec.declared_resources,
                     })
                     .context("failed to create job record in jobs.db")?;
-                (jobs_db, job.job_id, effective_op_group_id, catalog_db)
+                let (attempt, attempt_guard) = jobs_db
+                    .start_attempt(&job.job_id, std::process::id(), &lock_dir)
+                    .with_context(|| format!("failed to start attempt for job '{}'", job.job_id))?;
+                (
+                    jobs_db,
+                    job.job_id,
+                    effective_op_group_id,
+                    attempt,
+                    attempt_guard,
+                    catalog_db,
+                )
             };
-
-        let (attempt, attempt_guard) = jobs_db
-            .start_attempt(&job_id, std::process::id(), &lock_dir)
-            .with_context(|| format!("failed to start attempt for job '{job_id}'"))?;
 
         Ok((
             Self {

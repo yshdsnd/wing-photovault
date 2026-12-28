@@ -9,6 +9,7 @@ pub use database::Database;
 pub use jobs::{
     ControlRequest, JobAttempt, JobFilter, JobPriority, JobProgressUpdate, JobRecord,
     JobResourceSpec, JobState, JobsDatabase, NewJobInput, PauseReason, ResourceKind, ResumePolicy,
+    SchedulableJob,
 };
 
 pub use error::{DbError, DbResult};

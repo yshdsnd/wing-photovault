@@ -68,3 +68,45 @@ fn queued_job_args_rejects_invalid_schema_subcommands_and_forbidden_flags() {
     let blank = r#"{"schema_version":1,"argv":["scan",""]}"#;
     assert!(QueuedJobArgs::parse_and_validate(blank, "scan").is_err());
 }
+
+#[test]
+fn handle_finished_child_blocks_exit_zero_unadopted_queued_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs_db = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+    let queued = jobs_db
+        .create_job(&wing_photovault_db::NewJobInput {
+            catalog_path: dir.path().join("catalog.db").to_string_lossy().into_owned(),
+            catalog_id: Some("cat-1".to_string()),
+            host_id: "host-1".to_string(),
+            op_type: "move".to_string(),
+            op_group_id: None,
+            args_json: r#"{"schema_version":1,"argv":["move","ssd_hot:/empty","--to","ssd_warm","--yes"]}"#
+                .to_string(),
+            priority: JobPriority::Normal,
+            resume_policy: wing_photovault_db::ResumePolicy::Manual,
+            resources: vec![
+                JobResourceSpec {
+                    kind: ResourceKind::Catalog,
+                    id: "catalog".to_string(),
+                    mode: wing_photovault_core::safety_lock::LockMode::Shared,
+                },
+                JobResourceSpec {
+                    kind: ResourceKind::Storage,
+                    id: "ssd_hot".to_string(),
+                    mode: wing_photovault_core::safety_lock::LockMode::Exclusive,
+                },
+            ],
+        })
+        .unwrap();
+
+    let mut report = JobRunReport::default();
+    let mut backoff = HashMap::new();
+    handle_finished_child(&queued.job_id, 0, Some(0), &jobs_db, &mut report, &mut backoff);
+
+    assert_eq!(report.blocked, 1);
+    assert_eq!(report.blocked_job_ids, vec![queued.job_id.clone()]);
+    assert!(backoff.is_empty());
+    let after = jobs_db.get_job(&queued.job_id).unwrap().unwrap();
+    assert_eq!(after.state, JobState::Blocked);
+    assert_eq!(after.error_code.as_deref(), Some("WORKER_DID_NOT_ADOPT"));
+}
