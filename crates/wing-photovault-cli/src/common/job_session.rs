@@ -22,6 +22,7 @@ use wing_photovault_db::{
 };
 
 use crate::commands::jobs::{canonical_catalog_path_string, resolve_jobs_db_path};
+use crate::common::catalog;
 
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
 const CONTROL_POLL_THROTTLE: Duration = Duration::from_millis(250);
@@ -73,19 +74,32 @@ pub(crate) struct JobSession {
     progress_unit: String,
     started_at: Instant,
     last_progress_at: Option<Instant>,
+    pending_progress: Option<JobProgressUpdate>,
     last_control_poll: Option<Instant>,
     finished: bool,
 }
 
 impl JobSession {
-    /// Acquire initial Safety Locks, record a new job in `jobs.db`, and start its first attempt.
+    /// Acquire initial Safety Locks **before** opening a writable catalog connection
+    /// (via `catalog::open_and_register_host`), record a new job in `jobs.db`, and start its
+    /// first attempt.
     ///
-    /// Returns an error without creating a job row in `jobs.db` if any requested lock is busy.
-    pub(crate) fn start(
+    /// Returns an error without opening/writing the catalog or creating a `jobs.db` row if any
+    /// requested lock is busy.
+    pub(crate) fn start(cfg: &Config, spec: JobSessionSpec) -> Result<(Self, Database)> {
+        Self::start_with_db_opener(cfg, spec, catalog::open_and_register_host)
+    }
+
+    /// Variant of [`Self::start`] allowing callers (e.g., `archive-evict`) to supply their own
+    /// database opener while preserving the strict lock-before-DB-open invariant.
+    pub(crate) fn start_with_db_opener<F>(
         cfg: &Config,
-        catalog_db: &Database,
         spec: JobSessionSpec,
-    ) -> Result<Self> {
+        open_db: F,
+    ) -> Result<(Self, Database)>
+    where
+        F: FnOnce(&Config) -> Result<Database>,
+    {
         let lock_dir = SafetyLockDir::for_catalog_db(&cfg.general.db_path).with_context(|| {
             format!(
                 "failed to resolve safety lock directory for catalog '{}'",
@@ -93,12 +107,27 @@ impl JobSession {
             )
         })?;
 
+        // When `.locks/` does not exist yet and the catalog DB file already exists, validate the
+        // catalog immutably before creating `.locks/` so corrupt or unsupported-schema DBs fail
+        // closed with zero filesystem side effects (D12 invariant). When `.locks/` already exists
+        // (e.g. a concurrent `db restore` holds `Catalog(Exclusive)`), acquire the lock first
+        // without touching the DB file.
+        if !lock_dir.path().exists() && cfg.general.db_path.exists() {
+            drop(Database::open_preview(&cfg.general.db_path).with_context(|| {
+                format!(
+                    "failed to validate catalog database '{}'",
+                    cfg.general.db_path.display()
+                )
+            })?);
+        }
+
         let mut lock_req = LockRequest::new().with_catalog(spec.catalog_lock);
         for (storage_id, mode) in &spec.initial_storage_locks {
             lock_req.add_storage(storage_id.clone(), *mode);
         }
 
-        // Fail Closed before touching jobs.db so LockBusy never leaves an orphan queued row.
+        // Fail Closed before opening writable catalog DB or touching jobs.db so LockBusy never
+        // writes hosts/WAL sidecars or leaves an orphan queued row.
         let resource_guard = lock_dir.try_acquire(&lock_req).with_context(|| {
             format!(
                 "refusing to start '{}': required safety lock is busy",
@@ -106,6 +135,7 @@ impl JobSession {
             )
         })?;
 
+        let catalog_db = open_db(cfg)?;
         let catalog_id = catalog_db
             .ensure_catalog_id()
             .context("failed to read or initialize catalog_id")?;
@@ -136,24 +166,40 @@ impl JobSession {
             .start_attempt(&job.job_id, std::process::id(), &lock_dir)
             .with_context(|| format!("failed to start attempt for job '{}'", job.job_id))?;
 
-        Ok(Self {
-            jobs_db,
-            lock_dir,
-            job_id: job.job_id,
-            attempt,
-            _resource_guard: resource_guard,
-            _attempt_guard: attempt_guard,
-            progress_unit: spec.progress_unit,
-            started_at: Instant::now(),
-            last_progress_at: None,
-            last_control_poll: None,
-            finished: false,
-        })
+        Ok((
+            Self {
+                jobs_db,
+                lock_dir,
+                job_id: job.job_id,
+                attempt,
+                _resource_guard: resource_guard,
+                _attempt_guard: attempt_guard,
+                progress_unit: spec.progress_unit,
+                started_at: Instant::now(),
+                last_progress_at: None,
+                pending_progress: None,
+                last_control_poll: None,
+                finished: false,
+            },
+            catalog_db,
+        ))
     }
 
     #[cfg(test)]
     pub(crate) fn job_id(&self) -> &str {
         &self.job_id
+    }
+
+    /// Persist additional dynamically acquired resource declarations in `job_resources`.
+    pub(crate) fn record_resources(&self, resources: &[JobResourceSpec]) -> Result<()> {
+        self.jobs_db
+            .add_job_resources(&self.job_id, resources)
+            .with_context(|| {
+                format!(
+                    "failed to persist dynamic job resources for job '{}'",
+                    self.job_id
+                )
+            })
     }
 
     /// Acquire a single storage lock dynamically (e.g., per-storage loops in `scan`/`verify`
@@ -174,9 +220,12 @@ impl JobSession {
     }
 
     /// Report progress if at least [`PROGRESS_THROTTLE`] has elapsed since the previous update.
+    ///
+    /// When throttled, retains the latest update so it can be flushed once at job finish.
     pub(crate) fn report_progress(&mut self, update: JobProgressUpdate) {
         if let Some(last) = self.last_progress_at {
             if last.elapsed() < PROGRESS_THROTTLE {
+                self.pending_progress = Some(update);
                 return;
             }
         }
@@ -185,6 +234,7 @@ impl JobSession {
 
     /// Report progress immediately, bypassing throttling.
     pub(crate) fn force_report_progress(&mut self, mut update: JobProgressUpdate) {
+        self.pending_progress = None;
         if update.progress_unit.is_none() && !self.progress_unit.is_empty() {
             update.progress_unit = Some(self.progress_unit.clone());
         }
@@ -230,25 +280,16 @@ impl JobSession {
         }
     }
 
-    /// Finish the job as `Completed` (or `Cancelled` if a cancel request raced with completion).
+    /// Finish the job as `Completed` (atomically resolving to `Cancelled` if a cancel request
+    /// raced with completion).
     pub(crate) fn finish_completed(mut self, message: Option<&str>) {
-        if self.poll_control_now() == ControlRequest::Cancel {
-            self.finish_cancelled(message);
-            return;
-        }
         self.finish_inner(JobState::Completed, None, Some(0), message, None);
     }
 
-    /// Finish the job as `Paused`, preserving the recorded `pause_reason` (default `User`).
+    /// Finish the job as `Paused`, preserving the recorded `pause_reason` (default `User`) and
+    /// atomically resolving to `Cancelled` if a cancel request arrived after polling `Pause`.
     pub(crate) fn finish_paused(mut self, message: Option<&str>) {
-        let reason = self
-            .jobs_db
-            .get_job(&self.job_id)
-            .ok()
-            .flatten()
-            .and_then(|j| j.pause_reason)
-            .unwrap_or(PauseReason::User);
-        self.finish_inner(JobState::Paused, Some(reason), Some(0), message, None);
+        self.finish_inner(JobState::Paused, None, Some(0), message, None);
     }
 
     /// Finish the job as `Cancelled`.
@@ -295,8 +336,10 @@ impl JobSession {
         if self.finished {
             return;
         }
-        self.finished = true;
-        if let Err(err) = self.jobs_db.finish_attempt_and_transition(
+        if let Some(pending) = self.pending_progress.take() {
+            self.force_report_progress(pending);
+        }
+        match self.jobs_db.finish_attempt_resolving_control(
             &self.job_id,
             &self.attempt.attempt_id,
             next_state,
@@ -305,12 +348,17 @@ impl JobSession {
             message,
             error_code,
         ) {
-            warn!(
-                job_id = %self.job_id,
-                next_state = next_state.as_str(),
-                error = %err,
-                "failed to finalize job state in jobs.db"
-            );
+            Ok(_) => {
+                self.finished = true;
+            }
+            Err(err) => {
+                warn!(
+                    job_id = %self.job_id,
+                    next_state = next_state.as_str(),
+                    error = %err,
+                    "failed to finalize job state in jobs.db"
+                );
+            }
         }
     }
 }
@@ -349,10 +397,9 @@ impl Drop for JobSession {
                     Some("EARLY_EXIT"),
                 );
             }
-            _ => {
-                self.finished = true;
-            }
+            _ => {}
         }
+        self.finished = true;
     }
 }
 

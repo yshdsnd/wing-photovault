@@ -103,7 +103,6 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
     let config_bytes = std::fs::read(config_path)?;
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
-    let db = catalog::open_and_register_host(&cfg)?;
     let allowed_exts = cfg.normalized_extensions();
 
     let targets: Vec<&StorageConfig> = cfg
@@ -125,9 +124,8 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
     } else {
         Vec::new()
     };
-    let mut job_session = JobSession::start(
+    let (mut job_session, db) = JobSession::start(
         &cfg,
-        &db,
         JobSessionSpec {
             op_type: "scan".to_string(),
             op_group_id: None,
@@ -169,6 +167,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             match job_session.acquire_storage_lock(&storage.id, LockMode::Exclusive) {
                 Ok(g) => Some(g),
                 Err(err) => {
+                    drop(db);
                     job_session.finish_blocked(Some(&err.to_string()), Some("LOCK_BUSY"));
                     return Err(err);
                 }
@@ -733,6 +732,9 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             }
         }
     }
+
+    // Close the writable SQLite catalog connection before releasing Catalog(Shared).
+    drop(db);
 
     if let Some(ctrl) = stopped_by_control {
         job_session.finish_control(ctrl, Some("scan stopped by control request"));

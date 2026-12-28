@@ -122,20 +122,14 @@ pub(crate) fn cmd_ingest(
     if opts.dry_run && !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let db = catalog::preview_or_register_host(&cfg, opts.dry_run)?;
-
-    // Enforce volume_id identity on destination storage if configured/recorded
-    verify_storage_volume(&db, dst_storage, "destination")?;
-
     let op_group_id = format!("ingest-{}", chrono::Utc::now().timestamp_millis());
-    let mut job_session: Option<JobSession> = if !opts.dry_run {
+    let (mut job_session, db): (Option<JobSession>, _) = if !opts.dry_run {
         let declared_resources = JobSessionSpec::declare_resources(
             LockMode::Shared,
             vec![(dst_storage.id.clone(), LockMode::Exclusive)],
         );
-        Some(JobSession::start(
+        let (session, db) = JobSession::start(
             &cfg,
-            &db,
             JobSessionSpec {
                 op_type: "import".to_string(),
                 op_group_id: Some(op_group_id.clone()),
@@ -155,10 +149,14 @@ pub(crate) fn cmd_ingest(
                 declared_resources,
                 progress_unit: "files".to_string(),
             },
-        )?)
+        )?;
+        (Some(session), db)
     } else {
-        None
+        (None, catalog::preview(&cfg)?)
     };
+
+    // Enforce volume_id identity on destination storage if configured/recorded
+    verify_storage_volume(&db, dst_storage, "destination")?;
 
     // Ensure destination storage row exists in DB before inserting journal entries (FK constraint)
     if !opts.dry_run {
@@ -584,6 +582,9 @@ pub(crate) fn cmd_ingest(
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
+
+    // Close the SQLite catalog connection before releasing Catalog(Shared).
+    drop(db);
 
     if let Some(session) = job_session {
         if let Some(ctrl) = stopped_by_control {

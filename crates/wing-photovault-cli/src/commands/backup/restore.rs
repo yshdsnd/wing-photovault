@@ -205,10 +205,11 @@ pub(crate) fn cmd_backup_restore(
     check_storage_policy(dst_st, StoragePolicy::ManagedWrite, "destination")?;
     ensure_storage_online(dst_st, "destination")?;
 
-    let mut db = catalog::preview_or_register_host(&cfg, args.dry_run)?;
-
-    verify_storage_volume(&db, backup_st, "backup")?;
-    verify_storage_volume(&db, dst_st, "destination")?;
+    {
+        let db_pre = catalog::preview(&cfg)?;
+        verify_storage_volume(&db_pre, backup_st, "backup")?;
+        verify_storage_volume(&db_pre, dst_st, "destination")?;
+    }
 
     if !args.dry_run && !args.yes && !candidates.is_empty() && matches!(format, OutputFormat::Text)
     {
@@ -226,16 +227,16 @@ pub(crate) fn cmd_backup_restore(
     }
 
     let op_group_id = format!("backup-restore-{}", chrono::Utc::now().timestamp_millis());
-    let mut job_session: Option<JobSession> = if !args.dry_run && !candidates.is_empty() {
+    let (mut job_session, mut db): (Option<JobSession>, _) = if !args.dry_run && !candidates.is_empty()
+    {
         let storage_locks = vec![
             (backup_st.id.clone(), LockMode::Shared),
             (dst_st.id.clone(), LockMode::Exclusive),
         ];
         let declared_resources =
             JobSessionSpec::declare_resources(LockMode::Shared, storage_locks.clone());
-        Some(JobSession::start(
+        let (session, db) = JobSession::start(
             &cfg,
-            &db,
             JobSessionSpec {
                 op_type: "backup-restore".to_string(),
                 op_group_id: Some(op_group_id.clone()),
@@ -253,13 +254,27 @@ pub(crate) fn cmd_backup_restore(
                 declared_resources,
                 progress_unit: "files".to_string(),
             },
-        )?)
+        )?;
+        // Re-verify policies, online status, and volume identities AFTER acquiring locks and
+        // returning from any interactive confirmation prompt (Fail Closed).
+        check_storage_policy(dst_st, StoragePolicy::ManagedWrite, "destination")?;
+        ensure_storage_online(backup_st, "backup")?;
+        ensure_storage_online(dst_st, "destination")?;
+        verify_storage_volume(&db, backup_st, "backup")?;
+        verify_storage_volume(&db, dst_st, "destination")?;
+        (Some(session), db)
     } else {
-        None
+        (None, catalog::preview(&cfg)?)
     };
 
     let total_candidates = candidates.len() as u64;
     let mut stopped_by_control: Option<ControlRequest> = None;
+    if let Some(session) = job_session.as_mut() {
+        let ctrl = session.poll_control_now();
+        if ctrl != ControlRequest::None {
+            stopped_by_control = Some(ctrl);
+        }
+    }
     let mut report = BackupRestoreReport {
         dry_run: args.dry_run,
         backup_storage_id: backup_st.id.clone(),
@@ -275,14 +290,15 @@ pub(crate) fn cmd_backup_restore(
         items: Vec::with_capacity(candidates.len()),
     };
 
-    for cand in candidates {
-        if let Some(session) = job_session.as_mut() {
-            let ctrl = session.poll_control_now();
-            if ctrl != ControlRequest::None {
-                stopped_by_control = Some(ctrl);
-                break;
+    if stopped_by_control.is_none() {
+        for cand in candidates {
+            if let Some(session) = job_session.as_mut() {
+                let ctrl = session.poll_control();
+                if ctrl != ControlRequest::None {
+                    stopped_by_control = Some(ctrl);
+                    break;
+                }
             }
-        }
         let src_abs = match safe_join_rel_path(&backup_st.root, &cand.rel_path, false) {
             Ok(p) => p,
             Err(err) => {
@@ -443,11 +459,15 @@ pub(crate) fn cmd_backup_restore(
                 message: None,
             });
         }
+        }
     }
 
     if !args.dry_run && (report.restored > 0 || report.skipped_identical > 0) {
         refresh_summaries_with_spinner(&db, quiet);
     }
+
+    // Close the SQLite catalog connection before releasing Catalog(Shared).
+    drop(db);
 
     if let Some(session) = job_session {
         if let Some(ctrl) = stopped_by_control {

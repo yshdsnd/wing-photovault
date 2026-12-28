@@ -302,6 +302,51 @@ impl JobsDatabase {
             .ok_or_else(|| DbError::InvalidInput(format!("created job '{job_id}' not found")))
     }
 
+    /// Persist additional resource declarations for an existing job (e.g., dynamically discovered
+    /// source storages in `backup` or backup storages verified during `archive-evict`).
+    pub fn add_job_resources(
+        &self,
+        job_id: &str,
+        resources: &[JobResourceSpec],
+    ) -> DbResult<()> {
+        if resources.is_empty() {
+            return Ok(());
+        }
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT job_id FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(DbError::InvalidInput(format!("unknown job_id '{job_id}'")));
+        }
+        {
+            let mut ins_res = tx.prepare_cached(
+                "INSERT INTO job_resources (job_id, resource_kind, resource_id, lock_mode)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(job_id, resource_kind, resource_id) DO UPDATE SET
+                     lock_mode = CASE
+                         WHEN excluded.lock_mode = 'exclusive' OR job_resources.lock_mode = 'exclusive'
+                         THEN 'exclusive'
+                         ELSE 'shared'
+                     END",
+            )?;
+            for r in resources {
+                ins_res.execute(params![job_id, r.kind.as_str(), r.id, r.mode.as_str()])?;
+            }
+        }
+        tx.execute(
+            "UPDATE jobs SET updated_at = ?1 WHERE job_id = ?2",
+            params![now, job_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Transition a `Queued` job to `Running` and record a new execution attempt with a fresh
     /// `attempt_id` and `worker_token`.
     ///
@@ -726,6 +771,125 @@ impl JobsDatabase {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically resolve concurrent control requests (`Cancel` priority over `Paused`/`Completed`)
+    /// and close `attempt_id` inside the same `IMMEDIATE` transaction.
+    ///
+    /// Returns the effective state committed to `jobs.state`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_attempt_resolving_control(
+        &self,
+        job_id: &str,
+        attempt_id: &str,
+        desired_next_state: JobState,
+        pause_reason: Option<PauseReason>,
+        exit_code: Option<i32>,
+        message: Option<&str>,
+        error_code: Option<&str>,
+    ) -> DbResult<JobState> {
+        if desired_next_state.is_live_worker_state() {
+            return Err(DbError::InvalidInput(format!(
+                "cannot finish attempt while transitioning into live state '{}'",
+                desired_next_state.as_str()
+            )));
+        }
+
+        let now = now_utc_ns()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT state, pause_reason FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((current_raw, current_pause_raw)) = row else {
+            return Err(DbError::InvalidInput(format!("unknown job_id '{job_id}'")));
+        };
+        let current = JobState::parse(&current_raw)?;
+        if !current.is_live_worker_state() {
+            return Err(DbError::InvalidInput(format!(
+                "refusing finish_attempt_resolving_control for job '{job_id}' in non-live state '{}'",
+                current.as_str()
+            )));
+        }
+        let current_pause_reason = match current_pause_raw {
+            Some(s) => Some(PauseReason::parse(&s)?),
+            None => None,
+        };
+
+        let latest_attempt: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT attempt_id, finished_at FROM job_attempts
+                 WHERE job_id = ?1
+                 ORDER BY attempt_no DESC LIMIT 1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match latest_attempt {
+            Some((latest_id, None)) if latest_id == attempt_id => {}
+            Some((latest_id, Some(_))) if latest_id == attempt_id => {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing finish_attempt_resolving_control: attempt '{attempt_id}' is already finished for job '{job_id}'"
+                )));
+            }
+            _ => {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing finish_attempt_resolving_control: attempt '{attempt_id}' is not the latest active attempt for job '{job_id}'"
+                )));
+            }
+        }
+
+        let (effective_state, effective_pause_reason, effective_exit_code) =
+            if current == JobState::Cancelling
+                && matches!(
+                    desired_next_state,
+                    JobState::Completed | JobState::Paused | JobState::Cancelled
+                )
+            {
+                (JobState::Cancelled, None, Some(0))
+            } else if desired_next_state == JobState::Paused {
+                (
+                    JobState::Paused,
+                    Some(
+                        pause_reason
+                            .or(current_pause_reason)
+                            .unwrap_or(PauseReason::User),
+                    ),
+                    exit_code,
+                )
+            } else {
+                (desired_next_state, pause_reason, exit_code)
+            };
+
+        Self::apply_state_transition_in_tx(
+            &tx,
+            job_id,
+            effective_state,
+            effective_pause_reason,
+            message,
+            error_code,
+            now,
+        )?;
+
+        let updated = tx.execute(
+            "UPDATE job_attempts
+             SET finished_at = ?1,
+                 heartbeat_at = ?1,
+                 exit_code = COALESCE(?2, exit_code),
+                 error_message = COALESCE(?3, error_message)
+             WHERE attempt_id = ?4 AND job_id = ?5 AND finished_at IS NULL",
+            params![now, effective_exit_code, message, attempt_id, job_id],
+        )?;
+        if updated == 0 {
+            return Err(DbError::InvalidInput(format!(
+                "attempt_id '{attempt_id}' is not active for job '{job_id}'"
+            )));
+        }
+        tx.commit()?;
+        Ok(effective_state)
     }
 
     fn apply_state_transition_in_tx(

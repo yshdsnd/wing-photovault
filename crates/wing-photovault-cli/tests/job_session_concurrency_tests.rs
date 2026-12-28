@@ -196,3 +196,149 @@ fn foreground_scan_and_verify_record_completed_jobs_in_jobs_list() {
         "expected completed verify job, got: {jobs_json}"
     );
 }
+
+#[test]
+fn catalog_exclusive_blocks_scan_before_registering_new_host() {
+    let vault = TestVault::new("catalog-excl-vs-new-host");
+    vault.write_file("ssd_hot", "2026/2026_04_04/IMG_5001.JPG", b"dummy-jpg-5001");
+
+    // Change host.id in config to an unregistered host ID.
+    let cfg_text = fs::read_to_string(&vault.config_path).unwrap();
+    let updated_cfg = cfg_text.replace("e2e-test-host", "unregistered-host-xyz");
+    assert_ne!(cfg_text, updated_cfg);
+    fs::write(&vault.config_path, updated_cfg).unwrap();
+
+    let lock_dir = SafetyLockDir::for_catalog_db(&vault.db_path).expect("lock dir");
+    let _excl_guard = lock_dir
+        .try_acquire(&LockRequest::new().with_catalog(LockMode::Exclusive))
+        .expect("acquire catalog exclusive lock");
+
+    let out = vault.run(&["scan", "ssd_hot"]);
+    assert!(
+        !out.status.success(),
+        "scan must fail while catalog exclusive lock is held"
+    );
+
+    let conn = rusqlite::Connection::open_with_flags(
+        &vault.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open catalog read-only");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM hosts WHERE id = 'unregistered-host-xyz'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query hosts");
+    assert_eq!(
+        count, 0,
+        "scan must not register host row when Catalog(Exclusive) blocks startup"
+    );
+}
+
+#[test]
+fn scan_ten_files_records_final_progress_done_equal_to_ten() {
+    let vault = TestVault::new("scan-final-progress");
+    for i in 0..10 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/2026_05_05/IMG_{i:04}.JPG"),
+            format!("dummy-jpg-payload-{i}").as_bytes(),
+        );
+    }
+
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    let jobs_json = vault.run_json(&["jobs", "--all"]);
+    let jobs = jobs_json.as_array().expect("jobs json array");
+    let scan_job = jobs
+        .iter()
+        .find(|j| j["op_type"] == "scan")
+        .expect("scan job row");
+    assert_eq!(scan_job["state"], "completed");
+    assert_eq!(
+        scan_job["progress_done"], 10,
+        "final progress_done must reflect all 10 scanned files, got: {scan_job}"
+    );
+}
+
+#[test]
+fn backup_without_from_persists_discovered_source_and_resume_validates_it() {
+    let vault = TestVault::new("backup-auto-source-resources");
+    vault.write_file("hdd_archive", "2026/2026_06_06/IMG_6001.JPG", b"dummy-jpg-6001");
+    vault.run_ok(&["scan", "hdd_archive"]);
+    vault.run_ok(&["backup", "--to", "nas_backup"]);
+
+    let jobs_json = vault.run_json(&["jobs", "--all"]);
+    let jobs = jobs_json.as_array().expect("jobs json array");
+    let backup_job = jobs
+        .iter()
+        .find(|j| j["op_type"] == "backup")
+        .expect("backup job row");
+    let resources = backup_job["resources"]
+        .as_array()
+        .expect("backup resources array");
+    assert!(
+        resources.iter().any(|r| r["kind"] == "storage"
+            && r["id"] == "hdd_archive"
+            && r["mode"] == "shared"),
+        "backup without --from must persist discovered source hdd_archive (shared), got: {resources:?}"
+    );
+
+    // Build a paused backup job carrying the same persisted resources and verify `jobs resume`
+    // rejects it once hdd_archive goes offline.
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_existing(&jobs_path).expect("open jobs db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&vault.db_path).expect("lock dir");
+    let source_job_id = backup_job["job_id"].as_str().expect("job_id");
+    let source_job = jobs_db
+        .get_job(source_job_id)
+        .expect("get backup job")
+        .expect("backup job");
+    let paused_job = jobs_db
+        .create_job(&wing_photovault_db::NewJobInput {
+            catalog_path: source_job.catalog_path,
+            catalog_id: source_job.catalog_id,
+            host_id: source_job.host_id,
+            op_type: "backup".to_string(),
+            op_group_id: None,
+            args_json: "{}".to_string(),
+            priority: wing_photovault_db::JobPriority::Normal,
+            resume_policy: wing_photovault_db::ResumePolicy::Auto,
+            resources: source_job.resources,
+        })
+        .expect("create job");
+    let (attempt, guard) = jobs_db
+        .start_attempt(&paused_job.job_id, std::process::id(), &lock_dir)
+        .expect("start attempt");
+    jobs_db
+        .request_control(
+            &paused_job.job_id,
+            wing_photovault_db::ControlRequest::Pause,
+            Some(wing_photovault_db::PauseReason::User),
+        )
+        .expect("request pause");
+    jobs_db
+        .finish_attempt_and_transition(
+            &paused_job.job_id,
+            &attempt.attempt_id,
+            wing_photovault_db::JobState::Paused,
+            Some(wing_photovault_db::PauseReason::User),
+            Some(0),
+            Some("paused for test"),
+            None,
+        )
+        .expect("pause job");
+    drop(guard);
+
+    let offline_path = vault.root_dir.join("hdd_archive_offline");
+    fs::rename(&vault.hdd_archive, &offline_path).expect("take hdd_archive offline");
+
+    let resume_out = vault.run(&["jobs", "resume", &paused_job.job_id]);
+    assert!(
+        !resume_out.status.success(),
+        "jobs resume must fail when persisted backup source storage hdd_archive is offline"
+    );
+}
+

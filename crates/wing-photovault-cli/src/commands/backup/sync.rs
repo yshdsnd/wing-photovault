@@ -198,12 +198,8 @@ pub(crate) fn cmd_sync_backup(
     check_storage_policy(dst_storage, StoragePolicy::BackupWrite, "destination")?;
     ensure_storage_online(dst_storage, "destination backup")?;
 
-    let mut db = catalog::preview_or_register_host(&cfg, opts.dry_run)?;
-
-    verify_storage_volume(&db, dst_storage, "destination backup")?;
-
     let op_group_id = format!("backup-{}", chrono::Utc::now().timestamp_millis());
-    let mut job_session: Option<JobSession> = if !opts.dry_run {
+    let (mut job_session, mut db): (Option<JobSession>, _) = if !opts.dry_run {
         let mut initial_storage_locks = vec![(dst_storage.id.clone(), LockMode::Exclusive)];
         let mut declared_resources = vec![
             JobResourceSpec {
@@ -227,9 +223,8 @@ pub(crate) fn cmd_sync_backup(
                 });
             }
         }
-        Some(JobSession::start(
+        let (session, db) = JobSession::start(
             &cfg,
-            &db,
             JobSessionSpec {
                 op_type: "backup".to_string(),
                 op_group_id: Some(op_group_id.clone()),
@@ -249,10 +244,13 @@ pub(crate) fn cmd_sync_backup(
                 declared_resources,
                 progress_unit: "files".to_string(),
             },
-        )?)
+        )?;
+        (Some(session), db)
     } else {
-        None
+        (None, catalog::preview(&cfg)?)
     };
+
+    verify_storage_volume(&db, dst_storage, "destination backup")?;
 
     if !opts.dry_run {
         db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
@@ -345,18 +343,36 @@ pub(crate) fn cmd_sync_backup(
                 .filter(|id| id != &dst_storage.id)
                 .collect();
             let mut guards = Vec::with_capacity(src_ids.len());
+            let mut src_specs = Vec::with_capacity(src_ids.len());
             for sid in src_ids {
                 match session.acquire_storage_lock(&sid, LockMode::Shared) {
-                    Ok(g) => guards.push(g),
+                    Ok(g) => {
+                        guards.push(g);
+                        src_specs.push(JobResourceSpec {
+                            kind: ResourceKind::Storage,
+                            id: sid,
+                            mode: LockMode::Shared,
+                        });
+                    }
                     Err(err) => {
                         let msg = err.to_string();
                         drop(guards);
+                        drop(db);
                         if let Some(s) = job_session.take() {
                             s.finish_blocked(Some(&msg), Some("LOCK_BUSY"));
                         }
                         return Err(err);
                     }
                 }
+            }
+            if let Err(err) = session.record_resources(&src_specs) {
+                let msg = err.to_string();
+                drop(guards);
+                drop(db);
+                if let Some(s) = job_session.take() {
+                    s.finish_failed(Some(&msg), Some("JOB_LEDGER_ERROR"));
+                }
+                return Err(err);
             }
             guards
         } else {
@@ -674,6 +690,9 @@ pub(crate) fn cmd_sync_backup(
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
+
+    // Close the SQLite catalog connection before releasing Catalog(Shared).
+    drop(db);
 
     if let Some(session) = job_session {
         if let Some(ctrl) = stopped_by_control {

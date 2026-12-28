@@ -185,6 +185,7 @@ pub(crate) fn execute_move_internal(
             conflicts: 0,
             errors: 0,
             elapsed_ms: started.elapsed().as_millis(),
+            stopped_by_control: false,
             items: Vec::new(),
         });
     }

@@ -161,7 +161,7 @@ pub(crate) fn cmd_move_cascade(
             let db_ro = catalog::preview(cfg)?;
             plan_from_cascade_step(&db_ro, src_st, st, args.allow_unbacked, args.include_pinned)?
         };
-        let _ = execute_move_plan(
+        let step_report = execute_move_plan(
             cfg,
             config_path,
             step_plan,
@@ -174,6 +174,9 @@ pub(crate) fn cmd_move_cascade(
             format,
             true,
         )?;
+        if step_report.stopped_by_control {
+            break;
+        }
     }
 
     Ok(())

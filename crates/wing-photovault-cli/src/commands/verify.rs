@@ -86,9 +86,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
     });
     let op_group_id = format!("verify-{}", chrono::Utc::now().timestamp_millis());
 
-    let mut db = catalog::preview_or_register_host(&cfg, opts.dry_run)?;
-
-    let mut job_session: Option<JobSession> = if !opts.dry_run {
+    let (mut job_session, mut db): (Option<JobSession>, _) = if !opts.dry_run {
         let declared_resources = JobSessionSpec::declare_resources(
             LockMode::Shared,
             targets.iter().map(|s| (s.id.clone(), LockMode::Shared)),
@@ -98,9 +96,8 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         } else {
             Vec::new()
         };
-        Some(JobSession::start(
+        let (session, db) = JobSession::start(
             &cfg,
-            &db,
             JobSessionSpec {
                 op_type: "verify".to_string(),
                 op_group_id: Some(op_group_id.clone()),
@@ -118,9 +115,10 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                 declared_resources,
                 progress_unit: "files".to_string(),
             },
-        )?)
+        )?;
+        (Some(session), db)
     } else {
-        None
+        (None, catalog::preview(&cfg)?)
     };
 
     let mut reports: Vec<VerifyStorageReport> = Vec::new();
@@ -138,6 +136,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                     Ok(g) => Some(g),
                     Err(err) => {
                         let msg = err.to_string();
+                        drop(db);
                         if let Some(s) = job_session.take() {
                             s.finish_blocked(Some(&msg), Some("LOCK_BUSY"));
                         }
@@ -551,6 +550,9 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
             }
         }
     }
+
+    // Close the SQLite catalog connection before releasing Catalog(Shared).
+    drop(db);
 
     if let Some(session) = job_session {
         if let Some(ctrl) = stopped_by_control {

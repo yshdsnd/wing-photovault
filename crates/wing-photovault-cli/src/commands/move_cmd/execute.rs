@@ -8,10 +8,10 @@ use rayon::prelude::*;
 use wing_photovault_core::config::{Config, StorageConfig};
 use wing_photovault_core::copy::{safe_join_rel_path, verified_copy_file, CopyStatus, VerifiedCopyResult};
 use wing_photovault_core::model::{HashAlgorithm, StorageStatus, StorageTier};
-use wing_photovault_core::safety_lock::LockMode;
+use wing_photovault_core::safety_lock::{LockMode, SafetyLockGuard};
 use wing_photovault_db::{
-    ControlRequest, JobPriority, JobProgressUpdate, JournalEntryInput, JournalOpType, JournalState,
-    ResumePolicy,
+    ControlRequest, JobPriority, JobProgressUpdate, JobResourceSpec, JournalEntryInput,
+    JournalOpType, JournalState, ResourceKind, ResumePolicy,
 };
 
 use crate::cli::OutputFormat;
@@ -77,15 +77,12 @@ pub(crate) fn execute_move_plan(
         ensure_storage_online(st, label)?;
     }
 
-    let mut db = catalog::preview_or_register_host(cfg, exec_opts.dry_run)?;
-    if !exec_opts.dry_run {
-        db.upsert_storage(src_storage, &cfg.host.id, StorageStatus::Online)?;
-        db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
-    }
-
-    // Enforce volume_id identity on BOTH source and destination storages (Fail Closed).
-    for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
-        verify_storage_volume(&db, st, label)?;
+    // Pre-flight read-only volume identity check before interactive confirmation / dry-run output.
+    {
+        let db_pre = catalog::preview(cfg)?;
+        for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
+            verify_storage_volume(&db_pre, st, label)?;
+        }
     }
 
     let actionable_bytes = plan.actionable_bytes();
@@ -104,6 +101,7 @@ pub(crate) fn execute_move_plan(
         conflicts: 0,
         errors: 0,
         elapsed_ms: 0,
+        stopped_by_control: false,
         items: Vec::new(),
     };
 
@@ -165,9 +163,8 @@ pub(crate) fn execute_move_plan(
     ];
     let declared_resources =
         JobSessionSpec::declare_resources(LockMode::Shared, storage_locks.clone());
-    let mut job_session = JobSession::start(
+    let (mut job_session, mut db) = JobSession::start(
         cfg,
-        &db,
         JobSessionSpec {
             op_type: "move".to_string(),
             op_group_id: Some(op_group_id.clone()),
@@ -186,6 +183,16 @@ pub(crate) fn execute_move_plan(
             progress_unit: "files".to_string(),
         },
     )?;
+
+    // Fail Closed: re-verify policy, online state, and volume_id AFTER acquiring locks and
+    // returning from any interactive confirmation prompt, before any DB mutation or journal write.
+    for (label, st) in [("source", src_storage), ("destination", dst_storage)] {
+        check_storage_policy(st, StoragePolicy::TierMove, label)?;
+        ensure_storage_online(st, label)?;
+        verify_storage_volume(&db, st, label)?;
+    }
+    db.upsert_storage(src_storage, &cfg.host.id, StorageStatus::Online)?;
+    db.upsert_storage(dst_storage, &cfg.host.id, StorageStatus::Online)?;
 
     let total = actionable.len() as u64;
     let pb = if exec_opts.quiet || total == 0 {
@@ -518,6 +525,11 @@ pub(crate) fn execute_move_plan(
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
+    report.stopped_by_control = stopped_by_control.is_some();
+
+    // Close the SQLite catalog connection before releasing Catalog(Shared).
+    drop(db);
+
     if let Some(ctrl) = stopped_by_control {
         job_session.finish_control(ctrl, Some("move stopped by control request"));
     } else if report.errors > 0 || report.conflicts > 0 {
@@ -541,10 +553,37 @@ pub(crate) fn evict_backed_archive_folder(
 ) -> Result<(usize, u64)> {
     check_storage_policy(storage, StoragePolicy::ArchiveEvict, "archive")?;
     ensure_storage_online(storage, "archive")?;
-    let mut db = catalog::open(cfg)?;
+
+    let op_group_id = format!("cascade-evict-{}", chrono::Utc::now().timestamp_millis());
+    let storage_locks = vec![(storage.id.clone(), LockMode::Exclusive)];
+    let declared_resources =
+        JobSessionSpec::declare_resources(LockMode::Shared, storage_locks.clone());
+    let (job_session, mut db) = JobSession::start_with_db_opener(
+        cfg,
+        JobSessionSpec {
+            op_type: "archive-evict".to_string(),
+            op_group_id: Some(op_group_id.clone()),
+            args_json: serde_json::json!({
+                "storage_id": storage.id,
+                "folder": folder,
+            })
+            .to_string(),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Manual,
+            catalog_lock: LockMode::Shared,
+            initial_storage_locks: storage_locks,
+            declared_resources,
+            progress_unit: "files".to_string(),
+        },
+        catalog::open,
+    )?;
+
+    ensure_storage_online(storage, "archive")?;
     verify_storage_volume(&db, storage, "archive")?;
     let cands = db.select_move_candidates_range(&storage.id, Some(folder), None, None, None)?;
     if cands.is_empty() {
+        drop(db);
+        job_session.finish_completed(None);
         return Ok((0, 0));
     }
     let arch_root_canon = std::fs::canonicalize(&storage.root).with_context(|| {
@@ -557,6 +596,9 @@ pub(crate) fn evict_backed_archive_folder(
     // Phase 1 (Pre-verification): verify EVERY file in the folder BEFORE deleting anything.
     // Never rely solely on catalog `is_backed_up`; confirm live backup readability, volume identity,
     // byte size, and full content hash match, AND confirm the archive file itself was not externally modified.
+    // Acquire and persist Shared locks for every backup storage inspected during verification.
+    let mut backup_locks: std::collections::HashMap<String, SafetyLockGuard> =
+        std::collections::HashMap::new();
     let mut backup_vid_cache: std::collections::HashMap<String, Result<(), String>> =
         std::collections::HashMap::new();
     struct VerifiedEvictTarget {
@@ -676,6 +718,31 @@ pub(crate) fn evict_backed_archive_folder(
                     continue;
                 }
             }
+            if !backup_locks.contains_key(&bk_st.id) {
+                let guard = match job_session.acquire_storage_lock(&bk_st.id, LockMode::Shared) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        drop(backup_locks);
+                        drop(db);
+                        job_session.finish_blocked(Some(&msg), Some("LOCK_BUSY"));
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = job_session.record_resources(&[JobResourceSpec {
+                    kind: ResourceKind::Storage,
+                    id: bk_st.id.clone(),
+                    mode: LockMode::Shared,
+                }]) {
+                    let msg = err.to_string();
+                    drop(guard);
+                    drop(backup_locks);
+                    drop(db);
+                    job_session.finish_failed(Some(&msg), Some("JOB_LEDGER_ERROR"));
+                    return Err(err);
+                }
+                backup_locks.insert(bk_st.id.clone(), guard);
+            }
             let vid_ok = backup_vid_cache
                 .entry(bk_st.id.clone())
                 .or_insert_with(|| {
@@ -770,7 +837,6 @@ pub(crate) fn evict_backed_archive_folder(
     }
 
     // Phase 2 (Execution): all files in the folder have verified healthy backups; proceed with journaled removal.
-    let op_group_id = format!("cascade-evict-{}", chrono::Utc::now().timestamp_millis());
     let mut removed = 0usize;
     let mut freed_bytes = 0u64;
     for t in verified_targets {
@@ -822,6 +888,9 @@ pub(crate) fn evict_backed_archive_folder(
         removed += 1;
         freed_bytes = freed_bytes.saturating_add(t.verified_size);
     }
+    drop(db);
+    drop(backup_locks);
+    job_session.finish_completed(None);
     Ok((removed, freed_bytes))
 }
 

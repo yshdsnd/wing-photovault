@@ -4123,6 +4123,49 @@ volume_id = "VOL_BAK_01"
     // Restore original archive A.JPG
     std::fs::write(&p_arch_1, b"archive-file-1-ok").unwrap();
 
+    // 5b. Safety lock contention (archive Shared, catalog Exclusive, backup Exclusive):
+    //     eviction must fail closed and leave BOTH archive files and catalog rows untouched.
+    {
+        let lock_dir =
+            wing_photovault_core::safety_lock::SafetyLockDir::for_catalog_db(&cfg.general.db_path)
+                .unwrap();
+        let db_before = Database::open_read_only(&cfg.general.db_path).unwrap();
+        let count_before = db_before.scan_file_count("hdd_archive").unwrap();
+        drop(db_before);
+
+        for (label, req) in [
+            (
+                "archive shared lock",
+                wing_photovault_core::safety_lock::LockRequest::new()
+                    .with_storage("hdd_archive", wing_photovault_core::safety_lock::LockMode::Shared),
+            ),
+            (
+                "catalog exclusive lock",
+                wing_photovault_core::safety_lock::LockRequest::new()
+                    .with_catalog(wing_photovault_core::safety_lock::LockMode::Exclusive),
+            ),
+            (
+                "backup exclusive lock",
+                wing_photovault_core::safety_lock::LockRequest::new()
+                    .with_storage("nas_bak", wing_photovault_core::safety_lock::LockMode::Exclusive),
+            ),
+        ] {
+            let _guard = lock_dir.try_acquire(&req).unwrap();
+            assert!(
+                evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").is_err(),
+                "eviction must fail closed under {label}"
+            );
+            assert!(p_arch_1.is_file(), "A.JPG must remain under {label}");
+            assert!(p_arch_2.is_file(), "B.JPG must remain under {label}");
+            let db_after = Database::open_read_only(&cfg.general.db_path).unwrap();
+            assert_eq!(
+                db_after.scan_file_count("hdd_archive").unwrap(),
+                count_before,
+                "catalog row count must remain unchanged under {label}"
+            );
+        }
+    }
+
     // 6. Healthy live backup + matching volume_id + unmodified archive: eviction succeeds cleanly
     let (cnt, freed) = evict_backed_archive_folder(&cfg, arch_st, "2020/2020_01_01").unwrap();
     assert_eq!(cnt, 2);

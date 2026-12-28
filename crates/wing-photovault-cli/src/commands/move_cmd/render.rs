@@ -58,6 +58,8 @@ pub(crate) struct MoveReport {
     pub(crate) conflicts: usize,
     pub(crate) errors: usize,
     pub(crate) elapsed_ms: u128,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) stopped_by_control: bool,
     pub(crate) items: Vec<MoveItemResult>,
 }
 
