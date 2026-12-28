@@ -1,0 +1,367 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{wingpv_bin, TestVault};
+use wing_photovault_core::safety_lock::{LockMode, SafetyLockDir};
+use wing_photovault_db::{
+    ControlRequest, Database, JobPriority, JobResourceSpec, JobState, JobsDatabase, NewJobInput,
+    PauseReason, ResourceKind, ResumePolicy,
+};
+
+fn canonical_path_str(p: &Path) -> String {
+    fs::canonicalize(p)
+        .unwrap_or_else(|_| p.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn queued_args_json(argv: &[&str]) -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "argv": argv,
+    })
+    .to_string()
+}
+
+fn catalog_id_for(db_path: &Path) -> String {
+    let db = Database::open_read_only(db_path).expect("open catalog read-only");
+    db.catalog_id()
+        .expect("read catalog_id")
+        .expect("catalog_id must be present")
+}
+
+fn storage_resource(id: &str, mode: LockMode) -> JobResourceSpec {
+    JobResourceSpec {
+        kind: ResourceKind::Storage,
+        id: id.to_string(),
+        mode,
+    }
+}
+
+fn catalog_resource() -> JobResourceSpec {
+    JobResourceSpec {
+        kind: ResourceKind::Catalog,
+        id: "catalog".to_string(),
+        mode: LockMode::Shared,
+    }
+}
+
+#[test]
+fn worker_adoption_reuses_queued_job_and_rejects_mismatches() {
+    let vault = TestVault::new("worker-adoption");
+    vault.write_file("ssd_hot", "2026/2026_01_01/IMG_0001.JPG", b"dummy-jpg-1");
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = catalog_id_for(&vault.db_path);
+
+    let queued = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path,
+            catalog_id: Some(cat_id),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: queued_args_json(&["scan", "ssd_hot"]),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![catalog_resource(), storage_resource("ssd_hot", LockMode::Exclusive)],
+        })
+        .expect("create queued job");
+
+    // Non-worker command with --job-id must be rejected.
+    let bad_cmd = vault.run(&["--job-id", &queued.job_id, "stats"]);
+    assert!(!bad_cmd.status.success(), "--job-id must reject stats");
+
+    // Mismatched op_type must fail without mutating the queued row.
+    let bad_op = vault.run(&["--job-id", &queued.job_id, "verify", "ssd_hot"]);
+    assert!(!bad_op.status.success(), "--job-id must reject op_type mismatch");
+    assert_eq!(
+        jobs_db.get_job(&queued.job_id).unwrap().unwrap().state,
+        JobState::Queued
+    );
+
+    // Matching scan adopts the exact queued job row and completes without duplicating.
+    vault.run_ok(&["--job-id", &queued.job_id, "scan", "ssd_hot"]);
+    let all = jobs_db
+        .list_jobs(&wing_photovault_db::JobFilter::default())
+        .expect("list jobs");
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].job_id, queued.job_id);
+    assert_eq!(all[0].state, JobState::Completed);
+}
+
+#[test]
+fn jobs_run_dispatches_independent_jobs_and_blocks_offline_storage() {
+    let vault = TestVault::new("jobs-run-independent-and-blocked");
+    vault.write_file("ssd_hot", "2026/2026_02_01/IMG_0001.JPG", b"dummy-hot-1");
+    vault.write_file("ssd_warm", "2026/2026_02_02/IMG_0002.JPG", b"dummy-warm-2");
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = catalog_id_for(&vault.db_path);
+
+    let j_hot = jobs_db
+        .enqueue_job_with_limit(
+            &NewJobInput {
+                catalog_path: cat_path.clone(),
+                catalog_id: Some(cat_id.clone()),
+                host_id: "e2e-test-host".to_string(),
+                op_type: "scan".to_string(),
+                op_group_id: None,
+                args_json: queued_args_json(&["scan", "ssd_hot"]),
+                priority: JobPriority::Normal,
+                resume_policy: ResumePolicy::Auto,
+                resources: vec![
+                    catalog_resource(),
+                    storage_resource("ssd_hot", LockMode::Exclusive),
+                ],
+            },
+            10,
+        )
+        .unwrap();
+    let j_warm = jobs_db
+        .enqueue_job_with_limit(
+            &NewJobInput {
+                catalog_path: cat_path.clone(),
+                catalog_id: Some(cat_id.clone()),
+                host_id: "e2e-test-host".to_string(),
+                op_type: "scan".to_string(),
+                op_group_id: None,
+                args_json: queued_args_json(&["scan", "ssd_warm"]),
+                priority: JobPriority::Normal,
+                resume_policy: ResumePolicy::Auto,
+                resources: vec![
+                    catalog_resource(),
+                    storage_resource("ssd_warm", LockMode::Exclusive),
+                ],
+            },
+            10,
+        )
+        .unwrap();
+
+    // Take hdd_archive offline so the third job must transition to Blocked.
+    let offline_dir = vault.root_dir.join("hdd_archive_offline");
+    fs::rename(&vault.hdd_archive, &offline_dir).expect("take hdd_archive offline");
+    let j_offline = jobs_db
+        .enqueue_job_with_limit(
+            &NewJobInput {
+                catalog_path: cat_path,
+                catalog_id: Some(cat_id),
+                host_id: "e2e-test-host".to_string(),
+                op_type: "scan".to_string(),
+                op_group_id: None,
+                args_json: queued_args_json(&["scan", "hdd_archive"]),
+                priority: JobPriority::Low,
+                resume_policy: ResumePolicy::Auto,
+                resources: vec![
+                    catalog_resource(),
+                    storage_resource("hdd_archive", LockMode::Exclusive),
+                ],
+            },
+            10,
+        )
+        .unwrap();
+
+    let report = vault.run_json(&["jobs", "run", "--interval-ms", "100"]);
+    assert_eq!(report["dispatched"], 2, "expected 2 dispatched: {report}");
+    assert_eq!(report["blocked"], 1, "expected 1 blocked: {report}");
+
+    assert_eq!(
+        jobs_db.get_job(&j_hot.job_id).unwrap().unwrap().state,
+        JobState::Completed
+    );
+    assert_eq!(
+        jobs_db.get_job(&j_warm.job_id).unwrap().unwrap().state,
+        JobState::Completed
+    );
+    assert_eq!(
+        jobs_db.get_job(&j_offline.job_id).unwrap().unwrap().state,
+        JobState::Blocked
+    );
+}
+
+#[test]
+fn jobs_run_preempts_low_verify_for_high_scan_and_auto_requeues_to_completion() {
+    let vault = TestVault::new("jobs-run-preempt-and-requeue");
+    for i in 0..3 {
+        vault.write_file(
+            "hdd_archive",
+            &format!("2026/2026_03_01/IMG_{i:04}.JPG"),
+            format!("dummy-hdd-payload-{i}").as_bytes(),
+        );
+    }
+    vault.run_ok(&["scan", "hdd_archive"]);
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = catalog_id_for(&vault.db_path);
+
+    // Enqueue a Low verify job that pauses between each file (cooldown-every=1, cooldown-secs=1)
+    // so the dispatcher has a deterministic window to inject a conflicting High scan job.
+    let low_verify = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path.clone(),
+            catalog_id: Some(cat_id.clone()),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "verify".to_string(),
+            op_group_id: None,
+            args_json: queued_args_json(&[
+                "verify",
+                "hdd_archive",
+                "--cooldown-every",
+                "1",
+                "--cooldown-secs",
+                "1",
+            ]),
+            priority: JobPriority::Low,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![
+                catalog_resource(),
+                storage_resource("hdd_archive", LockMode::Shared),
+            ],
+        })
+        .unwrap();
+
+    // Start the real verify worker process directly so it is Running before we launch `jobs run`.
+    let mut verify_child = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--job-id",
+            &low_verify.job_id,
+            "--no-pager",
+            "--no-color",
+            "--quiet",
+            "verify",
+            "hdd_archive",
+            "--cooldown-every",
+            "1",
+            "--cooldown-secs",
+            "1",
+        ])
+        .spawn()
+        .expect("spawn verify worker");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Some(j)) = jobs_db.get_job(&low_verify.job_id) {
+            if j.state == JobState::Running {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        jobs_db.get_job(&low_verify.job_id).unwrap().unwrap().state,
+        JobState::Running,
+        "verify worker must reach Running state"
+    );
+
+    // Enqueue a conflicting High scan job on hdd_archive.
+    let high_scan = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path,
+            catalog_id: Some(cat_id),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: queued_args_json(&["scan", "hdd_archive"]),
+            priority: JobPriority::High,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![
+                catalog_resource(),
+                storage_resource("hdd_archive", LockMode::Exclusive),
+            ],
+        })
+        .unwrap();
+
+    // Run dispatcher until queue drains (preempts verify -> runs high_scan -> requeues & finishes verify).
+    let report = vault.run_json(&["jobs", "run", "--interval-ms", "100"]);
+    let _ = verify_child.wait();
+
+    assert!(
+        report["preempted"].as_u64().unwrap_or(0) >= 1,
+        "expected verify to be preempted: {report}"
+    );
+    assert!(
+        report["requeued"].as_u64().unwrap_or(0) >= 1,
+        "expected verify to be auto-requeued: {report}"
+    );
+    assert_eq!(
+        jobs_db.get_job(&high_scan.job_id).unwrap().unwrap().state,
+        JobState::Completed
+    );
+    assert_eq!(
+        jobs_db.get_job(&low_verify.job_id).unwrap().unwrap().state,
+        JobState::Completed
+    );
+    let attempts = jobs_db.list_attempts(&low_verify.job_id).unwrap();
+    assert_eq!(
+        attempts.len(),
+        2,
+        "verify should have run 2 attempts (preempted then resumed): {attempts:?}"
+    );
+}
+
+#[test]
+fn jobs_run_never_auto_requeues_user_paused_job() {
+    let vault = TestVault::new("jobs-run-preserves-user-pause");
+    vault.write_file("ssd_hot", "2026/2026_04_01/IMG_0001.JPG", b"dummy-jpg-1");
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&vault.db_path).expect("lock dir");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = catalog_id_for(&vault.db_path);
+
+    let user_paused = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path,
+            catalog_id: Some(cat_id),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: queued_args_json(&["scan", "ssd_hot"]),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![
+                catalog_resource(),
+                storage_resource("ssd_hot", LockMode::Exclusive),
+            ],
+        })
+        .unwrap();
+    let (att, guard) = jobs_db
+        .start_attempt(&user_paused.job_id, std::process::id(), &lock_dir)
+        .unwrap();
+    jobs_db
+        .request_control(&user_paused.job_id, ControlRequest::Pause, Some(PauseReason::User))
+        .unwrap();
+    jobs_db
+        .finish_attempt_and_transition(
+            &user_paused.job_id,
+            &att.attempt_id,
+            JobState::Paused,
+            Some(PauseReason::User),
+            Some(0),
+            Some("paused by user"),
+            None,
+        )
+        .unwrap();
+    drop(guard);
+
+    let report = vault.run_json(&["jobs", "run"]);
+    assert_eq!(report["requeued"], 0);
+    assert_eq!(report["dispatched"], 0);
+    let after = jobs_db.get_job(&user_paused.job_id).unwrap().unwrap();
+    assert_eq!(after.state, JobState::Paused);
+    assert_eq!(after.pause_reason, Some(PauseReason::User));
+}

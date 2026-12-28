@@ -245,3 +245,57 @@ fn drop_without_finish_marks_running_job_failed_and_releases_lock() {
     assert_eq!(job.state, JobState::Failed);
     assert_eq!(job.error_code.as_deref(), Some("EARLY_EXIT"));
 }
+
+#[test]
+fn adopt_queued_job_reuses_row_and_rejects_mismatches() {
+    let (_dir, cfg) = make_test_env();
+    let jobs_path = resolve_jobs_db_path(&cfg);
+    let catalog_id = {
+        let db = Database::open_read_only(&cfg.general.db_path).expect("open catalog");
+        db.catalog_id().expect("catalog id")
+    };
+    let catalog_path = canonical_catalog_path_string(&cfg.general.db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("create jobs db");
+
+    let queued = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: catalog_path.clone(),
+            catalog_id: catalog_id.clone(),
+            host_id: cfg.host.id.clone(),
+            op_type: "verify".to_string(),
+            op_group_id: Some("adopt-group-1".to_string()),
+            args_json: r#"{"schema_version":1,"argv":["verify"]}"#.to_string(),
+            priority: JobPriority::Low,
+            resume_policy: ResumePolicy::Auto,
+            resources: JobSessionSpec::declare_resources(LockMode::Shared, vec![]),
+        })
+        .expect("create queued job");
+
+    // 1. Mismatched op_type fails closed and leaves job Queued.
+    set_adopted_job_id(Some(queued.job_id.clone()));
+    let mismatch = JobSession::start(&cfg, make_spec("scan", vec![]));
+    assert!(mismatch.is_err(), "op_type mismatch must be rejected");
+    let after_mismatch = jobs_db.get_job(&queued.job_id).expect("get").expect("row");
+    assert_eq!(after_mismatch.state, JobState::Queued);
+
+    // 2. Valid adoption reuses the exact same job_id without creating a duplicate row.
+    set_adopted_job_id(Some(queued.job_id.clone()));
+    let (session, db) = JobSession::start(&cfg, make_spec("verify", vec![])).expect("adopt");
+    assert_eq!(session.job_id(), queued.job_id);
+    drop(db);
+    assert_eq!(
+        session.finish_completed(Some("adopted done")),
+        Some(JobState::Completed)
+    );
+    let all_jobs = jobs_db
+        .list_jobs(&wing_photovault_db::JobFilter::default())
+        .expect("list jobs");
+    assert_eq!(all_jobs.len(), 1, "must reuse queued job without duplicating");
+    assert_eq!(all_jobs[0].job_id, queued.job_id);
+    assert_eq!(all_jobs[0].state, JobState::Completed);
+
+    // 3. Re-adopting a non-Queued (Completed) job fails closed.
+    set_adopted_job_id(Some(queued.job_id.clone()));
+    assert!(JobSession::start(&cfg, make_spec("verify", vec![])).is_err());
+    set_adopted_job_id(None);
+}

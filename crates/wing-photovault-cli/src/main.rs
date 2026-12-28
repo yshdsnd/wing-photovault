@@ -66,6 +66,26 @@ fn run_main() -> Result<()> {
     }
     let matches = cmd.get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
+    if let Some(ref job_id) = cli.adopt_job_id {
+        let trimmed = job_id.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--job-id must not be empty");
+        }
+        let allowed = matches!(
+            cli.command,
+            Commands::Scan { .. }
+                | Commands::Verify { .. }
+                | Commands::Backup(_)
+                | Commands::Move(_)
+                | Commands::Import(_)
+        );
+        if !allowed {
+            anyhow::bail!(
+                "--job-id is only supported for worker commands (scan, verify, backup, move, import)"
+            );
+        }
+        common::job_session::set_adopted_job_id(Some(trimmed.to_string()));
+    }
     ui::init(cli.format, cli.no_color, cli.no_pager);
     init_logging(cli.verbose, cli.quiet);
     let config_path = resolve_default_config_path(cli.config.as_deref());

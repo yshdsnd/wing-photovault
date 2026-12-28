@@ -1,3 +1,5 @@
+mod runner;
+
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -90,7 +92,7 @@ fn compute_purge_cutoff_ns(now: DateTime<Utc>, older_than_days: u32) -> Result<i
 /// Verify that `job` belongs to the current config's catalog and host, and enforce
 /// ADR 0013 §3 catalog identity & pending-journal checks before allowing resume (or
 /// catalog-id consistency on pause/cancel when the catalog is present).
-fn verify_job_scope_and_catalog(
+pub(crate) fn verify_job_scope_and_catalog(
     cfg: &Config,
     job: &JobRecord,
     require_resume_checks: bool,
@@ -192,7 +194,7 @@ fn verify_job_scope_and_catalog(
 
 /// Verify every `Storage` resource declared by `job` against current config, online state,
 /// `.wing-volume-id` identity (config -> DB), and read-only `mount_probe` assessment.
-fn verify_job_storage_resources_for_resume(
+pub(crate) fn verify_job_storage_resources_for_resume(
     cfg: &Config,
     cat_db: &Database,
     job: &JobRecord,
@@ -317,6 +319,9 @@ pub(crate) fn cmd_jobs(
             *dry_run,
             format,
         ),
+        Some(JobsSubcommand::Run { once, interval_ms }) => {
+            runner::cmd_jobs_run(config_path, &cfg, &jobs_db_path, *once, *interval_ms, format)
+        }
     }
 }
 

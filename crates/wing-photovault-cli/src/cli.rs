@@ -23,6 +23,10 @@ pub(crate) struct Cli {
     #[arg(long = "mini-ui-protocol", value_parser = ["1"], hide = true, global = true)]
     pub(crate) mini_ui_protocol: Option<String>,
 
+    /// Internal worker flag: adopt an existing `queued` job in jobs.db instead of creating a new row
+    #[arg(long = "job-id", hide = true, global = true)]
+    pub(crate) adopt_job_id: Option<String>,
+
     /// Path to TOML configuration file (default: WINGPV_CONFIG -> ./wing-photovault.toml -> OS standard app dir)
     #[arg(short = 'c', long, global = true)]
     pub(crate) config: Option<PathBuf>,
@@ -472,6 +476,17 @@ pub(crate) enum JobsSubcommand {
         /// Preview how many finished jobs would be purged without modifying jobs.db
         #[arg(short = 'n', long)]
         dry_run: bool,
+    },
+
+    /// Dispatch queued jobs according to priority, concurrency, and device/io_group rules
+    Run {
+        /// Execute a single scheduling tick instead of draining the queue
+        #[arg(long)]
+        once: bool,
+
+        /// Polling interval in milliseconds while waiting for active workers (50..5000)
+        #[arg(long = "interval-ms", default_value_t = 200)]
+        interval_ms: u64,
     },
 }
 
