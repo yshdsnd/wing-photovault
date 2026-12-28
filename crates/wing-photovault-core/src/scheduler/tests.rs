@@ -429,3 +429,97 @@ fn full_queue_does_not_deadlock_queued_job_behind_paused_preempted() {
     assert!(d.requeue_preempted_job_ids.is_empty());
     assert_eq!(d.dispatch_job_ids, vec!["scan-low"]);
 }
+
+#[test]
+fn requeued_preempted_job_reserves_execution_slot_against_lower_priority_independent_job() {
+    let x = res(SchedulerResourceKind::Storage, "x", LockMode::Exclusive);
+    let y = res(SchedulerResourceKind::Storage, "y", LockMode::Exclusive);
+    let paused = vec![job("backup-x", "backup", SchedulerPriority::Normal, 1, vec![x])];
+    let queued = vec![job("scan-y", "scan", SchedulerPriority::Low, 2, vec![y])];
+
+    // With max_concurrent_jobs = 1, backup-x reserves the single execution slot so scan-y waits.
+    let d1 = evaluate_schedule(
+        &SchedulerConfig {
+            max_concurrent_jobs: 1,
+            max_queued_jobs: 10,
+        },
+        &[],
+        &queued,
+        &paused,
+    );
+    assert_eq!(d1.requeue_preempted_job_ids, vec!["backup-x"]);
+    assert!(
+        d1.dispatch_job_ids.is_empty(),
+        "independent low-priority scan must not take the only execution slot reserved for requeued backup"
+    );
+
+    // With max_concurrent_jobs = 2, the independent scan-y can run alongside the reserved slot.
+    let d2 = evaluate_schedule(
+        &SchedulerConfig {
+            max_concurrent_jobs: 2,
+            max_queued_jobs: 10,
+        },
+        &[],
+        &queued,
+        &paused,
+    );
+    assert_eq!(d2.requeue_preempted_job_ids, vec!["backup-x"]);
+    assert_eq!(d2.dispatch_job_ids, vec!["scan-y"]);
+}
+
+#[test]
+fn active_conflicting_paused_preempted_reserves_resource_against_later_readers() {
+    let ssd_shared = res(SchedulerResourceKind::Storage, "ssd", LockMode::Shared);
+    let ssd_excl = res(SchedulerResourceKind::Storage, "ssd", LockMode::Exclusive);
+
+    let active = vec![job(
+        "verify-active",
+        "verify",
+        SchedulerPriority::Low,
+        1,
+        vec![ssd_shared.clone()],
+    )];
+    let paused = vec![job(
+        "backup-paused",
+        "backup",
+        SchedulerPriority::Normal,
+        2,
+        vec![ssd_excl],
+    )];
+    let queued = vec![job(
+        "verify-new",
+        "verify",
+        SchedulerPriority::Low,
+        3,
+        vec![ssd_shared],
+    )];
+
+    // Queue has headroom: backup-paused reserves ssd so verify-new cannot starve it.
+    let d_headroom = evaluate_schedule(
+        &SchedulerConfig {
+            max_concurrent_jobs: 2,
+            max_queued_jobs: 10,
+        },
+        &active,
+        &queued,
+        &paused,
+    );
+    assert!(d_headroom.requeue_preempted_job_ids.is_empty());
+    assert!(
+        d_headroom.dispatch_job_ids.is_empty(),
+        "later shared reader must not bypass higher-priority paused exclusive backup"
+    );
+
+    // Queue full (1/1): verify-new is allowed to proceed to avoid deadlock.
+    let d_full = evaluate_schedule(
+        &SchedulerConfig {
+            max_concurrent_jobs: 2,
+            max_queued_jobs: 1,
+        },
+        &active,
+        &queued,
+        &paused,
+    );
+    assert!(d_full.requeue_preempted_job_ids.is_empty());
+    assert_eq!(d_full.dispatch_job_ids, vec!["verify-new"]);
+}

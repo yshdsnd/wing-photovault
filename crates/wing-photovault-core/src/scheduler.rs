@@ -196,6 +196,7 @@ pub fn evaluate_schedule(
     let mut preempt_set: BTreeSet<String> = BTreeSet::new();
     let mut draining_or_preempted: usize = active.iter().filter(|a| a.is_draining).count();
     let mut future_reserved_slots: usize = 0;
+    let mut requeued_slot_reservations: usize = 0;
 
     for (kind, q) in candidates {
         if kind == CandidateKind::PausedPreempted {
@@ -206,20 +207,23 @@ pub fn evaluate_schedule(
             let conflicts_active = simulated_active
                 .iter()
                 .any(|a| resources_conflict(&q.resources, &a.resources));
-            if conflicts_active {
-                continue;
-            }
             let conflicts_waiter = reserved_waiting
                 .iter()
                 .any(|w| resources_conflict(&q.resources, &w.resources));
-            if conflicts_waiter {
+            if conflicts_active || conflicts_waiter {
+                // Queue has headroom: still reserve this waiting job's resources so later
+                // lower-priority queued jobs (e.g. new Shared readers) cannot starve it.
+                reserved_waiting.push(q);
                 continue;
             }
             decision.requeue_preempted_job_ids.push(q.job_id.clone());
             remaining_requeue_slots -= 1;
-            // Reserve the resources of the newly requeued job so lower-priority or later
-            // same-priority queued jobs cannot bypass it in the same tick.
+            // Reserve both resources and (if available) an execution slot so lower-priority or
+            // later same-priority queued jobs cannot bypass or immediately preempt it.
             reserved_waiting.push(q);
+            if simulated_active.len() + requeued_slot_reservations < max_concurrent {
+                requeued_slot_reservations += 1;
+            }
             continue;
         }
 
@@ -241,15 +245,16 @@ pub fn evaluate_schedule(
             .collect();
 
         if conflicts.is_empty() {
-            if simulated_active.len() < max_concurrent {
+            if simulated_active.len() + requeued_slot_reservations < max_concurrent {
                 decision.dispatch_job_ids.push(q.job_id.clone());
                 simulated_active.push(q);
             } else {
-                // At concurrency cap: account for draining / already-preempted slots before
-                // asking another active worker to stop.
+                // At concurrency cap: account for draining / already-preempted and requeued
+                // reserved slots before asking another active worker to stop.
                 let future_live_slots = simulated_active
                     .len()
                     .saturating_sub(draining_or_preempted)
+                    + requeued_slot_reservations
                     + future_reserved_slots;
                 if future_live_slots < max_concurrent {
                     future_reserved_slots += 1;
