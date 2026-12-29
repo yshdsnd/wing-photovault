@@ -713,7 +713,7 @@ fn recover_holds_unverified_entries_and_preserves_unowned_tmp() {
     // Insert 2 incomplete journal rows: one superseded (dst present), one interrupted
     db.insert_journal_entry(&JournalEntryInput {
         op_group_id: "g1".into(),
-        op_type: JournalOpType::Ingest,
+        op_type: JournalOpType::Import,
         state: JournalState::Planned,
         host_id: Some("test-host".into()),
         asset_id: None,
@@ -858,7 +858,7 @@ fn recover_holds_unverified_entries_and_preserves_unowned_tmp() {
     let failed_conflict_id = db
         .insert_journal_entry(&JournalEntryInput {
             op_group_id: "g-fail".into(),
-            op_type: JournalOpType::Ingest,
+            op_type: JournalOpType::Import,
             state: JournalState::Failed,
             host_id: Some("test-host".into()),
             asset_id: None,

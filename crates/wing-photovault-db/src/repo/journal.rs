@@ -617,8 +617,13 @@ impl Database {
         );
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(op) = &filter.op_type {
-            sql.push_str(" AND LOWER(op_type) = LOWER(?)");
-            binds.push(op.clone().into());
+            let norm = op.trim().to_ascii_lowercase();
+            if norm == "import" {
+                sql.push_str(" AND LOWER(op_type) IN ('import', 'ingest')");
+            } else {
+                sql.push_str(" AND LOWER(op_type) = LOWER(?)");
+                binds.push(norm.into());
+            }
         }
         if let Some(st) = &filter.state {
             sql.push_str(" AND LOWER(state) = LOWER(?)");

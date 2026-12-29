@@ -191,7 +191,7 @@ impl Database {
         let abs_src_path = std::path::absolute(req.src_path)?;
         let journal_id = self.insert_journal_entry(&JournalEntryInput {
             op_group_id: req.op_group_id.to_string(),
-            op_type: JournalOpType::Ingest,
+            op_type: JournalOpType::Import,
             state: JournalState::Planned,
             host_id: Some(req.host_id.to_string()),
             asset_id: None,

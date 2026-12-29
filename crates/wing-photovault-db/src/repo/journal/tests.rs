@@ -524,3 +524,91 @@ fn journal_builder_and_tx_resolution_helpers_preserve_fields_and_pending_consist
     assert_eq!(r2.state, "resolved");
     assert_eq!(r2.error_message.as_deref(), Some("fixed by src"));
 }
+
+#[test]
+fn journal_op_type_import_parses_legacy_ingest_and_filters_both() {
+    assert_eq!(JournalOpType::Import.as_str(), "import");
+    assert_eq!(
+        JournalOpType::parse_str("import"),
+        Some(JournalOpType::Import)
+    );
+    assert_eq!(
+        JournalOpType::parse_str("ingest"),
+        Some(JournalOpType::Import)
+    );
+    assert_eq!(
+        serde_json::from_str::<JournalOpType>(r#""ingest""#).unwrap(),
+        JournalOpType::Import
+    );
+    assert_eq!(
+        serde_json::to_string(&JournalOpType::Import).unwrap(),
+        r#""import""#
+    );
+
+    let db = Database::open_in_memory().unwrap();
+    seed_host(&db, "pc-1");
+    seed_storage(&db, "hot_1", "hot");
+
+    let mut imp_entry = sample_input(
+        "import-1",
+        JournalState::Committed,
+        Some("pc-1"),
+        None,
+        None,
+        None,
+        Some("hot_1"),
+        Some("2026/new.jpg"),
+    );
+    imp_entry.op_type = JournalOpType::Import;
+    let id_new = db.insert_journal_entry(&imp_entry).unwrap();
+
+    let mut legacy_entry = sample_input(
+        "ingest-1",
+        JournalState::Committed,
+        Some("pc-1"),
+        None,
+        None,
+        None,
+        Some("hot_1"),
+        Some("2026/old.jpg"),
+    );
+    legacy_entry.op_type = JournalOpType::Import;
+    let id_legacy = db.insert_journal_entry(&legacy_entry).unwrap();
+    db.conn()
+        .execute(
+            "UPDATE journal_history SET op_type = 'ingest' WHERE id = ?1",
+            params![id_legacy],
+        )
+        .unwrap();
+
+    let mut backup_entry = sample_input(
+        "backup-1",
+        JournalState::Committed,
+        Some("pc-1"),
+        None,
+        None,
+        None,
+        Some("hot_1"),
+        Some("2026/bak.jpg"),
+    );
+    backup_entry.op_type = JournalOpType::Backup;
+    db.insert_journal_entry(&backup_entry).unwrap();
+
+    let import_rows = db
+        .list_journal_entries(&JournalFilter {
+            op_type: Some("import".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let import_ids: Vec<i64> = import_rows.iter().map(|r| r.id).collect();
+    assert_eq!(import_ids, vec![id_legacy, id_new]);
+
+    let legacy_only = db
+        .list_journal_entries(&JournalFilter {
+            op_type: Some("ingest".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let legacy_ids: Vec<i64> = legacy_only.iter().map(|r| r.id).collect();
+    assert_eq!(legacy_ids, vec![id_legacy]);
+}
