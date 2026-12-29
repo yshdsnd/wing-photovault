@@ -1102,7 +1102,7 @@ fn review3_p1_ingest_holds_when_external_source_missing_or_different_host() {
     // 1. Both external source and dst missing on same host -> MUST Hold!
     let j_missing = insert_open_journal(
         &db,
-        JournalOpType::Ingest,
+        JournalOpType::Import,
         JournalState::Verified,
         None,
         None,
@@ -1129,7 +1129,7 @@ fn review3_p1_ingest_holds_when_external_source_missing_or_different_host() {
     let j_other_host = db
         .insert_journal_entry(&crate::model::JournalEntryInput {
             op_group_id: "grp-ing".to_string(),
-            op_type: JournalOpType::Ingest,
+            op_type: JournalOpType::Import,
             state: JournalState::Planned,
             host_id: Some("h2".to_string()),
             asset_id: None,
@@ -1814,7 +1814,7 @@ fn review4_p2_ingest_saves_absolute_path_and_recover_holds_relative_path() {
     let j_rel = db
         .insert_journal_entry(&crate::model::JournalEntryInput {
             op_group_id: "grp-ing-old-rel".to_string(),
-            op_type: JournalOpType::Ingest,
+            op_type: JournalOpType::Import,
             state: JournalState::Planned,
             host_id: Some("h1".to_string()),
             asset_id: None,
@@ -1907,4 +1907,74 @@ fn review4_p2_two_connections_racing_same_journal_id_commits_once() {
         .unwrap();
     assert_eq!(pending_cnt, 0);
     assert!(conn1.check_journal_health().unwrap().ready);
+}
+
+#[test]
+fn legacy_ingest_op_type_row_recovers_identically_to_import() {
+    let (dir, db, _src_root, _dst_root) = seed_env();
+    let data = b"LEGACY-INGEST-DATA";
+    let hash = blake3::hash(data).to_hex().to_string();
+    let ext_path = dir.path().join("legacy_card.jpg");
+    fs::write(&ext_path, data).unwrap();
+
+    // Insert one row as `'import'` and one rewritten to legacy `'ingest'` to simulate
+    // an open journal row created by an older release; both must recover identically.
+    let j_import = insert_open_journal(
+        &db,
+        JournalOpType::Import,
+        JournalState::Planned,
+        None,
+        None,
+        None,
+        Some(("hot", "new_import.jpg")),
+        &hash,
+        data.len() as i64,
+    );
+    db.conn()
+        .execute(
+            "UPDATE journal_history SET src_rel_path = ?1 WHERE id = ?2",
+            params![ext_path.to_str().unwrap(), j_import],
+        )
+        .unwrap();
+
+    let j_legacy = insert_open_journal(
+        &db,
+        JournalOpType::Import,
+        JournalState::Planned,
+        None,
+        None,
+        None,
+        Some(("hot", "legacy_ing.jpg")),
+        &hash,
+        data.len() as i64,
+    );
+    db.conn()
+        .execute(
+            "UPDATE journal_history SET op_type = 'ingest', src_rel_path = ?1 WHERE id = ?2",
+            params![ext_path.to_str().unwrap(), j_legacy],
+        )
+        .unwrap();
+
+    let mut req = RecoverRequest::new("h1");
+    req.dry_run = false;
+    let rep = db.recover_journal(&req).unwrap();
+    assert_eq!(rep.entries.len(), 2);
+    let e_import = rep
+        .entries
+        .iter()
+        .find(|e| e.journal_id == j_import)
+        .unwrap();
+    let e_legacy = rep
+        .entries
+        .iter()
+        .find(|e| e.journal_id == j_legacy)
+        .unwrap();
+    assert_eq!(e_import.op_type, "import");
+    assert_eq!(e_legacy.op_type, "ingest");
+    assert_eq!(e_import.action, RecoverAction::RolledBack);
+    assert_eq!(e_legacy.action, e_import.action);
+    assert_eq!(
+        db.get_journal_entry(j_legacy).unwrap().unwrap().state,
+        db.get_journal_entry(j_import).unwrap().unwrap().state
+    );
 }

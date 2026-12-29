@@ -263,7 +263,7 @@ pub(super) fn observe_entry_endpoints(
     Option<EntityObservation>,
     Option<PathBuf>,
 ) {
-    let is_ingest = JournalOpType::parse_str(&row.op_type) == Some(JournalOpType::Ingest);
+    let is_ingest = JournalOpType::parse_str(&row.op_type) == Some(JournalOpType::Import);
     let (src_obs, src_root) = match (row.src_storage_id.as_deref(), row.src_rel_path.as_deref()) {
         (Some(st), Some(rel)) => {
             let (obs, root) = observe_storage_file(

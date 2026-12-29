@@ -202,7 +202,7 @@ pub(super) fn plan_entry_recovery(
                 reason: "incomplete source/destination metadata in move journal entry".to_string(),
             }),
         },
-        JournalOpType::Backup | JournalOpType::Ingest => {
+        JournalOpType::Backup | JournalOpType::Import => {
             let (Some(dst_st), Some(dst_rel)) =
                 (row.dst_storage_id.as_deref(), row.dst_rel_path.as_deref())
             else {

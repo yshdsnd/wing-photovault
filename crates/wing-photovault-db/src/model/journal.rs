@@ -10,7 +10,8 @@ use super::*;
 pub enum JournalOpType {
     Backup,
     BackupRestore,
-    Ingest,
+    #[serde(alias = "ingest")]
+    Import,
     Move,
     ArchiveEvict,
     Copy,
@@ -33,7 +34,7 @@ impl JournalOpType {
         match self {
             Self::Backup => "backup",
             Self::BackupRestore => "backup_restore",
-            Self::Ingest => "ingest",
+            Self::Import => "import",
             Self::Move => "move",
             Self::ArchiveEvict => "archive_evict",
             Self::Copy => "copy",
@@ -56,7 +57,7 @@ impl JournalOpType {
         match raw.trim().to_ascii_lowercase().as_str() {
             "backup" => Some(Self::Backup),
             "backup_restore" => Some(Self::BackupRestore),
-            "ingest" => Some(Self::Ingest),
+            "import" | "ingest" => Some(Self::Import),
             "move" => Some(Self::Move),
             "archive_evict" => Some(Self::ArchiveEvict),
             "copy" => Some(Self::Copy),

@@ -122,7 +122,7 @@ pub(crate) fn cmd_ingest(
     if opts.dry_run && !cfg.general.db_path.exists() {
         anyhow::bail!("database does not exist: {}", cfg.general.db_path.display());
     }
-    let op_group_id = format!("ingest-{}", chrono::Utc::now().timestamp_millis());
+    let op_group_id = format!("import-{}", chrono::Utc::now().timestamp_millis());
     let (mut job_session, db): (Option<JobSession>, _) = if !opts.dry_run {
         let declared_resources = JobSessionSpec::declare_resources(
             LockMode::Shared,
@@ -234,7 +234,7 @@ pub(crate) fn cmd_ingest(
         .context("failed to build ingest worker pool")?;
 
     let scan_run_id = if !opts.dry_run {
-        Some(db.start_scan_run(&dst_storage.id, "ingest")?)
+        Some(db.start_scan_run(&dst_storage.id, "import")?)
     } else {
         None
     };
@@ -568,7 +568,7 @@ pub(crate) fn cmd_ingest(
                 relocations: Vec::new(),
                 scan_run_id: sid,
                 storage_id: dst_storage.id.clone(),
-                mode: "ingest".to_string(),
+                mode: "import".to_string(),
                 status: scan_status.to_string(),
                 files_scanned: report.discovered,
                 files_added: added_total,
@@ -619,7 +619,7 @@ fn import_journal_base(
     expected_hash: Option<String>,
     byte_size: u64,
 ) -> JournalEntryInput {
-    JournalEntryInput::new(op_group_id, JournalOpType::Ingest, JournalState::Planned)
+    JournalEntryInput::new(op_group_id, JournalOpType::Import, JournalState::Planned)
         .with_host(host_id)
         .with_src(None, Some(src_str.to_string()))
         .with_dst(

@@ -317,7 +317,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--ignore <SPEC>`: 対応不要な `failed` を `ignored` 化（同書式）
   - `--cleanup-tmp`: 管理対象ストレージ内の古い中断 `.wingpv-copy-*.tmp` を調査。所有を証明できないものは held_unverified_owner として保存（`[TARGET]` でストレージ限定可）
 - 絞り込み・詳細オプション:
-  - `--op <TYPE>`: 操作種別フィルタ（`backup`, `ingest`, `move`, `verify`, `trash --put`, `resolve_conflict` 等）
+  - `--op <TYPE>`: 操作種別フィルタ（`backup`, `import`, `move`, `verify`, `trash --put`, `resolve_conflict` 等）
   - `--state <STATE>`: 状態フィルタ（`failed`, `committed`, `resolved`, `ignored`, `planned` 等）
   - `--incomplete`: 未完了状態のみ抽出
   - `--reason <TEXT>`: `--ack` / `--ignore` 時の監査理由メモ
