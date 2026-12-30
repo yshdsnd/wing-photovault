@@ -26,6 +26,7 @@ fn sample_job(id: &str, state: &str) -> DaemonJobSummary {
         updated_at: 200,
         started_at: Some(110),
         finished_at: None,
+        resumable: true,
     }
 }
 
@@ -160,4 +161,444 @@ fn progress_formatting_and_bucket_counts() {
     assert!(
         canonical_catalog_path_for_ipc(Path::new("wing-photovault.toml"), "vault.db").is_some()
     );
+}
+
+fn test_tempdir(tag: &str) -> TempDirGuard {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("wingpv-mini-ui-{tag}-{pid}-{n}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test tempdir");
+    TempDirGuard(dir)
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_wingpv_bin() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "wingpv.exe"
+    } else {
+        "wingpv"
+    };
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for anc in manifest.ancestors().take(4) {
+        for profile in ["debug", "release"] {
+            let cand = anc.join("target").join(profile).join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn write_minimal_vault(dir: &Path, name: &str, host_id: &str) -> (PathBuf, PathBuf) {
+    let db_path = dir.join(format!("{name}.db"));
+    let cfg_path = dir.join(format!("{name}.toml"));
+    let root = dir.join(format!("{name}_storage"));
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg = format!(
+        "[host]\nid = \"{host_id}\"\nname = \"Test Host\"\n\n[general]\ndb_path = \"{}\"\n\n[[storages]]\nid = \"ssd_hot\"\nroot = \"{}\"\nmedia = \"ssd\"\ntier = \"hot\"\naccess_mode = \"managed\"\nbackup_mode = \"none\"\n",
+        db_path.to_string_lossy().replace('\\', "/"),
+        root.to_string_lossy().replace('\\', "/"),
+    );
+    std::fs::write(&cfg_path, cfg).unwrap();
+    (cfg_path, db_path)
+}
+
+fn wait_for_cond<F: Fn() -> bool>(timeout: Duration, desc: &str, f: F) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if f() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for: {desc}");
+}
+
+fn ipc_ping_status(endpoint: &IpcEndpoint) -> bool {
+    let Ok(mut stream) = IpcStream::connect_with_timeout(endpoint, Duration::from_millis(150))
+    else {
+        return false;
+    };
+    let _ = write_json_line_with_timeout(
+        &mut stream,
+        &DaemonRequest::Status,
+        Duration::from_millis(200),
+    );
+    let ok = matches!(
+        read_bounded_line_with_timeout(&mut stream, MAX_IPC_LINE_BYTES, Duration::from_millis(300)),
+        Ok(Some(line)) if line.contains("\"ok\":true")
+    );
+    stream.assume_flushed();
+    ok
+}
+
+fn ipc_shutdown(endpoint: &IpcEndpoint) {
+    if let Ok(mut stream) = IpcStream::connect_with_timeout(endpoint, Duration::from_millis(200)) {
+        let _ = write_json_line_with_timeout(
+            &mut stream,
+            &DaemonRequest::Shutdown,
+            Duration::from_millis(300),
+        );
+        stream.assume_flushed();
+    }
+}
+
+struct DaemonGuard {
+    child: std::process::Child,
+    endpoint: IpcEndpoint,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        ipc_shutdown(&self.endpoint);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn configure_does_not_busy_poll_on_repeated_same_target_repaints() {
+    let dir = test_tempdir("poll");
+    let (cfg_path, db_path) = write_minimal_vault(dir.path(), "poll", "poll-host");
+    let ctx = egui::Context::default();
+    let monitor = JobsMonitor::default();
+    let fake_bin = PathBuf::from("nonexistent-wingpv-poll-test-bin");
+    let db_str = db_path.to_string_lossy().into_owned();
+
+    monitor.configure(fake_bin.clone(), cfg_path.clone(), db_str.clone(), ctx.clone());
+    wait_for_cond(Duration::from_secs(3), "initial cli poll", || {
+        monitor.cli_poll_count() >= 1 && !monitor.snapshot().loading
+    });
+
+    for _ in 0..40 {
+        monitor.configure(fake_bin.clone(), cfg_path.clone(), db_str.clone(), ctx.clone());
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        monitor.cli_poll_count(),
+        1,
+        "repeated configure() with identical target must not bypass poll interval"
+    );
+    monitor.clear();
+}
+
+#[test]
+fn ipc_subscription_falls_back_to_cli_on_silent_listener_and_heartbeat_stall() {
+    let ctx = egui::Context::default();
+    let fake_bin = PathBuf::from("nonexistent-wingpv-stall-test-bin");
+
+    // Case 1: Accepts Subscribe, sends nothing -> falls back after initial_snapshot deadline.
+    {
+        let dir = test_tempdir("silent");
+        let (cfg_path, db_path) = write_minimal_vault(dir.path(), "silent", "stall-host");
+        let cat_path = canonical_catalog_path_for_ipc(&cfg_path, &db_path.to_string_lossy()).unwrap();
+        let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+        let listener = wing_photovault_core::ipc::IpcListener::bind(&endpoint).unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut stream = listener.accept().expect("accept silent client");
+            let _ = read_bounded_line_with_timeout(
+                &mut stream,
+                MAX_IPC_LINE_BYTES,
+                Duration::from_secs(2),
+            );
+            let _ = stop_rx.recv_timeout(Duration::from_secs(3));
+            stream.assume_flushed();
+        });
+
+        let monitor = JobsMonitor::default();
+        monitor.set_ipc_timeouts_for_test(IpcSubTimeouts {
+            read: Duration::from_millis(50),
+            initial_snapshot: Duration::from_millis(150),
+            heartbeat: Duration::from_millis(150),
+        });
+        monitor.configure(
+            fake_bin.clone(),
+            cfg_path,
+            db_path.to_string_lossy().into_owned(),
+            ctx.clone(),
+        );
+        wait_for_cond(Duration::from_secs(3), "fallback from silent IPC", || {
+            matches!(monitor.snapshot().source, MonitorSource::CliPolling)
+        });
+        monitor.clear();
+        let _ = stop_tx.send(());
+        let _ = server.join();
+    }
+
+    // Case 2: Sends initial Snapshot, then stops heartbeats -> falls back after heartbeat deadline.
+    {
+        let dir = test_tempdir("hbstall");
+        let (cfg_path, db_path) = write_minimal_vault(dir.path(), "hbstall", "stall-host");
+        let cat_path = canonical_catalog_path_for_ipc(&cfg_path, &db_path.to_string_lossy()).unwrap();
+        let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+        let listener = wing_photovault_core::ipc::IpcListener::bind(&endpoint).unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut stream = listener.accept().expect("accept hbstall client");
+            let _ = read_bounded_line_with_timeout(
+                &mut stream,
+                MAX_IPC_LINE_BYTES,
+                Duration::from_secs(2),
+            );
+            let snap = DaemonEvent::Snapshot {
+                protocol_version: 1,
+                seq: 1,
+                chunk_index: 0,
+                chunk_count: 1,
+                done: true,
+                jobs: vec![sample_job("j1", "running")],
+            };
+            let _ = write_json_line_with_timeout(&mut stream, &snap, Duration::from_millis(300));
+            let _ = stop_rx.recv_timeout(Duration::from_secs(3));
+            stream.assume_flushed();
+        });
+
+        let monitor = JobsMonitor::default();
+        monitor.set_ipc_timeouts_for_test(IpcSubTimeouts {
+            read: Duration::from_millis(50),
+            initial_snapshot: Duration::from_millis(200),
+            heartbeat: Duration::from_millis(200),
+        });
+        monitor.configure(
+            fake_bin,
+            cfg_path,
+            db_path.to_string_lossy().into_owned(),
+            ctx,
+        );
+        wait_for_cond(Duration::from_secs(3), "initial IPC snapshot", || {
+            matches!(monitor.snapshot().source, MonitorSource::DaemonIpc { .. })
+        });
+        wait_for_cond(Duration::from_secs(3), "fallback after heartbeat stall", || {
+            matches!(monitor.snapshot().source, MonitorSource::CliPolling)
+        });
+        monitor.clear();
+        let _ = stop_tx.send(());
+        let _ = server.join();
+    }
+}
+
+#[test]
+fn request_refresh_resubscribes_and_clears_loading_only_after_full_snapshot() {
+    let dir = test_tempdir("refresh");
+    let (cfg_path, db_path) = write_minimal_vault(dir.path(), "refresh", "refresh-host");
+    let cat_path = canonical_catalog_path_for_ipc(&cfg_path, &db_path.to_string_lossy()).unwrap();
+    let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+    let listener = wing_photovault_core::ipc::IpcListener::bind(&endpoint).unwrap();
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+    let server = thread::spawn(move || {
+        // Connection 1: chunk 0 -> chunk 1 (done=true) -> heartbeats
+        {
+            let mut s = listener.accept().expect("accept 1");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = read_bounded_line_with_timeout(&mut s, MAX_IPC_LINE_BYTES, Duration::from_secs(2));
+            let c0 = DaemonEvent::Snapshot {
+                protocol_version: 1,
+                seq: 1,
+                chunk_index: 0,
+                chunk_count: 2,
+                done: false,
+                jobs: vec![sample_job("j1", "running")],
+            };
+            let c1 = DaemonEvent::Snapshot {
+                protocol_version: 1,
+                seq: 1,
+                chunk_index: 1,
+                chunk_count: 2,
+                done: true,
+                jobs: vec![sample_job("j2", "queued")],
+            };
+            let _ = write_json_line_with_timeout(&mut s, &c0, Duration::from_millis(300));
+            let _ = write_json_line_with_timeout(&mut s, &c1, Duration::from_millis(300));
+            for seq in 2..=30 {
+                let hb = DaemonEvent::Heartbeat { seq };
+                if write_json_line_with_timeout(&mut s, &hb, Duration::from_millis(200)).is_err() {
+                    break;
+                }
+                if accepts_srv.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            s.assume_flushed();
+        }
+        // Connection 2: triggered by request_refresh()
+        {
+            let mut s = listener.accept().expect("accept 2");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = read_bounded_line_with_timeout(&mut s, MAX_IPC_LINE_BYTES, Duration::from_secs(2));
+            // Wait until test confirms loading stays true before full snapshot arrives
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            let full = DaemonEvent::Snapshot {
+                protocol_version: 1,
+                seq: 10,
+                chunk_index: 0,
+                chunk_count: 1,
+                done: true,
+                jobs: vec![sample_job("j1", "completed")],
+            };
+            let _ = write_json_line_with_timeout(&mut s, &full, Duration::from_millis(300));
+            thread::sleep(Duration::from_millis(200));
+            s.assume_flushed();
+        }
+    });
+
+    let ctx = egui::Context::default();
+    let monitor = JobsMonitor::default();
+    monitor.set_ipc_timeouts_for_test(IpcSubTimeouts {
+        read: Duration::from_millis(50),
+        initial_snapshot: Duration::from_secs(2),
+        heartbeat: Duration::from_secs(2),
+    });
+    monitor.configure(
+        PathBuf::from("nonexistent-wingpv-refresh-bin"),
+        cfg_path,
+        db_path.to_string_lossy().into_owned(),
+        ctx,
+    );
+
+    wait_for_cond(Duration::from_secs(3), "first full snapshot", || {
+        let snap = monitor.snapshot();
+        !snap.loading && snap.jobs.len() == 2
+    });
+
+    monitor.request_refresh();
+    assert!(monitor.snapshot().loading);
+    wait_for_cond(Duration::from_secs(3), "resubscribe connection", || {
+        accepts.load(std::sync::atomic::Ordering::SeqCst) >= 2
+    });
+    assert!(
+        monitor.snapshot().loading,
+        "loading must remain true until the refreshed full snapshot arrives"
+    );
+    let _ = release_tx.send(());
+
+    wait_for_cond(Duration::from_secs(3), "second full snapshot", || {
+        let snap = monitor.snapshot();
+        !snap.loading && snap.jobs.len() == 1 && snap.jobs[0].state == "completed"
+    });
+    monitor.clear();
+    let _ = server.join();
+}
+
+#[test]
+fn saved_config_target_prevents_stopping_wrong_daemon_across_a_and_b() {
+    let Some(wingpv_bin) = test_wingpv_bin() else {
+        eprintln!("skipping dual-daemon test: wingpv binary not built in target/");
+        return;
+    };
+    let dir = test_tempdir("dual-daemon");
+    let (cfg_a, db_a) = write_minimal_vault(dir.path(), "vault_a", "dual-host");
+    let (cfg_b, db_b) = write_minimal_vault(dir.path(), "vault_b", "dual-host");
+
+    for cfg in [&cfg_a, &cfg_b] {
+        let out = Command::new(&wingpv_bin)
+            .args(["--config", cfg.to_str().unwrap(), "db", "init"])
+            .output()
+            .expect("db init");
+        assert!(
+            out.status.success(),
+            "db init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let cat_a = canonical_catalog_path_for_ipc(&cfg_a, &db_a.to_string_lossy()).unwrap();
+    let cat_b = canonical_catalog_path_for_ipc(&cfg_b, &db_b.to_string_lossy()).unwrap();
+    let ep_a = IpcEndpoint::for_catalog_path(&cat_a);
+    let ep_b = IpcEndpoint::for_catalog_path(&cat_b);
+
+    let spawn_daemon = |cfg: &Path, ep: IpcEndpoint| -> DaemonGuard {
+        let child = Command::new(&wingpv_bin)
+            .args(["--config", cfg.to_str().unwrap(), "daemon", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn daemon");
+        wait_for_cond(Duration::from_secs(5), "daemon IPC ready", || {
+            ipc_ping_status(&ep)
+        });
+        DaemonGuard {
+            child,
+            endpoint: ep,
+        }
+    };
+
+    let _daemon_a = spawn_daemon(&cfg_a, ep_a.clone());
+    let _daemon_b = spawn_daemon(&cfg_b, ep_b.clone());
+
+    let ctx = egui::Context::default();
+    let mut app = crate::app::WingUiApp::with_config_path(cfg_a.clone());
+    app.wingpv_bin = wingpv_bin.clone();
+    app.sync_jobs_monitor(&ctx);
+    wait_for_cond(Duration::from_secs(5), "monitor connected to daemon A", || {
+        matches!(
+            app.jobs_monitor.snapshot().source,
+            MonitorSource::DaemonIpc { ref endpoint } if endpoint == ep_a.display()
+        )
+    });
+
+    // 1. Editing draft.db_path to B while dirty clears target and must NOT stop A or B.
+    app.draft.db_path = db_b.to_string_lossy().into_owned();
+    app.dirty = true;
+    assert!(app.active_saved_monitor_target().is_none());
+    app.sync_jobs_monitor(&ctx);
+    app.jobs_monitor.stop_daemon(ctx.clone());
+    thread::sleep(Duration::from_millis(250));
+    assert!(ipc_ping_status(&ep_a), "daemon A must remain alive while dirty");
+    assert!(ipc_ping_status(&ep_b), "daemon B must remain alive while dirty");
+
+    // 2. Changing only config_path via set_paths (mid-switch) clears target and must NOT stop A or B.
+    app.dirty = false;
+    app.set_paths(cfg_b.clone(), wingpv_bin);
+    assert!(app.active_saved_monitor_target().is_none());
+    app.sync_jobs_monitor(&ctx);
+    app.jobs_monitor.stop_daemon(ctx.clone());
+    thread::sleep(Duration::from_millis(250));
+    assert!(ipc_ping_status(&ep_a), "daemon A must remain alive mid-switch");
+    assert!(ipc_ping_status(&ep_b), "daemon B must remain alive mid-switch");
+
+    // 3. Loading cfg_b switches target cleanly to B; stopping stops B while A stays alive.
+    app.load_from_path(cfg_b, &ctx);
+    app.sync_jobs_monitor(&ctx);
+    wait_for_cond(Duration::from_secs(5), "monitor connected to daemon B", || {
+        matches!(
+            app.jobs_monitor.snapshot().source,
+            MonitorSource::DaemonIpc { ref endpoint } if endpoint == ep_b.display()
+        )
+    });
+    app.jobs_monitor.stop_daemon(ctx);
+    wait_for_cond(Duration::from_secs(5), "daemon B stopped", || {
+        !ipc_ping_status(&ep_b)
+    });
+    assert!(ipc_ping_status(&ep_a), "daemon A must stay alive after stopping B");
+    app.jobs_monitor.clear();
 }

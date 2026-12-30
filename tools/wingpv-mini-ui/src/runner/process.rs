@@ -99,14 +99,15 @@ fn extract_config_path(args: &[String]) -> Option<PathBuf> {
     None
 }
 
-struct JobControlTarget {
-    bin_path: PathBuf,
-    config_path: PathBuf,
-    work_dir: Option<PathBuf>,
-    job_id: String,
+pub(super) struct JobControlTarget {
+    pub(super) bin_path: PathBuf,
+    pub(super) config_path: PathBuf,
+    pub(super) work_dir: Option<PathBuf>,
+    pub(super) job_id: String,
+    pub(super) run_generation: u64,
 }
 
-fn spawn_job_control_command(
+pub(super) fn spawn_job_control_command(
     target: JobControlTarget,
     action: &'static str,
     label_ja: &'static str,
@@ -141,13 +142,31 @@ fn spawn_job_control_command(
             Err(err) => Some(format!("{label_ja}要求の呼び出しに失敗しました: {err}\n")),
         };
         if let Some(msg) = note {
-            if let Ok(mut guard) = shared.lock() {
-                append_bounded(&mut guard.stderr, &msg);
-                if action == "pause" {
-                    guard.pause_requested = false;
+            let matched = if let Ok(mut guard) = shared.lock() {
+                let same_run = guard.run_generation == target.run_generation
+                    && guard.active_job_id.as_deref() == Some(target.job_id.as_str());
+                if same_run {
+                    append_bounded(&mut guard.stderr, &msg);
+                    if guard.running {
+                        if action == "pause" {
+                            guard.pause_requested = false;
+                        } else if action == "cancel" {
+                            guard.cooperative_cancel_requested = false;
+                            if !guard.force_kill_requested {
+                                guard.cancel_requested = false;
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if matched {
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
         }
     });
 }
@@ -179,6 +198,8 @@ pub(super) struct SharedOutput {
     pub(super) preview_key: Option<String>,
     pub(super) child: Option<Child>,
     pub(super) cancel_requested: bool,
+    pub(super) force_kill_requested: bool,
+    pub(super) run_generation: u64,
     pub(super) active_job_id: Option<String>,
     pub(super) cooperative_cancel_requested: bool,
     pub(super) pause_requested: bool,
@@ -275,6 +296,7 @@ impl CommandRunner {
                 config_path,
                 work_dir: guard.work_dir.clone(),
                 job_id,
+                run_generation: guard.run_generation,
             }
         };
         ctx.request_repaint();
@@ -315,8 +337,10 @@ impl CommandRunner {
                         config_path,
                         work_dir: guard.work_dir.clone(),
                         job_id,
+                        run_generation: guard.run_generation,
                     })
                 } else {
+                    guard.force_kill_requested = true;
                     if let Some(child) = guard.child.as_mut() {
                         if let Err(err) = child.kill() {
                             append_bounded(
@@ -328,6 +352,7 @@ impl CommandRunner {
                     None
                 }
             } else {
+                guard.force_kill_requested = true;
                 if let Some(child) = guard.child.as_mut() {
                     if let Err(err) = child.kill() {
                         append_bounded(&mut guard.stderr, &format!("中断に失敗しました: {err}\n"));
@@ -353,6 +378,7 @@ impl CommandRunner {
         if let Ok(mut guard) = self.shared.lock() {
             if guard.running {
                 guard.cancel_requested = true;
+                guard.force_kill_requested = true;
                 guard.preview_key = None;
                 append_bounded(&mut guard.stderr, "強制終了 (child.kill) を実行します...\n");
                 if let Some(child) = guard.child.as_mut() {
@@ -379,7 +405,9 @@ impl CommandRunner {
                 return;
             }
             guard.running = true;
+            guard.run_generation = guard.run_generation.wrapping_add(1);
             guard.cancel_requested = false;
+            guard.force_kill_requested = false;
             guard.cooperative_cancel_requested = false;
             guard.pause_requested = false;
             guard.active_job_id = None;

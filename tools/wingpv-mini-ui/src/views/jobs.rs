@@ -9,13 +9,75 @@ use crate::jobs_model::{
 };
 use crate::ui_common::{COLOR_ERR, COLOR_INFO, COLOR_MUTED, COLOR_OK, COLOR_WARN};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JobCardActions {
+    pub(crate) can_pause: bool,
+    pub(crate) can_cancel: bool,
+    pub(crate) can_resume: bool,
+    pub(crate) show_interrupted_recovery_hint: bool,
+    pub(crate) show_non_resumable_hint: bool,
+}
+
+/// Match button visibility strictly to `wingpv jobs` / `JobsDatabase::request_control` semantics
+/// and whether the persisted job arguments support safe re-dispatch (`resumable`).
+pub(crate) fn job_card_actions(state: &str, resumable: bool) -> JobCardActions {
+    match state {
+        "running" => JobCardActions {
+            can_pause: true,
+            can_cancel: true,
+            can_resume: false,
+            show_interrupted_recovery_hint: false,
+            show_non_resumable_hint: !resumable,
+        },
+        "pausing" | "queued" => JobCardActions {
+            can_pause: false,
+            can_cancel: true,
+            can_resume: false,
+            show_interrupted_recovery_hint: false,
+            show_non_resumable_hint: false,
+        },
+        "paused" | "blocked" => JobCardActions {
+            can_pause: false,
+            can_cancel: true,
+            can_resume: resumable,
+            show_interrupted_recovery_hint: false,
+            show_non_resumable_hint: !resumable,
+        },
+        "interrupted" => JobCardActions {
+            can_pause: false,
+            can_cancel: false,
+            can_resume: false,
+            show_interrupted_recovery_hint: true,
+            show_non_resumable_hint: false,
+        },
+        _ => JobCardActions {
+            can_pause: false,
+            can_cancel: false,
+            can_resume: false,
+            show_interrupted_recovery_hint: false,
+            show_non_resumable_hint: false,
+        },
+    }
+}
+
 pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     let snap = app.jobs_monitor.snapshot();
     let (active_count, queued_count, attention_count) = count_job_buckets(&snap.jobs);
     let daemon_connected = matches!(snap.source, MonitorSource::DaemonIpc { .. });
+    let target_ready = app.active_saved_monitor_target().is_some();
 
     ui.heading("ジョブ監視・常駐マネージャー");
     ui.add_space(4.0);
+
+    if !target_ready {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.colored_label(
+                COLOR_WARN,
+                "設定が未保存または切替途中のため、ジョブ監視と操作を一時無効化しています。先に設定を保存または読み込み直してください。",
+            );
+        });
+        ui.add_space(4.0);
+    }
 
     // Connection header & daemon controls
     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -44,20 +106,18 @@ pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mu
             }
 
             ui.separator();
-            if ui.button("今すぐ更新").clicked() {
-                app.jobs_monitor.request_refresh();
-            }
-            if daemon_connected {
-                if ui.button("常駐マネージャー停止").clicked() {
-                    app.jobs_monitor.stop_daemon(ctx.clone());
+            ui.add_enabled_ui(target_ready, |ui| {
+                if ui.button("今すぐ更新").clicked() {
+                    app.jobs_monitor.request_refresh();
                 }
-            } else {
-                ui.add_enabled_ui(app.config_path.is_file(), |ui| {
-                    if ui.button("常駐マネージャー起動").clicked() {
-                        app.jobs_monitor.start_daemon(ctx.clone());
+                if daemon_connected {
+                    if ui.button("常駐マネージャー停止").clicked() {
+                        app.jobs_monitor.stop_daemon(ctx.clone());
                     }
-                });
-            }
+                } else if ui.button("常駐マネージャー起動").clicked() {
+                    app.jobs_monitor.start_daemon(ctx.clone());
+                }
+            });
         });
 
         if let Some((ok, msg)) = &snap.last_action {
@@ -91,7 +151,7 @@ pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mu
                 ui.colored_label(COLOR_MUTED, "現在アクティブなジョブはありません。");
             } else {
                 for job in active_jobs {
-                    render_job_card(app, ctx, ui, job, true);
+                    render_job_card(app, ctx, ui, job, true, target_ready);
                     ui.add_space(4.0);
                 }
             }
@@ -106,7 +166,7 @@ pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mu
                 ui.colored_label(COLOR_MUTED, "履歴はまだありません。");
             } else {
                 for job in recent_jobs {
-                    render_job_card(app, ctx, ui, job, false);
+                    render_job_card(app, ctx, ui, job, false, target_ready);
                     ui.add_space(4.0);
                 }
             }
@@ -157,9 +217,11 @@ fn render_job_card(
     ui: &mut egui::Ui,
     job: &DaemonJobSummary,
     show_progress: bool,
+    target_ready: bool,
 ) {
     let (state_label, state_color) =
         job_state_label_and_color(&job.state, job.pause_reason.as_deref());
+    let actions = job_card_actions(&job.state, job.resumable);
 
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -172,25 +234,14 @@ fn render_job_card(
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match job.state.as_str() {
-                    "running" => {
-                        if ui.small_button("安全に中断").clicked() {
-                            app.jobs_monitor.send_control(
-                                JobControlAction::Cancel,
-                                job.job_id.clone(),
-                                ctx.clone(),
-                            );
-                        }
-                        if ui.small_button("一時停止").clicked() {
-                            app.jobs_monitor.send_control(
-                                JobControlAction::Pause,
-                                job.job_id.clone(),
-                                ctx.clone(),
-                            );
-                        }
-                    }
-                    "queued" => {
-                        if ui.small_button("キャンセル").clicked() {
+                ui.add_enabled_ui(target_ready, |ui| {
+                    if actions.can_cancel {
+                        let cancel_label = if job.state == "running" {
+                            "安全に中断"
+                        } else {
+                            "キャンセル"
+                        };
+                        if ui.small_button(cancel_label).clicked() {
                             app.jobs_monitor.send_control(
                                 JobControlAction::Cancel,
                                 job.job_id.clone(),
@@ -198,24 +249,21 @@ fn render_job_card(
                             );
                         }
                     }
-                    "paused" | "blocked" | "interrupted" => {
-                        if ui.small_button("キャンセル").clicked() {
-                            app.jobs_monitor.send_control(
-                                JobControlAction::Cancel,
-                                job.job_id.clone(),
-                                ctx.clone(),
-                            );
-                        }
-                        if ui.small_button("再開").clicked() {
-                            app.jobs_monitor.send_control(
-                                JobControlAction::Resume,
-                                job.job_id.clone(),
-                                ctx.clone(),
-                            );
-                        }
+                    if actions.can_pause && ui.small_button("一時停止").clicked() {
+                        app.jobs_monitor.send_control(
+                            JobControlAction::Pause,
+                            job.job_id.clone(),
+                            ctx.clone(),
+                        );
                     }
-                    _ => {}
-                }
+                    if actions.can_resume && ui.small_button("再開").clicked() {
+                        app.jobs_monitor.send_control(
+                            JobControlAction::Resume,
+                            job.job_id.clone(),
+                            ctx.clone(),
+                        );
+                    }
+                });
             });
         });
 
@@ -260,6 +308,21 @@ fn render_job_card(
             }
         });
 
+        if actions.show_interrupted_recovery_hint {
+            ui.colored_label(
+                COLOR_ERR,
+                "復旧が必要です: 「整理・保守 → ジャーナル復旧」または wingpv journal --recover を実行してください。",
+            );
+        }
+        if actions.show_non_resumable_hint {
+            let hint = if job.state == "running" {
+                "※ 自動再開非対応: 一時停止後は同じ操作を再実行してください"
+            } else {
+                "※ 自動再開非対応のため、同じ操作を再度実行してください"
+            };
+            ui.colored_label(COLOR_WARN, hint);
+        }
+
         if job.error_code.is_some() || job.message.is_some() {
             ui.horizontal_wrapped(|ui| {
                 if let Some(code) = &job.error_code {
@@ -279,3 +342,6 @@ fn render_job_card(
         }
     });
 }
+
+#[cfg(test)]
+mod tests;

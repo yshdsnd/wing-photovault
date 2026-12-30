@@ -42,6 +42,9 @@ pub(crate) struct WingUiApp {
     pub(crate) config_path: PathBuf,
     pub(crate) wingpv_bin: PathBuf,
     pub(crate) draft: ConfigDraft,
+    /// Saved `(config_path, db_path)` last successfully loaded from or saved to disk.
+    /// `None` when unsaved, invalid, or mid-switch.
+    pub(crate) loaded_config: Option<(PathBuf, String)>,
     pub(crate) dirty: bool,
     pub(crate) status_banner: Option<(bool, String)>,
     pub(crate) show_paths_bar: bool,
@@ -121,18 +124,23 @@ impl WingUiApp {
     }
 
     pub(crate) fn with_config_path(default_cfg_path: PathBuf) -> Self {
-        let (draft, banner, initial_view) = if default_cfg_path.is_file() {
+        let (draft, loaded_config, banner, initial_view) = if default_cfg_path.is_file() {
             match fs::read_to_string(&default_cfg_path)
                 .map_err(|e| e.to_string())
                 .and_then(|s| ConfigDraft::from_toml_str(&s))
             {
-                Ok(d) => (
-                    d,
-                    Some((true, format!("設定読み込み完了: {}", default_cfg_path.display()))),
-                    ActiveView::Home,
-                ),
+                Ok(d) => {
+                    let loaded = Some((default_cfg_path.clone(), d.db_path.clone()));
+                    (
+                        d,
+                        loaded,
+                        Some((true, format!("設定読み込み完了: {}", default_cfg_path.display()))),
+                        ActiveView::Home,
+                    )
+                }
                 Err(err) => (
                     ConfigDraft::default(),
+                    None,
                     Some((false, format!("既存設定の読み込み失敗: {err}"))),
                     ActiveView::Setup,
                 ),
@@ -140,6 +148,7 @@ impl WingUiApp {
         } else {
             (
                 ConfigDraft::default(),
+                None,
                 Some((
                     true,
                     "設定ファイルが見つかりません。ウィザードから初回設定を作成してください。"
@@ -154,6 +163,7 @@ impl WingUiApp {
             config_path: default_cfg_path,
             wingpv_bin: detect_wingpv_binary(),
             draft,
+            loaded_config,
             dirty: false,
             status_banner: banner,
             show_paths_bar: false,
@@ -205,20 +215,37 @@ impl WingUiApp {
         self.runner.clear();
     }
 
+    /// Returns the unified `(wingpv_bin, config_path, db_path)` target backed by saved config.
+    /// Returns `None` while the config is unsaved, missing, or mid-switch.
+    pub(crate) fn active_saved_monitor_target(&self) -> Option<(PathBuf, PathBuf, String)> {
+        if self.dirty || !self.config_path.is_file() {
+            return None;
+        }
+        let (saved_cfg, saved_db) = self.loaded_config.as_ref()?;
+        if saved_cfg != &self.config_path {
+            return None;
+        }
+        Some((
+            self.wingpv_bin.clone(),
+            saved_cfg.clone(),
+            saved_db.clone(),
+        ))
+    }
+
     pub(crate) fn sync_jobs_monitor(&self, ctx: &egui::Context) {
-        if self.config_path.is_file() {
-            self.jobs_monitor.configure(
-                self.wingpv_bin.clone(),
-                self.config_path.clone(),
-                self.draft.db_path.clone(),
-                ctx.clone(),
-            );
+        if let Some((bin, cfg, db)) = self.active_saved_monitor_target() {
+            self.jobs_monitor.configure(bin, cfg, db, ctx.clone());
+        } else {
+            self.jobs_monitor.clear();
         }
     }
 
     pub(crate) fn set_paths(&mut self, config: PathBuf, bin: PathBuf) {
         if self.runner.is_running() || (self.config_path == config && self.wingpv_bin == bin) {
             return;
+        }
+        if self.config_path != config {
+            self.loaded_config = None;
         }
         self.invalidate_context();
         self.config_path = config;
@@ -235,6 +262,7 @@ impl WingUiApp {
             .and_then(|s| ConfigDraft::from_toml_str(&s))
         {
             Ok(d) => {
+                self.loaded_config = Some((path.clone(), d.db_path.clone()));
                 self.config_path = path.clone();
                 self.draft = d;
                 self.dirty = false;
@@ -243,6 +271,9 @@ impl WingUiApp {
                 self.refresh_dashboard(ctx);
             }
             Err(err) => {
+                if self.config_path == path {
+                    self.loaded_config = None;
+                }
                 self.status_banner = Some((false, err));
             }
         }
@@ -255,6 +286,7 @@ impl WingUiApp {
         self.invalidate_context();
         match self.draft.save_safely(&path) {
             Ok(bak) => {
+                self.loaded_config = Some((path.clone(), self.draft.db_path.clone()));
                 self.config_path = path.clone();
                 self.dirty = false;
                 let msg = match bak {

@@ -1,6 +1,7 @@
 use super::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use eframe::egui;
 
@@ -957,4 +958,63 @@ fn with_background_flag_and_job_id_marker_parsing() {
         process::parse_mini_ui_job_id_line("normal stderr log\n"),
         None
     );
+}
+
+#[test]
+fn failed_cancel_resets_state_and_stale_control_failure_is_ignored() {
+    let ctx = egui::Context::default();
+    let runner = CommandRunner::default();
+    let missing_bin = PathBuf::from("nonexistent-wingpv-control-bin-xyz");
+    let cfg = PathBuf::from("wing-photovault.toml");
+
+    // 1. Failed cancel for the active run resets cooperative_cancel_requested / cancel_requested
+    {
+        let mut g = runner.shared.lock().unwrap();
+        g.running = true;
+        g.run_generation = 1;
+        g.active_job_id = Some("job-1".to_string());
+        g.bin_path = Some(missing_bin.clone());
+        g.config_path = Some(cfg.clone());
+    }
+    runner.cancel(&ctx);
+    assert!(runner.snapshot().cooperative_cancel_requested);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while runner.snapshot().cooperative_cancel_requested && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let after_cancel_fail = runner.snapshot();
+    assert!(!after_cancel_fail.cooperative_cancel_requested);
+    assert!(after_cancel_fail.stderr.contains("協調中断要求"));
+    assert!(!runner.shared.lock().unwrap().cancel_requested);
+
+    // 2. Stale pause failure from run_generation 1 must not touch run_generation 2
+    {
+        let mut g = runner.shared.lock().unwrap();
+        g.running = true;
+        g.run_generation = 2;
+        g.active_job_id = Some("job-2".to_string());
+        g.pause_requested = true;
+        g.cooperative_cancel_requested = true;
+        g.cancel_requested = true;
+        g.stderr.clear();
+    }
+    process::spawn_job_control_command(
+        process::JobControlTarget {
+            bin_path: missing_bin,
+            config_path: cfg,
+            work_dir: None,
+            job_id: "job-1".to_string(),
+            run_generation: 1,
+        },
+        "pause",
+        "一時停止",
+        Arc::clone(&runner.shared),
+        ctx,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let after_stale = runner.snapshot();
+    assert!(after_stale.pause_requested);
+    assert!(after_stale.cooperative_cancel_requested);
+    assert!(after_stale.stderr.is_empty());
 }

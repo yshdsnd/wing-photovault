@@ -124,18 +124,51 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
     } else {
         Vec::new()
     };
+    let args_json = if !export_jsonl {
+        let mut argv = vec!["scan".to_string()];
+        let mut safe = true;
+        if let Some(t) = storage_filter {
+            if t.starts_with('-') {
+                safe = false;
+            } else {
+                argv.push(t.to_string());
+            }
+        }
+        if full {
+            argv.push("--full".to_string());
+        }
+        if cooldown_every > 0 {
+            argv.push(format!("--cooldown-every={cooldown_every}"));
+        }
+        if cooldown_secs > 0 {
+            argv.push(format!("--cooldown-secs={cooldown_secs}"));
+        }
+        if let Some(n) = max_files {
+            argv.push(format!("--max-files={n}"));
+        }
+        if safe {
+            super::jobs::build_resumable_args_json("scan", argv)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        serde_json::json!({
+            "storage": storage_filter,
+            "full": full,
+            "export_jsonl": export_jsonl,
+            "max_files": max_files,
+        })
+        .to_string()
+    });
     let (mut job_session, db) = JobSession::start(
         &cfg,
         JobSessionSpec {
             op_type: "scan".to_string(),
             op_group_id: None,
-            args_json: serde_json::json!({
-                "storage": storage_filter,
-                "full": full,
-                "export_jsonl": export_jsonl,
-                "max_files": max_files,
-            })
-            .to_string(),
+            args_json,
             priority: JobPriority::Low,
             resume_policy: ResumePolicy::Auto,
             catalog_lock: LockMode::Shared,

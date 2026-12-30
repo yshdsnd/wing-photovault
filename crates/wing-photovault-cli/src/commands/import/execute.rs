@@ -128,12 +128,33 @@ pub(crate) fn cmd_ingest(
             LockMode::Shared,
             vec![(dst_storage.id.clone(), LockMode::Exclusive)],
         );
-        let (session, db) = JobSession::start(
-            &cfg,
-            JobSessionSpec {
-                op_type: "import".to_string(),
-                op_group_id: Some(op_group_id.clone()),
-                args_json: serde_json::json!({
+        let args_json = std::fs::canonicalize(opts.source)
+            .ok()
+            .and_then(|abs_src| {
+                let abs_str = abs_src.to_string_lossy().into_owned();
+                let mut argv = vec!["import".to_string()];
+                if abs_str.starts_with('-') {
+                    argv.push("--".to_string());
+                }
+                argv.push(abs_str);
+                argv.push(format!("--to={}", dst_storage.id));
+                if let Some(ev) = opts.subdir.filter(|s| !s.is_empty()) {
+                    argv.push(format!("--event={ev}"));
+                }
+                argv.push(format!("--layout={}", opts.date_layout_raw));
+                if !opts.preserve_camera_dir {
+                    argv.push("--no-camera-dir".to_string());
+                }
+                if !opts.include_sidecars {
+                    argv.push("--no-sidecars".to_string());
+                }
+                if let Some(w) = opts.workers_override.filter(|&n| n > 0) {
+                    argv.push(format!("--workers={w}"));
+                }
+                crate::commands::jobs::build_resumable_args_json("import", argv)
+            })
+            .unwrap_or_else(|| {
+                serde_json::json!({
                     "source": opts.source.to_string_lossy(),
                     "dst_storage_id": dst_storage.id,
                     "date_layout": opts.date_layout_raw,
@@ -141,7 +162,14 @@ pub(crate) fn cmd_ingest(
                     "preserve_camera_dir": opts.preserve_camera_dir,
                     "include_sidecars": opts.include_sidecars,
                 })
-                .to_string(),
+                .to_string()
+            });
+        let (session, db) = JobSession::start(
+            &cfg,
+            JobSessionSpec {
+                op_type: "import".to_string(),
+                op_group_id: Some(op_group_id.clone()),
+                args_json,
                 priority: JobPriority::High,
                 resume_policy: ResumePolicy::Manual,
                 catalog_lock: LockMode::Shared,

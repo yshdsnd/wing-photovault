@@ -255,6 +255,8 @@ pub struct JobRecord {
     pub op_type: String,
     pub op_group_id: Option<String>,
     pub args_json: String,
+    #[serde(default)]
+    pub resumable: bool,
     pub state: JobState,
     pub pause_reason: Option<PauseReason>,
     pub control_request: ControlRequest,

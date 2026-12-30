@@ -555,3 +555,83 @@ fn mini_ui_protocol_v1_and_v2_contract() {
         "unsupported protocol version 3 must be rejected"
     );
 }
+
+#[test]
+fn foreground_scan_pause_and_resume_completes_without_daemon() {
+    let vault = TestVault::new("fg-pause-resume");
+    let photo_dir = vault.storage_root("ssd_hot").join("2026");
+    fs::create_dir_all(&photo_dir).unwrap();
+    for i in 0..120 {
+        fs::write(
+            photo_dir.join(format!("P{i:04}.JPG")),
+            format!("jpeg-body-{i:04}-payload"),
+        )
+        .unwrap();
+    }
+
+    let mut child = Command::new(wingpv_bin())
+        .args([
+            "--mini-ui-protocol=2",
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "scan",
+            "ssd_hot",
+            "--cooldown-every",
+            "30",
+            "--cooldown-secs",
+            "1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn foreground scan");
+
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stderr_thread = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(id) = line.strip_prefix("WINGPV_MINI_UI_JOB_ID=") {
+                let _ = tx.send(id.trim().to_string());
+            }
+        }
+    });
+
+    let job_id = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("receive WINGPV_MINI_UI_JOB_ID marker from foreground scan");
+
+    let pause_out = vault.run(&["jobs", "pause", &job_id]);
+    assert!(
+        pause_out.status.success(),
+        "pause stderr={}",
+        String::from_utf8_lossy(&pause_out.stderr)
+    );
+    let _ = stderr_thread.join();
+
+    let out = child.wait_with_output().expect("wait paused scan");
+    assert!(
+        out.status.success(),
+        "paused scan failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let show_paused = vault.run_json(&["jobs", "show", &job_id]);
+    assert_eq!(show_paused["job"]["state"], "paused", "show={show_paused}");
+    assert_eq!(show_paused["job"]["pause_reason"], "user", "show={show_paused}");
+    assert_eq!(show_paused["job"]["resumable"], true, "show={show_paused}");
+
+    let resume_json = vault.run_json(&["jobs", "resume", &job_id]);
+    assert_eq!(resume_json["state"], "queued", "resume={resume_json}");
+    assert_eq!(
+        resume_json["dispatch_mode"], "standalone_worker",
+        "resume={resume_json}"
+    );
+
+    wait_for_job_completed(&vault, &job_id, Duration::from_secs(30));
+    let stats = vault.run_json(&["stats"]);
+    assert_eq!(stats["total_present_files"], 120, "stats={stats}");
+}

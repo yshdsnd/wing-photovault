@@ -96,18 +96,53 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         } else {
             Vec::new()
         };
+        let args_json = {
+            let mut argv = vec!["verify".to_string()];
+            let mut safe = true;
+            if let Some(st) = opts.storage_filter {
+                let target = match opts.path_prefix.filter(|p| !p.is_empty()) {
+                    Some(prefix) => format!("{st}:{prefix}"),
+                    None => st.to_string(),
+                };
+                if target.starts_with('-') {
+                    safe = false;
+                } else {
+                    argv.push(target);
+                }
+            }
+            if let Some(days) = opts.older_than_days {
+                argv.push(format!("--older-than-days={days}"));
+            }
+            if let Some(lim) = opts.limit.filter(|&n| n > 0) {
+                argv.push(format!("--limit={lim}"));
+            }
+            if opts.cooldown_every > 0 {
+                argv.push(format!("--cooldown-every={}", opts.cooldown_every));
+            }
+            if opts.cooldown_secs > 0 {
+                argv.push(format!("--cooldown-secs={}", opts.cooldown_secs));
+            }
+            if safe {
+                super::jobs::build_resumable_args_json("verify", argv)
+            } else {
+                None
+            }
+        }
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "storage": opts.storage_filter,
+                "path_prefix": opts.path_prefix,
+                "older_than_days": opts.older_than_days,
+                "limit": opts.limit,
+            })
+            .to_string()
+        });
         let (session, db) = JobSession::start(
             &cfg,
             JobSessionSpec {
                 op_type: "verify".to_string(),
                 op_group_id: Some(op_group_id.clone()),
-                args_json: serde_json::json!({
-                    "storage": opts.storage_filter,
-                    "path_prefix": opts.path_prefix,
-                    "older_than_days": opts.older_than_days,
-                    "limit": opts.limit,
-                })
-                .to_string(),
+                args_json,
                 priority: JobPriority::Low,
                 resume_policy: ResumePolicy::Auto,
                 catalog_lock: LockMode::Shared,

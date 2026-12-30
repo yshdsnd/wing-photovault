@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use wing_photovault_core::ipc::{
@@ -19,10 +19,44 @@ use crate::ui_common::{COLOR_ERR, COLOR_INFO, COLOR_MUTED, COLOR_OK, COLOR_WARN}
 const IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const IPC_READ_TIMEOUT: Duration = Duration::from_millis(500);
+const IPC_INITIAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+const IPC_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(1500);
 const POLL_IDLE_INTERVAL: Duration = Duration::from_millis(4000);
 const MAX_RECENT_TRANSITIONS: usize = 20;
 const CLI_JOBS_LIMIT: &str = "50";
+
+#[derive(Debug, Clone, Copy)]
+struct IpcSubTimeouts {
+    read: Duration,
+    initial_snapshot: Duration,
+    heartbeat: Duration,
+}
+
+impl Default for IpcSubTimeouts {
+    fn default() -> Self {
+        Self {
+            read: IPC_READ_TIMEOUT,
+            initial_snapshot: IPC_INITIAL_SNAPSHOT_TIMEOUT,
+            heartbeat: IPC_HEARTBEAT_TIMEOUT,
+        }
+    }
+}
+
+struct AssumeFlushedOnDrop(IpcStream);
+
+impl Drop for AssumeFlushedOnDrop {
+    fn drop(&mut self) {
+        self.0.assume_flushed();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpcSubExit {
+    GenerationChanged,
+    RefreshRequested,
+    FallbackToCli,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum MonitorSource {
@@ -296,6 +330,9 @@ struct MonitorInner {
     snapshot: JobsSnapshot,
     prev_states: HashMap<String, String>,
     states_initialized: bool,
+    ipc_timeouts: IpcSubTimeouts,
+    #[cfg(test)]
+    cli_poll_invocations: u64,
 }
 
 /// Non-blocking background monitor for `wingpv` jobs.
@@ -332,7 +369,7 @@ impl JobsMonitor {
         ctx: egui::Context,
     ) {
         let (lock, cvar) = &*self.shared;
-        let should_spawn = {
+        let (should_spawn, should_notify) = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let new_target = MonitorTarget {
                 bin_path,
@@ -340,7 +377,8 @@ impl JobsMonitor {
                 db_path_str,
             };
             guard.ctx = Some(ctx);
-            if guard.target.as_ref() != Some(&new_target) {
+            let target_changed = guard.target.as_ref() != Some(&new_target);
+            if target_changed {
                 guard.generation = guard.generation.wrapping_add(1);
                 guard.target = Some(new_target);
                 guard.refresh_requested = true;
@@ -352,18 +390,35 @@ impl JobsMonitor {
                 guard.snapshot.recent_transitions.clear();
                 guard.snapshot.source = MonitorSource::Disconnected;
             }
-            if guard.worker_started {
+            let spawn = if guard.worker_started {
                 false
             } else {
                 guard.worker_started = true;
                 true
-            }
+            };
+            (spawn, target_changed || spawn)
         };
-        cvar.notify_all();
+        if should_notify {
+            cvar.notify_all();
+        }
         if should_spawn {
             let shared = Arc::clone(&self.shared);
             thread::spawn(move || monitor_loop(shared));
         }
+    }
+
+    #[cfg(test)]
+    fn set_ipc_timeouts_for_test(&self, timeouts: IpcSubTimeouts) {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).ipc_timeouts = timeouts;
+    }
+
+    #[cfg(test)]
+    fn cli_poll_count(&self) -> u64 {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cli_poll_invocations
     }
 
     pub fn request_refresh(&self) {
@@ -652,14 +707,20 @@ fn run_ipc_subscription(
     shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
     generation: u64,
     endpoint: &IpcEndpoint,
-) -> bool {
-    let Ok(mut stream) = IpcStream::connect_with_timeout(endpoint, IPC_CONNECT_TIMEOUT) else {
-        return false;
+    timeouts: IpcSubTimeouts,
+) -> IpcSubExit {
+    let Ok(stream) = IpcStream::connect_with_timeout(endpoint, IPC_CONNECT_TIMEOUT) else {
+        return IpcSubExit::FallbackToCli;
     };
-    if write_json_line_with_timeout(&mut stream, &DaemonRequest::Subscribe, IPC_WRITE_TIMEOUT)
-        .is_err()
+    let mut guarded_stream = AssumeFlushedOnDrop(stream);
+    if write_json_line_with_timeout(
+        &mut guarded_stream.0,
+        &DaemonRequest::Subscribe,
+        IPC_WRITE_TIMEOUT,
+    )
+    .is_err()
     {
-        return false;
+        return IpcSubExit::FallbackToCli;
     }
 
     let source = MonitorSource::DaemonIpc {
@@ -667,54 +728,119 @@ fn run_ipc_subscription(
     };
     let mut job_map: HashMap<String, DaemonJobSummary> = HashMap::new();
     let mut pending_snapshot: Vec<DaemonJobSummary> = Vec::new();
-    let mut connected_any = false;
+    let mut initial_snapshot_done = false;
+    let mut last_received = Instant::now();
 
     loop {
         {
             let (lock, _) = &**shared;
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if guard.generation != generation {
-                return true;
+                return IpcSubExit::GenerationChanged;
+            }
+            if guard.refresh_requested {
+                return IpcSubExit::RefreshRequested;
             }
         }
-        match read_bounded_line_with_timeout(&mut stream, MAX_IPC_LINE_BYTES, IPC_READ_TIMEOUT) {
+        match read_bounded_line_with_timeout(
+            &mut guarded_stream.0,
+            MAX_IPC_LINE_BYTES,
+            timeouts.read,
+        ) {
             Ok(Some(line)) => {
                 let Ok(event) = serde_json::from_str::<DaemonEvent>(&line) else {
-                    break;
+                    return IpcSubExit::FallbackToCli;
                 };
-                connected_any = true;
+                last_received = Instant::now();
+                let snapshot_completed = match &event {
+                    DaemonEvent::Snapshot {
+                        chunk_index,
+                        chunk_count,
+                        done,
+                        ..
+                    } => *done || chunk_index.saturating_add(1) >= *chunk_count,
+                    _ => false,
+                };
                 let is_heartbeat = matches!(event, DaemonEvent::Heartbeat { .. });
+                let is_snapshot = matches!(event, DaemonEvent::Snapshot { .. });
                 let keep_going = apply_daemon_event(&mut job_map, &mut pending_snapshot, event);
-                if !is_heartbeat {
+                if snapshot_completed {
+                    initial_snapshot_done = true;
+                }
+                if snapshot_completed || (initial_snapshot_done && !is_heartbeat && !is_snapshot) {
                     let jobs: Vec<DaemonJobSummary> = job_map.values().cloned().collect();
                     if !update_snapshot_jobs(shared, generation, source.clone(), jobs, None) {
-                        return true;
+                        return IpcSubExit::GenerationChanged;
                     }
                 }
                 if !keep_going {
-                    break;
+                    return IpcSubExit::FallbackToCli;
                 }
             }
-            Ok(None) => break,
+            Ok(None) => return IpcSubExit::FallbackToCli,
             Err(e) if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock => {
-                continue;
+                {
+                    let (lock, _) = &**shared;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.generation != generation {
+                        return IpcSubExit::GenerationChanged;
+                    }
+                    if guard.refresh_requested {
+                        return IpcSubExit::RefreshRequested;
+                    }
+                }
+                let deadline = if initial_snapshot_done {
+                    timeouts.heartbeat
+                } else {
+                    timeouts.initial_snapshot
+                };
+                if last_received.elapsed() >= deadline {
+                    return IpcSubExit::FallbackToCli;
+                }
             }
-            Err(_) => break,
+            Err(_) => return IpcSubExit::FallbackToCli,
         }
     }
-    connected_any
+}
+
+fn wait_until_deadline_or_wake(
+    shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
+    generation: u64,
+    wait_dur: Duration,
+) {
+    let deadline = Instant::now() + wait_dur;
+    let (lock, cvar) = &**shared;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if guard.generation != generation || guard.refresh_requested {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remain = deadline.saturating_duration_since(now);
+        let (next, _) = cvar
+            .wait_timeout(guard, remain)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
 }
 
 fn monitor_loop(shared: Arc<(Mutex<MonitorInner>, Condvar)>) {
     loop {
-        let (generation, target) = {
+        let (generation, target, ipc_timeouts) = {
             let (lock, cvar) = &*shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             while guard.target.is_none() {
                 guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             guard.refresh_requested = false;
-            (guard.generation, guard.target.clone().unwrap())
+            (
+                guard.generation,
+                guard.target.clone().unwrap(),
+                guard.ipc_timeouts,
+            )
         };
 
         if !target.config_path.is_file() {
@@ -725,11 +851,7 @@ fn monitor_loop(shared: Arc<(Mutex<MonitorInner>, Condvar)>) {
                 Vec::new(),
                 None,
             );
-            let (lock, cvar) = &*shared;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.generation == generation && !guard.refresh_requested {
-                let _ = cvar.wait_timeout(guard, POLL_IDLE_INTERVAL);
-            }
+            wait_until_deadline_or_wake(&shared, generation, POLL_IDLE_INTERVAL);
             continue;
         }
 
@@ -738,8 +860,18 @@ fn monitor_loop(shared: Arc<(Mutex<MonitorInner>, Condvar)>) {
             canonical_catalog_path_for_ipc(&target.config_path, &target.db_path_str)
         {
             let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
-            if run_ipc_subscription(&shared, generation, &endpoint) {
-                continue;
+            match run_ipc_subscription(&shared, generation, &endpoint, ipc_timeouts) {
+                IpcSubExit::GenerationChanged | IpcSubExit::RefreshRequested => continue,
+                IpcSubExit::FallbackToCli => {}
+            }
+        }
+
+        #[cfg(test)]
+        {
+            let (lock, _) = &*shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation == generation {
+                guard.cli_poll_invocations += 1;
             }
         }
 
@@ -772,11 +904,7 @@ fn monitor_loop(shared: Arc<(Mutex<MonitorInner>, Condvar)>) {
             }
         };
 
-        let (lock, cvar) = &*shared;
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.generation == generation && !guard.refresh_requested {
-            let _ = cvar.wait_timeout(guard, wait_dur);
-        }
+        wait_until_deadline_or_wake(&shared, generation, wait_dur);
     }
 }
 

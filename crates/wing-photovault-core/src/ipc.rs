@@ -177,6 +177,8 @@ pub struct DaemonJobSummary {
     pub updated_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    #[serde(default)]
+    pub resumable: bool,
 }
 
 impl DaemonJobSummary {

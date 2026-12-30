@@ -21,6 +21,7 @@ fn sample_job(id: &str, state: &str, done: u64) -> DaemonJobSummary {
         updated_at: 100 + done as i64,
         started_at: None,
         finished_at: None,
+        resumable: true,
     }
 }
 
