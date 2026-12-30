@@ -621,7 +621,7 @@ pub(crate) struct BackgroundSubmitOutput {
     pub(crate) card_removal_warning: Option<String>,
 }
 
-fn try_wake_daemon(endpoint: &IpcEndpoint) -> bool {
+pub(crate) fn try_wake_daemon(endpoint: &IpcEndpoint) -> bool {
     let deadline = Instant::now() + WAKE_RPC_TIMEOUT;
     let connect_timeout = deadline.saturating_duration_since(Instant::now());
     let Ok(mut stream) = IpcStream::connect_with_timeout(endpoint, connect_timeout) else {
@@ -649,7 +649,11 @@ fn try_wake_daemon(endpoint: &IpcEndpoint) -> bool {
     ok
 }
 
-fn spawn_detached_worker(config_path: &Path, job_id: &str, worker_argv: &[String]) -> Result<()> {
+pub(crate) fn spawn_detached_worker(
+    config_path: &Path,
+    job_id: &str,
+    worker_argv: &[String],
+) -> Result<()> {
     let exe = std::env::current_exe().context("failed to resolve current wingpv executable")?;
     let mut cmd = Command::new(exe);
     cmd.arg("--config")

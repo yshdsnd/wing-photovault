@@ -12,6 +12,7 @@ pub use args::{
     build_link_derivatives_args, build_normalize_lenses_args, build_prune_missing_args,
     build_quarantine_duplicates_args, build_quarantine_list_args, build_recover_args,
     build_restore_args, build_scan_args, build_simple_args, build_stats_args, build_verify_args,
+    with_background_flag,
 };
 pub use params::{
     BackupParams, FindParams, ImportParams, JournalParams, LinkDerivativesParams,

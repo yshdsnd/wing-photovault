@@ -2,7 +2,7 @@
 
 ## 現在のフェーズ
 
-Phase 5（大規模性能改善・Schema v11・[F工程リファクタリング](history/phase5/f23-review.md)・外部移動追従と `missing` 判定）を完了し、[ロードマップ](ROADMAP.md) の **Phase 6（常駐バックグラウンド運用・自動化）** を進めている。Phase 6-0〜6-3（ADR 0013、ジョブ台帳 `jobs.db`・Safety Lock・`wingpv jobs`・フォアグラウンド協調制御・スケジューラ／キュー実行・常駐マネージャー＋ローカル IPC・`-b`/`-f` バックグラウンド実行）を完了した。次は Phase 6-4（Mini UI・常駐監視）を進める。
+Phase 5（大規模性能改善・Schema v11・[F工程リファクタリング](history/phase5/f23-review.md)・外部移動追従と `missing` 判定）を完了し、[ロードマップ](ROADMAP.md) の **Phase 6（常駐バックグラウンド運用・自動化）** を進めている。Phase 6-0〜6-3（ADR 0013、ジョブ台帳 `jobs.db`・Safety Lock・`wingpv jobs`・フォアグラウンド協調制御・スケジューラ／キュー実行・常駐マネージャー＋ローカル IPC・`-b`/`-f` バックグラウンド実行）を完了し、Phase 6-4a（Mini UI ライブジョブ監視・協調制御・`--mini-ui-protocol=2`）を実装した。次は Phase 6-4b（タスクトレイ常駐バッジ・OS 標準通知・二重起動防止）を進める。
 
 ## リリース前の確認
 
@@ -32,7 +32,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Mini UI は独立したパッケージ。CLI の起動時には通常実行・プレビュー・バックグラウンド確認のいずれも `--mini-ui-protocol=1` を渡す。CLI がこのオプションや値に対応していなければ引数解析で停止する。実 CLI を呼び出すテストがあるため、先に CLI をビルドする。
+Mini UI は独立したパッケージ。CLI の起動時には通常実行・プレビュー・バックグラウンド確認のいずれも `--mini-ui-protocol=2` を渡す（CLI 側は後方互換のため `1` / `2` を受理する）。CLI がこのオプションや値に対応していなければ引数解析で停止する。実 CLI を呼び出すテストがあるため、先に CLI をビルドする。
 
 ```sh
 cargo build --bin wingpv

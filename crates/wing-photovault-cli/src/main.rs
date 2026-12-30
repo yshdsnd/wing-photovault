@@ -68,6 +68,7 @@ fn run_main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let matches = cmd.get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
+    common::job_session::set_mini_ui_emit_job_id(cli.mini_ui_protocol.as_deref() == Some("2"));
     if let Some(ref job_id) = cli.adopt_job_id {
         let trimmed = job_id.trim();
         if trimmed.is_empty() {

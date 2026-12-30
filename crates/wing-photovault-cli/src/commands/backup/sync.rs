@@ -223,20 +223,65 @@ pub(crate) fn cmd_sync_backup(
                 });
             }
         }
+        let args_json = {
+            let mut argv = vec!["backup".to_string()];
+            let mut safe = true;
+            if let Some(from_id) = opts.from_storage_id {
+                let target = match opts.from_path_prefix.filter(|p| !p.is_empty()) {
+                    Some(prefix) => format!("{from_id}:{prefix}"),
+                    None => from_id.to_string(),
+                };
+                if target.starts_with('-') {
+                    safe = false;
+                } else {
+                    argv.push(target);
+                }
+            }
+            argv.push(format!("--to={}", dst_storage.id));
+            if let Some(p) = opts.path_contains.filter(|s| !s.is_empty()) {
+                argv.push(format!("--path={p}"));
+            }
+            if let Some(r) = opts.path_regex.filter(|s| !s.is_empty()) {
+                argv.push(format!("--path-regex={r}"));
+            }
+            if opts.skip_exported {
+                argv.push("--skip-exported".to_string());
+            }
+            if !opts.include_sidecars {
+                argv.push("--no-sidecars".to_string());
+            }
+            if let Some(lim) = opts.limit.filter(|&n| n > 0) {
+                argv.push(format!("--limit={lim}"));
+            }
+            if opts.cooldown_every > 0 {
+                argv.push(format!("--cooldown-every={}", opts.cooldown_every));
+            }
+            if opts.cooldown_secs > 0 {
+                argv.push(format!("--cooldown-secs={}", opts.cooldown_secs));
+            }
+            if safe {
+                crate::commands::jobs::build_resumable_args_json("backup", argv)
+            } else {
+                None
+            }
+        }
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "dst_storage_id": dst_storage.id,
+                "from_storage_id": opts.from_storage_id,
+                "from_path_prefix": opts.from_path_prefix,
+                "include_sidecars": opts.include_sidecars,
+                "skip_exported": opts.skip_exported,
+                "limit": opts.limit,
+            })
+            .to_string()
+        });
         let (session, db) = JobSession::start(
             &cfg,
             JobSessionSpec {
                 op_type: "backup".to_string(),
                 op_group_id: Some(op_group_id.clone()),
-                args_json: serde_json::json!({
-                    "dst_storage_id": dst_storage.id,
-                    "from_storage_id": opts.from_storage_id,
-                    "from_path_prefix": opts.from_path_prefix,
-                    "include_sidecars": opts.include_sidecars,
-                    "skip_exported": opts.skip_exported,
-                    "limit": opts.limit,
-                })
-                .to_string(),
+                args_json,
                 priority: JobPriority::Normal,
                 resume_policy: ResumePolicy::Auto,
                 catalog_lock: LockMode::Shared,

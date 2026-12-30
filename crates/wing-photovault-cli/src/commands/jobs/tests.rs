@@ -48,7 +48,7 @@ fn new_job(
         host_id: host_id.into(),
         op_type: op_type.into(),
         op_group_id: op_group_id.map(String::from),
-        args_json: format!(r#"["{op_type}"]"#),
+        args_json: format!(r#"{{"schema_version":1,"argv":["{op_type}"]}}"#),
         priority: JobPriority::Normal,
         resume_policy: ResumePolicy::Auto,
         resources: vec![JobResourceSpec {
@@ -777,7 +777,7 @@ volume_id = "vol-expected-001"
             host_id: "host-test".into(),
             op_type: "backup".into(),
             op_group_id: None,
-            args_json: r#"["backup"]"#.into(),
+            args_json: r#"{"schema_version":1,"argv":["backup"]}"#.into(),
             priority: JobPriority::Normal,
             resume_policy: ResumePolicy::Auto,
             resources: vec![JobResourceSpec {
@@ -825,7 +825,7 @@ volume_id = "vol-expected-001"
             host_id: "host-test".into(),
             op_type: "backup".into(),
             op_group_id: None,
-            args_json: r#"["backup"]"#.into(),
+            args_json: r#"{"schema_version":1,"argv":["backup"]}"#.into(),
             priority: JobPriority::Normal,
             resume_policy: ResumePolicy::Auto,
             resources: vec![JobResourceSpec {
@@ -901,5 +901,72 @@ volume_id = "vol-expected-001"
     assert_eq!(
         jdb.get_job(&job.job_id).unwrap().unwrap().state,
         JobState::Queued
+    );
+}
+
+#[test]
+fn jobs_resume_rejects_non_resumable_args_json_without_requeueing() {
+    let dir = tempdir().unwrap();
+    let (cfg_path, db_path) = write_test_config(dir.path(), "catalog.db", "host-test", None);
+    let cat_db = Database::create_new(&db_path).unwrap();
+    let catalog_id = cat_db.ensure_catalog_id().unwrap();
+    drop(cat_db);
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let jobs_db_path = resolve_jobs_db_path(&cfg);
+    let lock_dir = SafetyLockDir::for_catalog_db(&db_path).unwrap();
+    let jdb = JobsDatabase::open_or_create(&jobs_db_path).unwrap();
+
+    let job = jdb
+        .create_job(&NewJobInput {
+            catalog_path: canonical_catalog_path_string(&db_path),
+            catalog_id: Some(catalog_id),
+            host_id: "host-test".into(),
+            op_type: "scan".into(),
+            op_group_id: None,
+            args_json: r#"{"storage":"ssd_hot","full":false}"#.into(),
+            priority: JobPriority::Low,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![JobResourceSpec {
+                kind: ResourceKind::Catalog,
+                id: "catalog".into(),
+                mode: LockMode::Shared,
+            }],
+        })
+        .unwrap();
+    assert!(!job.resumable);
+    let (att, g) = jdb.start_attempt(&job.job_id, 999, &lock_dir).unwrap();
+    jdb.request_control(&job.job_id, ControlRequest::Pause, Some(PauseReason::User))
+        .unwrap();
+    jdb.finish_attempt_and_transition(
+        &job.job_id,
+        &att.attempt_id,
+        JobState::Paused,
+        Some(PauseReason::User),
+        Some(0),
+        Some("paused by user"),
+        None,
+    )
+    .unwrap();
+    drop(g);
+
+    let err = cmd_jobs(
+        &cfg_path,
+        &JobsArgs {
+            subcommand: Some(JobsSubcommand::Resume {
+                job_id: job.job_id.clone(),
+            }),
+            ..default_list_args()
+        },
+        OutputFormat::Json,
+    )
+    .expect_err("non-resumable job must be rejected on resume");
+    assert!(
+        err.to_string().contains("resumable"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        jdb.get_job(&job.job_id).unwrap().unwrap().state,
+        JobState::Paused
     );
 }

@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use wing_photovault_core::config::Config;
+use wing_photovault_core::ipc::IpcEndpoint;
 use wing_photovault_core::progress::{JobEvent, JobEventType};
 use wing_photovault_core::safety_lock::SafetyLockDir;
 use wing_photovault_db::{
@@ -275,11 +276,25 @@ struct JobDetailOutput {
     attempts: Vec<JobAttempt>,
 }
 
+/// Serialize and validate a canonical worker argv as `QueuedJobArgs` JSON so foreground
+/// executions can be safely paused and resumed via `jobs resume`.
+pub(crate) fn build_resumable_args_json(op_type: &str, argv: Vec<String>) -> Option<String> {
+    let raw = serde_json::to_string(&QueuedJobArgs {
+        schema_version: QUEUED_JOB_ARGS_SCHEMA_VERSION,
+        argv,
+    })
+    .ok()?;
+    QueuedJobArgs::parse_and_validate(&raw, op_type).ok()?;
+    Some(raw)
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct JobControlOutput {
     job_id: String,
     action: String,
     state: JobState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -314,7 +329,7 @@ pub(crate) fn cmd_jobs(
             cmd_jobs_control(&cfg, &jobs_db_path, job_id, ControlRequest::Cancel, format)
         }
         Some(JobsSubcommand::Resume { job_id }) => {
-            cmd_jobs_resume(&cfg, &jobs_db_path, job_id, format)
+            cmd_jobs_resume(config_path, &cfg, &jobs_db_path, job_id, format)
         }
         Some(JobsSubcommand::Purge {
             older_than_days,
@@ -629,11 +644,13 @@ fn cmd_jobs_control(
         job_id: job_id.to_string(),
         action: request.as_str().to_string(),
         state: next_state,
+        dispatch_mode: None,
     };
     emit_control_output(&out, format)
 }
 
 fn cmd_jobs_resume(
+    config_path: &Path,
     cfg: &Config,
     jobs_db_path: &Path,
     job_id: &str,
@@ -655,6 +672,13 @@ fn cmd_jobs_resume(
             job.state.as_str()
         );
     }
+    let parsed = QueuedJobArgs::parse_and_validate(&job.args_json, &job.op_type).with_context(
+        || {
+            format!(
+                "cannot resume job '{job_id}': job was not recorded with resumable worker arguments; re-run the command directly"
+            )
+        },
+    )?;
     jdb.transition_state(
         job_id,
         JobState::Queued,
@@ -662,10 +686,47 @@ fn cmd_jobs_resume(
         Some("re-queued by user resume"),
         None,
     )?;
+
+    let catalog_path = canonical_catalog_path_string(&cfg.general.db_path);
+    let endpoint = IpcEndpoint::for_catalog_path(&catalog_path);
+    let dispatch_mode = if super::background::try_wake_daemon(&endpoint) {
+        "daemon".to_string()
+    } else if SafetyLockDir::for_catalog_db(&cfg.general.db_path)
+        .ok()
+        .and_then(|d| d.is_daemon_alive().ok())
+        .unwrap_or(false)
+    {
+        "queued_for_daemon".to_string()
+    } else {
+        #[cfg(not(test))]
+        {
+            if let Err(err) =
+                super::background::spawn_detached_worker(config_path, job_id, &parsed.argv)
+            {
+                if let Ok(expected_no) = jdb.latest_attempt_no(job_id) {
+                    let _ = jdb.block_queued_job_if_unchanged(
+                        job_id,
+                        expected_no,
+                        &err.to_string(),
+                        Some("WORKER_SPAWN_FAILED"),
+                    );
+                }
+                return Err(err);
+            }
+            "standalone_worker".to_string()
+        }
+        #[cfg(test)]
+        {
+            let _ = (config_path, &parsed.argv);
+            "queued".to_string()
+        }
+    };
+
     let out = JobControlOutput {
         job_id: job_id.to_string(),
         action: "resume".to_string(),
         state: JobState::Queued,
+        dispatch_mode: Some(dispatch_mode),
     };
     emit_control_output(&out, format)
 }

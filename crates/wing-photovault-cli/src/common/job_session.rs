@@ -11,6 +11,7 @@
 //! - Provides a `Drop` safety net so early `?` returns never leave phantom `running` rows.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -36,6 +37,14 @@ struct AdoptedJobContext {
 
 thread_local! {
     static ADOPTED_JOB: RefCell<Option<AdoptedJobContext>> = const { RefCell::new(None) };
+}
+
+static MINI_UI_EMIT_JOB_ID: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable emitting `WINGPV_MINI_UI_JOB_ID=<job_id>` on stderr when a `JobSession` starts.
+/// Activated exclusively by `--mini-ui-protocol=2` so normal CLI output stays untouched.
+pub(crate) fn set_mini_ui_emit_job_id(enabled: bool) {
+    MINI_UI_EMIT_JOB_ID.store(enabled, Ordering::Relaxed);
 }
 
 /// Register a `job_id` (and optional invoked worker argv) passed via `--job-id` for the next
@@ -444,6 +453,10 @@ impl JobSession {
                     catalog_db,
                 )
             };
+
+        if MINI_UI_EMIT_JOB_ID.load(Ordering::Relaxed) {
+            eprintln!("WINGPV_MINI_UI_JOB_ID={job_id}");
+        }
 
         Ok((
             Self {

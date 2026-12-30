@@ -530,8 +530,8 @@ fn rejected_unknown_job_id_does_not_register_new_host() {
 }
 
 #[test]
-fn foreground_verify_is_never_preempted_by_jobs_run() {
-    let vault = TestVault::new("fg-verify-not-preempted");
+fn foreground_verify_with_resumable_args_is_preempted_and_auto_resumed() {
+    let vault = TestVault::new("fg-verify-preempted-resumed");
     for i in 0..3 {
         vault.write_file(
             "hdd_archive",
@@ -601,8 +601,12 @@ fn foreground_verify_is_never_preempted_by_jobs_run() {
     let _ = fg_child.wait();
 
     assert_eq!(
-        report["preempted"], 0,
-        "foreground verify without QueuedJobArgs must never be preempted: {report}"
+        report["preempted"], 1,
+        "foreground verify with QueuedJobArgs should be safely preempted: {report}"
+    );
+    assert_eq!(
+        report["requeued"], 1,
+        "preempted foreground verify should be auto-requeued: {report}"
     );
     assert_eq!(
         jobs_db.get_job(&fg_job_id).unwrap().unwrap().state,
@@ -612,6 +616,85 @@ fn foreground_verify_is_never_preempted_by_jobs_run() {
         jobs_db.get_job(&high_scan.job_id).unwrap().unwrap().state,
         JobState::Completed
     );
+}
+
+#[test]
+fn non_resumable_job_without_queued_args_is_never_preempted() {
+    let vault = TestVault::new("legacy-verify-not-preempted");
+    vault.write_file("hdd_archive", "2026/2026_05_05/IMG_0001.JPG", b"legacy-payload");
+    vault.run_ok(&["scan", "hdd_archive"]);
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = catalog_id_for(&vault.db_path);
+    let lock_dir = wing_photovault_core::safety_lock::SafetyLockDir::for_catalog_db(&vault.db_path)
+        .expect("lock dir");
+
+    let legacy = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path.clone(),
+            catalog_id: Some(cat_id.clone()),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "verify".to_string(),
+            op_group_id: None,
+            args_json: r#"{"storage":"hdd_archive"}"#.to_string(),
+            priority: JobPriority::Low,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![
+                catalog_resource(),
+                storage_resource("hdd_archive", LockMode::Shared),
+            ],
+        })
+        .unwrap();
+    assert!(!legacy.resumable);
+    let (att, guard) = jobs_db
+        .start_attempt(&legacy.job_id, std::process::id(), &lock_dir)
+        .unwrap();
+
+    let high_scan = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path,
+            catalog_id: Some(cat_id),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: queued_args_json(&["scan", "hdd_archive"]),
+            priority: JobPriority::High,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![
+                catalog_resource(),
+                storage_resource("hdd_archive", LockMode::Exclusive),
+            ],
+        })
+        .unwrap();
+
+    let report = vault.run_json(&["jobs", "run", "--once"]);
+    assert_eq!(
+        report["preempted"], 0,
+        "legacy verify without QueuedJobArgs must never be preempted: {report}"
+    );
+    assert_eq!(
+        jobs_db.get_job(&legacy.job_id).unwrap().unwrap().state,
+        JobState::Running
+    );
+    assert_eq!(
+        jobs_db.get_job(&high_scan.job_id).unwrap().unwrap().state,
+        JobState::Queued
+    );
+
+    jobs_db
+        .finish_attempt_and_transition(
+            &legacy.job_id,
+            &att.attempt_id,
+            JobState::Completed,
+            None,
+            Some(0),
+            None,
+            None,
+        )
+        .unwrap();
+    drop(guard);
 }
 
 #[test]

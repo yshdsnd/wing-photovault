@@ -5,10 +5,11 @@ use eframe::egui;
 
 use crate::check_model::{CheckFetcher, StorageProbe};
 use crate::config_model::ConfigDraft;
+use crate::jobs_model::JobsMonitor;
 use crate::runner::{
-    build_simple_args, detect_wingpv_binary, BackupParams, CommandRunner, FindParams, ImportParams,
-    JournalParams, LinkDerivativesParams, PruneMissingParams, QuarantineParams, RecoverParams,
-    ScanParams, StatsUiParams, VerifyParams,
+    build_simple_args, detect_wingpv_binary, with_background_flag, BackupParams, CommandRunner,
+    FindParams, ImportParams, JournalParams, LinkDerivativesParams, PruneMissingParams,
+    QuarantineParams, RecoverParams, ScanParams, StatsUiParams, VerifyParams,
 };
 use crate::setup_view::{render_setup_screen, SetupAction, SetupViewState};
 use crate::ui_common::{render_two_step_controls, StepClick};
@@ -17,6 +18,7 @@ use crate::views;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveView {
     Home,
+    Jobs,
     CardImport,
     Backup,
     FindExport,
@@ -35,11 +37,33 @@ pub(crate) enum OrganizeSection {
     RecoverJournal,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadedConfigSnapshot {
+    pub(crate) path: PathBuf,
+    pub(crate) db_path: String,
+    pub(crate) raw_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MonitorTargetState {
+    Ready {
+        bin: PathBuf,
+        config_path: PathBuf,
+        db_path: String,
+        config_bytes: Vec<u8>,
+    },
+    UnsavedOrSwitching,
+    ExternalFileChanged,
+}
+
 pub(crate) struct WingUiApp {
     pub(crate) view: ActiveView,
     pub(crate) config_path: PathBuf,
     pub(crate) wingpv_bin: PathBuf,
     pub(crate) draft: ConfigDraft,
+    /// Saved config snapshot last successfully loaded from or saved to disk.
+    /// `None` when unsaved, invalid, or mid-switch.
+    pub(crate) loaded_config: Option<LoadedConfigSnapshot>,
     pub(crate) dirty: bool,
     pub(crate) status_banner: Option<(bool, String)>,
     pub(crate) show_paths_bar: bool,
@@ -47,7 +71,14 @@ pub(crate) struct WingUiApp {
     // Home dashboard (`wingpv check --format json`) & async storage reachability probe
     pub(crate) check_fetcher: CheckFetcher,
     pub(crate) storage_probe: StorageProbe,
+    pub(crate) jobs_monitor: JobsMonitor,
     pub(crate) initial_check_triggered: bool,
+
+    // Background launch toggles (`-b` / `--background` for real execution only)
+    pub(crate) import_bg: bool,
+    pub(crate) backup_bg: bool,
+    pub(crate) verify_bg: bool,
+    pub(crate) scan_bg: bool,
 
     // Two-step confirmation tracking (resets automatically whenever preview_key changes)
     pub(crate) confirmed_preview_key: Option<String>,
@@ -112,18 +143,32 @@ impl WingUiApp {
     }
 
     pub(crate) fn with_config_path(default_cfg_path: PathBuf) -> Self {
-        let (draft, banner, initial_view) = if default_cfg_path.is_file() {
-            match fs::read_to_string(&default_cfg_path)
+        let (draft, loaded_config, banner, initial_view) = if default_cfg_path.is_file() {
+            match fs::read(&default_cfg_path)
                 .map_err(|e| e.to_string())
-                .and_then(|s| ConfigDraft::from_toml_str(&s))
+                .and_then(|bytes| {
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|e| format!("UTF-8 デコードエラー: {e}"))?;
+                    let parsed = ConfigDraft::from_toml_str(text)?;
+                    Ok((parsed, bytes))
+                })
             {
-                Ok(d) => (
-                    d,
-                    Some((true, format!("設定読み込み完了: {}", default_cfg_path.display()))),
-                    ActiveView::Home,
-                ),
+                Ok((d, raw_bytes)) => {
+                    let loaded = Some(LoadedConfigSnapshot {
+                        path: default_cfg_path.clone(),
+                        db_path: d.db_path.clone(),
+                        raw_bytes,
+                    });
+                    (
+                        d,
+                        loaded,
+                        Some((true, format!("設定読み込み完了: {}", default_cfg_path.display()))),
+                        ActiveView::Home,
+                    )
+                }
                 Err(err) => (
                     ConfigDraft::default(),
+                    None,
                     Some((false, format!("既存設定の読み込み失敗: {err}"))),
                     ActiveView::Setup,
                 ),
@@ -131,6 +176,7 @@ impl WingUiApp {
         } else {
             (
                 ConfigDraft::default(),
+                None,
                 Some((
                     true,
                     "設定ファイルが見つかりません。ウィザードから初回設定を作成してください。"
@@ -145,12 +191,18 @@ impl WingUiApp {
             config_path: default_cfg_path,
             wingpv_bin: detect_wingpv_binary(),
             draft,
+            loaded_config,
             dirty: false,
             status_banner: banner,
             show_paths_bar: false,
             check_fetcher: CheckFetcher::default(),
             storage_probe: StorageProbe::default(),
+            jobs_monitor: JobsMonitor::default(),
             initial_check_triggered: false,
+            import_bg: false,
+            backup_bg: false,
+            verify_bg: false,
+            scan_bg: false,
             confirmed_preview_key: None,
             preview_config: None,
             setup_state: SetupViewState::default(),
@@ -187,12 +239,61 @@ impl WingUiApp {
         self.confirmed_preview_key = None;
         self.preview_config = None;
         self.check_fetcher.clear();
+        self.jobs_monitor.clear();
         self.runner.clear();
+    }
+
+    /// Return the current monitor/control state purely from in-memory state (no disk I/O or
+    /// `fs::canonicalize` on the UI thread). External config changes are detected off-thread
+    /// by `JobsMonitor` (rate-limited) and re-verified strictly right before every operation.
+    pub(crate) fn monitor_target_state(&self) -> MonitorTargetState {
+        if self.dirty {
+            return MonitorTargetState::UnsavedOrSwitching;
+        }
+        let Some(loaded) = self.loaded_config.as_ref() else {
+            return MonitorTargetState::UnsavedOrSwitching;
+        };
+        if loaded.path != self.config_path {
+            return MonitorTargetState::UnsavedOrSwitching;
+        }
+        if self.jobs_monitor.is_external_config_changed() {
+            return MonitorTargetState::ExternalFileChanged;
+        }
+        MonitorTargetState::Ready {
+            bin: self.wingpv_bin.clone(),
+            config_path: loaded.path.clone(),
+            db_path: loaded.db_path.clone(),
+            config_bytes: loaded.raw_bytes.clone(),
+        }
+    }
+
+    pub(crate) fn sync_jobs_monitor(&self, ctx: &egui::Context) {
+        match self.monitor_target_state() {
+            MonitorTargetState::Ready {
+                bin,
+                config_path,
+                db_path,
+                config_bytes,
+            } => {
+                self.jobs_monitor
+                    .configure(bin, config_path, db_path, config_bytes, ctx.clone());
+            }
+            MonitorTargetState::UnsavedOrSwitching => {
+                self.jobs_monitor.clear();
+            }
+            MonitorTargetState::ExternalFileChanged => {
+                // Keep the disconnected + external_config_changed banner until user reloads,
+                // saves, or switches configs (which calls invalidate_context -> clear()).
+            }
+        }
     }
 
     pub(crate) fn set_paths(&mut self, config: PathBuf, bin: PathBuf) {
         if self.runner.is_running() || (self.config_path == config && self.wingpv_bin == bin) {
             return;
+        }
+        if self.config_path != config {
+            self.loaded_config = None;
         }
         self.invalidate_context();
         self.config_path = config;
@@ -204,11 +305,21 @@ impl WingUiApp {
             return;
         }
         self.invalidate_context();
-        match fs::read_to_string(&path)
+        match fs::read(&path)
             .map_err(|e| format!("ファイル読み込みエラー: {e}"))
-            .and_then(|s| ConfigDraft::from_toml_str(&s))
+            .and_then(|bytes| {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| format!("UTF-8 デコードエラー: {e}"))?;
+                let parsed = ConfigDraft::from_toml_str(text)?;
+                Ok((parsed, bytes))
+            })
         {
-            Ok(d) => {
+            Ok((d, raw_bytes)) => {
+                self.loaded_config = Some(LoadedConfigSnapshot {
+                    path: path.clone(),
+                    db_path: d.db_path.clone(),
+                    raw_bytes,
+                });
                 self.config_path = path.clone();
                 self.draft = d;
                 self.dirty = false;
@@ -217,6 +328,9 @@ impl WingUiApp {
                 self.refresh_dashboard(ctx);
             }
             Err(err) => {
+                if self.config_path == path {
+                    self.loaded_config = None;
+                }
                 self.status_banner = Some((false, err));
             }
         }
@@ -229,6 +343,11 @@ impl WingUiApp {
         self.invalidate_context();
         match self.draft.save_safely(&path) {
             Ok(bak) => {
+                self.loaded_config = fs::read(&path).ok().map(|raw_bytes| LoadedConfigSnapshot {
+                    path: path.clone(),
+                    db_path: self.draft.db_path.clone(),
+                    raw_bytes,
+                });
                 self.config_path = path.clone();
                 self.dirty = false;
                 let msg = match bak {
@@ -292,6 +411,17 @@ impl WingUiApp {
             .map(Path::to_path_buf);
         self.runner
             .spawn(self.wingpv_bin.clone(), args, work_dir, preview_key, ctx.clone());
+    }
+
+    /// Launch a real (non-dry-run) command in background mode (`--background`) and refresh the
+    /// live job monitor so the newly queued job appears immediately.
+    pub(crate) fn run_cli_background(&mut self, ctx: &egui::Context, args: Vec<String>) {
+        if self.runner.is_running() || !self.ensure_config_ready() {
+            return;
+        }
+        let bg_args = with_background_flag(args);
+        self.run_cli(ctx, bg_args, None);
+        self.jobs_monitor.request_refresh();
     }
 
     pub(crate) fn is_preview_valid(&self, preview_key: &str) -> bool {
@@ -387,12 +517,14 @@ impl eframe::App for WingUiApp {
                 self.refresh_dashboard(ctx);
             }
         }
+        self.sync_jobs_monitor(ctx);
 
         views::chrome::render_top_bar(self, ctx);
         views::chrome::render_sidebar(self, ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| match self.view {
             ActiveView::Home => views::home::render_home_view(self, ctx, ui),
+            ActiveView::Jobs => views::jobs::render_jobs_view(self, ctx, ui),
             ActiveView::CardImport => views::card_import::render_card_import_view(self, ctx, ui),
             ActiveView::Backup => views::backup::render_backup_view(self, ctx, ui),
             ActiveView::FindExport => views::find_export::render_find_export_view(self, ctx, ui),

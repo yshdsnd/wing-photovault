@@ -23,6 +23,7 @@ fn make_summary(id: &str, msg: &str) -> DaemonJobSummary {
         updated_at: 200,
         started_at: Some(110),
         finished_at: Some(200),
+        resumable: true,
     }
 }
 

@@ -15,6 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
+use serde::Deserialize;
 use uuid::Uuid;
 use wing_photovault_core::safety_lock::{LockMode, LockRequest, SafetyLockDir, SafetyLockGuard};
 
@@ -78,7 +79,63 @@ fn parse_lock_mode(raw: &str) -> DbResult<LockMode> {
     }
 }
 
+/// Returns `true` when `args_json` encodes a version-1 resumable worker argv matching
+/// `expected_op_type` with no forbidden flags or empty/NUL tokens.
+pub fn is_resumable_args_json(args_json: &str, expected_op_type: &str) -> bool {
+    const ALLOWED_WORKER_SUBCOMMANDS: &[&str] = &["scan", "verify", "backup", "move", "import"];
+    const FORBIDDEN_WORKER_FLAGS: &[&str] = &[
+        "--job-id",
+        "--config",
+        "-c",
+        "--dry-run",
+        "-n",
+        "--background",
+        "-b",
+        "--foreground",
+        "-f",
+        "--help",
+        "-h",
+        "--help-expert",
+    ];
+
+    #[derive(Deserialize)]
+    struct WireArgs {
+        schema_version: u32,
+        argv: Vec<String>,
+    }
+
+    let Ok(parsed) = serde_json::from_str::<WireArgs>(args_json) else {
+        return false;
+    };
+    if parsed.schema_version != 1 {
+        return false;
+    }
+    let Some(subcmd) = parsed.argv.first() else {
+        return false;
+    };
+    if !ALLOWED_WORKER_SUBCOMMANDS.contains(&subcmd.as_str()) || subcmd != expected_op_type {
+        return false;
+    }
+    for tok in &parsed.argv {
+        if tok.is_empty() || tok.contains('\0') {
+            return false;
+        }
+        for forbidden in FORBIDDEN_WORKER_FLAGS {
+            if tok == forbidden
+                || tok
+                    .strip_prefix(forbidden)
+                    .is_some_and(|rest| rest.starts_with('='))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn map_job_row(r: &Row<'_>) -> rusqlite::Result<JobRecord> {
+    let op_type: String = r.get(4)?;
+    let args_json: String = r.get(6)?;
     let state_raw: String = r.get(7)?;
     let pause_raw: Option<String> = r.get(8)?;
     let control_raw: String = r.get(9)?;
@@ -93,14 +150,17 @@ fn map_job_row(r: &Row<'_>) -> rusqlite::Result<JobRecord> {
         )
     };
 
+    let resumable = is_resumable_args_json(&args_json, &op_type);
+
     Ok(JobRecord {
         job_id: r.get(0)?,
         catalog_path: r.get(1)?,
         catalog_id: r.get(2)?,
         host_id: r.get(3)?,
-        op_type: r.get(4)?,
+        op_type,
         op_group_id: r.get(5)?,
-        args_json: r.get(6)?,
+        args_json,
+        resumable,
         state: JobState::parse(&state_raw).map_err(to_sql_err)?,
         pause_reason: match pause_raw {
             Some(s) => Some(PauseReason::parse(&s).map_err(to_sql_err)?),
@@ -1192,16 +1252,20 @@ impl JobsDatabase {
             "SELECT job_id, op_type, state, pause_reason, priority, phase,
                     progress_done, progress_total, progress_unit,
                     bytes_done, bytes_total, rate_bps, eta_secs,
-                    message, error_code, created_at, updated_at, started_at, finished_at
+                    message, error_code, created_at, updated_at, started_at, finished_at,
+                    args_json
              FROM jobs
              WHERE catalog_path = ?1 AND host_id = ?2
              ORDER BY updated_at DESC, job_id DESC
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![catalog_path, host_id, limit as i64], |r| {
+            let op_type: String = r.get(1)?;
+            let args_json: String = r.get(19)?;
+            let resumable = is_resumable_args_json(&args_json, &op_type);
             Ok(wing_photovault_core::ipc::DaemonJobSummary {
                 job_id: r.get(0)?,
-                op_type: r.get(1)?,
+                op_type,
                 state: r.get(2)?,
                 pause_reason: r.get(3)?,
                 priority: r.get(4)?,
@@ -1219,6 +1283,7 @@ impl JobsDatabase {
                 updated_at: r.get(16)?,
                 started_at: r.get(17)?,
                 finished_at: r.get(18)?,
+                resumable,
             }
             .compact_for_ipc())
         })?;
