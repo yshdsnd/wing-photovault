@@ -59,6 +59,14 @@ pub(crate) struct Cli {
     #[arg(long = "no-color", global = true)]
     pub(crate) no_color: bool,
 
+    /// Submit eligible worker command to run in the background (returns job_id; incompatible with --dry-run)
+    #[arg(short = 'b', long, global = true, conflicts_with = "foreground")]
+    pub(crate) background: bool,
+
+    /// Force foreground execution even when [jobs].default_background is true
+    #[arg(short = 'f', long, global = true, conflicts_with = "background")]
+    pub(crate) foreground: bool,
+
     #[command(subcommand)]
     pub(crate) command: Commands,
 }

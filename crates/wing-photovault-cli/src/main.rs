@@ -92,8 +92,11 @@ fn run_main() -> Result<()> {
     ui::init(cli.format, cli.no_color, cli.no_pager);
     init_logging(cli.verbose, cli.quiet);
     let config_path = resolve_default_config_path(cli.config.as_deref());
+    if commands::background::maybe_submit_background(&config_path, &cli, boot.lang)? {
+        return Ok(());
+    }
 
-    match cli.command {
+    let res: Result<()> = match cli.command {
         Commands::Setup => ux::cmd_setup(&config_path),
         Commands::Check { details, no_cache } => {
             ux::cmd_check(&config_path, details, no_cache, cli.quiet, boot.lang, cli.format)
@@ -494,7 +497,11 @@ fn run_main() -> Result<()> {
         Commands::Move(args) => cmd_move_dispatch(&config_path, &args, cli.quiet, cli.format),
         Commands::Jobs(args) => cmd_jobs(&config_path, &args, cli.format),
         Commands::Daemon(args) => cmd_daemon(&config_path, &args, cli.format),
+    };
+    if let Err(ref err) = res {
+        common::job_session::block_unadopted_job_on_error(&config_path, err);
     }
+    res
 }
 
 /// Extract the worker subcommand and its arguments by skipping known global flags appearing
@@ -509,6 +516,10 @@ fn extract_worker_argv(raw_args: &[String]) -> Vec<String> {
         "--mini-ui-protocol",
     ];
     const BOOL_FLAGS: &[&str] = &[
+        "--background",
+        "-b",
+        "--foreground",
+        "-f",
         "--help-expert",
         "--verbose",
         "--quiet",

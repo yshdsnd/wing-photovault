@@ -23,5 +23,8 @@ walkdir.workspace = true
 interprocess = "2.2"
 widestring = "1.2"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["net", "event"] }
+
 [dev-dependencies]
 tempfile.workspace = true

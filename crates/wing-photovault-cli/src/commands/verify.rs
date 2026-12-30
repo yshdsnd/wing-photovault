@@ -474,7 +474,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                     bytes_done: bytes_read_total,
                     bytes_total: None,
                     rate_bps: (secs > 0.05 && bytes_read_total > 0)
-                        .then(|| (bytes_read_total as f64 / secs) as u64),
+                        .then_some((bytes_read_total as f64 / secs) as u64),
                     eta_secs: None,
                     message: None,
                 });

@@ -478,3 +478,19 @@ wingpv missing --status eligible --prune -n
 | `daemon status` | `[G]` | ローカル IPC 経由で稼働状況（PID・アイドル状態・実行中/待機中件数・購読者数等）を表示 |
 | `daemon stop` | `[G]` | `--timeout-ms <MS>`（既定: `5000`）: ローカル IPC 経由で安全停止を要求し、ロック解放を待機 |
 | `daemon watch` | `[G]` | ローカル IPC でスナップショット＋差分イベント（`snapshot`/`upsert`/`remove`/`shutdown`）を購読表示 |
+
+### バックグラウンド実行（`-b` / `--background`, `-f` / `--foreground`）
+既定は全コマンドフォアグラウンド実行です。以下のグローバルフラグおよび設定でジョブキュー経由のバックグラウンド実行に切り替えられます。
+
+| オプション / 設定 | 説明 |
+|---|---|
+| `-b`, `--background` | 対象ワーカーコマンド（`scan` / `verify` / `backup` / `move` / `import`）を `jobs.db` に登録してバックグラウンド実行します。稼働中の `wingpv daemon` があればローカル IPC（`Wake`）で即時起動を通知し、不在時はデタッチされた単独ワーカー（`wingpv --job-id <id>`）を起動します。非 TTY や `--format json\|jsonl` でも有効で、登録結果 JSON（`job_id`, `op_type`, `state`, `priority`, `dispatch_mode`, `worker_argv`, `card_removal_warning`）を返します |
+| `-f`, `--foreground` | `[jobs].default_background = true` 設定時でもフォアグラウンド実行を強制します（`-b` とは併用不可） |
+| `[jobs].default_background = true` | 対話 TTY かつ `--format text` の対象コマンドのみ既定でバックグラウンド実行します。非 TTY・`--format json\|jsonl`・`--dry-run`・`--export-jsonl`・`--job-id`・対象外コマンドは常にフォアグラウンドのままです |
+
+制約（Fail Closed）:
+- `-b` と `-n` / `--dry-run`、`-b` と `--export-jsonl`、`-b` と `--job-id` の併用は拒否します。
+- `backup --restore`、`move --list` / `--cascade` / `--demote` / `--evict-backed-archive`、明示的な単一 `(src, dst)` を持たない `move`、および対象外コマンド（`find` / `stats` 等）は `-b` で拒否します。
+- `[jobs].max_queued_jobs` 上限超過時は新規投入を拒否します。
+- バックグラウンド実行を理由に暗黙的な `--yes` は付与しません。
+- `import -b`（SD / CFexpress 取り込み）では、完了確認コマンド（`wingpv jobs follow <job_id>`）とあわせてカード抜去注意メッセージ（`text` 出力および JSON の `card_removal_warning`）を表示します。

@@ -8,6 +8,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use uuid::Uuid;
 use wing_photovault_core::hashing::hash_file;
@@ -84,6 +85,10 @@ pub(crate) struct OwnedTmpFile {
     pub(crate) path: PathBuf,
     pub(crate) rel_path: String,
     pub(crate) identity: Option<FileIdentity>,
+    /// Keeps the created temporary file descriptor open on Unix until publish/cleanup completes
+    /// so the kernel cannot recycle its `(dev, ino)` if the path is externally unlinked and
+    /// recreated. Closed immediately on Windows to avoid sharing/delete-pending conflicts.
+    _inode_guard: Option<Arc<File>>,
 }
 
 pub(crate) fn make_owned_tmp_name(journal_id: i64) -> String {
@@ -100,7 +105,19 @@ pub(crate) fn make_tmp_rel_path(dst_rel_path: &str, tmp_name: &str) -> String {
 pub(crate) struct StreamCopyOutcome {
     pub(crate) created: bool,
     pub(crate) identity: Option<FileIdentity>,
+    inode_guard: Option<Arc<File>>,
     pub(crate) result: DbResult<()>,
+}
+
+impl StreamCopyOutcome {
+    pub(crate) fn owned_tmp(&self, path: PathBuf, rel_path: String) -> Option<OwnedTmpFile> {
+        self.created.then(|| OwnedTmpFile {
+            path,
+            rel_path,
+            identity: self.identity.clone(),
+            _inode_guard: self.inode_guard.clone(),
+        })
+    }
 }
 
 /// Exclusively create `tmp_path` (`create_new(true)`), capture its OS physical file identity
@@ -123,6 +140,7 @@ pub(crate) fn stream_copy_to_tmp(
             return StreamCopyOutcome {
                 created: false,
                 identity: None,
+                inode_guard: None,
                 result: Err(e.into()),
             };
         }
@@ -133,6 +151,7 @@ pub(crate) fn stream_copy_to_tmp(
             return StreamCopyOutcome {
                 created: false,
                 identity: None,
+                inode_guard: None,
                 result: Err(e.into()),
             };
         }
@@ -146,6 +165,7 @@ pub(crate) fn stream_copy_to_tmp(
         return StreamCopyOutcome {
             created: true,
             identity: None,
+            inode_guard: None,
             result: Err(DbError::InvalidInput(format!(
                 "refusing copy: failed to obtain OS file identity for created temporary file '{}'",
                 tmp_path.display()
@@ -165,9 +185,17 @@ pub(crate) fn stream_copy_to_tmp(
         tmp_f.sync_all()?;
         Ok(())
     })();
+    #[cfg(unix)]
+    let inode_guard = Some(Arc::new(tmp_f));
+    #[cfg(not(unix))]
+    let inode_guard = {
+        drop(tmp_f);
+        None
+    };
     StreamCopyOutcome {
         created: true,
         identity,
+        inode_guard,
         result: res,
     }
 }

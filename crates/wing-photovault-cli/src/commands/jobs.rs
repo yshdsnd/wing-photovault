@@ -1,5 +1,7 @@
 mod runner;
-pub(crate) use runner::{JobDispatcher, JobRunReport, QueuedJobArgs};
+pub(crate) use runner::{
+    JobDispatcher, JobRunReport, QueuedJobArgs, QUEUED_JOB_ARGS_SCHEMA_VERSION,
+};
 
 use std::path::{Path, PathBuf};
 use std::thread;

@@ -34,13 +34,14 @@ fn stream_copy_and_exclusive_publish_preserve_existing_and_foreign_files() {
     let out1 = stream_copy_to_tmp(&src, &tmp1, false);
     assert!(out1.created);
     assert!(out1.identity.is_some());
-    out1.result.unwrap();
+    out1.result.as_ref().unwrap();
     let dst1 = dir.path().join("published.jpg");
-    let owned1 = OwnedTmpFile {
-        path: tmp1.clone(),
-        rel_path: tmp1.file_name().unwrap().to_string_lossy().into_owned(),
-        identity: out1.identity,
-    };
+    let owned1 = out1
+        .owned_tmp(
+            tmp1.clone(),
+            tmp1.file_name().unwrap().to_string_lossy().into_owned(),
+        )
+        .unwrap();
     assert_eq!(
         publish_tmp_exclusively(&owned1, &dst1).unwrap(),
         PublishOutcome::Published
@@ -51,14 +52,15 @@ fn stream_copy_and_exclusive_publish_preserve_existing_and_foreign_files() {
     // 4. Existing destination is NEVER overwritten; owned tmp is cleaned up
     let tmp2 = dir.path().join(make_owned_tmp_name(4));
     let out2 = stream_copy_to_tmp(&src, &tmp2, false);
-    out2.result.unwrap();
+    out2.result.as_ref().unwrap();
     let dst2 = dir.path().join("already_there.jpg");
     fs::write(&dst2, b"different-existing").unwrap();
-    let owned2 = OwnedTmpFile {
-        path: tmp2.clone(),
-        rel_path: tmp2.file_name().unwrap().to_string_lossy().into_owned(),
-        identity: out2.identity,
-    };
+    let owned2 = out2
+        .owned_tmp(
+            tmp2.clone(),
+            tmp2.file_name().unwrap().to_string_lossy().into_owned(),
+        )
+        .unwrap();
     assert_eq!(
         publish_tmp_exclusively(&owned2, &dst2).unwrap(),
         PublishOutcome::AlreadyExists
@@ -69,18 +71,39 @@ fn stream_copy_and_exclusive_publish_preserve_existing_and_foreign_files() {
     // 5. Swapped/foreign tmp file (different FileIdentity) is refused and preserved
     let tmp3 = dir.path().join(make_owned_tmp_name(5));
     let out3 = stream_copy_to_tmp(&src, &tmp3, false);
-    out3.result.unwrap();
-    let owned3 = OwnedTmpFile {
-        path: tmp3.clone(),
-        rel_path: tmp3.file_name().unwrap().to_string_lossy().into_owned(),
-        identity: out3.identity,
-    };
+    out3.result.as_ref().unwrap();
+    let owned3 = out3
+        .owned_tmp(
+            tmp3.clone(),
+            tmp3.file_name().unwrap().to_string_lossy().into_owned(),
+        )
+        .unwrap();
+    // Unlink and immediately recreate at the same path; on Unix, `owned3` keeps the original
+    // file descriptor open so the kernel cannot recycle its `(dev, ino)` into the foreign file.
     fs::remove_file(&tmp3).unwrap();
     fs::write(&tmp3, b"foreign-file").unwrap();
     let dst3 = dir.path().join("never_published.jpg");
     assert!(publish_tmp_exclusively(&owned3, &dst3).is_err());
     assert!(!dst3.exists());
     assert_eq!(fs::read(&tmp3).unwrap(), b"foreign-file");
+
+    // 6. Atomically swapped foreign tmp file (pre-created different inode) is refused and preserved
+    let tmp4 = dir.path().join(make_owned_tmp_name(6));
+    let out4 = stream_copy_to_tmp(&src, &tmp4, false);
+    out4.result.as_ref().unwrap();
+    let owned4 = out4
+        .owned_tmp(
+            tmp4.clone(),
+            tmp4.file_name().unwrap().to_string_lossy().into_owned(),
+        )
+        .unwrap();
+    let foreign4 = dir.path().join("foreign-replacement-4.tmp");
+    fs::write(&foreign4, b"foreign-swapped").unwrap();
+    fs::rename(&foreign4, &tmp4).unwrap();
+    let dst4 = dir.path().join("never_published_swap.jpg");
+    assert!(publish_tmp_exclusively(&owned4, &dst4).is_err());
+    assert!(!dst4.exists());
+    assert_eq!(fs::read(&tmp4).unwrap(), b"foreign-swapped");
 }
 
 #[test]
@@ -128,12 +151,8 @@ fn safe_cleanup_owned_tmp_verifies_mount_and_identity() {
     fs::create_dir_all(root_a.join("2026")).unwrap();
     let tmp_path = root_a.join(&tmp_rel);
     let out = stream_copy_to_tmp(&src, &tmp_path, false);
-    out.result.unwrap();
-    let owned = OwnedTmpFile {
-        path: tmp_path.clone(),
-        rel_path: tmp_rel.clone(),
-        identity: out.identity,
-    };
+    out.result.as_ref().unwrap();
+    let owned = out.owned_tmp(tmp_path.clone(), tmp_rel.clone()).unwrap();
     assert_eq!(
         db.safe_cleanup_owned_tmp(
             &expected,
@@ -147,7 +166,8 @@ fn safe_cleanup_owned_tmp_verifies_mount_and_identity() {
     );
     assert!(!tmp_path.exists());
 
-    // Foreign file at same path is preserved and reported
+    // Foreign file immediately recreated at the same path is preserved and reported
+    // (on Unix, `owned` keeps the original fd open to block `(dev, ino)` reuse).
     fs::write(&tmp_path, b"foreign").unwrap();
     let note = db
         .safe_cleanup_owned_tmp(
@@ -162,6 +182,23 @@ fn safe_cleanup_owned_tmp_verifies_mount_and_identity() {
     assert!(note.contains("file identity unverified"));
     assert_eq!(fs::read(&tmp_path).unwrap(), b"foreign");
 
+    // Pre-created sibling file atomically renamed over `tmp_path` is also preserved and reported
+    let foreign_swap = root_a.join("2026").join("foreign-replacement.tmp");
+    fs::write(&foreign_swap, b"foreign-swapped").unwrap();
+    fs::rename(&foreign_swap, &tmp_path).unwrap();
+    let note_swap = db
+        .safe_cleanup_owned_tmp(
+            &expected,
+            "h1",
+            StoragePolicy::ManagedWrite,
+            IdentityRequirement::AllowUnregistered,
+            false,
+            &owned,
+        )
+        .unwrap();
+    assert!(note_swap.contains("file identity unverified"));
+    assert_eq!(fs::read(&tmp_path).unwrap(), b"foreign-swapped");
+
     // Mount root change prevents cleanup and preserves file
     db.upsert_storage_mount("hot_1", "h1", &root_b).unwrap();
     let note_mount = db
@@ -175,7 +212,7 @@ fn safe_cleanup_owned_tmp_verifies_mount_and_identity() {
         )
         .unwrap();
     assert!(note_mount.contains("mount/volume changed"));
-    assert_eq!(fs::read(&tmp_path).unwrap(), b"foreign");
+    assert_eq!(fs::read(&tmp_path).unwrap(), b"foreign-swapped");
 
     // Utility checks: hash algo default & free space guard
     assert_eq!(parse_hash_algo("sha256"), HashAlgorithm::Sha256);

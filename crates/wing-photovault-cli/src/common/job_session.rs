@@ -97,6 +97,19 @@ pub(crate) fn reject_adopted_job(cfg: &Config, reason: &str, error_code: &str) -
     anyhow::bail!("{reason}");
 }
 
+/// If a `--job-id` worker fails before calling `JobSession::start`, transition the matching
+/// `Queued` row to `Blocked` (`PRE_ADOPTION_FAILED`) so it is not left orphaned in the queue.
+pub(crate) fn block_unadopted_job_on_error(config_path: &std::path::Path, err: &anyhow::Error) {
+    if !has_adopted_job() {
+        return;
+    }
+    let Ok(cfg) = Config::load(config_path) else {
+        let _ = take_adopted_job();
+        return;
+    };
+    let _ = reject_adopted_job(&cfg, &err.to_string(), "PRE_ADOPTION_FAILED");
+}
+
 fn take_adopted_job() -> Option<AdoptedJobContext> {
     ADOPTED_JOB.with(|slot| slot.borrow_mut().take())
 }

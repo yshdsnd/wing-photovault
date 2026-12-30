@@ -387,12 +387,8 @@ impl Database {
             let tmp_path = ensure_path_contained_in_root(&dst_root, &tmp_rel_path, false)?;
             let copy_out =
                 stream_copy_to_tmp(&held_path, &tmp_path, hooks.force_tmp_identity_none);
-            if copy_out.created {
-                active_tmp = Some(OwnedTmpFile {
-                    path: tmp_path.clone(),
-                    rel_path: tmp_rel_path.clone(),
-                    identity: copy_out.identity,
-                });
+            if let Some(owned) = copy_out.owned_tmp(tmp_path.clone(), tmp_rel_path.clone()) {
+                active_tmp = Some(owned);
             }
             copy_out.result?;
 

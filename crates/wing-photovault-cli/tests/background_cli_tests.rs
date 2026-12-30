@@ -1,0 +1,488 @@
+mod common;
+
+use std::fs;
+use std::io::BufReader;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{wingpv_bin, TestVault};
+use wing_photovault_core::ipc::{
+    read_bounded_line, write_json_line, DaemonRequest, DaemonResponse, IpcEndpoint, IpcStream,
+    MAX_IPC_LINE_BYTES,
+};
+
+fn canonical_path_str(p: &Path) -> String {
+    fs::canonicalize(p)
+        .unwrap_or_else(|_| p.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn wait_for_daemon_ready(endpoint: &IpcEndpoint, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(mut stream) = IpcStream::connect(endpoint) {
+            if write_json_line(&mut stream, &DaemonRequest::Status).is_ok() {
+                let mut reader = BufReader::new(stream);
+                if let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES) {
+                    if let Ok(resp) = serde_json::from_str::<DaemonResponse>(&line) {
+                        if resp.ok {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for daemon IPC endpoint {}",
+            endpoint.display()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_job_completed(vault: &TestVault, job_id: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let jobs = vault.run_json(&["jobs", "--all", "--limit", "20"]);
+        let found = jobs
+            .as_array()
+            .and_then(|arr| arr.iter().find(|j| j["job_id"] == job_id));
+        if let Some(job) = found {
+            let state = job["state"].as_str().unwrap_or("");
+            if state == "completed" {
+                return;
+            }
+            if matches!(state, "failed" | "blocked" | "cancelled") {
+                panic!("job '{job_id}' ended in unexpected state '{state}': {job}");
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for job '{job_id}' to complete (last jobs={jobs})"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn background_scan_standalone_mode_enqueues_and_completes_without_daemon() {
+    let vault = TestVault::new("bg-scan-standalone");
+    vault.write_file("ssd_hot", "2026/2026_01_01/IMG_0001.JPG", b"photo-bytes-001");
+
+    let submit = vault.run_json(&["scan", "ssd_hot", "-b"]);
+    assert_eq!(submit["op_type"], "scan", "submit={submit}");
+    assert_eq!(submit["state"], "queued", "submit={submit}");
+    assert_eq!(submit["dispatch_mode"], "standalone_worker", "submit={submit}");
+    assert!(
+        submit.get("card_removal_warning").is_none(),
+        "scan should not emit card removal warning: {submit}"
+    );
+    let job_id = submit["job_id"].as_str().expect("job_id").to_string();
+
+    wait_for_job_completed(&vault, &job_id, Duration::from_secs(15));
+
+    let stats = vault.run_json(&["stats"]);
+    assert_eq!(stats["total_present_files"], 1, "stats={stats}");
+}
+
+#[test]
+fn background_scan_wakes_running_daemon_and_completes() {
+    let vault = TestVault::new("bg-scan-daemon");
+    vault.write_file("ssd_hot", "2026/2026_02_02/IMG_0002.JPG", b"photo-bytes-002");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+
+    let mut daemon = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--lang",
+            "en",
+            "--no-pager",
+            "--no-color",
+            "daemon",
+            "run",
+            "--interval-ms",
+            "100",
+            "--idle-interval-ms",
+            "5000",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon run");
+
+    wait_for_daemon_ready(&endpoint, Duration::from_secs(10));
+
+    let start = Instant::now();
+    let submit = vault.run_json(&["scan", "ssd_hot", "-b"]);
+    assert_eq!(submit["op_type"], "scan", "submit={submit}");
+    assert_eq!(submit["state"], "queued", "submit={submit}");
+    assert_eq!(submit["dispatch_mode"], "daemon", "submit={submit}");
+    let job_id = submit["job_id"].as_str().expect("job_id").to_string();
+
+    wait_for_job_completed(&vault, &job_id, Duration::from_secs(10));
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "daemon Wake should dispatch promptly without waiting for 5s idle interval ({:?})",
+        start.elapsed()
+    );
+
+    let stop = vault.run_json(&["daemon", "stop", "--timeout-ms", "5000"]);
+    assert_eq!(stop["stopped"], true, "stop={stop}");
+    assert!(daemon.wait().expect("wait daemon").success());
+}
+
+#[test]
+fn background_import_emits_card_removal_warning_and_completes() {
+    let vault = TestVault::new("bg-import-warning");
+    let card_dir = vault.root_dir.join("sd_card");
+    fs::create_dir_all(card_dir.join("DCIM/100EOSR5")).unwrap();
+    fs::write(
+        card_dir.join("DCIM/100EOSR5/IMG_1001.JPG"),
+        b"card-photo-bytes-1001",
+    )
+    .unwrap();
+    fs::write(
+        card_dir.join("DCIM/100EOSR5/IMG_1002.JPG"),
+        b"card-photo-bytes-1002",
+    )
+    .unwrap();
+
+    // JSON mode includes `card_removal_warning`
+    let submit_json = vault.run_json(&[
+        "import",
+        card_dir.to_str().unwrap(),
+        "--to",
+        "ssd_hot",
+        "-b",
+    ]);
+    assert_eq!(submit_json["op_type"], "import", "submit={submit_json}");
+    assert_eq!(submit_json["priority"], "high", "submit={submit_json}");
+    assert_eq!(submit_json["dispatch_mode"], "standalone_worker");
+    let warning = submit_json["card_removal_warning"]
+        .as_str()
+        .expect("card_removal_warning must be present for background import");
+    assert!(warning.contains("remove"), "unexpected warning: {warning}");
+    let job_id_1 = submit_json["job_id"].as_str().expect("job_id").to_string();
+    wait_for_job_completed(&vault, &job_id_1, Duration::from_secs(15));
+
+    // Text mode prints the warning visibly
+    let card_dir_2 = vault.root_dir.join("sd_card_2");
+    fs::create_dir_all(card_dir_2.join("DCIM/100EOSR5")).unwrap();
+    fs::write(
+        card_dir_2.join("DCIM/100EOSR5/IMG_2001.JPG"),
+        b"card-photo-bytes-2001",
+    )
+    .unwrap();
+    let text_out = vault.run_ok_text(&[
+        "import",
+        card_dir_2.to_str().unwrap(),
+        "--to",
+        "ssd_hot",
+        "--background",
+    ]);
+    assert!(
+        text_out.contains("WARNING:") && text_out.contains("wingpv jobs follow"),
+        "expected card removal warning in text output, got:\n{text_out}"
+    );
+    let job_id_2 = text_out
+        .split("id=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("parse job_id from text output")
+        .to_string();
+    wait_for_job_completed(&vault, &job_id_2, Duration::from_secs(15));
+
+    let stats = vault.run_json(&["stats"]);
+    assert_eq!(stats["total_present_files"], 3, "stats={stats}");
+}
+
+#[test]
+fn background_rejects_dry_run_unsupported_commands_and_queue_overflow() {
+    let vault = TestVault::new("bg-rejections");
+
+    // 1. -b + -n must fail closed
+    let verify_dry = vault.run(&["verify", "ssd_hot", "-b", "-n"]);
+    assert!(!verify_dry.status.success(), "-b -n must be rejected");
+    let stderr_dry = String::from_utf8_lossy(&verify_dry.stderr);
+    assert!(
+        stderr_dry.contains("dry-run"),
+        "unexpected stderr: {stderr_dry}"
+    );
+
+    // 2. Unsupported subcommand (find) must fail closed
+    let find_bg = vault.run(&["find", "-b"]);
+    assert!(!find_bg.status.success(), "find -b must be rejected");
+
+    // 3. Queue overflow ([jobs].max_queued_jobs = 1) must fail closed
+    let cfg_raw = fs::read_to_string(&vault.config_path).unwrap();
+    let cfg_with_limit = format!("{cfg_raw}\n[jobs]\nmax_queued_jobs = 1\n");
+    fs::write(&vault.config_path, cfg_with_limit).unwrap();
+
+    // Hold a live daemon lock without running a dispatcher loop by spawning a daemon that is
+    // busy? Simpler: seed 1 queued job in jobs.db, then verify `scan -b` fails queue limit.
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = wing_photovault_db::JobsDatabase::open_or_create(&jobs_path).unwrap();
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = wing_photovault_db::Database::open_read_only(&vault.db_path)
+        .unwrap()
+        .catalog_id()
+        .unwrap()
+        .unwrap();
+    jobs_db
+        .create_job(&wing_photovault_db::NewJobInput {
+            catalog_path: cat_path,
+            catalog_id: Some(cat_id),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: r#"{"schema_version":1,"argv":["scan","ssd_hot"]}"#.to_string(),
+            priority: wing_photovault_db::JobPriority::Low,
+            resume_policy: wing_photovault_db::ResumePolicy::Auto,
+            resources: vec![],
+        })
+        .unwrap();
+
+    let overflow = vault.run(&["scan", "ssd_hot", "-b"]);
+    assert!(!overflow.status.success(), "queue overflow must fail closed");
+    let stderr_ov = String::from_utf8_lossy(&overflow.stderr);
+    assert!(
+        stderr_ov.contains("queue is full"),
+        "expected queue-full error, got: {stderr_ov}"
+    );
+}
+
+#[test]
+fn default_background_stays_foreground_for_non_tty_and_json_and_foreground_flag() {
+    let vault = TestVault::new("bg-default-fg");
+    vault.write_file("ssd_hot", "2026/2026_03_03/IMG_0003.JPG", b"photo-bytes-003");
+
+    let cfg_raw = fs::read_to_string(&vault.config_path).unwrap();
+    let cfg_default_bg = format!("{cfg_raw}\n[jobs]\ndefault_background = true\n");
+    fs::write(&vault.config_path, cfg_default_bg).unwrap();
+
+    // JSON output stays foreground even when default_background = true.
+    let json_scan = vault.run_json(&["scan", "ssd_hot"]);
+    assert!(
+        json_scan.is_array(),
+        "expected direct scan report array in foreground JSON mode, got: {json_scan}"
+    );
+    assert_eq!(json_scan[0]["files_added"], 1);
+
+    // Explicit -f forces foreground text output even when default_background = true.
+    let text_scan = vault.run_ok_text(&["scan", "ssd_hot", "-f"]);
+    assert!(
+        !text_scan.contains("queued background job"),
+        "explicit -f must stay foreground, got:\n{text_scan}"
+    );
+}
+
+#[test]
+fn background_import_resolves_relative_source_against_submitter_cwd_not_daemon_cwd() {
+    let vault = TestVault::new("bg-import-rel-cwd");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+
+    let dir_a = vault.root_dir.join("dir_a");
+    let dir_b = vault.root_dir.join("dir_b");
+    fs::create_dir_all(dir_a.join("card")).unwrap();
+    fs::create_dir_all(dir_b.join("card")).unwrap();
+    fs::write(dir_a.join("card/A.JPG"), b"photo-from-dir-a").unwrap();
+    fs::write(dir_b.join("card/B.JPG"), b"photo-from-dir-b").unwrap();
+
+    let mut daemon = Command::new(wingpv_bin())
+        .current_dir(&dir_b)
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--lang",
+            "en",
+            "--no-pager",
+            "--no-color",
+            "daemon",
+            "run",
+            "--interval-ms",
+            "100",
+            "--idle-interval-ms",
+            "5000",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon in dir_b");
+
+    wait_for_daemon_ready(&endpoint, Duration::from_secs(10));
+
+    let out = Command::new(wingpv_bin())
+        .current_dir(&dir_a)
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--lang",
+            "en",
+            "--no-pager",
+            "--no-color",
+            "--format",
+            "json",
+            "import",
+            "card",
+            "--to",
+            "ssd_hot",
+            "-b",
+        ])
+        .output()
+        .expect("submit relative import from dir_a");
+    assert!(
+        out.status.success(),
+        "submit failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let submit: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse submit json");
+    assert_eq!(submit["dispatch_mode"], "daemon", "submit={submit}");
+    let job_id = submit["job_id"].as_str().expect("job_id").to_string();
+
+    wait_for_job_completed(&vault, &job_id, Duration::from_secs(15));
+
+    let stop = vault.run_json(&["daemon", "stop", "--timeout-ms", "5000"]);
+    assert_eq!(stop["stopped"], true);
+    assert!(daemon.wait().expect("wait daemon").success());
+
+    let found = vault.run_json(&["find", "--limit", "10"]);
+    let items = found.as_array().expect("find array");
+    assert_eq!(items.len(), 1, "expected only A.JPG, got: {found}");
+    let rel = items[0]["rel_path"].as_str().unwrap_or("");
+    assert!(rel.ends_with("A.JPG"), "expected A.JPG, got: {rel}");
+}
+
+#[test]
+fn background_import_rejects_regular_file_and_move_without_yes_blocks_unadopted_job() {
+    let vault = TestVault::new("bg-preadoption-block");
+
+    // 1. Regular file passed to `import -b` must fail before enqueuing any job.
+    let regular_file = vault.root_dir.join("not_a_dir.jpg");
+    fs::write(&regular_file, b"regular-file").unwrap();
+    let bad_imp = vault.run(&[
+        "import",
+        regular_file.to_str().unwrap(),
+        "--to",
+        "ssd_hot",
+        "-b",
+    ]);
+    assert!(!bad_imp.status.success(), "import regular file must fail");
+    let jobs_after_bad = vault.run_json(&["jobs", "--all", "--limit", "20"]);
+    assert_eq!(
+        jobs_after_bad.as_array().map(Vec::len),
+        Some(0),
+        "failed pre-check must not enqueue any job: {jobs_after_bad}"
+    );
+
+    // 2. Move with an eligible backed-up file and NO --yes must transition to `blocked`
+    // (PRE_ADOPTION_FAILED) rather than staying orphaned in `queued`.
+    vault.write_file("ssd_hot", "2026/2026_01_01/IMG_MOVE.JPG", b"move-photo-bytes");
+    let _ = vault.run_json(&["scan", "ssd_hot"]);
+    let _ = vault.run_json(&["backup", "ssd_hot", "--to", "nas_backup", "--yes"]);
+
+    let submit = vault.run_json(&["move", "ssd_hot:2026", "ssd_warm", "-b"]);
+    assert_eq!(submit["op_type"], "move", "submit={submit}");
+    assert_eq!(submit["state"], "queued", "submit={submit}");
+    let job_id = submit["job_id"].as_str().expect("job_id").to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut blocked_job = None;
+    while Instant::now() < deadline {
+        let jobs = vault.run_json(&["jobs", "--all", "--limit", "20"]);
+        if let Some(job) = jobs
+            .as_array()
+            .and_then(|arr| arr.iter().find(|j| j["job_id"] == job_id))
+        {
+            if job["state"] != "queued" {
+                blocked_job = Some(job.clone());
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let job = blocked_job.expect("unadopted move without --yes must not stay queued");
+    assert_eq!(job["state"], "blocked", "job={job}");
+    assert_eq!(job["error_code"], "PRE_ADOPTION_FAILED", "job={job}");
+    assert!(
+        job["message"].as_str().unwrap_or("").contains("--yes"),
+        "expected --yes hint in blocked message: {job}"
+    );
+}
+
+#[test]
+fn background_scan_with_bundled_short_flags_completes_cleanly() {
+    let vault = TestVault::new("bg-scan-bundled");
+    vault.write_file("ssd_hot", "2026/2026_04_04/IMG_0004.JPG", b"bundled-flag-bytes");
+
+    let submit = vault.run_json(&["scan", "ssd_hot", "-bq"]);
+    assert_eq!(submit["op_type"], "scan", "submit={submit}");
+    assert_eq!(submit["state"], "queued", "submit={submit}");
+    assert_eq!(
+        submit["worker_argv"],
+        serde_json::json!(["scan", "ssd_hot"]),
+        "bundled -bq must be stripped from canonical worker_argv: {submit}"
+    );
+    let job_id = submit["job_id"].as_str().expect("job_id").to_string();
+    wait_for_job_completed(&vault, &job_id, Duration::from_secs(15));
+
+    let stats = vault.run_json(&["stats"]);
+    assert_eq!(stats["total_present_files"], 1, "stats={stats}");
+}
+
+#[test]
+fn background_submit_returns_within_timeout_when_daemon_accept_is_stalled() {
+    use wing_photovault_core::ipc::IpcListener;
+    use wing_photovault_core::safety_lock::{LockRequest, SafetyLockDir};
+
+    let vault = TestVault::new("bg-stalled-daemon-wake");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+
+    // Hold daemon.lock and bind IPC without calling accept().
+    let lock_dir = SafetyLockDir::for_catalog_db(&vault.db_path).expect("lock dir");
+    let _daemon_guard = lock_dir
+        .try_acquire(&LockRequest::new().with_daemon())
+        .expect("acquire daemon lock");
+    let _listener = IpcListener::bind(&endpoint).expect("bind stalled listener");
+    // On Windows, occupy the single pending named pipe instance so the next connect hits
+    // ERROR_PIPE_BUSY until ConnectWaitMode::Timeout expires.
+    #[cfg(windows)]
+    let _occupied = IpcStream::connect_with_timeout(&endpoint, Duration::from_secs(1))
+        .expect("occupy pending pipe instance");
+
+    // On Unix, saturate the bound listener's accept backlog so subsequent connects hit
+    // EAGAIN/EWOULDBLOCK or ECONNREFUSED instead of slipping into the backlog unblocked.
+    #[cfg(unix)]
+    let _occupied = {
+        let mut conns = Vec::new();
+        for _ in 0..512 {
+            match IpcStream::connect_with_timeout(&endpoint, Duration::from_millis(20)) {
+                Ok(stream) => conns.push(stream),
+                Err(_) => break,
+            }
+        }
+        conns
+    };
+
+    let start = Instant::now();
+    let submit = vault.run_json(&["scan", "ssd_hot", "-b"]);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "background submit blocked waiting for stalled daemon IPC: {elapsed:?}"
+    );
+    assert_eq!(submit["state"], "queued", "submit={submit}");
+    assert_eq!(
+        submit["dispatch_mode"], "queued_for_daemon",
+        "submit={submit}"
+    );
+}

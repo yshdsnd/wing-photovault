@@ -2,7 +2,7 @@
 
 ## 現在のフェーズ
 
-Phase 5（大規模性能改善・Schema v11・[F工程リファクタリング](history/phase5/f23-review.md)・外部移動追従と `missing` 判定）を完了し、[ロードマップ](ROADMAP.md) の **Phase 6（常駐バックグラウンド運用・自動化）** へ移行した。次は Phase 6-0 として常駐モデル・ジョブ台帳 DB 配置・IPC・状態遷移・リソース管理の設計（ADR）を進める。
+Phase 5（大規模性能改善・Schema v11・[F工程リファクタリング](history/phase5/f23-review.md)・外部移動追従と `missing` 判定）を完了し、[ロードマップ](ROADMAP.md) の **Phase 6（常駐バックグラウンド運用・自動化）** を進めている。Phase 6-0〜6-3（ADR 0013、ジョブ台帳 `jobs.db`・Safety Lock・`wingpv jobs`・フォアグラウンド協調制御・スケジューラ／キュー実行・常駐マネージャー＋ローカル IPC・`-b`/`-f` バックグラウンド実行）を完了した。次は Phase 6-4（Mini UI・常駐監視）を進める。
 
 ## リリース前の確認
 

@@ -192,6 +192,10 @@ fn localized_global_arg_help(arg_id: &str, lang: UiLang) -> Option<&'static str>
         ("no_pager", UiLang::En) => Some("Disable interactive pager (automatically disabled for pipes/JSON)"),
         ("no_color", UiLang::Ja) => Some("ANSI カラー表示を無効化（NO_COLOR・パイプ・JSON 出力時も自動で無効）"),
         ("no_color", UiLang::En) => Some("Disable ANSI color output (also respects NO_COLOR and pipes/JSON)"),
+        ("background", UiLang::Ja) => Some("対象コマンドをバックグラウンドジョブとして投入（job_id を返却、-n と併用不可）"),
+        ("background", UiLang::En) => Some("Submit eligible command to run in the background (returns job_id; incompatible with -n)"),
+        ("foreground", UiLang::Ja) => Some("[jobs].default_background 設定時でもフォアグラウンド実行を強制"),
+        ("foreground", UiLang::En) => Some("Force foreground execution even when [jobs].default_background is true"),
         _ => None,
     }
 }
