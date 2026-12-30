@@ -205,7 +205,9 @@ fn unix_bind_refuses_and_preserves_existing_regular_file() {
         socket_path: sock_path.clone(),
         display: sock_path.to_string_lossy().into_owned(),
     };
-    let err = IpcListener::bind(&ep).unwrap_err();
+    let err = IpcListener::bind(&ep)
+        .err()
+        .expect("bind should refuse regular file");
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(&sock_path).unwrap(), b"do-not-delete");
 }
