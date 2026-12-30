@@ -75,8 +75,11 @@ fn stream_copy_and_exclusive_publish_preserve_existing_and_foreign_files() {
         rel_path: tmp3.file_name().unwrap().to_string_lossy().into_owned(),
         identity: out3.identity,
     };
-    fs::remove_file(&tmp3).unwrap();
-    fs::write(&tmp3, b"foreign-file").unwrap();
+    // Create the foreign file while `tmp3` still holds its inode so Linux ext4/tmpfs
+    // cannot immediately recycle the freed `(dev, ino)` into the replacement file.
+    let foreign3 = dir.path().join("foreign-replacement-3.tmp");
+    fs::write(&foreign3, b"foreign-file").unwrap();
+    fs::rename(&foreign3, &tmp3).unwrap();
     let dst3 = dir.path().join("never_published.jpg");
     assert!(publish_tmp_exclusively(&owned3, &dst3).is_err());
     assert!(!dst3.exists());
@@ -134,6 +137,10 @@ fn safe_cleanup_owned_tmp_verifies_mount_and_identity() {
         rel_path: tmp_rel.clone(),
         identity: out.identity,
     };
+    // Allocate the foreign file before removing `tmp_path` so Linux ext4/tmpfs
+    // cannot immediately reuse the freed `(dev, ino)` at `tmp_path`.
+    let foreign_tmp = root_a.join("2026").join("foreign-replacement.tmp");
+    fs::write(&foreign_tmp, b"foreign").unwrap();
     assert_eq!(
         db.safe_cleanup_owned_tmp(
             &expected,
@@ -148,7 +155,7 @@ fn safe_cleanup_owned_tmp_verifies_mount_and_identity() {
     assert!(!tmp_path.exists());
 
     // Foreign file at same path is preserved and reported
-    fs::write(&tmp_path, b"foreign").unwrap();
+    fs::rename(&foreign_tmp, &tmp_path).unwrap();
     let note = db
         .safe_cleanup_owned_tmp(
             &expected,
