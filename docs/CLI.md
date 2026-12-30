@@ -468,3 +468,13 @@ wingpv missing --status eligible --prune -n
 ハッシュ・EXIF・大規模合成 DB クエリの性能測定を行います。
 - 共通グループ: `[G]` `[P]`
 - 固有オプション: `--with-exiftool`, `--db-scale <N>`
+
+### `wingpv daemon <subcommand>`
+常駐ジョブマネージャーを起動・監視・停止します（二重起動防止・低負荷待機・ローカル IPC によるスナップショット＋差分購読）。TCP ネットワークリスナーは開かず、現ユーザー限定 ACL（Windows Named Pipe / Unix Domain Socket）で保護します。
+
+| サブコマンド | 共通 | 固有オプション・機能 |
+|---|---|---|
+| `daemon run` | `[G]` | `--interval-ms <50..5000>`（既定: `250`）, `--idle-interval-ms <100..30000>`（既定: `1500`）, `--idle-exit-secs <N>`（既定: `0` = 常駐継続）: 二重起動防止ロック（`daemon.lock`）とローカル IPC をバインドし、待機ジョブを調停・実行 |
+| `daemon status` | `[G]` | ローカル IPC 経由で稼働状況（PID・アイドル状態・実行中/待機中件数・購読者数等）を表示 |
+| `daemon stop` | `[G]` | `--timeout-ms <MS>`（既定: `5000`）: ローカル IPC 経由で安全停止を要求し、ロック解放を待機 |
+| `daemon watch` | `[G]` | ローカル IPC でスナップショット＋差分イベント（`snapshot`/`upsert`/`remove`/`shutdown`）を購読表示 |

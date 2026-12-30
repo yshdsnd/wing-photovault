@@ -41,8 +41,8 @@
 | ID | 状態 | 主な内容 |
 |---|---|---|
 | **6-2a** | 完了（PR #192） | `[jobs].max_concurrent_jobs`・`[[storages]].io_group` 設定拡張、純粋リソーススケジューラ（優先度・デバイス / `io_group` 調停・協調プリエンプション・`Paused(Preempted)` 自動再キュー判定）、キュー上限・再キュー台帳 API |
-| **6-2b** | 実装中 | 既存 `Queued` ジョブをワーカーが引き継ぐ採用実行（`--job-id`）、キュー実行ディスパッチャ（`wingpv jobs run`、ワーカー起動時の事前再検証・`Paused(Preempted)` 再キュー実行・`max_queued_jobs` / `max_concurrent_jobs` 適用）、実プロセスによる並行・プリエンプション統合試験 |
-| **6-2c** | 予定 | 常駐ジョブマネージャー（`wingpvd` / `wingpv daemon`）、二重起動防止、アイドル時低負荷待機、ローカル IPC（Windows Named Pipe / Unix Domain Socket、現ユーザー限定 ACL、スナップショット＋差分購読） |
+| **6-2b** | 完了（PR #193） | 既存 `Queued` ジョブをワーカーが引き継ぐ採用実行（`--job-id`）、キュー実行ディスパッチャ（`wingpv jobs run`、ワーカー起動時の事前再検証・`Paused(Preempted)` 再キュー実行・`max_queued_jobs` / `max_concurrent_jobs` 適用）、実プロセスによる並行・プリエンプション統合試験 |
+| **6-2c** | 完了 | 常駐ジョブマネージャー（`wingpv daemon run/status/stop/watch`）、二重起動防止（`LockResource::Daemon`）、アイドル時低負荷待機（`Condvar` + `Wake`）、ローカル IPC（Windows Named Pipe / Unix Domain Socket、現ユーザー限定 ACL、スナップショット＋差分購読） |
 
 ### 完了条件案（目標）
 

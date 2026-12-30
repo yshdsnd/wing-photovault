@@ -39,6 +39,7 @@ pub enum LockResource {
     Catalog,
     Storage(String),
     Attempt(String),
+    Daemon,
 }
 
 impl LockResource {
@@ -47,6 +48,7 @@ impl LockResource {
             Self::Catalog => "catalog".to_string(),
             Self::Storage(id) => format!("storage:{id}"),
             Self::Attempt(id) => format!("attempt:{id}"),
+            Self::Daemon => "daemon".to_string(),
         }
     }
 
@@ -56,6 +58,7 @@ impl LockResource {
             Self::Catalog => "catalog.lock".to_string(),
             Self::Storage(id) => format!("storage-{}.lock", safe_lock_stem(id)),
             Self::Attempt(id) => format!("attempt-{}.lock", safe_lock_stem(id)),
+            Self::Daemon => "daemon.lock".to_string(),
         }
     }
 }
@@ -89,6 +92,7 @@ pub struct LockRequest {
     catalog: Option<LockMode>,
     storages: BTreeMap<String, LockMode>,
     attempt: Option<String>,
+    daemon: bool,
 }
 
 impl LockRequest {
@@ -137,17 +141,27 @@ impl LockRequest {
         }
     }
 
+    pub fn with_daemon(mut self) -> Self {
+        self.set_daemon();
+        self
+    }
+
+    pub fn set_daemon(&mut self) {
+        self.daemon = true;
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.catalog.is_none() && self.storages.is_empty() && self.attempt.is_none()
+        self.catalog.is_none() && self.storages.is_empty() && self.attempt.is_none() && !self.daemon
     }
 
     /// Returns lock entries in canonical acquisition order:
-    /// `Catalog` -> `Storage(id asc)` -> `Attempt(id)`.
+    /// `Catalog` -> `Storage(id asc)` -> `Attempt(id)` -> `Daemon`.
     pub fn canonical_entries(&self) -> Vec<(LockResource, LockMode)> {
         let mut out = Vec::with_capacity(
             usize::from(self.catalog.is_some())
                 + self.storages.len()
-                + usize::from(self.attempt.is_some()),
+                + usize::from(self.attempt.is_some())
+                + usize::from(self.daemon),
         );
         if let Some(mode) = self.catalog {
             out.push((LockResource::Catalog, mode));
@@ -157,6 +171,9 @@ impl LockRequest {
         }
         if let Some(attempt_id) = &self.attempt {
             out.push((LockResource::Attempt(attempt_id.clone()), LockMode::Exclusive));
+        }
+        if self.daemon {
+            out.push((LockResource::Daemon, LockMode::Exclusive));
         }
         out
     }
@@ -306,7 +323,18 @@ impl SafetyLockDir {
     ///
     /// Never creates a lock file when absent (read-only probe).
     pub fn is_attempt_alive(&self, attempt_id: &str) -> CoreResult<bool> {
-        let lock_path = self.lock_file_path(&LockResource::Attempt(attempt_id.to_string()));
+        self.is_exclusive_lock_held(&LockResource::Attempt(attempt_id.to_string()))
+    }
+
+    /// Probe whether the resident job daemon lock is currently held by a live process.
+    ///
+    /// Never creates a lock file when absent (read-only probe).
+    pub fn is_daemon_alive(&self) -> CoreResult<bool> {
+        self.is_exclusive_lock_held(&LockResource::Daemon)
+    }
+
+    fn is_exclusive_lock_held(&self, resource: &LockResource) -> CoreResult<bool> {
+        let lock_path = self.lock_file_path(resource);
         let file = match OpenOptions::new()
             .read(true)
             .write(true)

@@ -204,3 +204,45 @@ fn symlink_and_real_catalog_db_paths_share_same_lock_dir_and_conflict() {
         Err(err) => panic!("failed to create symlink for test: {err}"),
     }
 }
+
+#[test]
+fn daemon_lock_enforces_single_instance_independently_of_catalog_and_storage() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&db_path).unwrap();
+
+    assert!(!lock_dir.is_daemon_alive().unwrap());
+    assert!(!lock_dir.path().exists());
+
+    let daemon_guard = lock_dir
+        .try_acquire(&LockRequest::new().with_daemon())
+        .unwrap();
+    assert!(lock_dir.is_daemon_alive().unwrap());
+
+    // Second daemon fails closed with LockBusy.
+    let err = lock_dir
+        .try_acquire(&LockRequest::new().with_daemon())
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        CoreError::LockBusy { ref resource, .. } if resource == "daemon"
+    ));
+
+    // Daemon lock never blocks Catalog or Storage locks.
+    let _worker = lock_dir
+        .try_acquire(
+            &LockRequest::new()
+                .with_catalog(LockMode::Exclusive)
+                .with_storage("ssd_hot", LockMode::Exclusive),
+        )
+        .unwrap();
+
+    drop(daemon_guard);
+    assert!(!lock_dir.is_daemon_alive().unwrap());
+
+    // Re-acquiring succeeds after release.
+    let _daemon_again = lock_dir
+        .try_acquire(&LockRequest::new().with_daemon())
+        .unwrap();
+    assert!(lock_dir.is_daemon_alive().unwrap());
+}

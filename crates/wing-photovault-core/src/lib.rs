@@ -8,6 +8,7 @@ pub mod diagnose;
 pub mod error;
 pub mod hashing;
 pub mod ingest;
+pub mod ipc;
 pub mod manifest_emit;
 pub mod metadata;
 pub mod model;

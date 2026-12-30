@@ -394,6 +394,47 @@ pub(crate) enum Commands {
 
     /// Inspect, monitor, and control background/foreground jobs recorded in jobs.db
     Jobs(Box<JobsArgs>),
+
+    /// Resident job manager with single-instance guard and Local IPC (`run`, `status`, `stop`, `watch`)
+    Daemon(Box<DaemonArgs>),
+}
+
+#[derive(Debug, Args)]
+#[command(infer_subcommands = true)]
+pub(crate) struct DaemonArgs {
+    #[command(subcommand)]
+    pub(crate) subcommand: DaemonSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DaemonSubcommand {
+    /// Run the resident job manager loop with single-instance lock and Local IPC
+    Run {
+        /// Polling interval in milliseconds while active (50..5000)
+        #[arg(long = "interval-ms", default_value_t = 250)]
+        interval_ms: u64,
+
+        /// Polling interval in milliseconds while idle (100..30000)
+        #[arg(long = "idle-interval-ms", default_value_t = 1500)]
+        idle_interval_ms: u64,
+
+        /// Automatically exit after N idle seconds with no subscribers (0 = stay resident)
+        #[arg(long = "idle-exit-secs", default_value_t = 0)]
+        idle_exit_secs: u64,
+    },
+
+    /// Query the running daemon status over Local IPC
+    Status,
+
+    /// Request graceful shutdown of the running daemon over Local IPC
+    Stop {
+        /// Maximum time to wait for daemon shutdown in milliseconds
+        #[arg(long = "timeout-ms", default_value_t = 5000)]
+        timeout_ms: u64,
+    },
+
+    /// Subscribe to daemon snapshot and live delta job events over Local IPC
+    Watch,
 }
 
 #[derive(Debug, Args)]
