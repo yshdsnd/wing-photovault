@@ -119,10 +119,15 @@ pub(crate) fn render_expert_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &
                     .desired_width(65.0)
                     .hint_text("無制限"),
             );
+            ui.checkbox(&mut app.scan_bg, "-b");
             ui.add_enabled_ui(!running, |ui| {
                 if ui.button("scan 開始").clicked() {
                     let args = build_scan_args(&app.config_path, &app.scan_params);
-                    app.run_cli(ctx, args, None);
+                    if app.scan_bg {
+                        app.run_cli_background(ctx, args);
+                    } else {
+                        app.run_cli(ctx, args, None);
+                    }
                 }
             });
         });

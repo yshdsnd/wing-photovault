@@ -405,6 +405,35 @@ pub fn build_export_manifest_args(
     args
 }
 
+/// Insert `--background` immediately after leading global options (`--config`, `--format`, etc.)
+/// unless `--dry-run` / `-n` is present (ADR 0013 §1 forbids combining `--background` with dry-run).
+pub fn with_background_flag(mut args: Vec<String>) -> Vec<String> {
+    if args.iter().any(|a| a == "--dry-run" || a == "-n") {
+        return args;
+    }
+    if args.iter().any(|a| a == "--background" || a == "-b") {
+        return args;
+    }
+    let mut insert_at = 0;
+    while insert_at < args.len() {
+        let tok = args[insert_at].as_str();
+        if tok == "--config" || tok == "-c" || tok == "--format" || tok == "--lang" {
+            insert_at = (insert_at + 2).min(args.len());
+            continue;
+        }
+        if tok.starts_with("--config=")
+            || tok.starts_with("--format=")
+            || tok.starts_with("--lang=")
+        {
+            insert_at += 1;
+            continue;
+        }
+        break;
+    }
+    args.insert(insert_at, "--background".to_string());
+    args
+}
+
 pub fn build_import_manifest_args(
     config_path: &Path,
     input_path: &Path,

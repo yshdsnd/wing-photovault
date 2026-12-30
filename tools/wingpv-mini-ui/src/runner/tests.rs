@@ -779,7 +779,7 @@ fn cancel_before_child_registration_revokes_preview() {
         state.running = true;
         state.preview_key = Some("backup".into());
     }
-    runner.cancel();
+    runner.cancel(&egui::Context::default());
     let state = runner.shared.lock().unwrap();
     assert!(state.cancel_requested);
     assert!(state.preview_key.is_none());
@@ -915,4 +915,46 @@ fn log_bounding_and_normalization_preserve_utf8_boundaries_and_cap_size() {
 
     assert!(target.len() <= log::MAX_LOG_CHARS);
     assert!(target.ends_with("TAIL_MARKER\n"));
+}
+
+#[test]
+fn with_background_flag_and_job_id_marker_parsing() {
+    let args = vec![
+        "--config".to_string(),
+        "wing-photovault.toml".to_string(),
+        "scan".to_string(),
+        "ssd_hot".to_string(),
+    ];
+    assert_eq!(
+        with_background_flag(args.clone()),
+        vec!["--config", "wing-photovault.toml", "--background", "scan", "ssd_hot"]
+    );
+    // Idempotent when already present
+    assert_eq!(
+        with_background_flag(with_background_flag(args)),
+        vec!["--config", "wing-photovault.toml", "--background", "scan", "ssd_hot"]
+    );
+    // Never combined with --dry-run / -n
+    let dry_run = vec![
+        "--config".to_string(),
+        "wing-photovault.toml".to_string(),
+        "backup".to_string(),
+        "--dry-run".to_string(),
+    ];
+    assert_eq!(with_background_flag(dry_run.clone()), dry_run);
+
+    assert_eq!(
+        process::parse_mini_ui_job_id_line(
+            "WINGPV_MINI_UI_JOB_ID=0195aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee\r\n"
+        ),
+        Some("0195aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee")
+    );
+    assert_eq!(
+        process::parse_mini_ui_job_id_line("WINGPV_MINI_UI_JOB_ID=   \n"),
+        None
+    );
+    assert_eq!(
+        process::parse_mini_ui_job_id_line("normal stderr log\n"),
+        None
+    );
 }

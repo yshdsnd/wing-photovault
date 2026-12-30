@@ -5,10 +5,11 @@ use eframe::egui;
 
 use crate::check_model::{CheckFetcher, StorageProbe};
 use crate::config_model::ConfigDraft;
+use crate::jobs_model::JobsMonitor;
 use crate::runner::{
-    build_simple_args, detect_wingpv_binary, BackupParams, CommandRunner, FindParams, ImportParams,
-    JournalParams, LinkDerivativesParams, PruneMissingParams, QuarantineParams, RecoverParams,
-    ScanParams, StatsUiParams, VerifyParams,
+    build_simple_args, detect_wingpv_binary, with_background_flag, BackupParams, CommandRunner,
+    FindParams, ImportParams, JournalParams, LinkDerivativesParams, PruneMissingParams,
+    QuarantineParams, RecoverParams, ScanParams, StatsUiParams, VerifyParams,
 };
 use crate::setup_view::{render_setup_screen, SetupAction, SetupViewState};
 use crate::ui_common::{render_two_step_controls, StepClick};
@@ -17,6 +18,7 @@ use crate::views;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveView {
     Home,
+    Jobs,
     CardImport,
     Backup,
     FindExport,
@@ -47,7 +49,14 @@ pub(crate) struct WingUiApp {
     // Home dashboard (`wingpv check --format json`) & async storage reachability probe
     pub(crate) check_fetcher: CheckFetcher,
     pub(crate) storage_probe: StorageProbe,
+    pub(crate) jobs_monitor: JobsMonitor,
     pub(crate) initial_check_triggered: bool,
+
+    // Background launch toggles (`-b` / `--background` for real execution only)
+    pub(crate) import_bg: bool,
+    pub(crate) backup_bg: bool,
+    pub(crate) verify_bg: bool,
+    pub(crate) scan_bg: bool,
 
     // Two-step confirmation tracking (resets automatically whenever preview_key changes)
     pub(crate) confirmed_preview_key: Option<String>,
@@ -150,7 +159,12 @@ impl WingUiApp {
             show_paths_bar: false,
             check_fetcher: CheckFetcher::default(),
             storage_probe: StorageProbe::default(),
+            jobs_monitor: JobsMonitor::default(),
             initial_check_triggered: false,
+            import_bg: false,
+            backup_bg: false,
+            verify_bg: false,
+            scan_bg: false,
             confirmed_preview_key: None,
             preview_config: None,
             setup_state: SetupViewState::default(),
@@ -187,7 +201,19 @@ impl WingUiApp {
         self.confirmed_preview_key = None;
         self.preview_config = None;
         self.check_fetcher.clear();
+        self.jobs_monitor.clear();
         self.runner.clear();
+    }
+
+    pub(crate) fn sync_jobs_monitor(&self, ctx: &egui::Context) {
+        if self.config_path.is_file() {
+            self.jobs_monitor.configure(
+                self.wingpv_bin.clone(),
+                self.config_path.clone(),
+                self.draft.db_path.clone(),
+                ctx.clone(),
+            );
+        }
     }
 
     pub(crate) fn set_paths(&mut self, config: PathBuf, bin: PathBuf) {
@@ -294,6 +320,17 @@ impl WingUiApp {
             .spawn(self.wingpv_bin.clone(), args, work_dir, preview_key, ctx.clone());
     }
 
+    /// Launch a real (non-dry-run) command in background mode (`--background`) and refresh the
+    /// live job monitor so the newly queued job appears immediately.
+    pub(crate) fn run_cli_background(&mut self, ctx: &egui::Context, args: Vec<String>) {
+        if self.runner.is_running() || !self.ensure_config_ready() {
+            return;
+        }
+        let bg_args = with_background_flag(args);
+        self.run_cli(ctx, bg_args, None);
+        self.jobs_monitor.request_refresh();
+    }
+
     pub(crate) fn is_preview_valid(&self, preview_key: &str) -> bool {
         self.runner.has_verified_preview(preview_key)
             && self.preview_config.as_ref().is_some_and(|(bin, bytes)| {
@@ -387,12 +424,14 @@ impl eframe::App for WingUiApp {
                 self.refresh_dashboard(ctx);
             }
         }
+        self.sync_jobs_monitor(ctx);
 
         views::chrome::render_top_bar(self, ctx);
         views::chrome::render_sidebar(self, ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| match self.view {
             ActiveView::Home => views::home::render_home_view(self, ctx, ui),
+            ActiveView::Jobs => views::jobs::render_jobs_view(self, ctx, ui),
             ActiveView::CardImport => views::card_import::render_card_import_view(self, ctx, ui),
             ActiveView::Backup => views::backup::render_backup_view(self, ctx, ui),
             ActiveView::FindExport => views::find_export::render_find_export_view(self, ctx, ui),

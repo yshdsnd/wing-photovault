@@ -73,6 +73,85 @@ pub(crate) fn build_cli_command(
     cmd
 }
 
+/// Parse an internal `WINGPV_MINI_UI_JOB_ID=<id>` line emitted on stderr under `--mini-ui-protocol=2`.
+pub(super) fn parse_mini_ui_job_id_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+    let value = trimmed.strip_prefix("WINGPV_MINI_UI_JOB_ID=")?;
+    let id = value.trim();
+    (!id.is_empty()).then_some(id)
+}
+
+fn extract_config_path(args: &[String]) -> Option<PathBuf> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok == "--config" || tok == "-c" {
+            return args.get(i + 1).map(PathBuf::from);
+        }
+        if let Some(rest) = tok.strip_prefix("--config=") {
+            return (!rest.is_empty()).then(|| PathBuf::from(rest));
+        }
+        i += 1;
+    }
+    None
+}
+
+struct JobControlTarget {
+    bin_path: PathBuf,
+    config_path: PathBuf,
+    work_dir: Option<PathBuf>,
+    job_id: String,
+}
+
+fn spawn_job_control_command(
+    target: JobControlTarget,
+    action: &'static str,
+    label_ja: &'static str,
+    shared: Arc<Mutex<SharedOutput>>,
+    ctx: egui::Context,
+) {
+    thread::spawn(move || {
+        let args = vec![
+            "--config".to_string(),
+            target.config_path.to_string_lossy().into_owned(),
+            "--format".to_string(),
+            "json".to_string(),
+            "jobs".to_string(),
+            action.to_string(),
+            target.job_id.clone(),
+        ];
+        let mut cmd = build_cli_command(&target.bin_path, &args, target.work_dir.as_deref());
+        let note = match cmd.output() {
+            Ok(out) if out.status.success() => None,
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("exit={}", out.status)
+                } else {
+                    stderr
+                };
+                Some(format!(
+                    "{label_ja}要求に失敗しました ({}): {detail}\n",
+                    target.job_id
+                ))
+            }
+            Err(err) => Some(format!("{label_ja}要求の呼び出しに失敗しました: {err}\n")),
+        };
+        if let Some(msg) = note {
+            if let Ok(mut guard) = shared.lock() {
+                append_bounded(&mut guard.stderr, &msg);
+                if action == "pause" {
+                    guard.pause_requested = false;
+                }
+            }
+            ctx.request_repaint();
+        }
+    });
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunnerSnapshot {
     pub running: bool,
@@ -83,6 +162,10 @@ pub struct RunnerSnapshot {
     pub exit_code: Option<i32>,
     /// Optional preview signature for two-step preview -> confirm -> execute workflow.
     pub preview_key: Option<String>,
+    /// Job ID reported by `wingpv --mini-ui-protocol=2` for cooperative pause/cancel.
+    pub active_job_id: Option<String>,
+    pub cooperative_cancel_requested: bool,
+    pub pause_requested: bool,
 }
 
 #[derive(Default)]
@@ -96,6 +179,12 @@ pub(super) struct SharedOutput {
     pub(super) preview_key: Option<String>,
     pub(super) child: Option<Child>,
     pub(super) cancel_requested: bool,
+    pub(super) active_job_id: Option<String>,
+    pub(super) cooperative_cancel_requested: bool,
+    pub(super) pause_requested: bool,
+    pub(super) bin_path: Option<PathBuf>,
+    pub(super) config_path: Option<PathBuf>,
+    pub(super) work_dir: Option<PathBuf>,
 }
 
 /// Non-blocking background runner for `wingpv` CLI commands.
@@ -126,6 +215,9 @@ impl CommandRunner {
             exit_status: guard.exit_status.clone(),
             exit_code: guard.exit_code,
             preview_key: guard.preview_key.clone(),
+            active_job_id: guard.active_job_id.clone(),
+            cooperative_cancel_requested: guard.cooperative_cancel_requested,
+            pause_requested: guard.pause_requested,
         }
     }
 
@@ -147,18 +239,125 @@ impl CommandRunner {
                 guard.exit_status = None;
                 guard.exit_code = None;
                 guard.preview_key = None;
+                guard.active_job_id = None;
+                guard.cooperative_cancel_requested = false;
+                guard.pause_requested = false;
+                guard.bin_path = None;
+                guard.config_path = None;
+                guard.work_dir = None;
             }
         }
     }
 
-    pub fn cancel(&self) {
+    /// Request safe cooperative pause via `wingpv jobs pause <job_id>` when a job ID is known.
+    pub fn pause(&self, ctx: &egui::Context) {
+        let control = {
+            let Ok(mut guard) = self.shared.lock() else {
+                return;
+            };
+            if !guard.running || guard.pause_requested {
+                return;
+            }
+            let (Some(job_id), Some(bin_path), Some(config_path)) = (
+                guard.active_job_id.clone(),
+                guard.bin_path.clone(),
+                guard.config_path.clone(),
+            ) else {
+                return;
+            };
+            guard.pause_requested = true;
+            append_bounded(
+                &mut guard.stderr,
+                &format!("安全な一時停止を要求しました (job_id={job_id}) — 安全な処理境界で停止します...\n"),
+            );
+            JobControlTarget {
+                bin_path,
+                config_path,
+                work_dir: guard.work_dir.clone(),
+                job_id,
+            }
+        };
+        ctx.request_repaint();
+        spawn_job_control_command(
+            control,
+            "pause",
+            "一時停止",
+            Arc::clone(&self.shared),
+            ctx.clone(),
+        );
+    }
+
+    /// Request cooperative cancellation via `wingpv jobs cancel <job_id>` when available;
+    /// otherwise fall back immediately to `force_kill()`.
+    pub fn cancel(&self, ctx: &egui::Context) {
+        let control = {
+            let Ok(mut guard) = self.shared.lock() else {
+                return;
+            };
+            if !guard.running {
+                return;
+            }
+            guard.cancel_requested = true;
+            guard.preview_key = None;
+            if !guard.cooperative_cancel_requested {
+                if let (Some(job_id), Some(bin_path), Some(config_path)) = (
+                    guard.active_job_id.clone(),
+                    guard.bin_path.clone(),
+                    guard.config_path.clone(),
+                ) {
+                    guard.cooperative_cancel_requested = true;
+                    append_bounded(
+                        &mut guard.stderr,
+                        &format!("安全な協調中断を要求しました (job_id={job_id}) — 安全な処理境界で停止します...\n"),
+                    );
+                    Some(JobControlTarget {
+                        bin_path,
+                        config_path,
+                        work_dir: guard.work_dir.clone(),
+                        job_id,
+                    })
+                } else {
+                    if let Some(child) = guard.child.as_mut() {
+                        if let Err(err) = child.kill() {
+                            append_bounded(
+                                &mut guard.stderr,
+                                &format!("中断に失敗しました: {err}\n"),
+                            );
+                        }
+                    }
+                    None
+                }
+            } else {
+                if let Some(child) = guard.child.as_mut() {
+                    if let Err(err) = child.kill() {
+                        append_bounded(&mut guard.stderr, &format!("中断に失敗しました: {err}\n"));
+                    }
+                }
+                None
+            }
+        };
+        ctx.request_repaint();
+        if let Some(target) = control {
+            spawn_job_control_command(
+                target,
+                "cancel",
+                "協調中断",
+                Arc::clone(&self.shared),
+                ctx.clone(),
+            );
+        }
+    }
+
+    /// Forcefully terminate the running child process (`child.kill()`).
+    pub fn force_kill(&self) {
         if let Ok(mut guard) = self.shared.lock() {
             if guard.running {
                 guard.cancel_requested = true;
                 guard.preview_key = None;
+                append_bounded(&mut guard.stderr, "強制終了 (child.kill) を実行します...\n");
                 if let Some(child) = guard.child.as_mut() {
                     if let Err(err) = child.kill() {
-                        append_bounded(&mut guard.stderr, &format!("中断に失敗しました: {err}\n"));
+                        append_bounded(&mut guard.stderr, &format!("強制終了に失敗しました: {err}\n"));
                     }
                 }
             }
@@ -173,6 +372,7 @@ impl CommandRunner {
         preview_key: Option<String>,
         ctx: egui::Context,
     ) {
+        let config_path = extract_config_path(&args);
         {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.running {
@@ -180,6 +380,12 @@ impl CommandRunner {
             }
             guard.running = true;
             guard.cancel_requested = false;
+            guard.cooperative_cancel_requested = false;
+            guard.pause_requested = false;
+            guard.active_job_id = None;
+            guard.bin_path = Some(bin_path.clone());
+            guard.config_path = config_path;
+            guard.work_dir = work_dir.clone();
             guard.command_line = format!("{} {}", bin_path.display(), args.join(" "));
             guard.stdout.clear();
             guard.stderr.clear();
@@ -299,7 +505,11 @@ fn stream_pipe<R: std::io::Read>(
                 let normalized = normalize_log_chunk(&buf);
                 if let Ok(mut guard) = shared.lock() {
                     if is_stderr {
-                        append_bounded(&mut guard.stderr, &normalized);
+                        if let Some(job_id) = parse_mini_ui_job_id_line(&normalized) {
+                            guard.active_job_id = Some(job_id.to_string());
+                        } else {
+                            append_bounded(&mut guard.stderr, &normalized);
+                        }
                     } else {
                         append_bounded(&mut guard.stdout, &normalized);
                     }

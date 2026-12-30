@@ -486,3 +486,72 @@ fn background_submit_returns_within_timeout_when_daemon_accept_is_stalled() {
         "submit={submit}"
     );
 }
+
+#[test]
+fn mini_ui_protocol_v1_and_v2_contract() {
+    let vault = TestVault::new("mini-ui-protocol-v2");
+    vault.write_file("ssd_hot", "2026/2026_03_03/IMG_0003.JPG", b"photo-bytes-003");
+
+    // v1 accepted, does NOT emit stderr job id marker
+    let out_v1 = Command::new(wingpv_bin())
+        .args([
+            "--mini-ui-protocol=1",
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "scan",
+            "ssd_hot",
+        ])
+        .output()
+        .expect("run wingpv v1");
+    assert!(
+        out_v1.status.success(),
+        "v1 stderr={}",
+        String::from_utf8_lossy(&out_v1.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_v1.stderr).contains("WINGPV_MINI_UI_JOB_ID="),
+        "v1 must not emit job id marker"
+    );
+    let _: serde_json::Value =
+        serde_json::from_slice(&out_v1.stdout).expect("v1 stdout must remain valid JSON");
+
+    // v2 accepted, emits stderr job id marker, keeps stdout valid JSON
+    let out_v2 = Command::new(wingpv_bin())
+        .args([
+            "--mini-ui-protocol=2",
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "scan",
+            "ssd_hot",
+        ])
+        .output()
+        .expect("run wingpv v2");
+    let stderr_v2 = String::from_utf8_lossy(&out_v2.stderr);
+    assert!(out_v2.status.success(), "v2 stderr={stderr_v2}");
+    let marker = stderr_v2
+        .lines()
+        .find_map(|l| l.strip_prefix("WINGPV_MINI_UI_JOB_ID="))
+        .expect("v2 must emit WINGPV_MINI_UI_JOB_ID on stderr");
+    assert!(!marker.trim().is_empty(), "job id marker must be non-empty");
+    let _: serde_json::Value =
+        serde_json::from_slice(&out_v2.stdout).expect("v2 stdout must remain valid JSON");
+
+    // v3 rejected
+    let out_v3 = Command::new(wingpv_bin())
+        .args([
+            "--mini-ui-protocol=3",
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "stats",
+        ])
+        .output()
+        .expect("run wingpv v3");
+    assert!(
+        !out_v3.status.success(),
+        "unsupported protocol version 3 must be rejected"
+    );
+}

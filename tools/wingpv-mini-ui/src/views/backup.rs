@@ -193,7 +193,13 @@ pub(crate) fn render_backup_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &
             },
         );
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut app.backup_bg,
+            "本番実行をバックグラウンドで投入 (-b / プレビューはフォアグラウンド)",
+        );
+
+        ui.add_space(4.0);
         let can_preview = !managed_backups.is_empty()
             && (!app.backup_params.advanced_mode
                 || !app.backup_params.to_storage.trim().is_empty());
@@ -211,7 +217,11 @@ pub(crate) fn render_backup_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &
             StepClick::Preview => app.run_cli(ctx, preview_args, Some(preview_key)),
             StepClick::Execute => {
                 let exec_args = build_backup_args(&app.config_path, &app.backup_params, false);
-                app.run_cli(ctx, exec_args, None);
+                if app.backup_bg {
+                    app.run_cli_background(ctx, exec_args);
+                } else {
+                    app.run_cli(ctx, exec_args, None);
+                }
             }
             StepClick::None => {}
         }

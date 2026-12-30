@@ -4,7 +4,7 @@ use wing_photovault_core::model::{AccessMode, BackupMode, StorageTier};
 use crate::app::WingUiApp;
 use crate::runner::build_import_args;
 use crate::ui_common::{
-    render_folder_picker_inline, render_runner_output, StepClick, COLOR_INFO,
+    render_folder_picker_inline, render_runner_output, StepClick, COLOR_INFO, COLOR_WARN,
 };
 
 pub(crate) fn render_card_import_view(
@@ -133,7 +133,19 @@ pub(crate) fn render_card_import_view(
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut app.import_bg,
+            "本番実行をバックグラウンドで投入 (-b / プレビューはフォアグラウンド)",
+        );
+        if app.import_bg {
+            ui.colored_label(
+                COLOR_WARN,
+                "※ バックグラウンド取り込み中はジョブ完了まで SD / CFexpress カードを抜かないでください。",
+            );
+        }
+
+        ui.add_space(4.0);
         let can_preview = !app.import_params.source_dir.trim().is_empty()
             && (!app.import_params.advanced_mode
                 || !app.import_params.dst_storage_id.trim().is_empty());
@@ -151,7 +163,11 @@ pub(crate) fn render_card_import_view(
             StepClick::Preview => app.run_cli(ctx, preview_args, Some(preview_key)),
             StepClick::Execute => {
                 let exec_args = build_import_args(&app.config_path, &app.import_params, false);
-                app.run_cli(ctx, exec_args, None);
+                if app.import_bg {
+                    app.run_cli_background(ctx, exec_args);
+                } else {
+                    app.run_cli(ctx, exec_args, None);
+                }
             }
             StepClick::None => {}
         }

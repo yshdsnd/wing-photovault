@@ -37,7 +37,7 @@ root='{}'
     )
     .unwrap();
     // Protocol mismatches must stop in argument parsing before db init.
-    for marker in ["--mini-ui-protocol=2", "--require-v11"] {
+    for marker in ["--mini-ui-protocol=3", "--require-v11"] {
         let rejected = Command::new(env!("CARGO_BIN_EXE_wingpv"))
             .arg(marker)
             .arg("--config")

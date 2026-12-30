@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::app::{ActiveView, WingUiApp};
+use crate::jobs_model::count_job_buckets;
 use crate::runner::detect_wingpv_binary;
-use crate::ui_common::COLOR_ERR;
+use crate::ui_common::{COLOR_ERR, COLOR_INFO, COLOR_WARN};
 
 pub(crate) fn render_top_bar(app: &mut WingUiApp, ctx: &egui::Context) {
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
@@ -110,22 +111,37 @@ pub(crate) fn render_sidebar(app: &mut WingUiApp, ctx: &egui::Context) {
             ui.separator();
             ui.add_space(6.0);
 
-            let nav_items: &[(ActiveView, &str, &str)] = &[
-                (ActiveView::Home, "ホーム", "状態・バックアップ率"),
-                (ActiveView::CardImport, "カード取り込み", "SD / CFexpress 取り込み"),
-                (ActiveView::Backup, "バックアップ", "NAS 等へ安全同期"),
-                (ActiveView::FindExport, "検索・書き出し", "条件検索とコピー"),
-                (ActiveView::Organize, "整理・保守", "重複・派生物・missing"),
+            let jobs_snap = app.jobs_monitor.snapshot();
+            let (active_jobs, queued_jobs, attention_jobs) = count_job_buckets(&jobs_snap.jobs);
+            let jobs_desc = if active_jobs > 0 || queued_jobs > 0 {
+                format!("実行 {active_jobs} / 待機 {queued_jobs}")
+            } else if attention_jobs > 0 {
+                format!("要確認 {attention_jobs}")
+            } else {
+                "進捗・常駐管理".to_string()
+            };
+
+            let nav_items: Vec<(ActiveView, &str, String)> = vec![
+                (ActiveView::Home, "ホーム", "状態・バックアップ率".to_string()),
+                (ActiveView::Jobs, "ジョブ監視", jobs_desc),
+                (
+                    ActiveView::CardImport,
+                    "カード取り込み",
+                    "SD / CFexpress 取り込み".to_string(),
+                ),
+                (ActiveView::Backup, "バックアップ", "NAS 等へ安全同期".to_string()),
+                (ActiveView::FindExport, "検索・書き出し", "条件検索とコピー".to_string()),
+                (ActiveView::Organize, "整理・保守", "重複・派生物・missing".to_string()),
             ];
 
-            for &(target, title, desc) in nav_items {
-                let selected = app.view == target;
+            for (target, title, desc) in &nav_items {
+                let selected = app.view == *target;
                 let resp = ui.add_sized(
                     [180.0, 42.0],
                     egui::SelectableLabel::new(selected, format!("{title}\n  {desc}")),
                 );
                 if resp.clicked() {
-                    app.view = target;
+                    app.view = *target;
                 }
                 ui.add_space(2.0);
             }
@@ -164,6 +180,17 @@ pub(crate) fn render_sidebar(app: &mut WingUiApp, ctx: &egui::Context) {
                             "● 設定にエラーあり",
                         );
                     }
+                }
+                if active_jobs > 0 || queued_jobs > 0 {
+                    ui.colored_label(
+                        COLOR_INFO,
+                        format!("● ジョブ: 実行 {active_jobs} / 待機 {queued_jobs}"),
+                    );
+                } else if attention_jobs > 0 {
+                    ui.colored_label(
+                        COLOR_WARN,
+                        format!("▲ ジョブ要確認: {attention_jobs} 件"),
+                    );
                 }
                 if app.runner.is_running() {
                     ui.horizontal(|ui| {

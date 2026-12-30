@@ -1,0 +1,784 @@
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use eframe::egui;
+use wing_photovault_core::ipc::{
+    read_bounded_line_with_timeout, write_json_line_with_timeout, DaemonEvent, DaemonJobSummary,
+    DaemonRequest, IpcEndpoint, IpcStream, MAX_IPC_LINE_BYTES,
+};
+
+use crate::check_model::human_bytes;
+use crate::runner::build_cli_command;
+use crate::ui_common::{COLOR_ERR, COLOR_INFO, COLOR_MUTED, COLOR_OK, COLOR_WARN};
+
+const IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const IPC_READ_TIMEOUT: Duration = Duration::from_millis(500);
+const POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(1500);
+const POLL_IDLE_INTERVAL: Duration = Duration::from_millis(4000);
+const MAX_RECENT_TRANSITIONS: usize = 20;
+const CLI_JOBS_LIMIT: &str = "50";
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MonitorSource {
+    #[default]
+    Disconnected,
+    DaemonIpc {
+        endpoint: String,
+    },
+    CliPolling,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobTransitionEvent {
+    pub job_id: String,
+    pub op_type: String,
+    pub from_state: String,
+    pub to_state: String,
+    pub message: Option<String>,
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JobsSnapshot {
+    pub loading: bool,
+    pub source: MonitorSource,
+    pub jobs: Vec<DaemonJobSummary>,
+    pub error: Option<String>,
+    pub last_action: Option<(bool, String)>,
+    pub recent_transitions: Vec<JobTransitionEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobControlAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+impl JobControlAction {
+    pub(crate) fn as_cli_arg(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Cancel => "cancel",
+        }
+    }
+
+    pub(crate) fn label_ja(self) -> &'static str {
+        match self {
+            Self::Pause => "一時停止",
+            Self::Resume => "再開",
+            Self::Cancel => "安全に中断",
+        }
+    }
+}
+
+/// Apply a single [`DaemonEvent`] onto an in-memory job map and pending snapshot buffer.
+/// Returns `false` when the daemon signals [`DaemonEvent::Shutdown`].
+pub(crate) fn apply_daemon_event(
+    map: &mut HashMap<String, DaemonJobSummary>,
+    pending_snapshot: &mut Vec<DaemonJobSummary>,
+    event: DaemonEvent,
+) -> bool {
+    match event {
+        DaemonEvent::Snapshot {
+            chunk_index,
+            chunk_count,
+            done,
+            jobs,
+            ..
+        } => {
+            if chunk_index == 0 {
+                pending_snapshot.clear();
+            }
+            pending_snapshot.extend(jobs);
+            if done || chunk_index.saturating_add(1) >= chunk_count {
+                map.clear();
+                for job in pending_snapshot.drain(..) {
+                    map.insert(job.job_id.clone(), job);
+                }
+            }
+            true
+        }
+        DaemonEvent::Upsert { job, .. } => {
+            map.insert(job.job_id.clone(), *job);
+            true
+        }
+        DaemonEvent::Remove { job_id, .. } => {
+            map.remove(&job_id);
+            true
+        }
+        DaemonEvent::Heartbeat { .. } => true,
+        DaemonEvent::Shutdown { .. } => false,
+    }
+}
+
+fn is_terminal_state(state: &str) -> bool {
+    matches!(
+        state,
+        "completed" | "failed" | "blocked" | "interrupted" | "cancelled"
+    )
+}
+
+/// Detect transitions from previously non-terminal states into terminal/attention states.
+/// Jobs absent from `prev` (such as on initial snapshot load) never emit false positives.
+pub(crate) fn detect_job_transitions(
+    prev: &HashMap<String, String>,
+    current: &[DaemonJobSummary],
+) -> Vec<JobTransitionEvent> {
+    let mut events = Vec::new();
+    for job in current {
+        let Some(prev_state) = prev.get(&job.job_id) else {
+            continue;
+        };
+        if prev_state != &job.state && !is_terminal_state(prev_state) && is_terminal_state(&job.state)
+        {
+            events.push(JobTransitionEvent {
+                job_id: job.job_id.clone(),
+                op_type: job.op_type.clone(),
+                from_state: prev_state.clone(),
+                to_state: job.state.clone(),
+                message: job.message.clone(),
+                error_code: job.error_code.clone(),
+            });
+        }
+    }
+    events
+}
+
+/// Compute normalized progress in `0.0..=1.0`, preferring byte progress over item count.
+pub(crate) fn compute_progress_fraction(job: &DaemonJobSummary) -> Option<f32> {
+    if let Some(total) = job.bytes_total.filter(|&t| t > 0) {
+        return Some((job.bytes_done as f64 / total as f64).clamp(0.0, 1.0) as f32);
+    }
+    if let Some(total) = job.progress_total.filter(|&t| t > 0) {
+        return Some((job.progress_done as f64 / total as f64).clamp(0.0, 1.0) as f32);
+    }
+    None
+}
+
+pub(crate) fn format_rate_bps(rate_bps: Option<u64>) -> String {
+    match rate_bps {
+        Some(bps) if bps > 0 => format!("{}/s", human_bytes(bps)),
+        _ => "-".to_string(),
+    }
+}
+
+pub(crate) fn format_eta_secs(eta_secs: Option<u64>) -> String {
+    let Some(secs) = eta_secs else {
+        return "-".to_string();
+    };
+    if secs < 60 {
+        format!("{secs}秒")
+    } else if secs < 3600 {
+        format!("{}分{:02}秒", secs / 60, secs % 60)
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("{h}時間{m:02}分")
+    }
+}
+
+pub(crate) fn job_state_label_and_color(
+    state: &str,
+    pause_reason: Option<&str>,
+) -> (&'static str, egui::Color32) {
+    match state {
+        "running" => ("実行中", COLOR_INFO),
+        "pausing" => ("停止中...", COLOR_WARN),
+        "cancelling" => ("中断中...", COLOR_WARN),
+        "recovering" => ("復旧中", COLOR_INFO),
+        "queued" => ("待機中", COLOR_MUTED),
+        "paused" => match pause_reason {
+            Some("preempted") => ("一時退避 (自動再開待ち)", COLOR_WARN),
+            _ => ("一時停止", COLOR_WARN),
+        },
+        "completed" => ("完了", COLOR_OK),
+        "failed" => ("失敗", COLOR_ERR),
+        "blocked" => ("保留 (要確認)", COLOR_WARN),
+        "interrupted" => ("中断 (要復旧)", COLOR_ERR),
+        "cancelled" => ("キャンセル済み", COLOR_MUTED),
+        _ => ("不明", COLOR_MUTED),
+    }
+}
+
+/// Returns `(active, queued, attention)` counts across the given jobs.
+pub(crate) fn count_job_buckets(jobs: &[DaemonJobSummary]) -> (usize, usize, usize) {
+    let mut active = 0usize;
+    let mut queued = 0usize;
+    let mut attention = 0usize;
+    for job in jobs {
+        match job.state.as_str() {
+            "running" | "pausing" | "cancelling" | "recovering" => active += 1,
+            "queued" => queued += 1,
+            "failed" | "blocked" | "interrupted" => attention += 1,
+            _ => {}
+        }
+    }
+    (active, queued, attention)
+}
+
+/// Resolve and canonicalize the catalog DB path matching `wingpv`'s IPC endpoint hashing.
+pub(crate) fn canonical_catalog_path_for_ipc(
+    config_path: &Path,
+    db_path_str: &str,
+) -> Option<String> {
+    let trimmed = db_path_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = Path::new(trimmed);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        let base = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        base.join(raw)
+    };
+    let normalized = match std::fs::canonicalize(&candidate) {
+        Ok(p) => p,
+        Err(_) => {
+            if let Some(file_name) = candidate.file_name().filter(|s| !s.is_empty()) {
+                let parent = candidate
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let norm_parent =
+                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                norm_parent.join(file_name)
+            } else {
+                candidate
+            }
+        }
+    };
+    Some(normalized.to_string_lossy().into_owned())
+}
+
+fn sort_jobs(jobs: &mut [DaemonJobSummary]) {
+    let bucket = |state: &str| -> u8 {
+        match state {
+            "running" | "pausing" | "cancelling" | "recovering" => 0,
+            "queued" | "paused" => 1,
+            "blocked" | "interrupted" | "failed" => 2,
+            _ => 3,
+        }
+    };
+    jobs.sort_by(|a, b| {
+        bucket(&a.state)
+            .cmp(&bucket(&b.state))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.job_id.cmp(&b.job_id))
+    });
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MonitorTarget {
+    bin_path: PathBuf,
+    config_path: PathBuf,
+    db_path_str: String,
+}
+
+#[derive(Default)]
+struct MonitorInner {
+    generation: u64,
+    refresh_requested: bool,
+    worker_started: bool,
+    target: Option<MonitorTarget>,
+    ctx: Option<egui::Context>,
+    snapshot: JobsSnapshot,
+    prev_states: HashMap<String, String>,
+    states_initialized: bool,
+}
+
+/// Non-blocking background monitor for `wingpv` jobs.
+///
+/// Connects to the local `wingpv daemon` IPC endpoint (`DaemonRequest::Subscribe`) when
+/// available, and transparently falls back to polling `wingpv jobs --all --format json`
+/// when running standalone. Never touches SQLite directly.
+pub struct JobsMonitor {
+    shared: Arc<(Mutex<MonitorInner>, Condvar)>,
+}
+
+impl Default for JobsMonitor {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(MonitorInner::default()), Condvar::new())),
+        }
+    }
+}
+
+impl JobsMonitor {
+    pub fn snapshot(&self) -> JobsSnapshot {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot
+            .clone()
+    }
+
+    pub fn configure(
+        &self,
+        bin_path: PathBuf,
+        config_path: PathBuf,
+        db_path_str: String,
+        ctx: egui::Context,
+    ) {
+        let (lock, cvar) = &*self.shared;
+        let should_spawn = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let new_target = MonitorTarget {
+                bin_path,
+                config_path,
+                db_path_str,
+            };
+            guard.ctx = Some(ctx);
+            if guard.target.as_ref() != Some(&new_target) {
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.target = Some(new_target);
+                guard.refresh_requested = true;
+                guard.prev_states.clear();
+                guard.states_initialized = false;
+                guard.snapshot.loading = true;
+                guard.snapshot.error = None;
+                guard.snapshot.jobs.clear();
+                guard.snapshot.recent_transitions.clear();
+                guard.snapshot.source = MonitorSource::Disconnected;
+            }
+            if guard.worker_started {
+                false
+            } else {
+                guard.worker_started = true;
+                true
+            }
+        };
+        cvar.notify_all();
+        if should_spawn {
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || monitor_loop(shared));
+        }
+    }
+
+    pub fn request_refresh(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.refresh_requested = true;
+            guard.snapshot.loading = true;
+        }
+        cvar.notify_all();
+    }
+
+    pub fn clear(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.target = None;
+            guard.refresh_requested = false;
+            guard.prev_states.clear();
+            guard.states_initialized = false;
+            guard.snapshot = JobsSnapshot::default();
+        }
+        cvar.notify_all();
+    }
+
+    pub fn send_control(&self, action: JobControlAction, job_id: String, ctx: egui::Context) {
+        let target = {
+            let (lock, _) = &*self.shared;
+            lock.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .target
+                .clone()
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        thread::spawn(move || {
+            let args = vec![
+                "--config".to_string(),
+                target.config_path.to_string_lossy().into_owned(),
+                "--format".to_string(),
+                "json".to_string(),
+                "jobs".to_string(),
+                action.as_cli_arg().to_string(),
+                job_id.clone(),
+            ];
+            let work_dir = target
+                .config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+            let mut cmd = build_cli_command(&target.bin_path, &args, work_dir);
+            let outcome = match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    (true, format!("{} を要求しました: {}", action.label_ja(), job_id))
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let detail = if stderr.is_empty() {
+                        format!("exit={}", out.status)
+                    } else {
+                        stderr
+                    };
+                    (
+                        false,
+                        format!("{} に失敗しました ({}): {detail}", action.label_ja(), job_id),
+                    )
+                }
+                Err(e) => (
+                    false,
+                    format!("{} の呼び出しに失敗しました: {e}", action.label_ja()),
+                ),
+            };
+            {
+                let (lock, cvar) = &*shared;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.snapshot.last_action = Some(outcome);
+                    guard.refresh_requested = true;
+                }
+                cvar.notify_all();
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn start_daemon(&self, ctx: egui::Context) {
+        let target = {
+            let (lock, _) = &*self.shared;
+            lock.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .target
+                .clone()
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        thread::spawn(move || {
+            let mut cmd = Command::new(&target.bin_path);
+            cmd.arg(crate::CLI_PROTOCOL_ARG)
+                .arg("--config")
+                .arg(&target.config_path)
+                .arg("daemon")
+                .arg("run")
+                .env("NO_COLOR", "1")
+                .env("CLICOLOR", "0")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(dir) = target
+                .config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            {
+                cmd.current_dir(dir);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+            }
+            let outcome = match cmd.spawn() {
+                Ok(_child) => (true, "常駐マネージャーの起動を開始しました。".to_string()),
+                Err(e) => (false, format!("常駐マネージャーの起動に失敗しました: {e}")),
+            };
+            {
+                let (lock, cvar) = &*shared;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.snapshot.last_action = Some(outcome);
+                    guard.refresh_requested = true;
+                }
+                cvar.notify_all();
+            }
+            ctx.request_repaint();
+            thread::sleep(Duration::from_millis(300));
+            {
+                let (lock, cvar) = &*shared;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.refresh_requested = true;
+                }
+                cvar.notify_all();
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn stop_daemon(&self, ctx: egui::Context) {
+        let target = {
+            let (lock, _) = &*self.shared;
+            lock.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .target
+                .clone()
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        thread::spawn(move || {
+            let args = vec![
+                "--config".to_string(),
+                target.config_path.to_string_lossy().into_owned(),
+                "--format".to_string(),
+                "json".to_string(),
+                "daemon".to_string(),
+                "stop".to_string(),
+            ];
+            let work_dir = target
+                .config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+            let mut cmd = build_cli_command(&target.bin_path, &args, work_dir);
+            let outcome = match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    (true, "常駐マネージャーへ停止を要求しました。".to_string())
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let detail = if stderr.is_empty() {
+                        format!("exit={}", out.status)
+                    } else {
+                        stderr
+                    };
+                    (false, format!("常駐マネージャーの停止に失敗しました: {detail}"))
+                }
+                Err(e) => (false, format!("daemon stop 呼び出しに失敗しました: {e}")),
+            };
+            {
+                let (lock, cvar) = &*shared;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.snapshot.last_action = Some(outcome);
+                    guard.refresh_requested = true;
+                }
+                cvar.notify_all();
+            }
+            ctx.request_repaint();
+        });
+    }
+}
+
+fn update_snapshot_jobs(
+    shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
+    generation: u64,
+    source: MonitorSource,
+    mut jobs: Vec<DaemonJobSummary>,
+    error: Option<String>,
+) -> bool {
+    sort_jobs(&mut jobs);
+    let ctx_to_paint = {
+        let (lock, _) = &**shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation != generation {
+            return false;
+        }
+        if error.is_none() {
+            if guard.states_initialized {
+                let transitions = detect_job_transitions(&guard.prev_states, &jobs);
+                for ev in transitions {
+                    guard.snapshot.recent_transitions.insert(0, ev);
+                }
+                guard
+                    .snapshot
+                    .recent_transitions
+                    .truncate(MAX_RECENT_TRANSITIONS);
+            } else {
+                guard.states_initialized = true;
+            }
+            guard.prev_states = jobs
+                .iter()
+                .map(|j| (j.job_id.clone(), j.state.clone()))
+                .collect();
+            guard.snapshot.jobs = jobs;
+        }
+        guard.snapshot.loading = false;
+        guard.snapshot.source = source;
+        guard.snapshot.error = error;
+        guard.ctx.clone()
+    };
+    if let Some(ctx) = ctx_to_paint {
+        ctx.request_repaint();
+    }
+    true
+}
+
+fn poll_jobs_via_cli(target: &MonitorTarget) -> Result<Vec<DaemonJobSummary>, String> {
+    if !target.config_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let args = vec![
+        "--config".to_string(),
+        target.config_path.to_string_lossy().into_owned(),
+        "--format".to_string(),
+        "json".to_string(),
+        "jobs".to_string(),
+        "--all".to_string(),
+        "--limit".to_string(),
+        CLI_JOBS_LIMIT.to_string(),
+    ];
+    let work_dir = target
+        .config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+    let mut cmd = build_cli_command(&target.bin_path, &args, work_dir);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("wingpv jobs 起動失敗: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("wingpv jobs 終了エラー: {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<DaemonJobSummary>>(trimmed)
+        .map_err(|e| format!("wingpv jobs JSON 解析失敗: {e}"))
+}
+
+fn run_ipc_subscription(
+    shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
+    generation: u64,
+    endpoint: &IpcEndpoint,
+) -> bool {
+    let Ok(mut stream) = IpcStream::connect_with_timeout(endpoint, IPC_CONNECT_TIMEOUT) else {
+        return false;
+    };
+    if write_json_line_with_timeout(&mut stream, &DaemonRequest::Subscribe, IPC_WRITE_TIMEOUT)
+        .is_err()
+    {
+        return false;
+    }
+
+    let source = MonitorSource::DaemonIpc {
+        endpoint: endpoint.display().to_string(),
+    };
+    let mut job_map: HashMap<String, DaemonJobSummary> = HashMap::new();
+    let mut pending_snapshot: Vec<DaemonJobSummary> = Vec::new();
+    let mut connected_any = false;
+
+    loop {
+        {
+            let (lock, _) = &**shared;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != generation {
+                return true;
+            }
+        }
+        match read_bounded_line_with_timeout(&mut stream, MAX_IPC_LINE_BYTES, IPC_READ_TIMEOUT) {
+            Ok(Some(line)) => {
+                let Ok(event) = serde_json::from_str::<DaemonEvent>(&line) else {
+                    break;
+                };
+                connected_any = true;
+                let is_heartbeat = matches!(event, DaemonEvent::Heartbeat { .. });
+                let keep_going = apply_daemon_event(&mut job_map, &mut pending_snapshot, event);
+                if !is_heartbeat {
+                    let jobs: Vec<DaemonJobSummary> = job_map.values().cloned().collect();
+                    if !update_snapshot_jobs(shared, generation, source.clone(), jobs, None) {
+                        return true;
+                    }
+                }
+                if !keep_going {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock => {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    connected_any
+}
+
+fn monitor_loop(shared: Arc<(Mutex<MonitorInner>, Condvar)>) {
+    loop {
+        let (generation, target) = {
+            let (lock, cvar) = &*shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.target.is_none() {
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.refresh_requested = false;
+            (guard.generation, guard.target.clone().unwrap())
+        };
+
+        if !target.config_path.is_file() {
+            let _ = update_snapshot_jobs(
+                &shared,
+                generation,
+                MonitorSource::Disconnected,
+                Vec::new(),
+                None,
+            );
+            let (lock, cvar) = &*shared;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation == generation && !guard.refresh_requested {
+                let _ = cvar.wait_timeout(guard, POLL_IDLE_INTERVAL);
+            }
+            continue;
+        }
+
+        // Prefer resident daemon Local IPC subscription when available.
+        if let Some(cat_path) =
+            canonical_catalog_path_for_ipc(&target.config_path, &target.db_path_str)
+        {
+            let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+            if run_ipc_subscription(&shared, generation, &endpoint) {
+                continue;
+            }
+        }
+
+        // Standalone fallback: poll `wingpv jobs --all --format json`.
+        let wait_dur = match poll_jobs_via_cli(&target) {
+            Ok(jobs) => {
+                let (active, queued, _) = count_job_buckets(&jobs);
+                let _ = update_snapshot_jobs(
+                    &shared,
+                    generation,
+                    MonitorSource::CliPolling,
+                    jobs,
+                    None,
+                );
+                if active > 0 || queued > 0 {
+                    POLL_ACTIVE_INTERVAL
+                } else {
+                    POLL_IDLE_INTERVAL
+                }
+            }
+            Err(err) => {
+                let _ = update_snapshot_jobs(
+                    &shared,
+                    generation,
+                    MonitorSource::CliPolling,
+                    Vec::new(),
+                    Some(err),
+                );
+                POLL_IDLE_INTERVAL
+            }
+        };
+
+        let (lock, cvar) = &*shared;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation == generation && !guard.refresh_requested {
+            let _ = cvar.wait_timeout(guard, wait_dur);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

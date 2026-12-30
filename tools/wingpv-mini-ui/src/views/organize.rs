@@ -312,7 +312,12 @@ fn render_verify_integrity_section(app: &mut WingUiApp, ctx: &egui::Context, ui:
             ui.add(egui::DragValue::new(&mut app.verify_params.cooldown_secs).range(0..=300));
             ui.label("秒");
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut app.verify_bg,
+            "本番実行をバックグラウンドで投入 (-b / プレビューはフォアグラウンド)",
+        );
+        ui.add_space(4.0);
         let preview_args = build_verify_args(&app.config_path, &app.verify_params, true);
         let key = format!("verify|{}", preview_args.join("\x1f"));
         match app.render_two_step_controls(
@@ -326,7 +331,11 @@ fn render_verify_integrity_section(app: &mut WingUiApp, ctx: &egui::Context, ui:
             StepClick::Preview => app.run_cli(ctx, preview_args, Some(key)),
             StepClick::Execute => {
                 let exec = build_verify_args(&app.config_path, &app.verify_params, false);
-                app.run_cli(ctx, exec, None);
+                if app.verify_bg {
+                    app.run_cli_background(ctx, exec);
+                } else {
+                    app.run_cli(ctx, exec, None);
+                }
             }
             StepClick::None => {}
         }

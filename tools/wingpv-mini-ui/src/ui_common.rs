@@ -169,8 +169,22 @@ pub(crate) fn render_runner_output(ui: &mut egui::Ui, runner: &CommandRunner) {
         if snap.running {
             ui.spinner();
             ui.strong("実行中...");
-            if ui.button("中断 (Cancel)").clicked() {
-                runner.cancel();
+            if snap.active_job_id.is_some() {
+                ui.add_enabled_ui(!snap.pause_requested && !snap.cooperative_cancel_requested, |ui| {
+                    if ui.button("一時停止 (Pause)").clicked() {
+                        runner.pause(ui.ctx());
+                    }
+                });
+                if snap.cooperative_cancel_requested {
+                    ui.colored_label(COLOR_WARN, "協調中断を待機中...");
+                    if ui.button("強制終了 (Force Kill)").clicked() {
+                        runner.force_kill();
+                    }
+                } else if ui.button("安全に中断 (Cancel)").clicked() {
+                    runner.cancel(ui.ctx());
+                }
+            } else if ui.button("中断 (Cancel)").clicked() {
+                runner.cancel(ui.ctx());
             }
             if let Some(latest) = snap.stderr.lines().rev().find(|l| !l.trim().is_empty()) {
                 ui.separator();

@@ -20,7 +20,7 @@ pub(crate) enum OutputFormat {
 )]
 pub(crate) struct Cli {
     /// Mini UI passes this marker to prevent an older CLI from accepting the request.
-    #[arg(long = "mini-ui-protocol", value_parser = ["1"], hide = true, global = true)]
+    #[arg(long = "mini-ui-protocol", value_parser = ["1", "2"], hide = true, global = true)]
     pub(crate) mini_ui_protocol: Option<String>,
 
     /// Internal worker flag: adopt an existing `queued` job in jobs.db instead of creating a new row
