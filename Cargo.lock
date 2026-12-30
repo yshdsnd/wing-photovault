@@ -1339,6 +1339,7 @@ dependencies = [
  "hex",
  "interprocess",
  "kamadak-exif",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

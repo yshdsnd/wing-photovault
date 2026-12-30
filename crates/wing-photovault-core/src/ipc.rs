@@ -931,24 +931,89 @@ impl IpcStream {
         Ok(Self { inner: stream })
     }
 
-    /// Connect to a Unix Domain Socket, retrying transient `WouldBlock` up to `timeout`.
+    /// Connect to a Unix Domain Socket using a non-blocking socket created before `connect()`
+    /// so both listen-backlog saturation (`EAGAIN`/`EWOULDBLOCK`) and pending handshakes
+    /// (`EINPROGRESS`) are strictly bounded by `timeout`.
     pub fn connect_with_timeout(endpoint: &IpcEndpoint, timeout: Duration) -> io::Result<Self> {
+        use rustix::event::{poll, Nsecs, PollFd, PollFlags, Secs, Timespec};
+        use rustix::io::Errno;
+        use rustix::net::sockopt::socket_error;
+        use rustix::net::{
+            connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
+        };
+
+        let fd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(io::Error::from)?;
+        let addr = SocketAddrUnix::new(endpoint.socket_path())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let deadline = Instant::now() + timeout;
+
         loop {
-            match std::os::unix::net::UnixStream::connect(endpoint.socket_path()) {
-                Ok(stream) => return Ok(Self { inner: stream }),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            match connect(&fd, &addr) {
+                Ok(()) => break,
+                Err(Errno::INTR) => {
                     if Instant::now() >= deadline {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "timed out connecting to IPC endpoint",
                         ));
                     }
-                    thread::sleep(IO_POLL_INTERVAL);
                 }
-                Err(e) => return Err(e),
+                Err(Errno::AGAIN) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out connecting to IPC endpoint (backlog full)",
+                        ));
+                    }
+                    let remain = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(IO_POLL_INTERVAL.min(remain));
+                }
+                Err(Errno::INPROGRESS) => {
+                    loop {
+                        let remain = deadline.saturating_duration_since(Instant::now());
+                        if remain.is_zero() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out connecting to IPC endpoint",
+                            ));
+                        }
+                        let ts = Timespec {
+                            tv_sec: Secs::try_from(remain.as_secs()).unwrap_or(Secs::MAX),
+                            tv_nsec: remain.subsec_nanos() as Nsecs,
+                        };
+                        let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+                        match poll(&mut fds, Some(&ts)) {
+                            Ok(0) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "timed out connecting to IPC endpoint",
+                                ));
+                            }
+                            Ok(_) => {
+                                match socket_error(&fd).map_err(io::Error::from)? {
+                                    Ok(()) => break,
+                                    Err(err) => return Err(io::Error::from(err)),
+                                }
+                            }
+                            Err(Errno::INTR) => continue,
+                            Err(err) => return Err(io::Error::from(err)),
+                        }
+                    }
+                    break;
+                }
+                Err(err) => return Err(io::Error::from(err)),
             }
         }
+
+        let stream = std::os::unix::net::UnixStream::from(fd);
+        stream.set_nonblocking(false)?;
+        Ok(Self { inner: stream })
     }
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {

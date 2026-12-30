@@ -459,6 +459,20 @@ fn background_submit_returns_within_timeout_when_daemon_accept_is_stalled() {
     let _occupied = IpcStream::connect_with_timeout(&endpoint, Duration::from_secs(1))
         .expect("occupy pending pipe instance");
 
+    // On Unix, saturate the bound listener's accept backlog so subsequent connects hit
+    // EAGAIN/EWOULDBLOCK or ECONNREFUSED instead of slipping into the backlog unblocked.
+    #[cfg(unix)]
+    let _occupied = {
+        let mut conns = Vec::new();
+        for _ in 0..512 {
+            match IpcStream::connect_with_timeout(&endpoint, Duration::from_millis(20)) {
+                Ok(stream) => conns.push(stream),
+                Err(_) => break,
+            }
+        }
+        conns
+    };
+
     let start = Instant::now();
     let submit = vault.run_json(&["scan", "ssd_hot", "-b"]);
     let elapsed = start.elapsed();

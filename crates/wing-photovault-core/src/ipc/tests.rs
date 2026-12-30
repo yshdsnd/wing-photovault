@@ -356,3 +356,70 @@ fn wait_for_peer_close_disconnects_unread_peer_within_deadline_and_returns_fast_
         "wait_for_peer_close waited too long after normal peer close: {elapsed_ok:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_connect_with_timeout_bounds_full_backlog_connect() {
+    use rustix::net::{
+        bind, listen, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("backlog.sock");
+    let server_fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .expect("create unix server socket");
+    let addr = SocketAddrUnix::new(&sock_path).expect("unix addr");
+    bind(&server_fd, &addr).expect("bind unix socket");
+    listen(&server_fd, 1).expect("listen with backlog=1");
+
+    let ep = IpcEndpoint {
+        tag: "backlog".to_string(),
+        socket_path: sock_path,
+        display: "backlog".to_string(),
+    };
+
+    // Saturate the backlog=1 queue using non-blocking connect_with_timeout.
+    let mut held = Vec::new();
+    let mut hit_err = None;
+    for _ in 0..32 {
+        match IpcStream::connect_with_timeout(&ep, Duration::from_millis(80)) {
+            Ok(stream) => held.push(stream),
+            Err(err) => {
+                hit_err = Some(err);
+                break;
+            }
+        }
+    }
+    let first_err = hit_err.expect("expected backlog saturation error within 32 connections");
+    assert!(
+        matches!(
+            first_err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused | io::ErrorKind::WouldBlock
+        ),
+        "unexpected backlog saturation error: {first_err}"
+    );
+
+    // An additional connect against the full backlog must return within the timeout bound.
+    let start = Instant::now();
+    let err = IpcStream::connect_with_timeout(&ep, Duration::from_millis(120))
+        .err()
+        .expect("connect against full backlog must fail");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "connect_with_timeout blocked on full backlog: {elapsed:?}"
+    );
+    assert!(
+        matches!(
+            err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused | io::ErrorKind::WouldBlock
+        ),
+        "unexpected full-backlog error: {err}"
+    );
+    drop(held);
+}
