@@ -12,6 +12,7 @@ pub(crate) mod verify;
 pub(crate) mod journal;
 pub(crate) mod jobs;
 pub(crate) mod daemon;
+pub(crate) mod background;
 pub(crate) mod conflict;
 pub(crate) mod move_cmd;
 pub(crate) mod import;

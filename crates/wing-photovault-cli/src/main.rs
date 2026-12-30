@@ -92,6 +92,9 @@ fn run_main() -> Result<()> {
     ui::init(cli.format, cli.no_color, cli.no_pager);
     init_logging(cli.verbose, cli.quiet);
     let config_path = resolve_default_config_path(cli.config.as_deref());
+    if commands::background::maybe_submit_background(&config_path, &cli, &raw_args, boot.lang)? {
+        return Ok(());
+    }
 
     match cli.command {
         Commands::Setup => ux::cmd_setup(&config_path),
@@ -509,6 +512,10 @@ fn extract_worker_argv(raw_args: &[String]) -> Vec<String> {
         "--mini-ui-protocol",
     ];
     const BOOL_FLAGS: &[&str] = &[
+        "--background",
+        "-b",
+        "--foreground",
+        "-f",
         "--help-expert",
         "--verbose",
         "--quiet",
