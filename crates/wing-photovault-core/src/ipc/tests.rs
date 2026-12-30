@@ -252,8 +252,8 @@ fn write_json_line_with_timeout_does_not_block_for_unread_peer_and_times_out_whe
     client_a.join().expect("client A panicked");
 
     // Part B: keep writing ~32 KiB payloads to an unread peer until the kernel buffer fills
-    // and verify TimedOut is returned within a bounded duration.
-    let _client_b = IpcStream::connect(&endpoint).expect("connect client B");
+    // and verify TimedOut is returned within a bounded duration and closes promptly on drop.
+    let mut client_b = IpcStream::connect(&endpoint).expect("connect client B");
     let mut server_b = listener.accept().expect("accept client B");
     let payload = DaemonResponse::err("z".repeat(32_000));
     let mut timed_out = false;
@@ -281,5 +281,78 @@ fn write_json_line_with_timeout_does_not_block_for_unread_peer_and_times_out_whe
     assert!(
         timed_out,
         "expected write_json_line_with_timeout to return TimedOut once buffer filled"
+    );
+    drop(server_b);
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        client_b.write_all(b"probe\n").is_err(),
+        "timed-out server stream must close promptly instead of lingering"
+    );
+}
+
+#[test]
+fn wait_for_peer_close_disconnects_unread_peer_within_deadline_and_returns_fast_on_close() {
+    let unique_catalog = format!(
+        "wingpv-ipc-close-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let endpoint = IpcEndpoint::for_catalog_path(&unique_catalog);
+    let listener = IpcListener::bind(&endpoint).expect("bind local IPC endpoint");
+
+    // 1. Unread peer: wait_for_peer_close must time out cleanly and dropping server must
+    // close the OS handle immediately (never lingering in background flush pool).
+    let mut unread_client = IpcStream::connect(&endpoint).expect("connect unread client");
+    let mut server_unread = listener.accept().expect("accept unread client");
+    write_json_line_with_timeout(
+        &mut server_unread,
+        &DaemonResponse::ok_empty(),
+        Duration::from_millis(100),
+    )
+    .expect("write response to unread client");
+
+    let start_unread = Instant::now();
+    wait_for_peer_close(&mut server_unread, Duration::from_millis(250));
+    drop(server_unread);
+    let elapsed_unread = start_unread.elapsed();
+    assert!(
+        elapsed_unread < Duration::from_millis(600),
+        "wait_for_peer_close + drop exceeded deadline: {elapsed_unread:?}"
+    );
+
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        unread_client.write_all(b"probe\n").is_err(),
+        "unread peer must observe disconnect promptly after wait_for_peer_close + drop"
+    );
+
+    // 2. Normal peer: reads response and closes immediately; server must return quickly
+    // without waiting for the full timeout while delivering the complete response.
+    let ep_ok = endpoint.clone();
+    let ok_client = thread::spawn(move || {
+        let stream = IpcStream::connect(&ep_ok).expect("connect normal client");
+        let mut reader = BufReader::new(stream);
+        let line = read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES)
+            .expect("read normal response")
+            .expect("normal response non-eof");
+        let resp: DaemonResponse = serde_json::from_str(&line).expect("parse normal response");
+        assert!(resp.ok);
+    });
+
+    let mut server_ok = listener.accept().expect("accept normal client");
+    write_json_line_with_timeout(
+        &mut server_ok,
+        &DaemonResponse::ok_empty(),
+        Duration::from_millis(100),
+    )
+    .expect("write response to normal client");
+    let start_ok = Instant::now();
+    wait_for_peer_close(&mut server_ok, Duration::from_millis(500));
+    let elapsed_ok = start_ok.elapsed();
+    drop(server_ok);
+    ok_client.join().expect("normal client panicked");
+    assert!(
+        elapsed_ok < Duration::from_millis(250),
+        "wait_for_peer_close waited too long after normal peer close: {elapsed_ok:?}"
     );
 }

@@ -123,7 +123,10 @@ fn run_subscriber_loop(
                     break;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                stream.assume_flushed();
+                break;
+            }
         }
     }
 }
@@ -311,6 +314,7 @@ fn handle_ipc_connection(
                 &DaemonResponse::err(err.to_string()),
                 IPC_WRITE_TIMEOUT,
             );
+            stream.assume_flushed();
             return;
         }
     };
@@ -322,6 +326,7 @@ fn handle_ipc_connection(
                 &DaemonResponse::err(format!("invalid IPC request: {err}")),
                 IPC_WRITE_TIMEOUT,
             );
+            wait_for_peer_close(&mut stream, IPC_PEER_CLOSE_TIMEOUT);
             return;
         }
     };
@@ -374,6 +379,7 @@ fn handle_ipc_connection(
                         &DaemonResponse::err(msg),
                         IPC_WRITE_TIMEOUT,
                     );
+                    wait_for_peer_close(&mut stream, IPC_PEER_CLOSE_TIMEOUT);
                     return;
                 }
             };

@@ -580,6 +580,7 @@ pub fn write_json_line_with_timeout<T: Serialize>(
         match stream.write(&line[written..]) {
             Ok(0) => {
                 if Instant::now() >= deadline {
+                    stream.assume_flushed();
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "timed out writing IPC message",
@@ -592,6 +593,7 @@ pub fn write_json_line_with_timeout<T: Serialize>(
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
+                    stream.assume_flushed();
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "timed out writing IPC message",
@@ -600,7 +602,10 @@ pub fn write_json_line_with_timeout<T: Serialize>(
                 thread::sleep(IO_POLL_INTERVAL);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                stream.assume_flushed();
+                return Err(e);
+            }
         }
     }
     Ok(())
@@ -626,12 +631,25 @@ pub fn wait_for_peer_close(stream: &mut IpcStream, timeout: Duration) {
     }
 }
 
-/// Windows variant: `output_buffer_size_hint = MAX_IPC_LINE_BYTES` ensures the entire response
-/// fits in the kernel pipe buffer; `interprocess`'s `downgrade_eof` maps `ERROR_NO_DATA` to
-/// `Ok(0)`, so non-blocking `read` cannot reliably distinguish an idle client from close without
-/// calling blocking `FlushFileBuffers`.
+/// Windows variant: poll peer liveness via 0-byte writes up to `timeout`, then call
+/// `assume_flushed()` so dropping the stream closes the handle immediately instead of leaking it
+/// into `interprocess`'s blocking `linger_pool` when a peer stops reading.
 #[cfg(windows)]
-pub fn wait_for_peer_close(_stream: &mut IpcStream, _timeout: Duration) {}
+pub fn wait_for_peer_close(stream: &mut IpcStream, timeout: Duration) {
+    let _ = stream.set_nonblocking(true);
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match stream.write(&[]) {
+            Ok(_) => thread::sleep(IO_POLL_INTERVAL),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(IO_POLL_INTERVAL);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    stream.assume_flushed();
+}
 
 #[cfg(unix)]
 fn current_effective_uid(dir: &std::path::Path) -> io::Result<u32> {
@@ -903,6 +921,17 @@ impl IpcStream {
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.set_nonblocking(nonblocking)
+    }
+}
+
+impl IpcStream {
+    /// Mark buffered output as flushed so dropping this stream closes the underlying OS handle
+    /// immediately (on Windows, bypassing `interprocess`'s background `linger_pool`).
+    pub fn assume_flushed(&self) {
+        #[cfg(windows)]
+        {
+            self.inner.assume_flushed();
+        }
     }
 }
 
