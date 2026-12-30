@@ -42,12 +42,16 @@ fn subscriber_hub_emits_snapshot_upsert_remove_and_shutdown_in_order() {
         idle: true,
     };
     let mut hub = SubscriberHub::new(status.clone());
-    let (init_evt, rx) = hub.subscribe().expect("subscribe");
+    let (sub_id, init_chunks, rx) = hub.subscribe().expect("subscribe");
+    assert_eq!(init_chunks.len(), 1);
     assert_eq!(
-        init_evt,
+        init_chunks[0],
         DaemonEvent::Snapshot {
             protocol_version: IPC_PROTOCOL_VERSION,
             seq: 0,
+            chunk_index: 0,
+            chunk_count: 1,
+            done: true,
             jobs: vec![],
         }
     );
@@ -82,10 +86,6 @@ fn subscriber_hub_emits_snapshot_upsert_remove_and_shutdown_in_order() {
         DaemonEvent::Remove { seq: 3, job_id } if job_id == "j1"
     ));
 
-    hub.broadcast_shutdown();
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        DaemonEvent::Shutdown { seq: 4 }
-    ));
+    hub.unsubscribe(sub_id);
     assert_eq!(hub.subscriber_count(), 0);
 }

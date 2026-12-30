@@ -2,6 +2,30 @@ use super::*;
 use std::io::Cursor;
 use std::thread;
 
+fn make_summary(id: &str, msg: &str) -> DaemonJobSummary {
+    DaemonJobSummary {
+        job_id: id.to_string(),
+        op_type: "scan".to_string(),
+        state: "completed".to_string(),
+        pause_reason: None,
+        priority: "normal".to_string(),
+        phase: Some("scanning:ssd_hot".to_string()),
+        progress_done: 10,
+        progress_total: Some(10),
+        progress_unit: Some("files".to_string()),
+        bytes_done: 1024,
+        bytes_total: Some(1024),
+        rate_bps: Some(512),
+        eta_secs: Some(0),
+        message: Some(msg.to_string()),
+        error_code: None,
+        created_at: 100,
+        updated_at: 200,
+        started_at: Some(110),
+        finished_at: Some(200),
+    }
+}
+
 #[test]
 fn ipc_endpoint_is_deterministic_and_distinct_per_catalog() {
     let a1 = IpcEndpoint::for_catalog_path(r"C:\vault-a\wing-photovault.db");
@@ -29,7 +53,74 @@ fn bounded_line_reader_enforces_max_size_and_utf8() {
 }
 
 #[test]
-fn local_ipc_listener_and_client_roundtrip_status_request() {
+fn compact_chunk_and_bounded_snapshot_fit_within_frame_limit() {
+    // 1. Single huge summary (100 KiB message, incl. multi-byte UTF-8) compacts cleanly.
+    let huge_msg = "あ".repeat(40_000);
+    let compact = make_summary("huge", &huge_msg).compact_for_ipc();
+    assert!(compact.message.as_deref().unwrap().len() <= MAX_MESSAGE_BYTES);
+    assert!(compact.message.as_deref().unwrap().ends_with("..."));
+
+    // 2. 100 jobs each with 400-byte message stay within MAX_IPC_LINE_BYTES across chunked events.
+    let msg_400 = "x".repeat(400);
+    let jobs: Vec<DaemonJobSummary> = (0..100)
+        .map(|i| make_summary(&format!("job-{i:03}"), &msg_400))
+        .collect();
+    let chunks = chunk_snapshot_events(42, &jobs, MAX_IPC_LINE_BYTES);
+    assert!(!chunks.is_empty());
+    let mut total_seen = 0usize;
+    for (idx, evt) in chunks.iter().enumerate() {
+        let encoded = serde_json::to_vec(evt).unwrap();
+        assert!(
+            encoded.len() < MAX_IPC_LINE_BYTES,
+            "chunk {idx} exceeded max line size: {}",
+            encoded.len() + 1
+        );
+        match evt {
+            DaemonEvent::Snapshot {
+                seq,
+                chunk_index,
+                chunk_count,
+                done,
+                jobs,
+                ..
+            } => {
+                assert_eq!(*seq, 42);
+                assert_eq!(*chunk_index, idx);
+                assert_eq!(*chunk_count, chunks.len());
+                assert_eq!(*done, idx + 1 == chunks.len());
+                total_seen += jobs.len();
+            }
+            other => panic!("expected Snapshot event, got {other:?}"),
+        }
+    }
+    assert_eq!(total_seen, 100);
+
+    // 3. Single-frame Snapshot RPC packs within limit and reports truncation explicitly.
+    let bounded_resp = DaemonResponse::ok_snapshot_bounded(42, &jobs, 4096);
+    let encoded_resp = serde_json::to_vec(&bounded_resp).unwrap();
+    assert!(encoded_resp.len() < 4096);
+    assert!(bounded_resp.truncated);
+    assert_eq!(bounded_resp.total_jobs, Some(100));
+    assert!(bounded_resp.jobs.as_ref().unwrap().len() < 100);
+
+    // 4. Empty snapshot emits a single done=true chunk.
+    let empty_chunks = chunk_snapshot_events(7, &[], MAX_IPC_LINE_BYTES);
+    assert_eq!(empty_chunks.len(), 1);
+    assert!(matches!(
+        &empty_chunks[0],
+        DaemonEvent::Snapshot {
+            seq: 7,
+            chunk_index: 0,
+            chunk_count: 1,
+            done: true,
+            jobs,
+            ..
+        } if jobs.is_empty()
+    ));
+}
+
+#[test]
+fn local_ipc_listener_and_client_roundtrip_and_timeout() {
     let unique_catalog = format!(
         "wingpv-ipc-test-{}-{}",
         std::process::id(),
@@ -40,11 +131,15 @@ fn local_ipc_listener_and_client_roundtrip_status_request() {
     let expected_endpoint = endpoint.display().to_string();
 
     let server = thread::spawn(move || {
+        // First connection: normal Status request.
         let mut stream = listener.accept().expect("accept client");
-        let mut reader = BufReader::new(&mut stream);
-        let line = read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES)
-            .expect("read request")
-            .expect("non-eof");
+        let line = read_bounded_line_with_timeout(
+            &mut stream,
+            MAX_IPC_LINE_BYTES,
+            Duration::from_secs(2),
+        )
+        .expect("read request")
+        .expect("non-eof");
         let req: DaemonRequest = serde_json::from_str(&line).expect("parse request");
         assert_eq!(req, DaemonRequest::Status);
 
@@ -63,7 +158,18 @@ fn local_ipc_listener_and_client_roundtrip_status_request() {
             subscribers: 0,
             idle: true,
         });
-        write_json_line(reader.get_mut(), &resp).expect("write response");
+        write_json_line_with_timeout(&mut stream, &resp, Duration::from_secs(2))
+            .expect("write response");
+
+        // Second connection: silent client must time out cleanly.
+        let mut stalled = listener.accept().expect("accept stalled client");
+        let err = read_bounded_line_with_timeout(
+            &mut stalled,
+            MAX_IPC_LINE_BYTES,
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     });
 
     let mut client = IpcStream::connect(&endpoint).expect("connect to local IPC endpoint");
@@ -79,5 +185,27 @@ fn local_ipc_listener_and_client_roundtrip_status_request() {
     assert_eq!(st.pid, std::process::id());
     assert!(st.idle);
 
+    let _silent_client = IpcStream::connect(&endpoint).expect("connect silent client");
     server.join().expect("server thread panicked");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_bind_refuses_and_preserves_existing_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_dir = dir.path().join("wingpv-ipc-test");
+    std::fs::create_dir(&app_dir).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&app_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = app_dir.join("wingpv-daemon-regular.sock");
+    std::fs::write(&sock_path, b"do-not-delete").unwrap();
+
+    let ep = IpcEndpoint {
+        tag: "regular".to_string(),
+        socket_path: sock_path.clone(),
+        display: sock_path.to_string_lossy().into_owned(),
+    };
+    let err = IpcListener::bind(&ep).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&sock_path).unwrap(), b"do-not-delete");
 }

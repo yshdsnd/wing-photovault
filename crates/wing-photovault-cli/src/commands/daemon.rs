@@ -4,15 +4,19 @@
 //!
 //! - Enforces single-instance execution per catalog DB via `SafetyLockDir::try_acquire`
 //!   (`LockRequest::new().with_daemon()`).
-//! - Reuses `JobDispatcher` for priority/concurrency/device/io_group scheduling and worker launch.
+//! - Reuses `JobDispatcher` for priority/concurrency/device/io_group scheduling and worker launch,
+//!   halting all new dispatches/requeues/preemptions immediately once `shutdown` is requested.
 //! - Uses low-load `Condvar::wait_timeout` idling (no busy-spin) with immediate `Wake` signaling.
-//! - Serves snapshot + live delta events over Local IPC (`wing_photovault_core::ipc`) with no TCP
-//!   network listeners and current-user-only ACLs.
+//! - Serves chunked snapshots + live delta events + heartbeats over Local IPC
+//!   (`wing_photovault_core::ipc`) with no TCP network listeners and current-user-only ACLs.
+//! - Caps total concurrent IPC connections and applies non-blocking read/write deadlines so
+//!   stalled or disconnected clients cannot exhaust threads or subscriber slots.
+//! - Keeps daemon report memory O(1) by clearing per-tick job ID lists while preserving counters.
 
 use std::collections::BTreeMap;
 use std::io::BufReader;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,12 +26,13 @@ use serde::Serialize;
 use tracing::warn;
 use wing_photovault_core::config::Config;
 use wing_photovault_core::ipc::{
-    read_bounded_line, write_json_line, DaemonEvent, DaemonJobSummary, DaemonRequest,
+    chunk_snapshot_events, read_bounded_line, read_bounded_line_with_timeout, wait_for_peer_close,
+    write_json_line, write_json_line_with_timeout, DaemonEvent, DaemonJobSummary, DaemonRequest,
     DaemonResponse, DaemonStatus, IpcEndpoint, IpcListener, IpcStream, IPC_PROTOCOL_VERSION,
     MAX_IPC_LINE_BYTES,
 };
 use wing_photovault_core::safety_lock::{LockRequest, SafetyLockDir};
-use wing_photovault_db::{JobFilter, JobRecord, JobsDatabase};
+use wing_photovault_db::JobsDatabase;
 
 use crate::cli::{DaemonArgs, DaemonSubcommand, OutputFormat};
 use crate::commands::jobs::{
@@ -35,15 +40,42 @@ use crate::commands::jobs::{
 };
 use crate::common::print_json;
 
+const MAX_IPC_CONNECTIONS: usize = 64;
 const MAX_IPC_SUBSCRIBERS: usize = 32;
 const SUBSCRIBER_CHANNEL_CAPACITY: usize = 64;
 const SNAPSHOT_LIMIT: usize = 100;
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const SUBSCRIBER_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SubscriberGuard {
+    hub: Arc<Mutex<SubscriberHub>>,
+    sub_id: u64,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        self.hub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unsubscribe(self.sub_id);
+    }
+}
 
 struct SubscriberHub {
     status: DaemonStatus,
     seq: u64,
+    next_sub_id: u64,
     snapshot: BTreeMap<String, DaemonJobSummary>,
-    subscribers: Vec<mpsc::SyncSender<DaemonEvent>>,
+    subscribers: Vec<(u64, mpsc::SyncSender<DaemonEvent>)>,
 }
 
 impl SubscriberHub {
@@ -51,6 +83,7 @@ impl SubscriberHub {
         Self {
             status,
             seq: 0,
+            next_sub_id: 1,
             snapshot: BTreeMap::new(),
             subscribers: Vec::new(),
         }
@@ -62,6 +95,10 @@ impl SubscriberHub {
         st
     }
 
+    fn current_seq(&self) -> u64 {
+        self.seq
+    }
+
     fn snapshot_vec(&self) -> (u64, Vec<DaemonJobSummary>) {
         (self.seq, self.snapshot.values().cloned().collect())
     }
@@ -70,19 +107,25 @@ impl SubscriberHub {
         self.subscribers.len()
     }
 
-    fn subscribe(&mut self) -> Result<(DaemonEvent, mpsc::Receiver<DaemonEvent>), &'static str> {
+    fn subscribe(
+        &mut self,
+    ) -> Result<(u64, Vec<DaemonEvent>, mpsc::Receiver<DaemonEvent>), &'static str> {
         if self.subscribers.len() >= MAX_IPC_SUBSCRIBERS {
             return Err("maximum IPC subscriber limit reached");
         }
+        let sub_id = self.next_sub_id;
+        self.next_sub_id = self.next_sub_id.wrapping_add(1).max(1);
         let (tx, rx) = mpsc::sync_channel(SUBSCRIBER_CHANNEL_CAPACITY);
-        let initial = DaemonEvent::Snapshot {
-            protocol_version: IPC_PROTOCOL_VERSION,
-            seq: self.seq,
-            jobs: self.snapshot.values().cloned().collect(),
-        };
-        self.subscribers.push(tx);
+        let jobs: Vec<DaemonJobSummary> = self.snapshot.values().cloned().collect();
+        let initial_chunks = chunk_snapshot_events(self.seq, &jobs, MAX_IPC_LINE_BYTES);
+        self.subscribers.push((sub_id, tx));
         self.status.subscribers = self.subscribers.len();
-        Ok((initial, rx))
+        Ok((sub_id, initial_chunks, rx))
+    }
+
+    fn unsubscribe(&mut self, sub_id: u64) {
+        self.subscribers.retain(|(id, _)| *id != sub_id);
+        self.status.subscribers = self.subscribers.len();
     }
 
     fn apply_snapshot(
@@ -92,11 +135,12 @@ impl SubscriberHub {
     ) {
         let mut events: Vec<DaemonEvent> = Vec::new();
         for (jid, job) in &next_jobs {
-            if self.snapshot.get(jid) != Some(job) {
+            let compact = job.clone().compact_for_ipc();
+            if self.snapshot.get(jid) != Some(&compact) {
                 self.seq = self.seq.saturating_add(1);
                 events.push(DaemonEvent::Upsert {
                     seq: self.seq,
-                    job: Box::new(job.clone()),
+                    job: Box::new(compact),
                 });
             }
         }
@@ -127,7 +171,7 @@ impl SubscriberHub {
         if events.is_empty() || self.subscribers.is_empty() {
             return;
         }
-        self.subscribers.retain(|tx| {
+        self.subscribers.retain(|(_, tx)| {
             for evt in events {
                 if tx.try_send(evt.clone()).is_err() {
                     return false;
@@ -138,45 +182,15 @@ impl SubscriberHub {
     }
 }
 
-fn job_to_summary(job: &JobRecord) -> DaemonJobSummary {
-    DaemonJobSummary {
-        job_id: job.job_id.clone(),
-        op_type: job.op_type.clone(),
-        state: job.state.as_str().to_string(),
-        pause_reason: job.pause_reason.map(|r| r.as_str().to_string()),
-        priority: job.priority.as_str().to_string(),
-        phase: job.phase.clone(),
-        progress_done: job.progress_done,
-        progress_total: job.progress_total,
-        progress_unit: job.progress_unit.clone(),
-        bytes_done: job.bytes_done,
-        bytes_total: job.bytes_total,
-        rate_bps: job.rate_bps,
-        eta_secs: job.eta_secs,
-        message: job.message.clone(),
-        error_code: job.error_code.clone(),
-        created_at: job.created_at,
-        updated_at: job.updated_at,
-        started_at: job.started_at,
-        finished_at: job.finished_at,
-    }
-}
-
 fn load_job_snapshot(
     jobs_db: &JobsDatabase,
     catalog_path: &str,
     host_id: &str,
 ) -> Result<BTreeMap<String, DaemonJobSummary>> {
-    let jobs = jobs_db.list_jobs(&JobFilter {
-        catalog_path: Some(catalog_path.to_string()),
-        states: Vec::new(),
-        limit: Some(SNAPSHOT_LIMIT),
-    })?;
+    let summaries = jobs_db.list_recent_job_summaries(catalog_path, host_id, SNAPSHOT_LIMIT)?;
     let mut map = BTreeMap::new();
-    for job in jobs {
-        if job.host_id == host_id {
-            map.insert(job.job_id.clone(), job_to_summary(&job));
-        }
+    for job in summaries {
+        map.insert(job.job_id.clone(), job);
     }
     Ok(map)
 }
@@ -206,26 +220,34 @@ fn wait_for_wake_or_timeout(
 }
 
 fn handle_ipc_connection(
-    stream: IpcStream,
+    mut stream: IpcStream,
     hub: Arc<Mutex<SubscriberHub>>,
     shutdown: Arc<AtomicBool>,
     wake: Arc<(Mutex<u64>, Condvar)>,
 ) {
-    let mut reader = BufReader::new(stream);
-    let line = match read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES) {
+    let line = match read_bounded_line_with_timeout(
+        &mut stream,
+        MAX_IPC_LINE_BYTES,
+        IPC_READ_TIMEOUT,
+    ) {
         Ok(Some(l)) => l,
         Ok(None) => return,
         Err(err) => {
-            let _ = write_json_line(reader.get_mut(), &DaemonResponse::err(err.to_string()));
+            let _ = write_json_line_with_timeout(
+                &mut stream,
+                &DaemonResponse::err(err.to_string()),
+                IPC_WRITE_TIMEOUT,
+            );
             return;
         }
     };
     let req: DaemonRequest = match serde_json::from_str(&line) {
         Ok(r) => r,
         Err(err) => {
-            let _ = write_json_line(
-                reader.get_mut(),
+            let _ = write_json_line_with_timeout(
+                &mut stream,
                 &DaemonResponse::err(format!("invalid IPC request: {err}")),
+                IPC_WRITE_TIMEOUT,
             );
             return;
         }
@@ -234,41 +256,89 @@ fn handle_ipc_connection(
     match req {
         DaemonRequest::Status => {
             let status = hub.lock().unwrap_or_else(|e| e.into_inner()).current_status();
-            let _ = write_json_line(reader.get_mut(), &DaemonResponse::ok_status(status));
+            let _ = write_json_line_with_timeout(
+                &mut stream,
+                &DaemonResponse::ok_status(status),
+                IPC_WRITE_TIMEOUT,
+            );
+            wait_for_peer_close(&mut stream, IPC_WRITE_TIMEOUT);
         }
         DaemonRequest::Snapshot => {
             let (seq, jobs) = hub.lock().unwrap_or_else(|e| e.into_inner()).snapshot_vec();
-            let _ = write_json_line(reader.get_mut(), &DaemonResponse::ok_snapshot(seq, jobs));
+            let resp = DaemonResponse::ok_snapshot_bounded(seq, &jobs, MAX_IPC_LINE_BYTES);
+            let _ = write_json_line_with_timeout(&mut stream, &resp, IPC_WRITE_TIMEOUT);
+            wait_for_peer_close(&mut stream, IPC_WRITE_TIMEOUT);
         }
         DaemonRequest::Wake => {
             notify_wake(&wake);
-            let _ = write_json_line(reader.get_mut(), &DaemonResponse::ok_empty());
+            let _ = write_json_line_with_timeout(
+                &mut stream,
+                &DaemonResponse::ok_empty(),
+                IPC_WRITE_TIMEOUT,
+            );
+            wait_for_peer_close(&mut stream, IPC_WRITE_TIMEOUT);
         }
         DaemonRequest::Shutdown => {
             shutdown.store(true, Ordering::Release);
             notify_wake(&wake);
-            let _ = write_json_line(reader.get_mut(), &DaemonResponse::ok_empty());
+            let _ = write_json_line_with_timeout(
+                &mut stream,
+                &DaemonResponse::ok_empty(),
+                IPC_WRITE_TIMEOUT,
+            );
+            wait_for_peer_close(&mut stream, IPC_WRITE_TIMEOUT);
         }
         DaemonRequest::Subscribe => {
             let sub_res = hub.lock().unwrap_or_else(|e| e.into_inner()).subscribe();
-            let (initial, rx) = match sub_res {
-                Ok(pair) => pair,
+            let (sub_id, initial_chunks, rx) = match sub_res {
+                Ok(triple) => triple,
                 Err(msg) => {
-                    let _ = write_json_line(reader.get_mut(), &DaemonResponse::err(msg));
+                    let _ = write_json_line_with_timeout(
+                        &mut stream,
+                        &DaemonResponse::err(msg),
+                        IPC_WRITE_TIMEOUT,
+                    );
                     return;
                 }
             };
-            let writer = reader.get_mut();
-            if write_json_line(writer, &initial).is_err() {
-                return;
-            }
-            while let Ok(evt) = rx.recv() {
-                let is_shutdown = matches!(evt, DaemonEvent::Shutdown { .. });
-                if write_json_line(writer, &evt).is_err() {
-                    break;
+            // Always release the subscriber slot on any exit path (including initial write error).
+            let _sub_guard = SubscriberGuard {
+                hub: Arc::clone(&hub),
+                sub_id,
+            };
+
+            for chunk in &initial_chunks {
+                if write_json_line_with_timeout(&mut stream, chunk, IPC_WRITE_TIMEOUT).is_err() {
+                    return;
                 }
-                if is_shutdown {
-                    break;
+            }
+
+            loop {
+                match rx.recv_timeout(SUBSCRIBER_HEARTBEAT_INTERVAL) {
+                    Ok(evt) => {
+                        let is_shutdown = matches!(evt, DaemonEvent::Shutdown { .. });
+                        if write_json_line_with_timeout(&mut stream, &evt, IPC_WRITE_TIMEOUT)
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if is_shutdown {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let seq = hub.lock().unwrap_or_else(|e| e.into_inner()).current_seq();
+                        let hb = DaemonEvent::Heartbeat { seq };
+                        if write_json_line_with_timeout(&mut stream, &hb, IPC_WRITE_TIMEOUT)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         }
@@ -393,6 +463,7 @@ fn cmd_daemon_run(
     let hub = Arc::new(Mutex::new(SubscriberHub::new(initial_status)));
     let shutdown = Arc::new(AtomicBool::new(false));
     let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     // Populate initial snapshot before accepting IPC subscribers.
     if let Ok(initial_jobs) = load_job_snapshot(&jobs_db, &catalog_path, &cfg.host.id) {
@@ -403,21 +474,36 @@ fn cmd_daemon_run(
     let accept_hub = Arc::clone(&hub);
     let accept_shutdown = Arc::clone(&shutdown);
     let accept_wake = Arc::clone(&wake);
+    let accept_conns = Arc::clone(&active_conns);
     let accept_thread = thread::Builder::new()
         .name("wingpv-daemon-ipc".to_string())
         .spawn(move || {
             while !accept_shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok(stream) => {
+                    Ok(mut stream) => {
                         if accept_shutdown.load(Ordering::Acquire) {
                             break;
                         }
+                        let prev = accept_conns.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_IPC_CONNECTIONS {
+                            accept_conns.fetch_sub(1, Ordering::AcqRel);
+                            let _ = write_json_line_with_timeout(
+                                &mut stream,
+                                &DaemonResponse::err("maximum IPC connection limit reached"),
+                                IPC_WRITE_TIMEOUT,
+                            );
+                            continue;
+                        }
+                        let conn_guard = ConnGuard(Arc::clone(&accept_conns));
                         let h = Arc::clone(&accept_hub);
                         let s = Arc::clone(&accept_shutdown);
                         let w = Arc::clone(&accept_wake);
                         if let Err(err) = thread::Builder::new()
                             .name("wingpv-ipc-conn".to_string())
-                            .spawn(move || handle_ipc_connection(stream, h, s, w))
+                            .spawn(move || {
+                                let _conn_guard = conn_guard;
+                                handle_ipc_connection(stream, h, s, w);
+                            })
                         {
                             warn!(error = %err, "failed to spawn IPC connection thread");
                         }
@@ -440,7 +526,12 @@ fn cmd_daemon_run(
     let mut idle_since: Option<Instant> = None;
 
     loop {
-        let summary = dispatcher.tick(&mut report)?;
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        let summary = dispatcher.tick_with_stop(&mut report, Some(&shutdown))?;
+        report.clear_job_ids();
         let in_flight = dispatcher.in_flight_count();
         let is_idle = summary.is_idle(in_flight);
 
@@ -508,6 +599,7 @@ fn cmd_daemon_run(
     let _ = IpcStream::connect(&endpoint);
     let _ = accept_thread.join();
     dispatcher.wait_all_in_flight(&mut report);
+    report.clear_job_ids();
     drop(daemon_guard);
 
     let output = DaemonRunOutput {
@@ -655,6 +747,7 @@ fn cmd_daemon_watch(cfg: &Config, format: OutputFormat) -> Result<()> {
     })?;
     write_json_line(&mut stream, &DaemonRequest::Subscribe)?;
     let mut reader = BufReader::new(stream);
+    let mut saw_shutdown = false;
     while let Some(line) = read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES)? {
         let evt: DaemonEvent = serde_json::from_str(&line)
             .with_context(|| format!("invalid daemon event JSON: {line}"))?;
@@ -663,8 +756,20 @@ fn cmd_daemon_watch(cfg: &Config, format: OutputFormat) -> Result<()> {
                 println!("{line}");
             }
             OutputFormat::Text => match &evt {
-                DaemonEvent::Snapshot { seq, jobs, .. } => {
-                    println!("snapshot seq={seq} jobs={}", jobs.len());
+                DaemonEvent::Snapshot {
+                    seq,
+                    chunk_index,
+                    chunk_count,
+                    done,
+                    jobs,
+                    ..
+                } => {
+                    println!(
+                        "snapshot seq={seq} chunk={}/{} done={done} jobs={}",
+                        chunk_index + 1,
+                        chunk_count,
+                        jobs.len()
+                    );
                 }
                 DaemonEvent::Upsert { seq, job } => {
                     println!(
@@ -675,14 +780,19 @@ fn cmd_daemon_watch(cfg: &Config, format: OutputFormat) -> Result<()> {
                 DaemonEvent::Remove { seq, job_id } => {
                     println!("remove seq={seq} job_id={job_id}");
                 }
+                DaemonEvent::Heartbeat { .. } => {}
                 DaemonEvent::Shutdown { seq } => {
                     println!("shutdown seq={seq}");
                 }
             },
         }
         if matches!(evt, DaemonEvent::Shutdown { .. }) {
+            saw_shutdown = true;
             break;
         }
+    }
+    if !saw_shutdown {
+        anyhow::bail!("daemon event stream closed unexpectedly before shutdown");
     }
     Ok(())
 }

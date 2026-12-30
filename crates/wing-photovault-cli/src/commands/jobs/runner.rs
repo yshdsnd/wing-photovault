@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -120,6 +121,21 @@ pub(crate) struct JobRunReport {
     pub(crate) preempted_job_ids: Vec<String>,
     pub(crate) requeued_job_ids: Vec<String>,
     pub(crate) blocked_job_ids: Vec<String>,
+}
+
+impl JobRunReport {
+    /// Release per-tick job ID lists while keeping cumulative counters intact (O(1) memory for
+    /// long-running daemon mode).
+    pub(crate) fn clear_job_ids(&mut self) {
+        self.dispatched_job_ids.clear();
+        self.preempted_job_ids.clear();
+        self.requeued_job_ids.clear();
+        self.blocked_job_ids.clear();
+    }
+}
+
+fn is_stopping(stop_flag: Option<&AtomicBool>) -> bool {
+    stop_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
 fn to_scheduler_view(cfg: &Config, job: &JobRecord) -> ScheduledJobView {
@@ -377,6 +393,17 @@ impl<'a> JobDispatcher<'a> {
     }
 
     pub(crate) fn tick(&mut self, report: &mut JobRunReport) -> Result<TickSummary> {
+        self.tick_with_stop(report, None)
+    }
+
+    /// Execute one scheduling tick. When `stop_flag` is set (either before the tick or while
+    /// iterating), still reaps finished children and evaluates current counts, but immediately
+    /// skips all new requeues, preemptions, and worker spawns.
+    pub(crate) fn tick_with_stop(
+        &mut self,
+        report: &mut JobRunReport,
+        stop_flag: Option<&AtomicBool>,
+    ) -> Result<TickSummary> {
         report.ticks += 1;
         reap_finished_children(
             &mut self.in_flight,
@@ -479,6 +506,17 @@ impl<'a> JobDispatcher<'a> {
             }
         }
 
+        if is_stopping(stop_flag) {
+            return Ok(TickSummary {
+                active_count: active_views.len(),
+                queued_count: queued_views.len(),
+                preempted_count: paused_preempted_views.len(),
+                has_backed_off_queued,
+                requeued_this_tick: 0,
+                dispatched_this_tick: 0,
+            });
+        }
+
         let decision = evaluate_schedule(
             &self.scheduler_cfg,
             &active_views,
@@ -488,6 +526,9 @@ impl<'a> JobDispatcher<'a> {
 
         let mut requeued_this_tick = 0u64;
         for jid in &decision.requeue_preempted_job_ids {
+            if is_stopping(stop_flag) {
+                break;
+            }
             match self
                 .jobs_db
                 .requeue_preempted_job(jid, self.cfg.jobs.max_queued_jobs)
@@ -505,6 +546,9 @@ impl<'a> JobDispatcher<'a> {
         }
 
         for jid in &decision.preempt_job_ids {
+            if is_stopping(stop_flag) {
+                break;
+            }
             match self.jobs_db.request_control(
                 jid,
                 ControlRequest::Pause,
@@ -522,6 +566,9 @@ impl<'a> JobDispatcher<'a> {
 
         let mut dispatched_this_tick = 0u64;
         for jid in &decision.dispatch_job_ids {
+            if is_stopping(stop_flag) {
+                break;
+            }
             let Some(&(job, expected_no)) = job_map.get(jid.as_str()) else {
                 continue;
             };
@@ -567,6 +614,10 @@ impl<'a> JobDispatcher<'a> {
                     record_blocked(report, jid);
                 }
                 continue;
+            }
+
+            if is_stopping(stop_flag) {
+                break;
             }
 
             let mut cmd = Command::new(&self.exe_path);

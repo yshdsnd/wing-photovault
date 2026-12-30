@@ -159,6 +159,9 @@ fn daemon_ipc_subscribe_streams_snapshot_and_live_job_deltas() {
         init_evt,
         DaemonEvent::Snapshot {
             protocol_version: IPC_PROTOCOL_VERSION,
+            chunk_index: 0,
+            chunk_count: 1,
+            done: true,
             jobs,
             ..
         } if jobs.is_empty()
@@ -261,4 +264,298 @@ fn daemon_idle_exit_secs_exits_cleanly_when_idle() {
         "daemon idle-exit should exit promptly, elapsed={:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn daemon_stop_does_not_dispatch_newly_queued_job() {
+    let vault = TestVault::new("daemon-stop-no-dispatch");
+    vault.write_file("ssd_hot", "2026/2026_08_01/IMG_0001.JPG", b"stop-test");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = catalog_id_for(&vault.db_path);
+    let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+
+    let mut daemon = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--lang",
+            "en",
+            "--no-pager",
+            "--no-color",
+            "daemon",
+            "run",
+            "--interval-ms",
+            "100",
+            "--idle-interval-ms",
+            "5000",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon run");
+
+    let _ = wait_for_daemon_ready(&endpoint, Duration::from_secs(10));
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_existing(&jobs_path).expect("open jobs db");
+    let queued = jobs_db
+        .create_job(&NewJobInput {
+            catalog_path: cat_path,
+            catalog_id: Some(cat_id),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: serde_json::json!({
+                "schema_version": 1,
+                "argv": ["scan", "ssd_hot"],
+            })
+            .to_string(),
+            priority: JobPriority::Normal,
+            resume_policy: ResumePolicy::Auto,
+            resources: vec![
+                JobResourceSpec {
+                    kind: ResourceKind::Catalog,
+                    id: "catalog".to_string(),
+                    mode: LockMode::Shared,
+                },
+                JobResourceSpec {
+                    kind: ResourceKind::Storage,
+                    id: "ssd_hot".to_string(),
+                    mode: LockMode::Exclusive,
+                },
+            ],
+        })
+        .expect("create queued job");
+
+    // Stop WITHOUT Wake: daemon must exit cleanly WITHOUT dispatching `queued`.
+    let stop = vault.run_json(&["daemon", "stop", "--timeout-ms", "5000"]);
+    assert_eq!(stop["stopped"], true, "stop={stop}");
+    assert!(daemon.wait().expect("wait daemon").success());
+
+    let after = jobs_db.get_job(&queued.job_id).unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        JobState::Queued,
+        "queued job must not be dispatched during daemon stop"
+    );
+}
+
+#[test]
+fn daemon_evicts_disconnected_subscriber_while_idle() {
+    let vault = TestVault::new("daemon-evict-subscriber");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+
+    let mut daemon = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--lang",
+            "en",
+            "--no-pager",
+            "--no-color",
+            "daemon",
+            "run",
+            "--interval-ms",
+            "100",
+            "--idle-interval-ms",
+            "5000",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon run");
+
+    let _ = wait_for_daemon_ready(&endpoint, Duration::from_secs(10));
+
+    // Subscribe, read initial snapshot, then drop connection abruptly.
+    {
+        let mut sub = IpcStream::connect(&endpoint).expect("connect subscriber");
+        write_json_line(&mut sub, &DaemonRequest::Subscribe).expect("send subscribe");
+        let mut reader = BufReader::new(sub);
+        let _ = read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES)
+            .expect("read snapshot")
+            .expect("snapshot line");
+    }
+
+    // Heartbeat + SubscriberGuard must evict the closed subscriber promptly while idle.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        let st = vault.run_json(&["daemon", "status"]);
+        if st["status"]["subscribers"].as_u64() == Some(0) {
+            cleared = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(cleared, "disconnected subscriber must be evicted while idle");
+
+    let stop = vault.run_json(&["daemon", "stop", "--timeout-ms", "5000"]);
+    assert_eq!(stop["stopped"], true);
+    assert!(daemon.wait().expect("wait daemon").success());
+}
+
+#[test]
+fn daemon_snapshot_and_subscribe_handle_100_jobs_with_long_messages_within_frame_limit() {
+    let vault = TestVault::new("daemon-chunked-snapshot");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = catalog_id_for(&vault.db_path);
+    let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).expect("open jobs db");
+    let long_msg = "m".repeat(400);
+
+    // Seed 100 jobs for the current host (with 400-byte messages) + 5 newer jobs for another host.
+    for _ in 0..100 {
+        let j = jobs_db
+            .create_job(&NewJobInput {
+                catalog_path: cat_path.clone(),
+                catalog_id: Some(cat_id.clone()),
+                host_id: "e2e-test-host".to_string(),
+                op_type: "scan".to_string(),
+                op_group_id: None,
+                args_json: r#"{"schema_version":1,"argv":["scan","ssd_hot"]}"#.to_string(),
+                priority: JobPriority::Normal,
+                resume_policy: ResumePolicy::Auto,
+                resources: vec![],
+            })
+            .unwrap();
+        jobs_db
+            .transition_state(&j.job_id, JobState::Blocked, None, Some(&long_msg), Some("TEST"))
+            .unwrap();
+    }
+    for _ in 0..5 {
+        jobs_db
+            .create_job(&NewJobInput {
+                catalog_path: cat_path.clone(),
+                catalog_id: Some(cat_id.clone()),
+                host_id: "other-host".to_string(),
+                op_type: "scan".to_string(),
+                op_group_id: None,
+                args_json: r#"{"schema_version":1,"argv":["scan","ssd_hot"]}"#.to_string(),
+                priority: JobPriority::Normal,
+                resume_policy: ResumePolicy::Auto,
+                resources: vec![],
+            })
+            .unwrap();
+    }
+
+    let mut daemon = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--lang",
+            "en",
+            "--no-pager",
+            "--no-color",
+            "daemon",
+            "run",
+            "--interval-ms",
+            "100",
+            "--idle-interval-ms",
+            "2000",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon run");
+
+    let _ = wait_for_daemon_ready(&endpoint, Duration::from_secs(10));
+
+    // 1. Single-frame Snapshot RPC fits within 64 KiB and marks truncation honestly if needed.
+    let mut snap_stream = IpcStream::connect(&endpoint).expect("connect snapshot");
+    write_json_line(&mut snap_stream, &DaemonRequest::Snapshot).expect("send snapshot");
+    let mut snap_reader = BufReader::new(snap_stream);
+    let snap_line = read_bounded_line(&mut snap_reader, MAX_IPC_LINE_BYTES)
+        .expect("read snapshot resp")
+        .expect("non-eof");
+    assert!(snap_line.len() < MAX_IPC_LINE_BYTES);
+    let snap_resp: DaemonResponse = serde_json::from_str(&snap_line).expect("parse snapshot resp");
+    assert!(snap_resp.ok, "snapshot resp={snap_resp:?}");
+    let returned = snap_resp.jobs.unwrap().len();
+    assert!(returned > 0 && returned <= 100);
+    if returned < 100 {
+        assert!(snap_resp.truncated);
+        assert_eq!(snap_resp.total_jobs, Some(100));
+    }
+
+    // 2. Subscribe receives ALL 100 current-host jobs across valid <= 64 KiB snapshot chunks.
+    let mut sub_stream = IpcStream::connect(&endpoint).expect("connect subscriber");
+    write_json_line(&mut sub_stream, &DaemonRequest::Subscribe).expect("send subscribe");
+    let mut sub_reader = BufReader::new(sub_stream);
+    let mut received = 0usize;
+    let mut chunks_seen = 0usize;
+    loop {
+        let line = read_bounded_line(&mut sub_reader, MAX_IPC_LINE_BYTES)
+            .expect("read snapshot chunk")
+            .expect("non-eof");
+        assert!(line.len() < MAX_IPC_LINE_BYTES);
+        let evt: DaemonEvent = serde_json::from_str(&line).expect("parse snapshot chunk");
+        match evt {
+            DaemonEvent::Snapshot {
+                chunk_index,
+                done,
+                jobs,
+                ..
+            } => {
+                assert_eq!(chunk_index, chunks_seen);
+                chunks_seen += 1;
+                received += jobs.len();
+                if done {
+                    break;
+                }
+            }
+            other => panic!("expected Snapshot chunk, got {other:?}"),
+        }
+    }
+    assert_eq!(received, 100, "all 100 current-host jobs must be delivered");
+
+    let stop = vault.run_json(&["daemon", "stop", "--timeout-ms", "5000"]);
+    assert_eq!(stop["stopped"], true);
+    assert!(daemon.wait().expect("wait daemon").success());
+}
+
+#[test]
+fn daemon_stalled_ipc_client_does_not_block_status_or_stop() {
+    let vault = TestVault::new("daemon-stalled-client");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+
+    let mut daemon = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--lang",
+            "en",
+            "--no-pager",
+            "--no-color",
+            "daemon",
+            "run",
+            "--interval-ms",
+            "100",
+            "--idle-interval-ms",
+            "500",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon run");
+
+    let _ = wait_for_daemon_ready(&endpoint, Duration::from_secs(10));
+
+    // Open a stalled IPC client that never sends any request bytes.
+    let _stalled = IpcStream::connect(&endpoint).expect("connect stalled client");
+
+    let status = vault.run_json(&["daemon", "status"]);
+    assert_eq!(status["running"], true, "status={status}");
+
+    let stop = vault.run_json(&["daemon", "stop", "--timeout-ms", "5000"]);
+    assert_eq!(stop["stopped"], true, "stop={stop}");
+    assert!(daemon.wait().expect("wait daemon").success());
 }
