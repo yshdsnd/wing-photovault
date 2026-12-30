@@ -19,9 +19,10 @@ mod tests;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use clap::Parser;
 use serde::Serialize;
 use wing_photovault_core::config::{Config, StorageConfig, UiLang};
 use wing_photovault_core::ipc::{
@@ -102,66 +103,202 @@ pub(crate) fn resolve_execution_mode(input: ModeInputs) -> Result<ExecutionMode>
     Ok(ExecutionMode::Foreground)
 }
 
-/// Strip global CLI flags (both before and after the subcommand, stopping at `--`) while
-/// preserving all worker flags and positional arguments verbatim. Never injects `--yes`.
-pub(crate) fn build_worker_argv(raw_args: &[String]) -> Vec<String> {
-    const VALUE_FLAGS: &[&str] = &[
-        "--config",
-        "-c",
-        "--job-id",
-        "--format",
-        "--lang",
-        "--mini-ui-protocol",
-    ];
-    const BOOL_FLAGS: &[&str] = &[
-        "--background",
-        "-b",
-        "--foreground",
-        "-f",
-        "--help-expert",
-        "--verbose",
-        "--quiet",
-        "-q",
-        "--no-pager",
-        "--no-color",
-    ];
+fn push_kv_flag(argv: &mut Vec<String>, flag: &str, value: &str) {
+    argv.push(format!("{flag}={value}"));
+}
 
-    let mut out = Vec::with_capacity(raw_args.len());
-    let mut i = 0;
-    let mut after_double_dash = false;
-    while i < raw_args.len() {
-        let tok = raw_args[i].as_str();
-        if after_double_dash {
-            out.push(raw_args[i].clone());
-            i += 1;
-            continue;
-        }
-        if tok == "--" {
-            out.push(raw_args[i].clone());
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-        if BOOL_FLAGS.contains(&tok) {
-            i += 1;
-            continue;
-        }
-        if VALUE_FLAGS.contains(&tok) {
-            i += 2;
-            continue;
-        }
-        if VALUE_FLAGS
-            .iter()
-            .any(|f| tok.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))
-            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
-        {
-            i += 1;
-            continue;
-        }
-        out.push(raw_args[i].clone());
-        i += 1;
+fn push_safe_positional(argv: &mut Vec<String>, label: &str, value: &str) -> Result<()> {
+    if value.starts_with('-') {
+        anyhow::bail!("background {label} must not start with '-': '{value}'");
     }
-    out
+    argv.push(value.to_string());
+    Ok(())
+}
+
+/// Build a canonical worker argv directly from the clap-parsed `Commands` value.
+///
+/// This eliminates raw bundled short flags (e.g. `-bq`) and subcommand abbreviations, resolves
+/// relative `import` sources to the caller-validated absolute path, and never injects `--yes`.
+pub(crate) fn build_canonical_worker_argv(
+    cmd: &Commands,
+    resolved_import_source: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut argv = Vec::new();
+    match cmd {
+        Commands::Scan {
+            target,
+            full,
+            export_jsonl: _,
+            cooldown_every,
+            cooldown_secs,
+            max_files,
+        } => {
+            argv.push("scan".to_string());
+            if let Some(t) = target.as_deref() {
+                push_safe_positional(&mut argv, "scan target", t)?;
+            }
+            if *full {
+                argv.push("--full".to_string());
+            }
+            if *cooldown_every > 0 {
+                push_kv_flag(&mut argv, "--cooldown-every", &cooldown_every.to_string());
+            }
+            if *cooldown_secs > 0 {
+                push_kv_flag(&mut argv, "--cooldown-secs", &cooldown_secs.to_string());
+            }
+            if let Some(n) = max_files {
+                push_kv_flag(&mut argv, "--max-files", &n.to_string());
+            }
+        }
+        Commands::Verify {
+            target,
+            older_than_days,
+            limit,
+            cooldown_every,
+            cooldown_secs,
+            dry_run: _,
+        } => {
+            argv.push("verify".to_string());
+            if let Some(t) = target.as_deref() {
+                push_safe_positional(&mut argv, "verify target", t)?;
+            }
+            if let Some(days) = older_than_days {
+                push_kv_flag(&mut argv, "--older-than-days", &days.to_string());
+            }
+            if *limit > 0 {
+                push_kv_flag(&mut argv, "--limit", &limit.to_string());
+            }
+            if *cooldown_every > 0 {
+                push_kv_flag(&mut argv, "--cooldown-every", &cooldown_every.to_string());
+            }
+            if *cooldown_secs > 0 {
+                push_kv_flag(&mut argv, "--cooldown-secs", &cooldown_secs.to_string());
+            }
+        }
+        Commands::Import(args) => {
+            let src = resolved_import_source.ok_or_else(|| {
+                anyhow::anyhow!("internal error: resolved absolute import source is required")
+            })?;
+            argv.push("import".to_string());
+            if src.starts_with('-') {
+                argv.push("--".to_string());
+            }
+            argv.push(src.to_string());
+            if let Some(to) = args.to.as_deref() {
+                push_kv_flag(&mut argv, "--to", to);
+            }
+            if let Some(ev) = args.event.as_deref() {
+                push_kv_flag(&mut argv, "--event", ev);
+            }
+            push_kv_flag(&mut argv, "--layout", &args.layout);
+            if args.no_camera_dir {
+                argv.push("--no-camera-dir".to_string());
+            }
+            if args.no_sidecars {
+                argv.push("--no-sidecars".to_string());
+            }
+            if let Some(w) = args.workers {
+                push_kv_flag(&mut argv, "--workers", &w.to_string());
+            }
+            if args.yes {
+                argv.push("--yes".to_string());
+            }
+        }
+        Commands::Backup(args) => {
+            argv.push("backup".to_string());
+            if let Some(t) = args.target.as_deref() {
+                push_safe_positional(&mut argv, "backup target", t)?;
+            }
+            if let Some(p) = args.path_contains.as_deref() {
+                push_kv_flag(&mut argv, "--path", p);
+            }
+            if let Some(r) = args.path_regex.as_deref() {
+                push_kv_flag(&mut argv, "--path-regex", r);
+            }
+            if let Some(to) = args.to.as_deref() {
+                push_kv_flag(&mut argv, "--to", to);
+            }
+            if args.skip_exported {
+                argv.push("--skip-exported".to_string());
+            }
+            if args.no_sidecars {
+                argv.push("--no-sidecars".to_string());
+            }
+            if args.limit > 0 {
+                push_kv_flag(&mut argv, "--limit", &args.limit.to_string());
+            }
+            if args.cooldown_every > 0 {
+                push_kv_flag(&mut argv, "--cooldown-every", &args.cooldown_every.to_string());
+            }
+            if args.cooldown_secs > 0 {
+                push_kv_flag(&mut argv, "--cooldown-secs", &args.cooldown_secs.to_string());
+            }
+            if args.yes {
+                argv.push("--yes".to_string());
+            }
+        }
+        Commands::Move(args) => {
+            argv.push("move".to_string());
+            if let Some(src) = args.src_target.as_deref() {
+                push_safe_positional(&mut argv, "move source", src)?;
+            }
+            if let Some(dst) = args.dst_storage.as_deref() {
+                push_safe_positional(&mut argv, "move destination", dst)?;
+            }
+            if let Some(to) = args.to.as_deref() {
+                push_kv_flag(&mut argv, "--to", to);
+            }
+            if let Some(y) = args.year.as_deref() {
+                push_kv_flag(&mut argv, "--year", y);
+            }
+            if let Some(d) = args.date.as_deref() {
+                push_kv_flag(&mut argv, "--date", d);
+            }
+            if let Some(s) = args.since.as_deref() {
+                push_kv_flag(&mut argv, "--since", s);
+            }
+            if let Some(u) = args.until.as_deref() {
+                push_kv_flag(&mut argv, "--until", u);
+            }
+            if let Some(days) = args.older_than_days {
+                push_kv_flag(&mut argv, "--older-than-days", &days.to_string());
+            }
+            if let Some(free) = args.free.as_deref() {
+                push_kv_flag(&mut argv, "--free", free);
+            }
+            if let Some(free_gb) = args.free_gb {
+                push_kv_flag(&mut argv, "--free-gb", &free_gb.to_string());
+            }
+            if args.allow_unbacked {
+                argv.push("--allow-unbacked".to_string());
+            }
+            if args.include_pinned {
+                argv.push("--include-pinned".to_string());
+            }
+            if let Some(w) = args.workers {
+                push_kv_flag(&mut argv, "--workers", &w.to_string());
+            }
+            if args.yes {
+                argv.push("--yes".to_string());
+            }
+        }
+        _ => anyhow::bail!(
+            "--background (-b) is only supported for worker commands: scan, verify, backup, move, import"
+        ),
+    }
+
+    // Re-parse canonical worker_argv with clap to guarantee it never carries background/global
+    // flags and can be safely re-executed by a worker.
+    let reparsed = Cli::try_parse_from(
+        std::iter::once("wingpv").chain(argv.iter().map(String::as_str)),
+    )
+    .with_context(|| format!("canonical worker_argv failed CLI validation: {argv:?}"))?;
+    if reparsed.background || reparsed.foreground || reparsed.adopt_job_id.is_some() {
+        anyhow::bail!(
+            "canonical worker_argv must not contain background/foreground/--job-id flags: {argv:?}"
+        );
+    }
+    Ok(argv)
 }
 
 fn command_flags(cmd: &Commands) -> (bool, bool, bool) {
@@ -181,6 +318,7 @@ struct BackgroundJobSpec {
     resume_policy: ResumePolicy,
     resources: Vec<JobResourceSpec>,
     is_card_import: bool,
+    resolved_import_source: Option<String>,
 }
 
 fn build_background_spec(
@@ -218,6 +356,7 @@ fn build_background_spec(
                 resume_policy: ResumePolicy::Auto,
                 resources,
                 is_card_import: false,
+                resolved_import_source: None,
             })
         }
         Commands::Verify { target, .. } => {
@@ -249,15 +388,31 @@ fn build_background_spec(
                 resume_policy: ResumePolicy::Auto,
                 resources,
                 is_card_import: false,
+                resolved_import_source: None,
             })
         }
         Commands::Import(args) => {
-            if !args.source.exists() {
-                anyhow::bail!(
-                    "import source path does not exist: {}",
+            let abs_source = std::path::absolute(&args.source).with_context(|| {
+                format!(
+                    "failed to resolve import source path '{}'",
                     args.source.display()
+                )
+            })?;
+            if !abs_source.is_dir() {
+                anyhow::bail!(
+                    "import source path does not exist or is not a directory: {}",
+                    abs_source.display()
                 );
             }
+            let abs_source_str = abs_source
+                .to_str()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "import source path is not valid UTF-8: {}",
+                        abs_source.display()
+                    )
+                })?
+                .to_string();
             let dst_id = if let Some(explicit) = args.to.as_deref() {
                 if !cfg.storages.iter().any(|s| s.id == explicit) {
                     anyhow::bail!(
@@ -293,6 +448,7 @@ fn build_background_spec(
                 resume_policy: ResumePolicy::Manual,
                 resources,
                 is_card_import: true,
+                resolved_import_source: Some(abs_source_str),
             })
         }
         Commands::Backup(args) => {
@@ -366,6 +522,7 @@ fn build_background_spec(
                 resume_policy: ResumePolicy::Auto,
                 resources,
                 is_card_import: false,
+                resolved_import_source: None,
             })
         }
         Commands::Move(args) => {
@@ -443,6 +600,7 @@ fn build_background_spec(
                 resume_policy: ResumePolicy::Manual,
                 resources,
                 is_card_import: false,
+                resolved_import_source: None,
             })
         }
         _ => anyhow::bail!(
@@ -464,19 +622,28 @@ pub(crate) struct BackgroundSubmitOutput {
 }
 
 fn try_wake_daemon(endpoint: &IpcEndpoint) -> bool {
-    let Ok(mut stream) = IpcStream::connect(endpoint) else {
+    let deadline = Instant::now() + WAKE_RPC_TIMEOUT;
+    let connect_timeout = deadline.saturating_duration_since(Instant::now());
+    let Ok(mut stream) = IpcStream::connect_with_timeout(endpoint, connect_timeout) else {
         return false;
     };
-    if write_json_line_with_timeout(&mut stream, &DaemonRequest::Wake, WAKE_RPC_TIMEOUT).is_err() {
+    let write_timeout = deadline.saturating_duration_since(Instant::now());
+    if write_timeout.is_zero()
+        || write_json_line_with_timeout(&mut stream, &DaemonRequest::Wake, write_timeout).is_err()
+    {
         stream.assume_flushed();
         return false;
     }
-    let ok = match read_bounded_line_with_timeout(&mut stream, MAX_IPC_LINE_BYTES, WAKE_RPC_TIMEOUT)
-    {
-        Ok(Some(line)) => serde_json::from_str::<DaemonResponse>(&line)
-            .map(|r| r.ok)
-            .unwrap_or(false),
-        _ => false,
+    let read_timeout = deadline.saturating_duration_since(Instant::now());
+    let ok = if read_timeout.is_zero() {
+        false
+    } else {
+        match read_bounded_line_with_timeout(&mut stream, MAX_IPC_LINE_BYTES, read_timeout) {
+            Ok(Some(line)) => serde_json::from_str::<DaemonResponse>(&line)
+                .map(|r| r.ok)
+                .unwrap_or(false),
+            _ => false,
+        }
     };
     stream.assume_flushed();
     ok
@@ -529,7 +696,6 @@ fn card_removal_warning_message(lang: UiLang, job_id: &str) -> String {
 pub(crate) fn maybe_submit_background(
     config_path: &Path,
     cli: &Cli,
-    raw_args: &[String],
     lang: UiLang,
 ) -> Result<bool> {
     let (subcommand_eligible, has_dry_run, has_export_jsonl) = command_flags(&cli.command);
@@ -587,7 +753,8 @@ pub(crate) fn maybe_submit_background(
     drop(cat_ro);
 
     let spec = build_background_spec(config_path, &cfg, &cli.command)?;
-    let worker_argv = build_worker_argv(raw_args);
+    let worker_argv =
+        build_canonical_worker_argv(&cli.command, spec.resolved_import_source.as_deref())?;
     let args_json = serde_json::to_string(&QueuedJobArgs {
         schema_version: QUEUED_JOB_ARGS_SCHEMA_VERSION,
         argv: worker_argv.clone(),

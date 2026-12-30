@@ -153,40 +153,69 @@ fn execution_mode_matrix_enforces_explicit_default_tty_json_and_dry_run_rules() 
 }
 
 #[test]
-fn build_worker_argv_strips_global_and_bg_flags_and_preserves_positional_args() {
-    let raw: Vec<String> = [
+fn build_canonical_worker_argv_strips_bundled_short_flags_and_preserves_flags() {
+    // Bundled short flags (-bq) and abbreviated subcommand (sc -> scan) are canonicalized away.
+    let cli = Cli::try_parse_from([
+        "wingpv",
         "--config",
         "vault.toml",
-        "-b",
-        "scan",
-        "ssd_hot",
         "--format",
         "json",
+        "scan",
+        "ssd_hot",
+        "-bq",
         "--full",
-        "--no-color",
-        "--background",
-        "--quiet",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    assert_eq!(build_worker_argv(&raw), vec!["scan", "ssd_hot", "--full"]);
+        "--max-files",
+        "10",
+    ])
+    .expect("parse bundled flags");
+    assert!(cli.background);
+    let argv = build_canonical_worker_argv(&cli.command, None).expect("canonical argv");
+    assert_eq!(argv, vec!["scan", "ssd_hot", "--full", "--max-files=10"]);
 
-    let raw_eq: Vec<String> = [
-        "-cC:\\vault.toml",
-        "--lang=ja",
+    // Import uses the resolved absolute source path and never injects --yes.
+    let cli_imp = Cli::try_parse_from([
+        "wingpv",
         "import",
-        "L:\\DCIM",
+        "card",
         "--to",
         "ssd_hot",
-        "--foreground",
-        "--",
+        "--event",
+        "trip",
         "-b",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    let argv = build_worker_argv(&raw_eq);
-    assert_eq!(argv, vec!["import", "L:\\DCIM", "--to", "ssd_hot", "--", "-b"]);
-    assert!(!argv.iter().any(|t| t == "--yes"));
+        "--no-sidecars",
+    ])
+    .expect("parse import");
+    let abs_src = if cfg!(windows) {
+        r"C:\tmp\dir_a\card"
+    } else {
+        "/tmp/dir_a/card"
+    };
+    let argv_imp =
+        build_canonical_worker_argv(&cli_imp.command, Some(abs_src)).expect("canonical import");
+    assert_eq!(
+        argv_imp,
+        vec![
+            "import",
+            abs_src,
+            "--to=ssd_hot",
+            "--event=trip",
+            "--layout=YYYY/YYYY_MM_DD",
+            "--no-sidecars",
+        ]
+    );
+    assert!(!argv_imp.iter().any(|t| t == "--yes"));
+
+    // Move preserves explicit --yes ONLY when provided by caller.
+    let cli_mv_no_yes =
+        Cli::try_parse_from(["wingpv", "move", "ssd_hot", "ssd_warm", "-b"]).expect("parse move");
+    let argv_mv_no_yes =
+        build_canonical_worker_argv(&cli_mv_no_yes.command, None).expect("canonical move");
+    assert!(!argv_mv_no_yes.iter().any(|t| t == "--yes"));
+
+    let cli_mv_yes = Cli::try_parse_from(["wingpv", "move", "ssd_hot", "ssd_warm", "-b", "--yes"])
+        .expect("parse move --yes");
+    let argv_mv_yes =
+        build_canonical_worker_argv(&cli_mv_yes.command, None).expect("canonical move --yes");
+    assert!(argv_mv_yes.iter().any(|t| t == "--yes"));
 }

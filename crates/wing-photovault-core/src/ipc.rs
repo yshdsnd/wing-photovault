@@ -907,6 +907,18 @@ impl IpcStream {
         Ok(Self { inner: stream })
     }
 
+    /// Connect to a Windows Named Pipe with an explicit wait bound so a stalled listener cannot
+    /// block callers indefinitely in `ConnectWaitMode::Unbounded`.
+    pub fn connect_with_timeout(endpoint: &IpcEndpoint, timeout: Duration) -> io::Result<Self> {
+        use interprocess::os::windows::named_pipe::{pipe_mode, DuplexPipeStream};
+        use interprocess::ConnectWaitMode;
+        let stream = DuplexPipeStream::<pipe_mode::Bytes>::connect_by_path_with_wait_mode(
+            endpoint.pipe_path(),
+            ConnectWaitMode::Timeout(timeout),
+        )?;
+        Ok(Self { inner: stream })
+    }
+
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.set_nonblocking(nonblocking)
     }
@@ -917,6 +929,26 @@ impl IpcStream {
     pub fn connect(endpoint: &IpcEndpoint) -> io::Result<Self> {
         let stream = std::os::unix::net::UnixStream::connect(endpoint.socket_path())?;
         Ok(Self { inner: stream })
+    }
+
+    /// Connect to a Unix Domain Socket, retrying transient `WouldBlock` up to `timeout`.
+    pub fn connect_with_timeout(endpoint: &IpcEndpoint, timeout: Duration) -> io::Result<Self> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match std::os::unix::net::UnixStream::connect(endpoint.socket_path()) {
+                Ok(stream) => return Ok(Self { inner: stream }),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out connecting to IPC endpoint",
+                        ));
+                    }
+                    thread::sleep(IO_POLL_INTERVAL);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
