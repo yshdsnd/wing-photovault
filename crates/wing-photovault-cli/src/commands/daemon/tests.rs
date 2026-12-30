@@ -89,3 +89,103 @@ fn subscriber_hub_emits_snapshot_upsert_remove_and_shutdown_in_order() {
     hub.unsubscribe(sub_id);
     assert_eq!(hub.subscriber_count(), 0);
 }
+
+#[test]
+fn subscriber_loop_waits_for_shutdown_event_across_heartbeats_after_shutdown_flag() {
+    let unique_catalog = format!(
+        "wingpv-daemon-sub-drain-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let endpoint = IpcEndpoint::for_catalog_path(&unique_catalog);
+    let listener = IpcListener::bind(&endpoint).expect("bind local IPC endpoint");
+
+    let status = DaemonStatus {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        pid: std::process::id(),
+        catalog_path: "cat.db".to_string(),
+        host_id: "host-1".to_string(),
+        endpoint: endpoint.display().to_string(),
+        uptime_ms: 0,
+        ticks: 0,
+        in_flight_workers: 0,
+        active_jobs: 0,
+        queued_jobs: 0,
+        preempted_jobs: 0,
+        subscribers: 0,
+        idle: true,
+    };
+    let hub = Arc::new(Mutex::new(SubscriberHub::new(status)));
+    let active_subscribers = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+    let server_hub = Arc::clone(&hub);
+    let server_subs = Arc::clone(&active_subscribers);
+    let server = thread::spawn(move || {
+        let mut stream = listener.accept().expect("accept subscriber");
+        let _drain_guard = SubscriberDrainGuard::enter(&server_subs);
+        let (sub_id, initial_chunks, rx) = server_hub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribe()
+            .expect("subscribe");
+        let _sub_guard = SubscriberGuard {
+            hub: Arc::clone(&server_hub),
+            sub_id,
+        };
+        for chunk in &initial_chunks {
+            write_json_line_with_timeout(&mut stream, chunk, IPC_WRITE_TIMEOUT)
+                .expect("write initial snapshot");
+        }
+        run_subscriber_loop(
+            &mut stream,
+            &server_hub,
+            rx,
+            Duration::from_millis(40),
+            IPC_WRITE_TIMEOUT,
+        );
+    });
+
+    let client = IpcStream::connect(&endpoint).expect("connect subscriber");
+    let mut reader = BufReader::new(client);
+
+    // Wait until the initial Snapshot is received so the subscriber is registered in the hub.
+    let first_line = read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES)
+        .expect("read initial snapshot")
+        .expect("non-eof");
+    let first_evt: DaemonEvent = serde_json::from_str(&first_line).expect("parse snapshot");
+    assert!(matches!(first_evt, DaemonEvent::Snapshot { done: true, .. }));
+
+    // Simulate a delayed main-loop shutdown (> 3x the 40ms heartbeat interval).
+    thread::sleep(Duration::from_millis(150));
+    hub.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .broadcast_shutdown();
+
+    assert!(
+        wait_for_subscribers_drain(&active_subscribers, Duration::from_secs(2)),
+        "subscriber must drain cleanly after Shutdown event"
+    );
+    server.join().expect("server thread panicked");
+
+    let mut heartbeats = 0usize;
+    let mut saw_shutdown = false;
+    while let Some(line) = read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES).expect("read event") {
+        let evt: DaemonEvent = serde_json::from_str(&line).expect("parse event");
+        match evt {
+            DaemonEvent::Heartbeat { .. } => heartbeats += 1,
+            DaemonEvent::Shutdown { .. } => {
+                saw_shutdown = true;
+                break;
+            }
+            other => panic!("unexpected event during shutdown drain: {other:?}"),
+        }
+    }
+    assert!(
+        heartbeats >= 1,
+        "expected at least one heartbeat before Shutdown, got {heartbeats}"
+    );
+    assert!(
+        saw_shutdown,
+        "expected DaemonEvent::Shutdown instead of premature EOF"
+    );
+}

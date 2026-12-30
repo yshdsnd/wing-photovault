@@ -550,6 +550,11 @@ pub fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io:
 
 /// Serialize `value` as a single JSON line and write it within `timeout` using non-blocking I/O
 /// so disconnected or slow clients cannot block daemon threads indefinitely.
+///
+/// Deliberately omits `flush()` because `IpcStream` is unbuffered and Windows `interprocess`
+/// implements `flush()` via synchronous `FlushFileBuffers()`, which ignores `PIPE_NOWAIT` and
+/// blocks until the peer reads. On Windows `PIPE_NOWAIT`, `WriteFile` may also return `Ok(0)`
+/// when the kernel pipe buffer is full, so `Ok(0)` is retried until `deadline`.
 pub fn write_json_line_with_timeout<T: Serialize>(
     stream: &mut IpcStream,
     value: &T,
@@ -574,10 +579,13 @@ pub fn write_json_line_with_timeout<T: Serialize>(
     while written < line.len() {
         match stream.write(&line[written..]) {
             Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "IPC write returned 0 bytes",
-                ));
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out writing IPC message",
+                    ));
+                }
+                thread::sleep(IO_POLL_INTERVAL);
             }
             Ok(n) => {
                 written += n;
@@ -595,11 +603,7 @@ pub fn write_json_line_with_timeout<T: Serialize>(
             Err(e) => return Err(e),
         }
     }
-    match stream.flush() {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
-        Err(e) => Err(e),
-    }
+    Ok(())
 }
 
 /// Wait briefly for the peer to finish reading and close its half of a single-shot RPC stream
@@ -914,7 +918,16 @@ impl Write for IpcStream {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        // On Windows, `interprocess`'s `DuplexPipeStream` is unbuffered and implements `flush()`
+        // via synchronous `FlushFileBuffers()`, which blocks until the peer reads or closes.
+        #[cfg(windows)]
+        {
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner.flush()
+        }
     }
 }
 

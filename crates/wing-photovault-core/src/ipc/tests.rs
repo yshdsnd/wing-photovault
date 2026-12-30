@@ -211,3 +211,75 @@ fn unix_bind_refuses_and_preserves_existing_regular_file() {
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(&sock_path).unwrap(), b"do-not-delete");
 }
+
+#[test]
+fn write_json_line_with_timeout_does_not_block_for_unread_peer_and_times_out_when_buffer_full() {
+    let unique_catalog = format!(
+        "wingpv-ipc-nonblock-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let endpoint = IpcEndpoint::for_catalog_path(&unique_catalog);
+    let listener = IpcListener::bind(&endpoint).expect("bind local IPC endpoint");
+
+    // Part A: unread peer sleeps 700ms before reading; server write(100ms) + drop must return promptly.
+    let ep_a = endpoint.clone();
+    let client_a = thread::spawn(move || {
+        let stream = IpcStream::connect(&ep_a).expect("connect client A");
+        thread::sleep(Duration::from_millis(700));
+        let mut reader = BufReader::new(stream);
+        let line = read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES)
+            .expect("client A read")
+            .expect("client A non-eof");
+        let resp: DaemonResponse = serde_json::from_str(&line).expect("parse client A response");
+        assert!(resp.ok);
+    });
+
+    let mut server_a = listener.accept().expect("accept client A");
+    let start_a = Instant::now();
+    write_json_line_with_timeout(
+        &mut server_a,
+        &DaemonResponse::ok_empty(),
+        Duration::from_millis(100),
+    )
+    .expect("small write fits in kernel buffer without waiting for peer");
+    drop(server_a);
+    let elapsed_a = start_a.elapsed();
+    assert!(
+        elapsed_a < Duration::from_millis(400),
+        "write + drop blocked for unread peer: {elapsed_a:?}"
+    );
+    client_a.join().expect("client A panicked");
+
+    // Part B: keep writing ~32 KiB payloads to an unread peer until the kernel buffer fills
+    // and verify TimedOut is returned within a bounded duration.
+    let _client_b = IpcStream::connect(&endpoint).expect("connect client B");
+    let mut server_b = listener.accept().expect("accept client B");
+    let payload = DaemonResponse::err("z".repeat(32_000));
+    let mut timed_out = false;
+    for _ in 0..256 {
+        let iter_start = Instant::now();
+        match write_json_line_with_timeout(&mut server_b, &payload, Duration::from_millis(100)) {
+            Ok(()) => {
+                assert!(
+                    iter_start.elapsed() < Duration::from_millis(500),
+                    "single write exceeded bound"
+                );
+            }
+            Err(err) => {
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut, "unexpected err: {err}");
+                assert!(
+                    iter_start.elapsed() < Duration::from_millis(500),
+                    "timed out write exceeded bound: {:?}",
+                    iter_start.elapsed()
+                );
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        timed_out,
+        "expected write_json_line_with_timeout to return TimedOut once buffer filled"
+    );
+}

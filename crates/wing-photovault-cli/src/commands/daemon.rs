@@ -46,13 +46,85 @@ const SUBSCRIBER_CHANNEL_CAPACITY: usize = 64;
 const SNAPSHOT_LIMIT: usize = 100;
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const IPC_PEER_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const SUBSCRIBER_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
+const SUBSCRIBER_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ConnGuard(Arc<AtomicUsize>);
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SubscriberDrainGuard(Arc<(Mutex<usize>, Condvar)>);
+
+impl SubscriberDrainGuard {
+    fn enter(drain: &Arc<(Mutex<usize>, Condvar)>) -> Self {
+        let (lock, _) = drain.as_ref();
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        Self(Arc::clone(drain))
+    }
+}
+
+impl Drop for SubscriberDrainGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.0.as_ref();
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+fn wait_for_subscribers_drain(drain: &Arc<(Mutex<usize>, Condvar)>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let (lock, cvar) = drain.as_ref();
+    let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *count > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (next, _) = cvar
+            .wait_timeout(count, deadline.saturating_duration_since(now))
+            .unwrap_or_else(|e| e.into_inner());
+        count = next;
+    }
+    true
+}
+
+fn run_subscriber_loop(
+    stream: &mut IpcStream,
+    hub: &Arc<Mutex<SubscriberHub>>,
+    rx: mpsc::Receiver<DaemonEvent>,
+    heartbeat_interval: Duration,
+    write_timeout: Duration,
+) {
+    loop {
+        match rx.recv_timeout(heartbeat_interval) {
+            Ok(evt) => {
+                let is_shutdown = matches!(evt, DaemonEvent::Shutdown { .. });
+                if write_json_line_with_timeout(stream, &evt, write_timeout).is_err() {
+                    break;
+                }
+                if is_shutdown {
+                    wait_for_peer_close(stream, IPC_PEER_CLOSE_TIMEOUT);
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let seq = hub.lock().unwrap_or_else(|e| e.into_inner()).current_seq();
+                let hb = DaemonEvent::Heartbeat { seq };
+                if write_json_line_with_timeout(stream, &hb, write_timeout).is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
@@ -224,6 +296,7 @@ fn handle_ipc_connection(
     hub: Arc<Mutex<SubscriberHub>>,
     shutdown: Arc<AtomicBool>,
     wake: Arc<(Mutex<u64>, Condvar)>,
+    active_subscribers: Arc<(Mutex<usize>, Condvar)>,
 ) {
     let line = match read_bounded_line_with_timeout(
         &mut stream,
@@ -261,13 +334,13 @@ fn handle_ipc_connection(
                 &DaemonResponse::ok_status(status),
                 IPC_WRITE_TIMEOUT,
             );
-            wait_for_peer_close(&mut stream, IPC_WRITE_TIMEOUT);
+            wait_for_peer_close(&mut stream, IPC_PEER_CLOSE_TIMEOUT);
         }
         DaemonRequest::Snapshot => {
             let (seq, jobs) = hub.lock().unwrap_or_else(|e| e.into_inner()).snapshot_vec();
             let resp = DaemonResponse::ok_snapshot_bounded(seq, &jobs, MAX_IPC_LINE_BYTES);
             let _ = write_json_line_with_timeout(&mut stream, &resp, IPC_WRITE_TIMEOUT);
-            wait_for_peer_close(&mut stream, IPC_WRITE_TIMEOUT);
+            wait_for_peer_close(&mut stream, IPC_PEER_CLOSE_TIMEOUT);
         }
         DaemonRequest::Wake => {
             notify_wake(&wake);
@@ -276,7 +349,7 @@ fn handle_ipc_connection(
                 &DaemonResponse::ok_empty(),
                 IPC_WRITE_TIMEOUT,
             );
-            wait_for_peer_close(&mut stream, IPC_WRITE_TIMEOUT);
+            wait_for_peer_close(&mut stream, IPC_PEER_CLOSE_TIMEOUT);
         }
         DaemonRequest::Shutdown => {
             shutdown.store(true, Ordering::Release);
@@ -286,9 +359,12 @@ fn handle_ipc_connection(
                 &DaemonResponse::ok_empty(),
                 IPC_WRITE_TIMEOUT,
             );
-            wait_for_peer_close(&mut stream, IPC_WRITE_TIMEOUT);
+            wait_for_peer_close(&mut stream, IPC_PEER_CLOSE_TIMEOUT);
         }
         DaemonRequest::Subscribe => {
+            // Enter the drain counter before acquiring the hub lock so shutdown never exits
+            // while a registered subscriber is still delivering DaemonEvent::Shutdown.
+            let _drain_guard = SubscriberDrainGuard::enter(&active_subscribers);
             let sub_res = hub.lock().unwrap_or_else(|e| e.into_inner()).subscribe();
             let (sub_id, initial_chunks, rx) = match sub_res {
                 Ok(triple) => triple,
@@ -313,34 +389,13 @@ fn handle_ipc_connection(
                 }
             }
 
-            loop {
-                match rx.recv_timeout(SUBSCRIBER_HEARTBEAT_INTERVAL) {
-                    Ok(evt) => {
-                        let is_shutdown = matches!(evt, DaemonEvent::Shutdown { .. });
-                        if write_json_line_with_timeout(&mut stream, &evt, IPC_WRITE_TIMEOUT)
-                            .is_err()
-                        {
-                            break;
-                        }
-                        if is_shutdown {
-                            break;
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if shutdown.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let seq = hub.lock().unwrap_or_else(|e| e.into_inner()).current_seq();
-                        let hb = DaemonEvent::Heartbeat { seq };
-                        if write_json_line_with_timeout(&mut stream, &hb, IPC_WRITE_TIMEOUT)
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
+            run_subscriber_loop(
+                &mut stream,
+                &hub,
+                rx,
+                SUBSCRIBER_HEARTBEAT_INTERVAL,
+                IPC_WRITE_TIMEOUT,
+            );
         }
     }
 }
@@ -464,6 +519,7 @@ fn cmd_daemon_run(
     let shutdown = Arc::new(AtomicBool::new(false));
     let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let active_subscribers = Arc::new((Mutex::new(0usize), Condvar::new()));
 
     // Populate initial snapshot before accepting IPC subscribers.
     if let Ok(initial_jobs) = load_job_snapshot(&jobs_db, &catalog_path, &cfg.host.id) {
@@ -475,34 +531,34 @@ fn cmd_daemon_run(
     let accept_shutdown = Arc::clone(&shutdown);
     let accept_wake = Arc::clone(&wake);
     let accept_conns = Arc::clone(&active_conns);
+    let accept_subs = Arc::clone(&active_subscribers);
     let accept_thread = thread::Builder::new()
         .name("wingpv-daemon-ipc".to_string())
         .spawn(move || {
             while !accept_shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok(mut stream) => {
+                    Ok(stream) => {
                         if accept_shutdown.load(Ordering::Acquire) {
                             break;
                         }
                         let prev = accept_conns.fetch_add(1, Ordering::AcqRel);
                         if prev >= MAX_IPC_CONNECTIONS {
                             accept_conns.fetch_sub(1, Ordering::AcqRel);
-                            let _ = write_json_line_with_timeout(
-                                &mut stream,
-                                &DaemonResponse::err("maximum IPC connection limit reached"),
-                                IPC_WRITE_TIMEOUT,
-                            );
+                            // Drop immediately without writing so Windows `interprocess` does not
+                            // mark `needs_flush` and send the handle into its blocking linger pool.
+                            drop(stream);
                             continue;
                         }
                         let conn_guard = ConnGuard(Arc::clone(&accept_conns));
                         let h = Arc::clone(&accept_hub);
                         let s = Arc::clone(&accept_shutdown);
                         let w = Arc::clone(&accept_wake);
+                        let subs = Arc::clone(&accept_subs);
                         if let Err(err) = thread::Builder::new()
                             .name("wingpv-ipc-conn".to_string())
                             .spawn(move || {
                                 let _conn_guard = conn_guard;
-                                handle_ipc_connection(stream, h, s, w);
+                                handle_ipc_connection(stream, h, s, w, subs);
                             })
                         {
                             warn!(error = %err, "failed to spawn IPC connection thread");
@@ -598,6 +654,7 @@ fn cmd_daemon_run(
         .broadcast_shutdown();
     let _ = IpcStream::connect(&endpoint);
     let _ = accept_thread.join();
+    let _ = wait_for_subscribers_drain(&active_subscribers, SUBSCRIBER_SHUTDOWN_DRAIN_TIMEOUT);
     dispatcher.wait_all_in_flight(&mut report);
     report.clear_job_ids();
     drop(daemon_guard);

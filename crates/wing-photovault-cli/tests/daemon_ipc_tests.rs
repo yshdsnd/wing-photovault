@@ -559,3 +559,85 @@ fn daemon_stalled_ipc_client_does_not_block_status_or_stop() {
     assert_eq!(stop["stopped"], true, "stop={stop}");
     assert!(daemon.wait().expect("wait daemon").success());
 }
+
+#[test]
+fn daemon_connection_limit_rejects_without_blocking_accept_thread_and_recovers() {
+    let vault = TestVault::new("daemon-conn-limit");
+    let cat_path = canonical_path_str(&vault.db_path);
+    let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+
+    let mut daemon = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--lang",
+            "en",
+            "--no-pager",
+            "--no-color",
+            "daemon",
+            "run",
+            "--interval-ms",
+            "100",
+            "--idle-interval-ms",
+            "500",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon run");
+
+    let _ = wait_for_daemon_ready(&endpoint, Duration::from_secs(10));
+
+    // Occupy all 64 IPC connection slots with silent, unread clients.
+    let mut held_clients = Vec::with_capacity(64);
+    for i in 0..64 {
+        let client = IpcStream::connect(&endpoint)
+            .unwrap_or_else(|e| panic!("connect held client {i}: {e}"));
+        held_clients.push(client);
+    }
+    thread::sleep(Duration::from_millis(150));
+
+    // Connect an unread 65th client; accept thread must not block waiting for it to read.
+    let _unread_rejected = IpcStream::connect(&endpoint).expect("connect 65th unread client");
+    thread::sleep(Duration::from_millis(50));
+
+    // A 66th client must also be rejected/closed promptly, proving accept_thread stayed live.
+    let start = Instant::now();
+    let extra = IpcStream::connect(&endpoint).expect("connect 66th client");
+    let mut reader = BufReader::new(extra);
+    match read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES) {
+        Ok(Some(line)) => {
+            let resp: DaemonResponse = serde_json::from_str(&line).expect("parse reject resp");
+            assert!(!resp.ok, "expected rejection when limit reached: {resp:?}");
+        }
+        Ok(None) | Err(_) => {
+            // Immediate non-blocking drop/close is also acceptable under limit saturation.
+        }
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "rejecting extra client blocked accept thread: {elapsed:?}"
+    );
+
+    // Release the 64 held clients and poll until silent connections expire and slots recover
+    // (on Windows PIPE_NOWAIT, silent closed handles time out at IPC_READ_TIMEOUT = 5s).
+    drop(_unread_rejected);
+    drop(held_clients);
+    let recovery_deadline = Instant::now() + Duration::from_secs(8);
+    let mut recovered = false;
+    while Instant::now() < recovery_deadline {
+        let status = vault.run_json(&["daemon", "status"]);
+        if status["running"] == true {
+            recovered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(recovered, "daemon status did not recover after releasing 64 held clients");
+
+    let stop = vault.run_json(&["daemon", "stop", "--timeout-ms", "5000"]);
+    assert_eq!(stop["stopped"], true, "stop={stop}");
+    assert!(daemon.wait().expect("wait daemon").success());
+}
