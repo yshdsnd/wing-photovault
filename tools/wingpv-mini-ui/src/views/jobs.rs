@@ -1,7 +1,7 @@
 use eframe::egui;
 use wing_photovault_core::ipc::DaemonJobSummary;
 
-use crate::app::WingUiApp;
+use crate::app::{MonitorTargetState, WingUiApp};
 use crate::check_model::human_bytes;
 use crate::jobs_model::{
     compute_progress_fraction, count_job_buckets, format_eta_secs, format_rate_bps,
@@ -64,19 +64,40 @@ pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mu
     let snap = app.jobs_monitor.snapshot();
     let (active_count, queued_count, attention_count) = count_job_buckets(&snap.jobs);
     let daemon_connected = matches!(snap.source, MonitorSource::DaemonIpc { .. });
-    let target_ready = app.active_saved_monitor_target().is_some();
+    let target_state = app.monitor_target_state();
+    let target_ready = matches!(target_state, MonitorTargetState::Ready { .. });
 
     ui.heading("ジョブ監視・常駐マネージャー");
     ui.add_space(4.0);
 
-    if !target_ready {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.colored_label(
-                COLOR_WARN,
-                "設定が未保存または切替途中のため、ジョブ監視と操作を一時無効化しています。先に設定を保存または読み込み直してください。",
-            );
-        });
-        ui.add_space(4.0);
+    match target_state {
+        MonitorTargetState::Ready { .. } => {}
+        MonitorTargetState::ExternalFileChanged => {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        COLOR_WARN,
+                        "設定ファイルが外部で変更されました。誤操作防止のためジョブ監視と操作を一時無効化しています。設定を再読み込みしてください。",
+                    );
+                    ui.add_enabled_ui(!app.runner.is_running(), |ui| {
+                        if ui.button("設定を再読み込み").clicked() {
+                            let cfg = app.config_path.clone();
+                            app.load_from_path(cfg, ctx);
+                        }
+                    });
+                });
+            });
+            ui.add_space(4.0);
+        }
+        MonitorTargetState::UnsavedOrSwitching => {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.colored_label(
+                    COLOR_WARN,
+                    "設定が未保存または切替途中のため、ジョブ監視と操作を一時無効化しています。先に設定を保存または読み込み直してください。",
+                );
+            });
+            ui.add_space(4.0);
+        }
     }
 
     // Connection header & daemon controls

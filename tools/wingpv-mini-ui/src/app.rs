@@ -37,14 +37,33 @@ pub(crate) enum OrganizeSection {
     RecoverJournal,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadedConfigSnapshot {
+    pub(crate) path: PathBuf,
+    pub(crate) db_path: String,
+    pub(crate) raw_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MonitorTargetState {
+    Ready {
+        bin: PathBuf,
+        config_path: PathBuf,
+        db_path: String,
+        config_bytes: Vec<u8>,
+    },
+    UnsavedOrSwitching,
+    ExternalFileChanged,
+}
+
 pub(crate) struct WingUiApp {
     pub(crate) view: ActiveView,
     pub(crate) config_path: PathBuf,
     pub(crate) wingpv_bin: PathBuf,
     pub(crate) draft: ConfigDraft,
-    /// Saved `(config_path, db_path)` last successfully loaded from or saved to disk.
+    /// Saved config snapshot last successfully loaded from or saved to disk.
     /// `None` when unsaved, invalid, or mid-switch.
-    pub(crate) loaded_config: Option<(PathBuf, String)>,
+    pub(crate) loaded_config: Option<LoadedConfigSnapshot>,
     pub(crate) dirty: bool,
     pub(crate) status_banner: Option<(bool, String)>,
     pub(crate) show_paths_bar: bool,
@@ -125,12 +144,21 @@ impl WingUiApp {
 
     pub(crate) fn with_config_path(default_cfg_path: PathBuf) -> Self {
         let (draft, loaded_config, banner, initial_view) = if default_cfg_path.is_file() {
-            match fs::read_to_string(&default_cfg_path)
+            match fs::read(&default_cfg_path)
                 .map_err(|e| e.to_string())
-                .and_then(|s| ConfigDraft::from_toml_str(&s))
+                .and_then(|bytes| {
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|e| format!("UTF-8 デコードエラー: {e}"))?;
+                    let parsed = ConfigDraft::from_toml_str(text)?;
+                    Ok((parsed, bytes))
+                })
             {
-                Ok(d) => {
-                    let loaded = Some((default_cfg_path.clone(), d.db_path.clone()));
+                Ok((d, raw_bytes)) => {
+                    let loaded = Some(LoadedConfigSnapshot {
+                        path: default_cfg_path.clone(),
+                        db_path: d.db_path.clone(),
+                        raw_bytes,
+                    });
                     (
                         d,
                         loaded,
@@ -215,28 +243,42 @@ impl WingUiApp {
         self.runner.clear();
     }
 
-    /// Returns the unified `(wingpv_bin, config_path, db_path)` target backed by saved config.
-    /// Returns `None` while the config is unsaved, missing, or mid-switch.
-    pub(crate) fn active_saved_monitor_target(&self) -> Option<(PathBuf, PathBuf, String)> {
+    /// Determine whether the job monitor/controller has a verified saved config matching disk.
+    pub(crate) fn monitor_target_state(&self) -> MonitorTargetState {
         if self.dirty || !self.config_path.is_file() {
-            return None;
+            return MonitorTargetState::UnsavedOrSwitching;
         }
-        let (saved_cfg, saved_db) = self.loaded_config.as_ref()?;
-        if saved_cfg != &self.config_path {
-            return None;
+        let Some(loaded) = self.loaded_config.as_ref() else {
+            return MonitorTargetState::UnsavedOrSwitching;
+        };
+        if loaded.path != self.config_path {
+            return MonitorTargetState::UnsavedOrSwitching;
         }
-        Some((
-            self.wingpv_bin.clone(),
-            saved_cfg.clone(),
-            saved_db.clone(),
-        ))
+        match fs::read(&self.config_path) {
+            Ok(now) if now == loaded.raw_bytes => MonitorTargetState::Ready {
+                bin: self.wingpv_bin.clone(),
+                config_path: loaded.path.clone(),
+                db_path: loaded.db_path.clone(),
+                config_bytes: loaded.raw_bytes.clone(),
+            },
+            _ => MonitorTargetState::ExternalFileChanged,
+        }
     }
 
     pub(crate) fn sync_jobs_monitor(&self, ctx: &egui::Context) {
-        if let Some((bin, cfg, db)) = self.active_saved_monitor_target() {
-            self.jobs_monitor.configure(bin, cfg, db, ctx.clone());
-        } else {
-            self.jobs_monitor.clear();
+        match self.monitor_target_state() {
+            MonitorTargetState::Ready {
+                bin,
+                config_path,
+                db_path,
+                config_bytes,
+            } => {
+                self.jobs_monitor
+                    .configure(bin, config_path, db_path, config_bytes, ctx.clone());
+            }
+            MonitorTargetState::UnsavedOrSwitching | MonitorTargetState::ExternalFileChanged => {
+                self.jobs_monitor.clear();
+            }
         }
     }
 
@@ -257,12 +299,21 @@ impl WingUiApp {
             return;
         }
         self.invalidate_context();
-        match fs::read_to_string(&path)
+        match fs::read(&path)
             .map_err(|e| format!("ファイル読み込みエラー: {e}"))
-            .and_then(|s| ConfigDraft::from_toml_str(&s))
+            .and_then(|bytes| {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| format!("UTF-8 デコードエラー: {e}"))?;
+                let parsed = ConfigDraft::from_toml_str(text)?;
+                Ok((parsed, bytes))
+            })
         {
-            Ok(d) => {
-                self.loaded_config = Some((path.clone(), d.db_path.clone()));
+            Ok((d, raw_bytes)) => {
+                self.loaded_config = Some(LoadedConfigSnapshot {
+                    path: path.clone(),
+                    db_path: d.db_path.clone(),
+                    raw_bytes,
+                });
                 self.config_path = path.clone();
                 self.draft = d;
                 self.dirty = false;
@@ -286,7 +337,11 @@ impl WingUiApp {
         self.invalidate_context();
         match self.draft.save_safely(&path) {
             Ok(bak) => {
-                self.loaded_config = Some((path.clone(), self.draft.db_path.clone()));
+                self.loaded_config = fs::read(&path).ok().map(|raw_bytes| LoadedConfigSnapshot {
+                    path: path.clone(),
+                    db_path: self.draft.db_path.clone(),
+                    raw_bytes,
+                });
                 self.config_path = path.clone();
                 self.dirty = false;
                 let msg = match bak {

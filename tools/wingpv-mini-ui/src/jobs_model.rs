@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use wing_photovault_core::ipc::{
     read_bounded_line_with_timeout, write_json_line_with_timeout, DaemonEvent, DaemonJobSummary,
-    DaemonRequest, IpcEndpoint, IpcStream, MAX_IPC_LINE_BYTES,
+    DaemonRequest, DaemonResponse, IpcEndpoint, IpcStream, MAX_IPC_LINE_BYTES,
 };
 
 use crate::check_model::human_bytes;
+use crate::config_model::ConfigDraft;
 use crate::runner::build_cli_command;
 use crate::ui_common::{COLOR_ERR, COLOR_INFO, COLOR_MUTED, COLOR_OK, COLOR_WARN};
 
@@ -318,6 +319,56 @@ struct MonitorTarget {
     bin_path: PathBuf,
     config_path: PathBuf,
     db_path_str: String,
+    config_bytes: Vec<u8>,
+    expected_catalog_path: Option<String>,
+}
+
+/// Fail closed unless the config file on disk still matches the loaded snapshot byte-for-byte
+/// and resolves to the exact same canonical catalog DB path.
+fn verify_target_config_matches_disk(target: &MonitorTarget) -> Result<String, String> {
+    let disk_bytes = std::fs::read(&target.config_path).map_err(|e| {
+        format!(
+            "設定ファイルを読み取れなくなったため操作を中止しました ({e})。設定を再読み込みしてください。"
+        )
+    })?;
+    if disk_bytes != target.config_bytes {
+        return Err(
+            "設定ファイルが外部で変更されたため操作を中止しました。設定を再読み込みしてください。"
+                .to_string(),
+        );
+    }
+    let text = std::str::from_utf8(&disk_bytes)
+        .map_err(|e| format!("設定ファイルの UTF-8 デコードに失敗しました: {e}"))?;
+    let draft = ConfigDraft::from_toml_str(text)
+        .map_err(|e| format!("設定ファイルの再検証に失敗しました: {e}"))?;
+    let actual_catalog = canonical_catalog_path_for_ipc(&target.config_path, &draft.db_path);
+    match (&target.expected_catalog_path, actual_catalog) {
+        (Some(expected), Some(actual)) if expected == &actual => Ok(actual),
+        _ => Err(
+            "設定ファイルのカタログ DB パスが監視対象と一致しないため操作を中止しました。設定を再読み込みしてください。"
+                .to_string(),
+        ),
+    }
+}
+
+fn send_ipc_rpc(
+    endpoint: &IpcEndpoint,
+    req: &DaemonRequest,
+) -> Result<DaemonResponse, String> {
+    let stream = IpcStream::connect_with_timeout(endpoint, IPC_CONNECT_TIMEOUT)
+        .map_err(|e| format!("IPC 接続に失敗しました: {e}"))?;
+    let mut guarded = AssumeFlushedOnDrop(stream);
+    write_json_line_with_timeout(&mut guarded.0, req, IPC_WRITE_TIMEOUT)
+        .map_err(|e| format!("IPC 送信に失敗しました: {e}"))?;
+    let line = read_bounded_line_with_timeout(
+        &mut guarded.0,
+        MAX_IPC_LINE_BYTES,
+        IPC_READ_TIMEOUT,
+    )
+    .map_err(|e| format!("IPC 応答の受信に失敗しました: {e}"))?
+    .ok_or_else(|| "daemon から空の応答が返されました。".to_string())?;
+    serde_json::from_str::<DaemonResponse>(&line)
+        .map_err(|e| format!("IPC 応答の JSON 解析に失敗しました: {e}"))
 }
 
 #[derive(Default)]
@@ -366,15 +417,19 @@ impl JobsMonitor {
         bin_path: PathBuf,
         config_path: PathBuf,
         db_path_str: String,
+        config_bytes: Vec<u8>,
         ctx: egui::Context,
     ) {
         let (lock, cvar) = &*self.shared;
         let (should_spawn, should_notify) = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let expected_catalog_path = canonical_catalog_path_for_ipc(&config_path, &db_path_str);
             let new_target = MonitorTarget {
                 bin_path,
                 config_path,
                 db_path_str,
+                config_bytes,
+                expected_catalog_path,
             };
             guard.ctx = Some(ctx);
             let target_changed = guard.target.as_ref() != Some(&new_target);
@@ -456,40 +511,45 @@ impl JobsMonitor {
         };
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
-            let args = vec![
-                "--config".to_string(),
-                target.config_path.to_string_lossy().into_owned(),
-                "--format".to_string(),
-                "json".to_string(),
-                "jobs".to_string(),
-                action.as_cli_arg().to_string(),
-                job_id.clone(),
-            ];
-            let work_dir = target
-                .config_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
-            let mut cmd = build_cli_command(&target.bin_path, &args, work_dir);
-            let outcome = match cmd.output() {
-                Ok(out) if out.status.success() => {
-                    (true, format!("{} を要求しました: {}", action.label_ja(), job_id))
+            let outcome = match verify_target_config_matches_disk(&target) {
+                Err(err) => (false, err),
+                Ok(_) => {
+                    let args = vec![
+                        "--config".to_string(),
+                        target.config_path.to_string_lossy().into_owned(),
+                        "--format".to_string(),
+                        "json".to_string(),
+                        "jobs".to_string(),
+                        action.as_cli_arg().to_string(),
+                        job_id.clone(),
+                    ];
+                    let work_dir = target
+                        .config_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+                    let mut cmd = build_cli_command(&target.bin_path, &args, work_dir);
+                    match cmd.output() {
+                        Ok(out) if out.status.success() => {
+                            (true, format!("{} を要求しました: {}", action.label_ja(), job_id))
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            let detail = if stderr.is_empty() {
+                                format!("exit={}", out.status)
+                            } else {
+                                stderr
+                            };
+                            (
+                                false,
+                                format!("{} に失敗しました ({}): {detail}", action.label_ja(), job_id),
+                            )
+                        }
+                        Err(e) => (
+                            false,
+                            format!("{} の呼び出しに失敗しました: {e}", action.label_ja()),
+                        ),
+                    }
                 }
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let detail = if stderr.is_empty() {
-                        format!("exit={}", out.status)
-                    } else {
-                        stderr
-                    };
-                    (
-                        false,
-                        format!("{} に失敗しました ({}): {detail}", action.label_ja(), job_id),
-                    )
-                }
-                Err(e) => (
-                    false,
-                    format!("{} の呼び出しに失敗しました: {e}", action.label_ja()),
-                ),
             };
             {
                 let (lock, cvar) = &*shared;
@@ -516,35 +576,41 @@ impl JobsMonitor {
         };
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
-            let mut cmd = Command::new(&target.bin_path);
-            cmd.arg(crate::CLI_PROTOCOL_ARG)
-                .arg("--config")
-                .arg(&target.config_path)
-                .arg("daemon")
-                .arg("run")
-                .env("NO_COLOR", "1")
-                .env("CLICOLOR", "0")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if let Some(dir) = target
-                .config_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-            {
-                cmd.current_dir(dir);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                const DETACHED_PROCESS: u32 = 0x0000_0008;
-                cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-            }
-            let outcome = match cmd.spawn() {
-                Ok(_child) => (true, "常駐マネージャーの起動を開始しました。".to_string()),
-                Err(e) => (false, format!("常駐マネージャーの起動に失敗しました: {e}")),
+            let outcome = match verify_target_config_matches_disk(&target) {
+                Err(err) => (false, err),
+                Ok(_) => {
+                    let mut cmd = Command::new(&target.bin_path);
+                    cmd.arg(crate::CLI_PROTOCOL_ARG)
+                        .arg("--config")
+                        .arg(&target.config_path)
+                        .arg("daemon")
+                        .arg("run")
+                        .env("NO_COLOR", "1")
+                        .env("CLICOLOR", "0")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    if let Some(dir) = target
+                        .config_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+                    {
+                        cmd.current_dir(dir);
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        const DETACHED_PROCESS: u32 = 0x0000_0008;
+                        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+                    }
+                    match cmd.spawn() {
+                        Ok(_child) => (true, "常駐マネージャーの起動を開始しました。".to_string()),
+                        Err(e) => (false, format!("常駐マネージャーの起動に失敗しました: {e}")),
+                    }
+                }
             };
+            let ok = outcome.0;
             {
                 let (lock, cvar) = &*shared;
                 if let Ok(mut guard) = lock.lock() {
@@ -554,15 +620,17 @@ impl JobsMonitor {
                 cvar.notify_all();
             }
             ctx.request_repaint();
-            thread::sleep(Duration::from_millis(300));
-            {
-                let (lock, cvar) = &*shared;
-                if let Ok(mut guard) = lock.lock() {
-                    guard.refresh_requested = true;
+            if ok {
+                thread::sleep(Duration::from_millis(300));
+                {
+                    let (lock, cvar) = &*shared;
+                    if let Ok(mut guard) = lock.lock() {
+                        guard.refresh_requested = true;
+                    }
+                    cvar.notify_all();
                 }
-                cvar.notify_all();
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
         });
     }
 
@@ -579,33 +647,57 @@ impl JobsMonitor {
         };
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
-            let args = vec![
-                "--config".to_string(),
-                target.config_path.to_string_lossy().into_owned(),
-                "--format".to_string(),
-                "json".to_string(),
-                "daemon".to_string(),
-                "stop".to_string(),
-            ];
-            let work_dir = target
-                .config_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
-            let mut cmd = build_cli_command(&target.bin_path, &args, work_dir);
-            let outcome = match cmd.output() {
-                Ok(out) if out.status.success() => {
-                    (true, "常駐マネージャーへ停止を要求しました。".to_string())
+            let outcome = match verify_target_config_matches_disk(&target) {
+                Err(err) => (false, err),
+                Ok(expected_catalog) => {
+                    // Connect directly to the verified catalog's IPC endpoint and confirm
+                    // `status.catalog_path` matches before issuing Shutdown (no `--config` TOCTOU).
+                    let endpoint = IpcEndpoint::for_catalog_path(&expected_catalog);
+                    match send_ipc_rpc(&endpoint, &DaemonRequest::Status) {
+                        Err(err) => (false, format!("常駐マネージャーの確認に失敗しました: {err}")),
+                        Ok(resp) if !resp.ok => (
+                            false,
+                            format!(
+                                "常駐マネージャーの確認が拒否されました: {}",
+                                resp.error.unwrap_or_else(|| "unknown error".to_string())
+                            ),
+                        ),
+                        Ok(resp) => match resp.status {
+                            Some(status) if status.catalog_path == expected_catalog => {
+                                match send_ipc_rpc(&endpoint, &DaemonRequest::Shutdown) {
+                                    Ok(stop_resp) if stop_resp.ok => {
+                                        (true, "常駐マネージャーへ停止を要求しました。".to_string())
+                                    }
+                                    Ok(stop_resp) => (
+                                        false,
+                                        format!(
+                                            "常駐マネージャーの停止が拒否されました: {}",
+                                            stop_resp
+                                                .error
+                                                .unwrap_or_else(|| "unknown error".to_string())
+                                        ),
+                                    ),
+                                    Err(err) => (
+                                        false,
+                                        format!("常駐マネージャーの停止に失敗しました: {err}"),
+                                    ),
+                                }
+                            }
+                            Some(status) => (
+                                false,
+                                format!(
+                                    "停止対象のカタログ不一致のため中止しました (期待={}, 実際={})。",
+                                    expected_catalog, status.catalog_path
+                                ),
+                            ),
+                            None => (
+                                false,
+                                "常駐マネージャーから status 情報が返されなかったため停止を中止しました。"
+                                    .to_string(),
+                            ),
+                        },
+                    }
                 }
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let detail = if stderr.is_empty() {
-                        format!("exit={}", out.status)
-                    } else {
-                        stderr
-                    };
-                    (false, format!("常駐マネージャーの停止に失敗しました: {detail}"))
-                }
-                Err(e) => (false, format!("daemon stop 呼び出しに失敗しました: {e}")),
             };
             {
                 let (lock, cvar) = &*shared;
@@ -668,6 +760,7 @@ fn poll_jobs_via_cli(target: &MonitorTarget) -> Result<Vec<DaemonJobSummary>, St
     if !target.config_path.is_file() {
         return Ok(Vec::new());
     }
+    verify_target_config_matches_disk(target)?;
     let args = vec![
         "--config".to_string(),
         target.config_path.to_string_lossy().into_owned(),

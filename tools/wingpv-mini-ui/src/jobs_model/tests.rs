@@ -287,14 +287,27 @@ fn configure_does_not_busy_poll_on_repeated_same_target_repaints() {
     let monitor = JobsMonitor::default();
     let fake_bin = PathBuf::from("nonexistent-wingpv-poll-test-bin");
     let db_str = db_path.to_string_lossy().into_owned();
+    let cfg_bytes = std::fs::read(&cfg_path).unwrap();
 
-    monitor.configure(fake_bin.clone(), cfg_path.clone(), db_str.clone(), ctx.clone());
+    monitor.configure(
+        fake_bin.clone(),
+        cfg_path.clone(),
+        db_str.clone(),
+        cfg_bytes.clone(),
+        ctx.clone(),
+    );
     wait_for_cond(Duration::from_secs(3), "initial cli poll", || {
         monitor.cli_poll_count() >= 1 && !monitor.snapshot().loading
     });
 
     for _ in 0..40 {
-        monitor.configure(fake_bin.clone(), cfg_path.clone(), db_str.clone(), ctx.clone());
+        monitor.configure(
+            fake_bin.clone(),
+            cfg_path.clone(),
+            db_str.clone(),
+            cfg_bytes.clone(),
+            ctx.clone(),
+        );
         thread::sleep(Duration::from_millis(10));
     }
 
@@ -336,10 +349,12 @@ fn ipc_subscription_falls_back_to_cli_on_silent_listener_and_heartbeat_stall() {
             initial_snapshot: Duration::from_millis(150),
             heartbeat: Duration::from_millis(150),
         });
+        let cfg_bytes = std::fs::read(&cfg_path).unwrap();
         monitor.configure(
             fake_bin.clone(),
             cfg_path,
             db_path.to_string_lossy().into_owned(),
+            cfg_bytes,
             ctx.clone(),
         );
         wait_for_cond(Duration::from_secs(3), "fallback from silent IPC", || {
@@ -384,10 +399,12 @@ fn ipc_subscription_falls_back_to_cli_on_silent_listener_and_heartbeat_stall() {
             initial_snapshot: Duration::from_millis(200),
             heartbeat: Duration::from_millis(200),
         });
+        let cfg_bytes = std::fs::read(&cfg_path).unwrap();
         monitor.configure(
             fake_bin,
             cfg_path,
             db_path.to_string_lossy().into_owned(),
+            cfg_bytes,
             ctx,
         );
         wait_for_cond(Duration::from_secs(3), "initial IPC snapshot", || {
@@ -477,10 +494,12 @@ fn request_refresh_resubscribes_and_clears_loading_only_after_full_snapshot() {
         initial_snapshot: Duration::from_secs(2),
         heartbeat: Duration::from_secs(2),
     });
+    let cfg_bytes = std::fs::read(&cfg_path).unwrap();
     monitor.configure(
         PathBuf::from("nonexistent-wingpv-refresh-bin"),
         cfg_path,
         db_path.to_string_lossy().into_owned(),
+        cfg_bytes,
         ctx,
     );
 
@@ -569,7 +588,10 @@ fn saved_config_target_prevents_stopping_wrong_daemon_across_a_and_b() {
     // 1. Editing draft.db_path to B while dirty clears target and must NOT stop A or B.
     app.draft.db_path = db_b.to_string_lossy().into_owned();
     app.dirty = true;
-    assert!(app.active_saved_monitor_target().is_none());
+    assert_eq!(
+        app.monitor_target_state(),
+        crate::app::MonitorTargetState::UnsavedOrSwitching
+    );
     app.sync_jobs_monitor(&ctx);
     app.jobs_monitor.stop_daemon(ctx.clone());
     thread::sleep(Duration::from_millis(250));
@@ -579,7 +601,10 @@ fn saved_config_target_prevents_stopping_wrong_daemon_across_a_and_b() {
     // 2. Changing only config_path via set_paths (mid-switch) clears target and must NOT stop A or B.
     app.dirty = false;
     app.set_paths(cfg_b.clone(), wingpv_bin);
-    assert!(app.active_saved_monitor_target().is_none());
+    assert_eq!(
+        app.monitor_target_state(),
+        crate::app::MonitorTargetState::UnsavedOrSwitching
+    );
     app.sync_jobs_monitor(&ctx);
     app.jobs_monitor.stop_daemon(ctx.clone());
     thread::sleep(Duration::from_millis(250));
@@ -588,6 +613,117 @@ fn saved_config_target_prevents_stopping_wrong_daemon_across_a_and_b() {
 
     // 3. Loading cfg_b switches target cleanly to B; stopping stops B while A stays alive.
     app.load_from_path(cfg_b, &ctx);
+    app.sync_jobs_monitor(&ctx);
+    wait_for_cond(Duration::from_secs(5), "monitor connected to daemon B", || {
+        matches!(
+            app.jobs_monitor.snapshot().source,
+            MonitorSource::DaemonIpc { ref endpoint } if endpoint == ep_b.display()
+        )
+    });
+    app.jobs_monitor.stop_daemon(ctx);
+    wait_for_cond(Duration::from_secs(5), "daemon B stopped", || {
+        !ipc_ping_status(&ep_b)
+    });
+    assert!(ipc_ping_status(&ep_a), "daemon A must stay alive after stopping B");
+    app.jobs_monitor.clear();
+}
+
+#[test]
+fn external_overwrite_of_same_config_path_blocks_stop_and_requires_reload() {
+    let Some(wingpv_bin) = test_wingpv_bin() else {
+        eprintln!("skipping external-overwrite test: wingpv binary not built in target/");
+        return;
+    };
+    let dir = test_tempdir("ext-overwrite");
+    let (cfg_a, db_a) = write_minimal_vault(dir.path(), "vault_a", "ext-host");
+    let (cfg_b, db_b) = write_minimal_vault(dir.path(), "vault_b", "ext-host");
+    let toml_a = std::fs::read(&cfg_a).unwrap();
+    let toml_b = std::fs::read(&cfg_b).unwrap();
+    let active_cfg = dir.path().join("active.toml");
+    std::fs::write(&active_cfg, &toml_a).unwrap();
+
+    for cfg in [&cfg_a, &cfg_b] {
+        let out = Command::new(&wingpv_bin)
+            .args(["--config", cfg.to_str().unwrap(), "db", "init"])
+            .output()
+            .expect("db init");
+        assert!(
+            out.status.success(),
+            "db init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let cat_a = canonical_catalog_path_for_ipc(&active_cfg, &db_a.to_string_lossy()).unwrap();
+    let cat_b = canonical_catalog_path_for_ipc(&active_cfg, &db_b.to_string_lossy()).unwrap();
+    let ep_a = IpcEndpoint::for_catalog_path(&cat_a);
+    let ep_b = IpcEndpoint::for_catalog_path(&cat_b);
+
+    let spawn_daemon = |cfg: &Path, ep: IpcEndpoint| -> DaemonGuard {
+        let child = Command::new(&wingpv_bin)
+            .args(["--config", cfg.to_str().unwrap(), "daemon", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn daemon");
+        wait_for_cond(Duration::from_secs(5), "daemon IPC ready", || {
+            ipc_ping_status(&ep)
+        });
+        DaemonGuard {
+            child,
+            endpoint: ep,
+        }
+    };
+
+    let _daemon_a = spawn_daemon(&cfg_a, ep_a.clone());
+    let _daemon_b = spawn_daemon(&cfg_b, ep_b.clone());
+
+    let ctx = egui::Context::default();
+    let mut app = crate::app::WingUiApp::with_config_path(active_cfg.clone());
+    app.wingpv_bin = wingpv_bin;
+    app.sync_jobs_monitor(&ctx);
+    wait_for_cond(Duration::from_secs(5), "monitor connected to daemon A", || {
+        matches!(
+            app.jobs_monitor.snapshot().source,
+            MonitorSource::DaemonIpc { ref endpoint } if endpoint == ep_a.display()
+        )
+    });
+
+    // Replace active.toml in-place with B's config externally while the UI still shows A.
+    std::fs::write(&active_cfg, &toml_b).unwrap();
+
+    // 1. Pre-sync race: calling stop_daemon BEFORE sync_jobs_monitor must refuse and stop neither.
+    app.jobs_monitor.stop_daemon(ctx.clone());
+    wait_for_cond(Duration::from_secs(3), "stop refused on external change", || {
+        matches!(app.jobs_monitor.snapshot().last_action, Some((false, _)))
+    });
+    assert!(
+        ipc_ping_status(&ep_a),
+        "daemon A must stay alive after external overwrite"
+    );
+    assert!(
+        ipc_ping_status(&ep_b),
+        "daemon B must NOT be stopped by stale UI after external overwrite"
+    );
+
+    // 2. UI state reports ExternalFileChanged and sync_jobs_monitor disconnects cleanly.
+    assert_eq!(
+        app.monitor_target_state(),
+        crate::app::MonitorTargetState::ExternalFileChanged
+    );
+    app.sync_jobs_monitor(&ctx);
+    assert!(matches!(
+        app.jobs_monitor.snapshot().source,
+        MonitorSource::Disconnected
+    ));
+
+    // 3. Reloading active.toml switches cleanly to B; stopping B leaves A alive.
+    app.load_from_path(active_cfg, &ctx);
+    assert!(matches!(
+        app.monitor_target_state(),
+        crate::app::MonitorTargetState::Ready { .. }
+    ));
     app.sync_jobs_monitor(&ctx);
     wait_for_cond(Duration::from_secs(5), "monitor connected to daemon B", || {
         matches!(
