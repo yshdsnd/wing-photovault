@@ -360,19 +360,11 @@ fn wait_for_peer_close_disconnects_unread_peer_within_deadline_and_returns_fast_
 #[cfg(unix)]
 #[test]
 fn unix_connect_with_timeout_bounds_full_backlog_connect() {
-    use rustix::net::{
-        bind, listen, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
-    };
+    use rustix::net::{bind, listen, SocketAddrUnix};
 
     let dir = tempfile::tempdir().unwrap();
     let sock_path = dir.path().join("backlog.sock");
-    let server_fd = socket_with(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::CLOEXEC,
-        None,
-    )
-    .expect("create unix server socket");
+    let server_fd = create_unix_stream_socket(false).expect("create unix server socket");
     let addr = SocketAddrUnix::new(&sock_path).expect("unix addr");
     bind(&server_fd, &addr).expect("bind unix socket");
     listen(&server_fd, 1).expect("listen with backlog=1");

@@ -925,6 +925,33 @@ impl IpcStream {
 }
 
 #[cfg(unix)]
+fn create_unix_stream_socket(nonblocking: bool) -> io::Result<std::os::unix::io::OwnedFd> {
+    use rustix::net::{AddressFamily, SocketType};
+
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        use rustix::net::{socket_with, SocketFlags};
+        let mut flags = SocketFlags::CLOEXEC;
+        if nonblocking {
+            flags |= SocketFlags::NONBLOCK;
+        }
+        socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).map_err(io::Error::from)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    {
+        use rustix::io::{fcntl_setfd, ioctl_fionbio, FdFlags};
+        use rustix::net::socket;
+        let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None).map_err(io::Error::from)?;
+        fcntl_setfd(&fd, FdFlags::CLOEXEC).map_err(io::Error::from)?;
+        if nonblocking {
+            ioctl_fionbio(&fd, true).map_err(io::Error::from)?;
+        }
+        Ok(fd)
+    }
+}
+
+#[cfg(unix)]
 impl IpcStream {
     pub fn connect(endpoint: &IpcEndpoint) -> io::Result<Self> {
         let stream = std::os::unix::net::UnixStream::connect(endpoint.socket_path())?;
@@ -938,17 +965,9 @@ impl IpcStream {
         use rustix::event::{poll, Nsecs, PollFd, PollFlags, Secs, Timespec};
         use rustix::io::Errno;
         use rustix::net::sockopt::socket_error;
-        use rustix::net::{
-            connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
-        };
+        use rustix::net::{connect, SocketAddrUnix};
 
-        let fd = socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-            None,
-        )
-        .map_err(io::Error::from)?;
+        let fd = create_unix_stream_socket(true)?;
         let addr = SocketAddrUnix::new(endpoint.socket_path())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let deadline = Instant::now() + timeout;
