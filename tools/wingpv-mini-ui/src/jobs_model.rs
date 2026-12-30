@@ -24,6 +24,7 @@ const IPC_INITIAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(1500);
 const POLL_IDLE_INTERVAL: Duration = Duration::from_millis(4000);
+const CONFIG_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RECENT_TRANSITIONS: usize = 20;
 const CLI_JOBS_LIMIT: &str = "50";
 
@@ -56,6 +57,7 @@ impl Drop for AssumeFlushedOnDrop {
 enum IpcSubExit {
     GenerationChanged,
     RefreshRequested,
+    ExternalConfigChanged,
     FallbackToCli,
 }
 
@@ -87,6 +89,7 @@ pub struct JobsSnapshot {
     pub error: Option<String>,
     pub last_action: Option<(bool, String)>,
     pub recent_transitions: Vec<JobTransitionEvent>,
+    pub external_config_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,12 +323,41 @@ struct MonitorTarget {
     config_path: PathBuf,
     db_path_str: String,
     config_bytes: Vec<u8>,
-    expected_catalog_path: Option<String>,
+}
+
+fn check_config_bytes_unchanged(
+    shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
+    target: &MonitorTarget,
+) -> bool {
+    #[cfg(test)]
+    {
+        let (lock, _) = &**shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.config_read_invocations += 1;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = shared;
+    std::fs::read(&target.config_path).is_ok_and(|now| now == target.config_bytes)
 }
 
 /// Fail closed unless the config file on disk still matches the loaded snapshot byte-for-byte
 /// and resolves to the exact same canonical catalog DB path.
-fn verify_target_config_matches_disk(target: &MonitorTarget) -> Result<String, String> {
+/// Always called off the UI thread and outside the monitor mutex.
+fn verify_target_config_matches_disk(
+    shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
+    target: &MonitorTarget,
+    expected_catalog: Option<&str>,
+) -> Result<String, String> {
+    #[cfg(test)]
+    {
+        let (lock, _) = &**shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.config_read_invocations += 1;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = shared;
     let disk_bytes = std::fs::read(&target.config_path).map_err(|e| {
         format!(
             "設定ファイルを読み取れなくなったため操作を中止しました ({e})。設定を再読み込みしてください。"
@@ -341,14 +373,71 @@ fn verify_target_config_matches_disk(target: &MonitorTarget) -> Result<String, S
         .map_err(|e| format!("設定ファイルの UTF-8 デコードに失敗しました: {e}"))?;
     let draft = ConfigDraft::from_toml_str(text)
         .map_err(|e| format!("設定ファイルの再検証に失敗しました: {e}"))?;
+    #[cfg(test)]
+    {
+        let (lock, _) = &**shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.canonicalize_invocations += 1;
+        }
+    }
     let actual_catalog = canonical_catalog_path_for_ipc(&target.config_path, &draft.db_path);
-    match (&target.expected_catalog_path, actual_catalog) {
-        (Some(expected), Some(actual)) if expected == &actual => Ok(actual),
+    match (expected_catalog, actual_catalog) {
+        (Some(expected), Some(actual)) if expected == actual => Ok(actual),
+        (None, Some(actual)) => Ok(actual),
         _ => Err(
             "設定ファイルのカタログ DB パスが監視対象と一致しないため操作を中止しました。設定を再読み込みしてください。"
                 .to_string(),
         ),
     }
+}
+
+fn mark_external_config_changed(
+    shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
+    generation: u64,
+    action_note: Option<String>,
+) {
+    let ctx_to_paint = {
+        let (lock, cvar) = &**shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation != generation {
+            return;
+        }
+        guard.snapshot.external_config_changed = true;
+        guard.snapshot.source = MonitorSource::Disconnected;
+        guard.snapshot.jobs.clear();
+        guard.snapshot.loading = false;
+        guard.snapshot.error = None;
+        guard.refresh_requested = false;
+        if let Some(msg) = action_note {
+            guard.snapshot.last_action = Some((false, msg));
+        }
+        cvar.notify_all();
+        guard.ctx.clone()
+    };
+    if let Some(ctx) = ctx_to_paint {
+        ctx.request_repaint();
+    }
+}
+
+fn resolve_catalog_path_off_lock(
+    shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
+    generation: u64,
+    target: &MonitorTarget,
+) -> Option<String> {
+    #[cfg(test)]
+    {
+        let (lock, _) = &**shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.canonicalize_invocations += 1;
+        }
+    }
+    let resolved = canonical_catalog_path_for_ipc(&target.config_path, &target.db_path_str);
+    let (lock, _) = &**shared;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.generation == generation {
+        guard.resolved_catalog_path = resolved.clone();
+    }
+    resolved
 }
 
 fn send_ipc_rpc(
@@ -377,13 +466,19 @@ struct MonitorInner {
     refresh_requested: bool,
     worker_started: bool,
     target: Option<MonitorTarget>,
+    resolved_catalog_path: Option<String>,
     ctx: Option<egui::Context>,
     snapshot: JobsSnapshot,
     prev_states: HashMap<String, String>,
     states_initialized: bool,
     ipc_timeouts: IpcSubTimeouts,
+    config_check_interval_override: Option<Duration>,
     #[cfg(test)]
     cli_poll_invocations: u64,
+    #[cfg(test)]
+    config_read_invocations: u64,
+    #[cfg(test)]
+    canonicalize_invocations: u64,
 }
 
 /// Non-blocking background monitor for `wingpv` jobs.
@@ -412,6 +507,14 @@ impl JobsMonitor {
             .clone()
     }
 
+    pub fn is_external_config_changed(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot
+            .external_config_changed
+    }
+
     pub fn configure(
         &self,
         bin_path: PathBuf,
@@ -423,19 +526,18 @@ impl JobsMonitor {
         let (lock, cvar) = &*self.shared;
         let (should_spawn, should_notify) = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let expected_catalog_path = canonical_catalog_path_for_ipc(&config_path, &db_path_str);
             let new_target = MonitorTarget {
                 bin_path,
                 config_path,
                 db_path_str,
                 config_bytes,
-                expected_catalog_path,
             };
             guard.ctx = Some(ctx);
             let target_changed = guard.target.as_ref() != Some(&new_target);
             if target_changed {
                 guard.generation = guard.generation.wrapping_add(1);
                 guard.target = Some(new_target);
+                guard.resolved_catalog_path = None;
                 guard.refresh_requested = true;
                 guard.prev_states.clear();
                 guard.states_initialized = false;
@@ -444,6 +546,7 @@ impl JobsMonitor {
                 guard.snapshot.jobs.clear();
                 guard.snapshot.recent_transitions.clear();
                 guard.snapshot.source = MonitorSource::Disconnected;
+                guard.snapshot.external_config_changed = false;
             }
             let spawn = if guard.worker_started {
                 false
@@ -469,6 +572,14 @@ impl JobsMonitor {
     }
 
     #[cfg(test)]
+    fn set_config_check_interval_for_test(&self, interval: Duration) {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config_check_interval_override = Some(interval);
+    }
+
+    #[cfg(test)]
     fn cli_poll_count(&self) -> u64 {
         let (lock, _) = &*self.shared;
         lock.lock()
@@ -476,9 +587,28 @@ impl JobsMonitor {
             .cli_poll_invocations
     }
 
+    #[cfg(test)]
+    fn config_read_count(&self) -> u64 {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config_read_invocations
+    }
+
+    #[cfg(test)]
+    fn canonicalize_count(&self) -> u64 {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .canonicalize_invocations
+    }
+
     pub fn request_refresh(&self) {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut guard) = lock.lock() {
+            if guard.snapshot.external_config_changed {
+                return;
+            }
             guard.refresh_requested = true;
             guard.snapshot.loading = true;
         }
@@ -490,6 +620,7 @@ impl JobsMonitor {
         if let Ok(mut guard) = lock.lock() {
             guard.generation = guard.generation.wrapping_add(1);
             guard.target = None;
+            guard.resolved_catalog_path = None;
             guard.refresh_requested = false;
             guard.prev_states.clear();
             guard.states_initialized = false;
@@ -499,20 +630,27 @@ impl JobsMonitor {
     }
 
     pub fn send_control(&self, action: JobControlAction, job_id: String, ctx: egui::Context) {
-        let target = {
+        let (generation, target, cached_catalog) = {
             let (lock, _) = &*self.shared;
-            lock.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .target
-                .clone()
-        };
-        let Some(target) = target else {
-            return;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(t) = guard.target.clone() else {
+                return;
+            };
+            (guard.generation, t, guard.resolved_catalog_path.clone())
         };
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
-            let outcome = match verify_target_config_matches_disk(&target) {
-                Err(err) => (false, err),
+            let expected = cached_catalog
+                .or_else(|| resolve_catalog_path_off_lock(&shared, generation, &target));
+            let outcome = match verify_target_config_matches_disk(
+                &shared,
+                &target,
+                expected.as_deref(),
+            ) {
+                Err(err) => {
+                    mark_external_config_changed(&shared, generation, Some(err));
+                    return;
+                }
                 Ok(_) => {
                     let args = vec![
                         "--config".to_string(),
@@ -554,8 +692,10 @@ impl JobsMonitor {
             {
                 let (lock, cvar) = &*shared;
                 if let Ok(mut guard) = lock.lock() {
-                    guard.snapshot.last_action = Some(outcome);
-                    guard.refresh_requested = true;
+                    if guard.generation == generation {
+                        guard.snapshot.last_action = Some(outcome);
+                        guard.refresh_requested = true;
+                    }
                 }
                 cvar.notify_all();
             }
@@ -564,20 +704,27 @@ impl JobsMonitor {
     }
 
     pub fn start_daemon(&self, ctx: egui::Context) {
-        let target = {
+        let (generation, target, cached_catalog) = {
             let (lock, _) = &*self.shared;
-            lock.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .target
-                .clone()
-        };
-        let Some(target) = target else {
-            return;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(t) = guard.target.clone() else {
+                return;
+            };
+            (guard.generation, t, guard.resolved_catalog_path.clone())
         };
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
-            let outcome = match verify_target_config_matches_disk(&target) {
-                Err(err) => (false, err),
+            let expected = cached_catalog
+                .or_else(|| resolve_catalog_path_off_lock(&shared, generation, &target));
+            let outcome = match verify_target_config_matches_disk(
+                &shared,
+                &target,
+                expected.as_deref(),
+            ) {
+                Err(err) => {
+                    mark_external_config_changed(&shared, generation, Some(err));
+                    return;
+                }
                 Ok(_) => {
                     let mut cmd = Command::new(&target.bin_path);
                     cmd.arg(crate::CLI_PROTOCOL_ARG)
@@ -614,8 +761,10 @@ impl JobsMonitor {
             {
                 let (lock, cvar) = &*shared;
                 if let Ok(mut guard) = lock.lock() {
-                    guard.snapshot.last_action = Some(outcome);
-                    guard.refresh_requested = true;
+                    if guard.generation == generation {
+                        guard.snapshot.last_action = Some(outcome);
+                        guard.refresh_requested = true;
+                    }
                 }
                 cvar.notify_all();
             }
@@ -625,7 +774,10 @@ impl JobsMonitor {
                 {
                     let (lock, cvar) = &*shared;
                     if let Ok(mut guard) = lock.lock() {
-                        guard.refresh_requested = true;
+                        if guard.generation == generation && !guard.snapshot.external_config_changed
+                        {
+                            guard.refresh_requested = true;
+                        }
                     }
                     cvar.notify_all();
                 }
@@ -635,20 +787,27 @@ impl JobsMonitor {
     }
 
     pub fn stop_daemon(&self, ctx: egui::Context) {
-        let target = {
+        let (generation, target, cached_catalog) = {
             let (lock, _) = &*self.shared;
-            lock.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .target
-                .clone()
-        };
-        let Some(target) = target else {
-            return;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(t) = guard.target.clone() else {
+                return;
+            };
+            (guard.generation, t, guard.resolved_catalog_path.clone())
         };
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
-            let outcome = match verify_target_config_matches_disk(&target) {
-                Err(err) => (false, err),
+            let expected = cached_catalog
+                .or_else(|| resolve_catalog_path_off_lock(&shared, generation, &target));
+            let outcome = match verify_target_config_matches_disk(
+                &shared,
+                &target,
+                expected.as_deref(),
+            ) {
+                Err(err) => {
+                    mark_external_config_changed(&shared, generation, Some(err));
+                    return;
+                }
                 Ok(expected_catalog) => {
                     // Connect directly to the verified catalog's IPC endpoint and confirm
                     // `status.catalog_path` matches before issuing Shutdown (no `--config` TOCTOU).
@@ -702,8 +861,10 @@ impl JobsMonitor {
             {
                 let (lock, cvar) = &*shared;
                 if let Ok(mut guard) = lock.lock() {
-                    guard.snapshot.last_action = Some(outcome);
-                    guard.refresh_requested = true;
+                    if guard.generation == generation {
+                        guard.snapshot.last_action = Some(outcome);
+                        guard.refresh_requested = true;
+                    }
                 }
                 cvar.notify_all();
             }
@@ -760,7 +921,6 @@ fn poll_jobs_via_cli(target: &MonitorTarget) -> Result<Vec<DaemonJobSummary>, St
     if !target.config_path.is_file() {
         return Ok(Vec::new());
     }
-    verify_target_config_matches_disk(target)?;
     let args = vec![
         "--config".to_string(),
         target.config_path.to_string_lossy().into_owned(),
@@ -799,8 +959,11 @@ fn poll_jobs_via_cli(target: &MonitorTarget) -> Result<Vec<DaemonJobSummary>, St
 fn run_ipc_subscription(
     shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
     generation: u64,
+    target: &MonitorTarget,
     endpoint: &IpcEndpoint,
     timeouts: IpcSubTimeouts,
+    config_check_interval: Duration,
+    last_config_check: &mut Instant,
 ) -> IpcSubExit {
     let Ok(stream) = IpcStream::connect_with_timeout(endpoint, IPC_CONNECT_TIMEOUT) else {
         return IpcSubExit::FallbackToCli;
@@ -831,8 +994,17 @@ fn run_ipc_subscription(
             if guard.generation != generation {
                 return IpcSubExit::GenerationChanged;
             }
+            if guard.snapshot.external_config_changed {
+                return IpcSubExit::ExternalConfigChanged;
+            }
             if guard.refresh_requested {
                 return IpcSubExit::RefreshRequested;
+            }
+        }
+        if last_config_check.elapsed() >= config_check_interval {
+            *last_config_check = Instant::now();
+            if !check_config_bytes_unchanged(shared, target) {
+                return IpcSubExit::ExternalConfigChanged;
             }
         }
         match read_bounded_line_with_timeout(
@@ -878,6 +1050,9 @@ fn run_ipc_subscription(
                     if guard.generation != generation {
                         return IpcSubExit::GenerationChanged;
                     }
+                    if guard.snapshot.external_config_changed {
+                        return IpcSubExit::ExternalConfigChanged;
+                    }
                     if guard.refresh_requested {
                         return IpcSubExit::RefreshRequested;
                     }
@@ -896,6 +1071,17 @@ fn run_ipc_subscription(
     }
 }
 
+fn wait_until_generation_changes(
+    shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
+    generation: u64,
+) {
+    let (lock, cvar) = &**shared;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.generation == generation {
+        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 fn wait_until_deadline_or_wake(
     shared: &Arc<(Mutex<MonitorInner>, Condvar)>,
     generation: u64,
@@ -905,7 +1091,10 @@ fn wait_until_deadline_or_wake(
     let (lock, cvar) = &**shared;
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if guard.generation != generation || guard.refresh_requested {
+        if guard.generation != generation
+            || guard.refresh_requested
+            || guard.snapshot.external_config_changed
+        {
             break;
         }
         let now = Instant::now();
@@ -921,8 +1110,16 @@ fn wait_until_deadline_or_wake(
 }
 
 fn monitor_loop(shared: Arc<(Mutex<MonitorInner>, Condvar)>) {
+    let mut last_config_check: Option<(u64, Instant)> = None;
     loop {
-        let (generation, target, ipc_timeouts) = {
+        let (
+            generation,
+            target,
+            cached_catalog,
+            already_changed,
+            ipc_timeouts,
+            config_check_interval,
+        ) = {
             let (lock, cvar) = &*shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             while guard.target.is_none() {
@@ -932,9 +1129,51 @@ fn monitor_loop(shared: Arc<(Mutex<MonitorInner>, Condvar)>) {
             (
                 guard.generation,
                 guard.target.clone().unwrap(),
+                guard.resolved_catalog_path.clone(),
+                guard.snapshot.external_config_changed,
                 guard.ipc_timeouts,
+                guard
+                    .config_check_interval_override
+                    .unwrap_or(CONFIG_CHECK_INTERVAL),
             )
         };
+
+        if already_changed {
+            wait_until_generation_changes(&shared, generation);
+            continue;
+        }
+
+        // Resolve canonical catalog path once per generation off the UI thread & mutex.
+        let cat_path = match cached_catalog {
+            Some(p) => Some(p),
+            None => resolve_catalog_path_off_lock(&shared, generation, &target),
+        };
+
+        let check_instant = match last_config_check {
+            Some((gen, t)) if gen == generation => t,
+            _ => {
+                // Initial check for this generation (also off-lock).
+                if !check_config_bytes_unchanged(&shared, &target) {
+                    mark_external_config_changed(&shared, generation, None);
+                    wait_until_generation_changes(&shared, generation);
+                    continue;
+                }
+                let now = Instant::now();
+                last_config_check = Some((generation, now));
+                now
+            }
+        };
+        let mut cur_check = check_instant;
+
+        if cur_check.elapsed() >= config_check_interval {
+            cur_check = Instant::now();
+            last_config_check = Some((generation, cur_check));
+            if !check_config_bytes_unchanged(&shared, &target) {
+                mark_external_config_changed(&shared, generation, None);
+                wait_until_generation_changes(&shared, generation);
+                continue;
+            }
+        }
 
         if !target.config_path.is_file() {
             let _ = update_snapshot_jobs(
@@ -949,13 +1188,37 @@ fn monitor_loop(shared: Arc<(Mutex<MonitorInner>, Condvar)>) {
         }
 
         // Prefer resident daemon Local IPC subscription when available.
-        if let Some(cat_path) =
-            canonical_catalog_path_for_ipc(&target.config_path, &target.db_path_str)
-        {
-            let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
-            match run_ipc_subscription(&shared, generation, &endpoint, ipc_timeouts) {
+        if let Some(ref cat) = cat_path {
+            let endpoint = IpcEndpoint::for_catalog_path(cat);
+            let exit = run_ipc_subscription(
+                &shared,
+                generation,
+                &target,
+                &endpoint,
+                ipc_timeouts,
+                config_check_interval,
+                &mut cur_check,
+            );
+            last_config_check = Some((generation, cur_check));
+            match exit {
                 IpcSubExit::GenerationChanged | IpcSubExit::RefreshRequested => continue,
+                IpcSubExit::ExternalConfigChanged => {
+                    mark_external_config_changed(&shared, generation, None);
+                    wait_until_generation_changes(&shared, generation);
+                    continue;
+                }
                 IpcSubExit::FallbackToCli => {}
+            }
+        }
+
+        // Re-check disk config before CLI polling (already rate-limited by poll interval).
+        if cur_check.elapsed() >= config_check_interval {
+            cur_check = Instant::now();
+            last_config_check = Some((generation, cur_check));
+            if !check_config_bytes_unchanged(&shared, &target) {
+                mark_external_config_changed(&shared, generation, None);
+                wait_until_generation_changes(&shared, generation);
+                continue;
             }
         }
 

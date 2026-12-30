@@ -681,7 +681,9 @@ fn external_overwrite_of_same_config_path_blocks_stop_and_requires_reload() {
 
     let ctx = egui::Context::default();
     let mut app = crate::app::WingUiApp::with_config_path(active_cfg.clone());
-    app.wingpv_bin = wingpv_bin;
+    app.wingpv_bin = wingpv_bin.clone();
+    app.jobs_monitor
+        .set_config_check_interval_for_test(Duration::from_millis(80));
     app.sync_jobs_monitor(&ctx);
     wait_for_cond(Duration::from_secs(5), "monitor connected to daemon A", || {
         matches!(
@@ -690,14 +692,50 @@ fn external_overwrite_of_same_config_path_blocks_stop_and_requires_reload() {
         )
     });
 
-    // Replace active.toml in-place with B's config externally while the UI still shows A.
+    // 1. Background rate-limited detection: overwrite active.toml with B while connected to A.
     std::fs::write(&active_cfg, &toml_b).unwrap();
+    wait_for_cond(
+        Duration::from_secs(3),
+        "worker detects external overwrite automatically",
+        || {
+            app.monitor_target_state() == crate::app::MonitorTargetState::ExternalFileChanged
+                && matches!(
+                    app.jobs_monitor.snapshot().source,
+                    MonitorSource::Disconnected
+                )
+        },
+    );
+    app.sync_jobs_monitor(&ctx);
+    assert_eq!(
+        app.monitor_target_state(),
+        crate::app::MonitorTargetState::ExternalFileChanged
+    );
+    assert!(ipc_ping_status(&ep_a), "daemon A must stay alive");
+    assert!(ipc_ping_status(&ep_b), "daemon B must stay alive");
 
-    // 1. Pre-sync race: calling stop_daemon BEFORE sync_jobs_monitor must refuse and stop neither.
+    // 2. Pre-detection strict pre-operation verification: reload A with a long check interval,
+    //    overwrite active.toml with B, and immediately invoke stop_daemon BEFORE periodic check.
+    std::fs::write(&active_cfg, &toml_a).unwrap();
+    app.jobs_monitor
+        .set_config_check_interval_for_test(Duration::from_secs(60));
+    app.load_from_path(active_cfg.clone(), &ctx);
+    app.wingpv_bin = wingpv_bin;
+    app.sync_jobs_monitor(&ctx);
+    wait_for_cond(Duration::from_secs(5), "reconnected to daemon A", || {
+        matches!(
+            app.jobs_monitor.snapshot().source,
+            MonitorSource::DaemonIpc { ref endpoint } if endpoint == ep_a.display()
+        )
+    });
+    std::fs::write(&active_cfg, &toml_b).unwrap();
     app.jobs_monitor.stop_daemon(ctx.clone());
     wait_for_cond(Duration::from_secs(3), "stop refused on external change", || {
         matches!(app.jobs_monitor.snapshot().last_action, Some((false, _)))
     });
+    assert_eq!(
+        app.monitor_target_state(),
+        crate::app::MonitorTargetState::ExternalFileChanged
+    );
     assert!(
         ipc_ping_status(&ep_a),
         "daemon A must stay alive after external overwrite"
@@ -706,17 +744,6 @@ fn external_overwrite_of_same_config_path_blocks_stop_and_requires_reload() {
         ipc_ping_status(&ep_b),
         "daemon B must NOT be stopped by stale UI after external overwrite"
     );
-
-    // 2. UI state reports ExternalFileChanged and sync_jobs_monitor disconnects cleanly.
-    assert_eq!(
-        app.monitor_target_state(),
-        crate::app::MonitorTargetState::ExternalFileChanged
-    );
-    app.sync_jobs_monitor(&ctx);
-    assert!(matches!(
-        app.jobs_monitor.snapshot().source,
-        MonitorSource::Disconnected
-    ));
 
     // 3. Reloading active.toml switches cleanly to B; stopping B leaves A alive.
     app.load_from_path(active_cfg, &ctx);
@@ -736,5 +763,42 @@ fn external_overwrite_of_same_config_path_blocks_stop_and_requires_reload() {
         !ipc_ping_status(&ep_b)
     });
     assert!(ipc_ping_status(&ep_a), "daemon A must stay alive after stopping B");
+    app.jobs_monitor.clear();
+}
+
+#[test]
+fn repeated_frames_do_not_scale_config_reads_or_canonicalize_with_frame_count() {
+    let dir = test_tempdir("frame-io");
+    let (cfg_path, _db_path) = write_minimal_vault(dir.path(), "frame_io", "frame-host");
+    let ctx = egui::Context::default();
+    let mut app = crate::app::WingUiApp::with_config_path(cfg_path);
+    app.wingpv_bin = PathBuf::from("nonexistent-wingpv-frame-io-bin");
+
+    app.sync_jobs_monitor(&ctx);
+    wait_for_cond(Duration::from_secs(3), "initial poll and resolve", || {
+        app.jobs_monitor.cli_poll_count() >= 1 && !app.jobs_monitor.snapshot().loading
+    });
+
+    for _ in 0..100 {
+        app.sync_jobs_monitor(&ctx);
+        let _ = app.monitor_target_state();
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    assert_eq!(
+        app.jobs_monitor.canonicalize_count(),
+        1,
+        "canonicalize must run once per generation off the UI thread, not per frame"
+    );
+    assert!(
+        app.jobs_monitor.config_read_count() <= 2,
+        "config reads must be rate-limited, not proportional to 100 frames (got {})",
+        app.jobs_monitor.config_read_count()
+    );
+    assert_eq!(
+        app.jobs_monitor.cli_poll_count(),
+        1,
+        "cli polling must remain rate-limited during repeated frames"
+    );
     app.jobs_monitor.clear();
 }

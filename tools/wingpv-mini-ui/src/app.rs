@@ -243,9 +243,11 @@ impl WingUiApp {
         self.runner.clear();
     }
 
-    /// Determine whether the job monitor/controller has a verified saved config matching disk.
+    /// Return the current monitor/control state purely from in-memory state (no disk I/O or
+    /// `fs::canonicalize` on the UI thread). External config changes are detected off-thread
+    /// by `JobsMonitor` (rate-limited) and re-verified strictly right before every operation.
     pub(crate) fn monitor_target_state(&self) -> MonitorTargetState {
-        if self.dirty || !self.config_path.is_file() {
+        if self.dirty {
             return MonitorTargetState::UnsavedOrSwitching;
         }
         let Some(loaded) = self.loaded_config.as_ref() else {
@@ -254,14 +256,14 @@ impl WingUiApp {
         if loaded.path != self.config_path {
             return MonitorTargetState::UnsavedOrSwitching;
         }
-        match fs::read(&self.config_path) {
-            Ok(now) if now == loaded.raw_bytes => MonitorTargetState::Ready {
-                bin: self.wingpv_bin.clone(),
-                config_path: loaded.path.clone(),
-                db_path: loaded.db_path.clone(),
-                config_bytes: loaded.raw_bytes.clone(),
-            },
-            _ => MonitorTargetState::ExternalFileChanged,
+        if self.jobs_monitor.is_external_config_changed() {
+            return MonitorTargetState::ExternalFileChanged;
+        }
+        MonitorTargetState::Ready {
+            bin: self.wingpv_bin.clone(),
+            config_path: loaded.path.clone(),
+            db_path: loaded.db_path.clone(),
+            config_bytes: loaded.raw_bytes.clone(),
         }
     }
 
@@ -276,8 +278,12 @@ impl WingUiApp {
                 self.jobs_monitor
                     .configure(bin, config_path, db_path, config_bytes, ctx.clone());
             }
-            MonitorTargetState::UnsavedOrSwitching | MonitorTargetState::ExternalFileChanged => {
+            MonitorTargetState::UnsavedOrSwitching => {
                 self.jobs_monitor.clear();
+            }
+            MonitorTargetState::ExternalFileChanged => {
+                // Keep the disconnected + external_config_changed banner until user reloads,
+                // saves, or switches configs (which calls invalidate_context -> clear()).
             }
         }
     }
