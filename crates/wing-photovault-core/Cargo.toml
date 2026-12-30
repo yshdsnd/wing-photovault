@@ -19,5 +19,9 @@ toml.workspace = true
 toml_edit.workspace = true
 walkdir.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+interprocess = "2.2"
+widestring = "1.2"
+
 [dev-dependencies]
 tempfile.workspace = true

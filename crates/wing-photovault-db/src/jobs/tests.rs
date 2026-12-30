@@ -1107,3 +1107,25 @@ fn set_op_group_id_if_null_returns_persisted_value_and_adopt_queued_attempt_is_a
     assert!(running.resources.iter().all(|r| r.id != "loser_storage"));
     drop(guard1);
 }
+
+#[test]
+fn list_recent_job_summaries_filters_host_before_limit() {
+    let dir = tempdir().unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+    let cat_a_path = dir.path().join("a.db");
+    let cat_a = cat_a_path.to_string_lossy().into_owned();
+
+    let host_a_job = jdb
+        .create_job(&sample_job_input_for_host(&cat_a_path, "host-A", None))
+        .unwrap();
+    for _ in 0..105 {
+        jdb.create_job(&sample_job_input_for_host(&cat_a_path, "host-B", None))
+            .unwrap();
+    }
+
+    let host_a_summaries = jdb
+        .list_recent_job_summaries(&cat_a, "host-A", 100)
+        .unwrap();
+    assert_eq!(host_a_summaries.len(), 1);
+    assert_eq!(host_a_summaries[0].job_id, host_a_job.job_id);
+}

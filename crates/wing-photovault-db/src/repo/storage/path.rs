@@ -30,18 +30,17 @@ pub(crate) fn validate_safe_rel_path(rel_path: &str) -> DbResult<()> {
 /// Returns `true` if `meta` (obtained via `fs::symlink_metadata`) represents a symlink or
 /// Windows reparse point (including NTFS junctions and volume mount points).
 pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Validate `rel_path` and verify that every existing ancestor (and the target itself, if it

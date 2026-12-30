@@ -23,6 +23,7 @@ use commands::{
     backup::cmd_backup,
     benchmark::{cmd_benchmark, cmd_benchmark_db_scale},
     conflict::cmd_conflict,
+    daemon::cmd_daemon,
     db::{cmd_db_backup, cmd_db_restore, cmd_normalize_lenses, DbBackupOpts, DbRestoreOpts},
     derivatives::cmd_derivatives,
     duplicates::cmd_duplicates,
@@ -492,6 +493,7 @@ fn run_main() -> Result<()> {
         Commands::Trash(args) => cmd_trash(&config_path, &args, cli.quiet, cli.format),
         Commands::Move(args) => cmd_move_dispatch(&config_path, &args, cli.quiet, cli.format),
         Commands::Jobs(args) => cmd_jobs(&config_path, &args, cli.format),
+        Commands::Daemon(args) => cmd_daemon(&config_path, &args, cli.format),
     }
 }
 

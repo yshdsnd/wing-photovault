@@ -1176,6 +1176,59 @@ impl JobsDatabase {
         Ok(out)
     }
 
+    /// Return the most recently updated `limit` job summaries strictly filtered by
+    /// `(catalog_path, host_id)` in SQL, skipping `args_json` and `job_resources` and compacting
+    /// free-form strings for Local IPC framing.
+    pub fn list_recent_job_summaries(
+        &self,
+        catalog_path: &str,
+        host_id: &str,
+        limit: usize,
+    ) -> DbResult<Vec<wing_photovault_core::ipc::DaemonJobSummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT job_id, op_type, state, pause_reason, priority, phase,
+                    progress_done, progress_total, progress_unit,
+                    bytes_done, bytes_total, rate_bps, eta_secs,
+                    message, error_code, created_at, updated_at, started_at, finished_at
+             FROM jobs
+             WHERE catalog_path = ?1 AND host_id = ?2
+             ORDER BY updated_at DESC, job_id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![catalog_path, host_id, limit as i64], |r| {
+            Ok(wing_photovault_core::ipc::DaemonJobSummary {
+                job_id: r.get(0)?,
+                op_type: r.get(1)?,
+                state: r.get(2)?,
+                pause_reason: r.get(3)?,
+                priority: r.get(4)?,
+                phase: r.get(5)?,
+                progress_done: i64_to_u64(r.get(6)?),
+                progress_total: r.get::<_, Option<i64>>(7)?.map(i64_to_u64),
+                progress_unit: r.get(8)?,
+                bytes_done: i64_to_u64(r.get(9)?),
+                bytes_total: r.get::<_, Option<i64>>(10)?.map(i64_to_u64),
+                rate_bps: r.get::<_, Option<i64>>(11)?.map(i64_to_u64),
+                eta_secs: r.get::<_, Option<i64>>(12)?.map(i64_to_u64),
+                message: r.get(13)?,
+                error_code: r.get(14)?,
+                created_at: r.get(15)?,
+                updated_at: r.get(16)?,
+                started_at: r.get(17)?,
+                finished_at: r.get(18)?,
+            }
+            .compact_for_ipc())
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn list_attempts(&self, job_id: &str) -> DbResult<Vec<JobAttempt>> {
         let mut stmt = self.conn.prepare(
             "SELECT attempt_id, job_id, attempt_no, worker_token, pid,

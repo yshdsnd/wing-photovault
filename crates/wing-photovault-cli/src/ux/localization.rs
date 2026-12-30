@@ -548,6 +548,10 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("jobs purge", "dry_run", UiLang::Ja) => Some("jobs.db を変更せずに削除対象件数のみプレビュー"),
         ("jobs run", "once", UiLang::Ja) => Some("キュー全体を消化せず 1 tick 分のみスケジュール実行"),
         ("jobs run", "interval_ms", UiLang::Ja) => Some("実行中ワーカーの監視ポーリング間隔（ミリ秒、50〜5000）"),
+        ("daemon run", "interval_ms", UiLang::Ja) => Some("稼働中のスケジュール監視間隔（ミリ秒、50〜5000）"),
+        ("daemon run", "idle_interval_ms", UiLang::Ja) => Some("アイドル時の低負荷待機間隔（ミリ秒、100〜30000）"),
+        ("daemon run", "idle_exit_secs", UiLang::Ja) => Some("購読者なし・アイドル継続 N 秒後に自動終了（0 = 常駐継続）"),
+        ("daemon stop", "timeout_ms", UiLang::Ja) => Some("停止完了を待機する最大時間（ミリ秒）"),
 
         _ => None,
     }
@@ -634,6 +638,16 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("jobs purge", UiLang::En) => Some("Purge old completed/cancelled job records (never purges failed or blocked)"),
         ("jobs run", UiLang::Ja) => Some("優先度・同時実行上限・デバイス/io_group 調停に従って待機ジョブをディスパッチ実行"),
         ("jobs run", UiLang::En) => Some("Dispatch queued jobs according to priority, concurrency, and device/io_group rules"),
+        ("daemon", UiLang::Ja) => Some("[上級] 常駐ジョブマネージャー（二重起動防止・低負荷待機・ローカル IPC）"),
+        ("daemon", UiLang::En) => Some("[expert] Resident job manager with single-instance guard and Local IPC"),
+        ("daemon run", UiLang::Ja) => Some("常駐ジョブマネージャーを起動し、キュー実行とローカル IPC 配信を行う"),
+        ("daemon run", UiLang::En) => Some("Run the resident job manager loop with single-instance lock and Local IPC"),
+        ("daemon status", UiLang::Ja) => Some("ローカル IPC 経由で常駐マネージャーの稼働状況を確認"),
+        ("daemon status", UiLang::En) => Some("Query the running daemon status over Local IPC"),
+        ("daemon stop", UiLang::Ja) => Some("ローカル IPC 経由で常駐マネージャーへ安全な停止を要求"),
+        ("daemon stop", UiLang::En) => Some("Request graceful shutdown of the running daemon over Local IPC"),
+        ("daemon watch", UiLang::Ja) => Some("ローカル IPC でジョブスナップショットと差分イベントを購読表示"),
+        ("daemon watch", UiLang::En) => Some("Subscribe to daemon snapshot and live delta job events over Local IPC"),
         _ => None,
     }
 }
