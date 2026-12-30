@@ -641,7 +641,7 @@ pub(crate) fn cmd_sync_backup(
                     bytes_done: report.bytes_copied,
                     bytes_total: None,
                     rate_bps: (elapsed_s > 0.05 && report.bytes_copied > 0)
-                        .then(|| (report.bytes_copied as f64 / elapsed_s) as u64),
+                        .then_some((report.bytes_copied as f64 / elapsed_s) as u64),
                     eta_secs: None,
                     message: None,
                 });

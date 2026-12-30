@@ -534,7 +534,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                     let done_bytes_now = bytes_counter.load(Ordering::Relaxed);
                     let secs_now = proc_started.elapsed().as_secs_f64();
                     let rate_bps = (secs_now > 0.05 && done_bytes_now > 0)
-                        .then(|| (done_bytes_now as f64 / secs_now) as u64);
+                        .then_some((done_bytes_now as f64 / secs_now) as u64);
                     job_session_ref.report_progress(JobProgressUpdate {
                         phase: Some(format!("scanning:{}", storage.id)),
                         progress_done: summary.files_skipped + processed_total,
