@@ -5119,8 +5119,6 @@ fn quarantine_dry_run_skips_full_hash_but_real_run_enforces_hash_fail_closed() {
     let payload = b"0123456789abcdef-duplicate-photo-bytes";
     let keep_path = arch_root.join("2024/IMG_0001.JPG");
     let dup_path = arch_root.join("misc/IMG_0001_copy.JPG");
-    std::fs::write(&keep_path, payload).unwrap();
-    std::fs::write(&dup_path, payload).unwrap();
 
     let db_path = dir.path().join("vault.db");
     Database::create_new(&db_path).unwrap();
@@ -5148,6 +5146,26 @@ priority = 50
     );
     std::fs::write(&cfg_path, cfg_toml).unwrap();
 
+    // Catalog keep_path before dup_path via two scans so keeper selection by earliest
+    // file_id is deterministic across filesystems whose directory iteration order is not
+    // alphabetical (e.g., UFS/ZFS/ext4 on FreeBSD/Linux).
+    std::fs::write(&keep_path, payload).unwrap();
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: None,
+            full: true,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+
+    std::fs::write(&dup_path, payload).unwrap();
     cmd_scan(
         &cfg_path,
         ScanOpts {
