@@ -192,7 +192,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
 
     let mut targets = targets;
     let target_ids: Vec<&str> = targets.iter().map(|s| s.id.as_str()).collect();
-    let last_failed_by_file = db.select_verify_last_failed_by_file(&target_ids)?;
+    let last_failed_by_storage = db.select_verify_last_failed_by_storage(&target_ids)?;
     let multi_storage_budgeted =
         opts.max_duration.is_some() && opts.storage_filter.is_none() && targets.len() > 1;
     let mut staleness_by_storage: HashMap<String, wing_photovault_db::StorageVerifyStaleness> =
@@ -202,7 +202,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         staleness_by_storage = db.select_storage_verify_staleness_batch(
             &target_ids,
             cutoff_iso.as_deref(),
-            &last_failed_by_file,
+            &last_failed_by_storage,
         )?;
         let mut indexed: Vec<(usize, &StorageConfig, wing_photovault_db::StorageVerifyStaleness)> =
             Vec::with_capacity(targets.len());
@@ -390,7 +390,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                 opts.path_prefix,
                 cutoff_iso.as_deref(),
                 remaining_limit,
-                &last_failed_by_file,
+                last_failed_by_storage.get(&storage.id),
             )?;
             if unattempted_only {
                 candidates.retain(|c| c.last_attempted_at.is_none());
