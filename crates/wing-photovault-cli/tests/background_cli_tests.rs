@@ -635,3 +635,202 @@ fn foreground_scan_pause_and_resume_completes_without_daemon() {
     let stats = vault.run_json(&["stats"]);
     assert_eq!(stats["total_present_files"], 120, "stats={stats}");
 }
+
+#[test]
+fn jobs_resume_interrupted_recovers_eligible_blocks_manual_and_supports_dry_run() {
+    let vault = TestVault::new("resume-interrupted-e2e");
+    vault.write_file("ssd_hot", "2026/IMG_0100.JPG", b"recovery-photo-0100");
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = wing_photovault_db::JobsDatabase::open_or_create(&jobs_path).unwrap();
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = wing_photovault_db::Database::open_read_only(&vault.db_path)
+        .unwrap()
+        .catalog_id()
+        .unwrap()
+        .unwrap();
+    let lock_dir =
+        wing_photovault_core::safety_lock::SafetyLockDir::for_catalog_db(&vault.db_path).unwrap();
+
+    // Seed a recoverable pending journal entry for grp-backup-rec
+    let src_bytes = b"recovery-photo-0100";
+    let src_hash = blake3::hash(src_bytes).to_hex().to_string();
+    let cat_rw = wing_photovault_db::Database::open(&vault.db_path).unwrap();
+    cat_rw
+        .insert_journal_entry(&wing_photovault_db::JournalEntryInput {
+            op_group_id: "grp-backup-rec".to_string(),
+            op_type: wing_photovault_db::JournalOpType::Backup,
+            state: wing_photovault_db::JournalState::Planned,
+            host_id: Some("e2e-test-host".to_string()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("ssd_hot".to_string()),
+            src_rel_path: Some("2026/IMG_0100.JPG".to_string()),
+            dst_storage_id: Some("ssd_hot".to_string()),
+            dst_rel_path: Some("2026/IMG_0100_copy.JPG".to_string()),
+            expected_algo: Some("blake3".to_string()),
+            expected_hash: Some(src_hash),
+            actual_hash: None,
+            byte_size: Some(src_bytes.len() as i64),
+            error_message: None,
+        })
+        .unwrap();
+    drop(cat_rw);
+
+    let make_dead = |op_type: &str,
+                     policy: wing_photovault_db::ResumePolicy,
+                     args_json: &str,
+                     op_group_id: Option<&str>| {
+        let j = jobs_db
+            .create_job(&wing_photovault_db::NewJobInput {
+                catalog_path: cat_path.clone(),
+                catalog_id: Some(cat_id.clone()),
+                host_id: "e2e-test-host".to_string(),
+                op_type: op_type.to_string(),
+                op_group_id: op_group_id.map(str::to_string),
+                args_json: args_json.to_string(),
+                priority: wing_photovault_db::JobPriority::Normal,
+                resume_policy: policy,
+                resources: vec![
+                    wing_photovault_db::JobResourceSpec {
+                        kind: wing_photovault_db::ResourceKind::Catalog,
+                        id: "catalog".to_string(),
+                        mode: wing_photovault_core::safety_lock::LockMode::Shared,
+                    },
+                    wing_photovault_db::JobResourceSpec {
+                        kind: wing_photovault_db::ResourceKind::Storage,
+                        id: "ssd_hot".to_string(),
+                        mode: wing_photovault_core::safety_lock::LockMode::Exclusive,
+                    },
+                ],
+            })
+            .unwrap();
+        let (_att, guard) = jobs_db.start_attempt(&j.job_id, 5555, &lock_dir).unwrap();
+        drop(guard);
+        j.job_id
+    };
+
+    let scan_id = make_dead(
+        "scan",
+        wing_photovault_db::ResumePolicy::Auto,
+        r#"{"schema_version":1,"argv":["scan","ssd_hot"]}"#,
+        None,
+    );
+    let import_id = make_dead(
+        "import",
+        wing_photovault_db::ResumePolicy::Manual,
+        r#"{"schema_version":1,"argv":["import","/tmp/card","--to=ssd_hot"]}"#,
+        None,
+    );
+    let backup_id = make_dead(
+        "verify",
+        wing_photovault_db::ResumePolicy::Auto,
+        r#"{"schema_version":1,"argv":["verify","ssd_hot"]}"#,
+        Some("grp-backup-rec"),
+    );
+
+    // 1. Dry-run must not mutate jobs.db or journal_pending
+    let dry = vault.run_json(&["jobs", "--resume-interrupted", "-n"]);
+    assert_eq!(dry["dry_run"], true, "dry={dry}");
+    assert_eq!(dry["detected_interrupted"], 3, "dry={dry}");
+    assert_eq!(dry["recovered_and_queued"], 2, "dry={dry}");
+    assert_eq!(dry["blocked"], 1, "dry={dry}");
+    assert_eq!(
+        jobs_db.get_job(&scan_id).unwrap().unwrap().state,
+        wing_photovault_db::JobState::Running
+    );
+    let cat_ro = wing_photovault_db::Database::open_read_only(&vault.db_path).unwrap();
+    assert_eq!(
+        cat_ro
+            .count_pending_journal_for_group("grp-backup-rec")
+            .unwrap(),
+        1
+    );
+    drop(cat_ro);
+
+    // 2. Real execution recovers scan & verify, blocks import, and spawns standalone_dispatcher
+    let real = vault.run_json(&["jobs", "--resume-interrupted"]);
+    assert_eq!(real["detected_interrupted"], 3, "real={real}");
+    assert_eq!(real["recovered_and_queued"], 2, "real={real}");
+    assert_eq!(real["blocked"], 1, "real={real}");
+    assert_eq!(real["dispatch_mode"], "standalone_dispatcher", "real={real}");
+
+    wait_for_job_completed(&vault, &scan_id, Duration::from_secs(20));
+    wait_for_job_completed(&vault, &backup_id, Duration::from_secs(20));
+    let import_after = jobs_db.get_job(&import_id).unwrap().unwrap();
+    assert_eq!(import_after.state, wing_photovault_db::JobState::Blocked);
+    assert_eq!(
+        import_after.error_code.as_deref(),
+        Some("MANUAL_RESUME_REQUIRED")
+    );
+}
+
+#[test]
+fn daemon_run_resume_interrupted_recovers_and_completes_scan() {
+    let vault = TestVault::new("daemon-resume-interrupted");
+    vault.write_file("ssd_hot", "2026/IMG_0200.JPG", b"daemon-recovery-0200");
+
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let jobs_db = wing_photovault_db::JobsDatabase::open_or_create(&jobs_path).unwrap();
+    let cat_path = canonical_path_str(&vault.db_path);
+    let cat_id = wing_photovault_db::Database::open_read_only(&vault.db_path)
+        .unwrap()
+        .catalog_id()
+        .unwrap()
+        .unwrap();
+    let lock_dir =
+        wing_photovault_core::safety_lock::SafetyLockDir::for_catalog_db(&vault.db_path).unwrap();
+
+    let scan = jobs_db
+        .create_job(&wing_photovault_db::NewJobInput {
+            catalog_path: cat_path,
+            catalog_id: Some(cat_id),
+            host_id: "e2e-test-host".to_string(),
+            op_type: "scan".to_string(),
+            op_group_id: None,
+            args_json: r#"{"schema_version":1,"argv":["scan","ssd_hot"]}"#.to_string(),
+            priority: wing_photovault_db::JobPriority::Normal,
+            resume_policy: wing_photovault_db::ResumePolicy::Auto,
+            resources: vec![
+                wing_photovault_db::JobResourceSpec {
+                    kind: wing_photovault_db::ResourceKind::Catalog,
+                    id: "catalog".to_string(),
+                    mode: wing_photovault_core::safety_lock::LockMode::Shared,
+                },
+                wing_photovault_db::JobResourceSpec {
+                    kind: wing_photovault_db::ResourceKind::Storage,
+                    id: "ssd_hot".to_string(),
+                    mode: wing_photovault_core::safety_lock::LockMode::Exclusive,
+                },
+            ],
+        })
+        .unwrap();
+    let (_att, guard) = jobs_db.start_attempt(&scan.job_id, 6666, &lock_dir).unwrap();
+    drop(guard);
+
+    let mut child = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "daemon",
+            "run",
+            "--interval-ms",
+            "50",
+            "--idle-interval-ms",
+            "100",
+            "--resume-interrupted",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn daemon with --resume-interrupted");
+
+    wait_for_job_completed(&vault, &scan.job_id, Duration::from_secs(20));
+    let _ = vault.run(&["daemon", "stop"]);
+    let _ = child.wait();
+    let stats = vault.run_json(&["stats"]);
+    assert_eq!(stats["total_present_files"], 1, "stats={stats}");
+}

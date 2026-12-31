@@ -607,6 +607,14 @@ impl Database {
     /// When `filter.incomplete_only` is `true`, uses the `journal_open` partial index
     /// (`state IN ('planned', 'copied', 'verified')`).
     pub fn list_journal_entries(&self, filter: &JournalFilter) -> DbResult<Vec<JournalRow>> {
+        self.list_journal_entries_for_group(filter, None)
+    }
+
+    pub(crate) fn list_journal_entries_for_group(
+        &self,
+        filter: &JournalFilter,
+        op_group_id: Option<&str>,
+    ) -> DbResult<Vec<JournalRow>> {
         let mut sql = String::from(
             "SELECT id, op_group_id, op_type, state, host_id, asset_id, file_id,
                     src_storage_id, src_rel_path, dst_storage_id, dst_rel_path,
@@ -616,6 +624,10 @@ impl Database {
              WHERE 1 = 1",
         );
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(gid) = op_group_id {
+            sql.push_str(" AND op_group_id = ?");
+            binds.push(gid.to_string().into());
+        }
         if let Some(op) = &filter.op_type {
             let norm = op.trim().to_ascii_lowercase();
             if norm == "import" {
@@ -727,6 +739,47 @@ impl Database {
         let mut pend_stmt = tx.prepare("SELECT id FROM journal_pending ORDER BY id DESC")?;
         let pending_ids: Vec<i64> = pend_stmt
             .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let open_set: BTreeSet<i64> = open_history_ids.iter().copied().collect();
+        let pend_set: BTreeSet<i64> = pending_ids.iter().copied().collect();
+        let only_in_history: Vec<i64> = open_set.difference(&pend_set).copied().collect();
+        let only_in_pending: Vec<i64> = pend_set.difference(&open_set).copied().collect();
+
+        Ok(JournalConsistencyReport {
+            open_history_ids,
+            pending_ids,
+            only_in_history,
+            only_in_pending,
+        })
+    }
+
+    /// Scoped variant of [`Self::verify_journal_pending_consistency`] restricted to a single
+    /// `op_group_id` within one read snapshot.
+    pub fn verify_journal_pending_consistency_for_group(
+        &self,
+        op_group_id: &str,
+    ) -> DbResult<JournalConsistencyReport> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let mut open_stmt = tx.prepare(
+            "SELECT id FROM journal_history
+             WHERE op_group_id = ?1
+               AND state IN ('planned', 'copied', 'verified')
+             ORDER BY id DESC",
+        )?;
+        let open_history_ids: Vec<i64> = open_stmt
+            .query_map(params![op_group_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut pend_stmt = tx.prepare(
+            "SELECT p.id
+             FROM journal_pending p
+             JOIN journal_history h ON h.id = p.id
+             WHERE h.op_group_id = ?1
+             ORDER BY p.id DESC",
+        )?;
+        let pending_ids: Vec<i64> = pend_stmt
+            .query_map(params![op_group_id], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let open_set: BTreeSet<i64> = open_history_ids.iter().copied().collect();

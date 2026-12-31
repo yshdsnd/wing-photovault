@@ -429,6 +429,10 @@ pub(crate) enum DaemonSubcommand {
         /// Automatically exit after N idle seconds with no subscribers (0 = stay resident)
         #[arg(long = "idle-exit-secs", default_value_t = 0)]
         idle_exit_secs: u64,
+
+        /// Detect and safely recover/re-queue eligible interrupted jobs before starting dispatch
+        #[arg(long = "resume-interrupted")]
+        resume_interrupted: bool,
     },
 
     /// Query the running daemon status over Local IPC
@@ -470,6 +474,18 @@ pub(crate) struct JobsArgs {
     /// Probe attempt OS locks for this catalog/host and mark crashed live jobs as `interrupted` before listing
     #[arg(long = "detect-interrupted")]
     pub(crate) detect_interrupted: bool,
+
+    /// Safely recover `op_group_id`-scoped pending journals and re-queue eligible interrupted jobs
+    #[arg(long = "resume-interrupted")]
+    pub(crate) resume_interrupted: bool,
+
+    /// Preview `--resume-interrupted` decisions without modifying jobs.db or catalog DB
+    #[arg(short = 'n', long)]
+    pub(crate) dry_run: bool,
+
+    /// With `--resume-interrupted`, re-queue eligible jobs without waking or spawning a dispatcher
+    #[arg(long = "no-dispatch")]
+    pub(crate) no_dispatch: bool,
 }
 
 #[derive(Debug, Subcommand)]
