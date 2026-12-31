@@ -1300,7 +1300,7 @@ COMMIT;
         max_consecutive_failures: 2,
         max_queued_jobs: max_q,
         now_ns,
-        job: sample_job_input(&cat_path, None),
+        job: sample_job_input(&cat_path, Some("cat-1".into())),
     };
 
     // 2. First trigger enqueues immediately with coalesced_missed=0.
@@ -1413,7 +1413,7 @@ fn schedule_reconciles_resumed_blocked_job_and_supersedes_stale_blocked_job() {
         max_consecutive_failures: 2,
         max_queued_jobs: 5,
         now_ns,
-        job: sample_job_input(&cat_path, None),
+        job: sample_job_input(&cat_path, Some("cat-1".into())),
     };
 
     // Case A: Blocked -> reconciled -> resumed -> Failed MUST increment consecutive_failures.
@@ -1478,4 +1478,60 @@ fn schedule_reconciles_resumed_blocked_job_and_supersedes_stale_blocked_job() {
 
     let states = jdb.get_job_states_batch(&[j1, j2, j3.clone()]).unwrap();
     assert_eq!(states.get(&j3), Some(&JobState::Queued));
+}
+
+#[test]
+fn schedule_rejects_missing_catalog_id_and_reconcile_never_inserts() {
+    let dir = tempdir().unwrap();
+    let cat_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
+    let jobs_path = dir.path().join("jobs.db");
+    let jdb = JobsDatabase::open_or_create(&jobs_path).unwrap();
+    let cat_str = cat_path.to_string_lossy().into_owned();
+    let every_ns = 3_600_000_000_000i64;
+    let t0 = 1_000_000_000_000i64;
+
+    // Missing catalog_id must be rejected without creating a job or schedule_runs row.
+    let err = jdb
+        .try_trigger_scheduled_task(&ScheduleTriggerInput {
+            task_id: "no-cat".into(),
+            every_ns,
+            max_consecutive_failures: 3,
+            max_queued_jobs: 5,
+            now_ns: t0,
+            job: sample_job_input(&cat_path, None),
+        })
+        .unwrap_err();
+    assert!(matches!(err, DbError::InvalidInput(_)));
+    assert!(jdb.list_schedule_runs(&cat_str, "host-win").unwrap().is_empty());
+    assert_eq!(jdb.count_queued_jobs(&cat_str, "host-win").unwrap(), 0);
+
+    // Enqueue valid job, fail it, then call reconcile_scheduled_task: updates outcome only,
+    // never inserts a new job or advances last_triggered_at.
+    let j1 = match jdb
+        .try_trigger_scheduled_task(&ScheduleTriggerInput {
+            task_id: "ok-task".into(),
+            every_ns,
+            max_consecutive_failures: 3,
+            max_queued_jobs: 5,
+            now_ns: t0,
+            job: sample_job_input(&cat_path, Some("cat-1".into())),
+        })
+        .unwrap()
+    {
+        ScheduleTriggerOutcome::Enqueued { job_id, .. } => job_id,
+        other => panic!("expected Enqueued, got {other:?}"),
+    };
+    let (_, g1) = jdb.start_attempt(&j1, 300, &lock_dir).unwrap();
+    jdb.transition_state(&j1, JobState::Failed, None, Some("err"), Some("ERR"))
+        .unwrap();
+    drop(g1);
+
+    jdb.reconcile_scheduled_task(&cat_str, "host-win", "ok-task", t0 + every_ns * 5)
+        .unwrap();
+    assert_eq!(jdb.count_queued_jobs(&cat_str, "host-win").unwrap(), 0);
+    let runs = jdb.list_schedule_runs(&cat_str, "host-win").unwrap();
+    assert_eq!(runs[0].last_triggered_at, Some(t0));
+    assert_eq!(runs[0].last_outcome.as_deref(), Some("failed"));
+    assert_eq!(runs[0].consecutive_failures, 1);
 }

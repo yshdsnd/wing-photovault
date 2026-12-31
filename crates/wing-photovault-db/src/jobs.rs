@@ -2073,6 +2073,89 @@ impl JobsDatabase {
         Ok(updated > 0)
     }
 
+    /// Atomically reconcile `last_outcome` and `consecutive_failures` for a scheduled task's
+    /// previous job without ever inserting a new job or advancing `last_triggered_at`.
+    pub fn reconcile_scheduled_task(
+        &self,
+        catalog_path: &str,
+        host_id: &str,
+        task_id: &str,
+        now_ns: i64,
+    ) -> DbResult<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let existing: Option<(Option<String>, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT last_job_id, last_outcome, consecutive_failures
+                 FROM schedule_runs
+                 WHERE catalog_path = ?1 AND host_id = ?2 AND task_id = ?3",
+                params![catalog_path, host_id, task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((Some(prev_job_id), mut last_outcome, cf_raw)) = existing else {
+            return Ok(());
+        };
+        let mut consecutive_failures = cf_raw.max(0) as u32;
+        let prev_state_raw: Option<String> = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                params![prev_job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = prev_state_raw {
+            let state = JobState::parse(&raw)?;
+            if !matches!(
+                state,
+                JobState::Queued
+                    | JobState::Running
+                    | JobState::Pausing
+                    | JobState::Paused
+                    | JobState::Cancelling
+                    | JobState::Recovering
+            ) {
+                let is_finalized = matches!(
+                    last_outcome.as_deref(),
+                    Some("completed" | "failed" | "cancelled")
+                );
+                if !is_finalized {
+                    let next_outcome = match state {
+                        JobState::Completed => {
+                            consecutive_failures = 0;
+                            Some("completed".to_string())
+                        }
+                        JobState::Failed => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            Some("failed".to_string())
+                        }
+                        JobState::Blocked => Some("blocked".to_string()),
+                        JobState::Cancelled => Some("cancelled".to_string()),
+                        JobState::Interrupted => Some("interrupted".to_string()),
+                        _ => last_outcome.clone(),
+                    };
+                    if next_outcome != last_outcome {
+                        last_outcome = next_outcome;
+                        tx.execute(
+                            "UPDATE schedule_runs
+                             SET last_outcome = ?4, consecutive_failures = ?5, updated_at = ?6
+                             WHERE catalog_path = ?1 AND host_id = ?2 AND task_id = ?3",
+                            params![
+                                catalog_path,
+                                host_id,
+                                task_id,
+                                last_outcome,
+                                i64::from(consecutive_failures),
+                                now_ns
+                            ],
+                        )?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Atomically evaluate and (when due and eligible) enqueue a single run of a periodic task.
     ///
     /// Guarantees:
@@ -2100,6 +2183,16 @@ impl JobsDatabase {
         }
         if input.max_queued_jobs == 0 {
             return Err(DbError::InvalidInput("max_queued_jobs must be >= 1".into()));
+        }
+        if !input
+            .job
+            .catalog_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(DbError::InvalidInput(
+                "scheduled job requires a non-empty catalog_id".into(),
+            ));
         }
 
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;

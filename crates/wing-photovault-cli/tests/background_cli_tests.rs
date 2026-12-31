@@ -1373,3 +1373,79 @@ target = "ssd_hot"
         "expected clean range error, got stderr={stderr}"
     );
 }
+
+#[test]
+fn schedule_multi_task_catalog_unavailable_enqueues_zero_and_keeps_b_timestamp() {
+    let vault = TestVault::new("schedule-multi-nocat");
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+
+    let make_cfg = |a_enabled: bool| {
+        format!(
+            r#"
+[jobs]
+max_queued_jobs = 1
+
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "task-a"
+op = "scan"
+enabled = {a_enabled}
+every = "1s"
+target = "ssd_hot"
+
+[[schedule.tasks]]
+id = "task-b"
+op = "scan"
+enabled = true
+every = "1s"
+target = "ssd_hot"
+"#
+        )
+    };
+    let base_cfg = fs::read_to_string(&vault.config_path).unwrap();
+
+    // 1. Disable A, enqueue and complete B.
+    fs::write(&vault.config_path, format!("{base_cfg}\n{}", make_cfg(false))).unwrap();
+    let t1 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t1["enqueued"], 1, "t1={t1}");
+    vault.run_ok(&["jobs", "run", "--once"]);
+    let st_before = vault.run_json(&["schedule", "status"]);
+    let b_last_before = st_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "task-b")
+        .unwrap()["last_triggered_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Enable A, wait > 1s, make catalog unavailable (missing), run tick --no-dispatch.
+    fs::write(&vault.config_path, format!("{base_cfg}\n{}", make_cfg(true))).unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    fs::remove_file(&vault.db_path).unwrap();
+
+    let t2 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t2["enqueued"], 0, "neither A nor B may enqueue: {t2}");
+    let tasks = t2["tasks"].as_array().unwrap();
+    let a_res = tasks.iter().find(|t| t["id"] == "task-a").unwrap();
+    let b_res = tasks.iter().find(|t| t["id"] == "task-b").unwrap();
+    assert_eq!(a_res["outcome"], "skipped_catalog_unavailable", "t2={t2}");
+    assert_eq!(b_res["outcome"], "skipped_queue_full", "t2={t2}");
+
+    // Confirm B's last_triggered_at did not advance, outcome WAS reconciled, and 0 queued jobs exist.
+    let st_after = vault.run_json(&["schedule", "status"]);
+    let b_after = st_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "task-b")
+        .unwrap();
+    assert_eq!(b_after["last_triggered_at"].as_str(), Some(b_last_before.as_str()));
+    assert_eq!(b_after["last_outcome"].as_str(), Some("completed"));
+    let jobs_db = wing_photovault_db::JobsDatabase::open_read_only(&jobs_path).unwrap();
+    let cat_str = canonical_path_str(&vault.db_path);
+    assert_eq!(jobs_db.count_queued_jobs(&cat_str, "e2e-test-host").unwrap(), 0);
+}

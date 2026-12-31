@@ -24,8 +24,8 @@ use wing_photovault_core::ipc::IpcEndpoint;
 use wing_photovault_core::platform::{parse_duration_spec, parse_schedule_interval};
 use wing_photovault_core::safety_lock::{LockMode, SafetyLockDir};
 use wing_photovault_db::{
-    Database, JobFilter, JobPriority, JobResourceSpec, JobState, JobsDatabase, NewJobInput,
-    ResourceKind, ResumePolicy, ScheduleRunRecord, ScheduleTriggerInput, ScheduleTriggerOutcome,
+    Database, JobPriority, JobResourceSpec, JobState, JobsDatabase, NewJobInput, ResourceKind,
+    ResumePolicy, ScheduleRunRecord, ScheduleTriggerInput, ScheduleTriggerOutcome,
 };
 
 use crate::cli::{OutputFormat, ScheduleArgs, ScheduleSubcommand};
@@ -206,15 +206,7 @@ fn inspect_schedule_tasks<'a>(
     };
 
     let queued_count = match jobs_db {
-        Some(db) => db
-            .list_jobs(&JobFilter {
-                catalog_path: Some(catalog_path.to_string()),
-                states: vec![JobState::Queued],
-                limit: None,
-            })?
-            .into_iter()
-            .filter(|j| j.host_id == cfg.host.id)
-            .count(),
+        Some(db) => db.count_queued_jobs(catalog_path, &cfg.host.id)?,
         None => 0,
     };
     let mut simulated_queued = queued_count;
@@ -529,10 +521,31 @@ pub(crate) fn evaluate_due_schedules(
 
         // Avoid opening the catalog DB or acquiring any `BEGIN IMMEDIATE` write lock for tasks
         // that are disabled, still active, or neither due nor awaiting outcome reconciliation.
-        if !item.task.enabled
-            || item.active_job_id.is_some()
-            || (!item.eligible && !item.needs_reconcile)
-        {
+        if !item.task.enabled || item.active_job_id.is_some() {
+            report.skipped += 1;
+            report.tasks.push(ScheduleTaskTickResult {
+                id: item.task.id.clone(),
+                op: item.task.op.clone(),
+                outcome: item.planned_outcome.to_string(),
+                job_id: item.active_job_id,
+                coalesced_missed: 0,
+                next_due_at: if item.planned_outcome == "not_due" {
+                    item.next_due_at.map(format_ns)
+                } else {
+                    None
+                },
+                detail: item.detail,
+            });
+            continue;
+        }
+
+        // For non-eligible tasks (not_due / skipped_max_failures / skipped_queue_full), NEVER call
+        // `try_trigger_scheduled_task` — only reconcile outcome if needed so a skipped predecessor
+        // cannot accidentally let a queued-out successor insert a job without `catalog_id`.
+        if !item.eligible {
+            if item.needs_reconcile {
+                db.reconcile_scheduled_task(&catalog_path, &cfg.host.id, &item.task.id, now_ns)?;
+            }
             report.skipped += 1;
             report.tasks.push(ScheduleTaskTickResult {
                 id: item.task.id.clone(),
@@ -552,27 +565,31 @@ pub(crate) fn evaluate_due_schedules(
 
         // Only require `catalog_id` when we are actually going to enqueue a job (Fail Closed:
         // temporary catalog read errors must never enqueue an unvalidated job or advance `last_triggered_at`).
-        let catalog_id = if item.eligible {
-            let cached = catalog_id_cache
-                .get_or_insert_with(|| require_catalog_id(cfg).map_err(|e| e.to_string()));
-            match cached {
-                Ok(id) => Some(id.clone()),
-                Err(err_msg) => {
-                    report.skipped += 1;
-                    report.tasks.push(ScheduleTaskTickResult {
-                        id: item.task.id.clone(),
-                        op: item.task.op.clone(),
-                        outcome: "skipped_catalog_unavailable".to_string(),
-                        job_id: None,
-                        coalesced_missed: 0,
-                        next_due_at: None,
-                        detail: Some(err_msg.clone()),
-                    });
-                    continue;
+        let cached = catalog_id_cache
+            .get_or_insert_with(|| require_catalog_id(cfg).map_err(|e| e.to_string()));
+        let catalog_id = match cached {
+            Ok(id) => Some(id.clone()),
+            Err(err_msg) => {
+                if item.needs_reconcile {
+                    db.reconcile_scheduled_task(
+                        &catalog_path,
+                        &cfg.host.id,
+                        &item.task.id,
+                        now_ns,
+                    )?;
                 }
+                report.skipped += 1;
+                report.tasks.push(ScheduleTaskTickResult {
+                    id: item.task.id.clone(),
+                    op: item.task.op.clone(),
+                    outcome: "skipped_catalog_unavailable".to_string(),
+                    job_id: None,
+                    coalesced_missed: 0,
+                    next_due_at: None,
+                    detail: Some(err_msg.clone()),
+                });
+                continue;
             }
-        } else {
-            None
         };
 
         let job = build_scheduled_job_input(cfg, &catalog_path, catalog_id, item.task)?;
