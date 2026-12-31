@@ -660,3 +660,139 @@ fn resume_interrupted_propagates_non_conflict_recovery_attempt_error() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn resume_interrupted_blocks_when_journal_pending_row_is_missing_for_open_history() {
+    let dir = tempdir().unwrap();
+    let (cfg_path, db_path, storage_root) = seed_vault(dir.path(), false);
+    let cfg = Config::load(&cfg_path).unwrap();
+    let cat_db = Database::open(&db_path).unwrap();
+    let cat_id = cat_db.catalog_id().unwrap().unwrap();
+
+    // Case 1: open `planned` journal_history row whose journal_pending row was deleted.
+    let held_id = cat_db
+        .insert_journal_entry(&JournalEntryInput {
+            op_group_id: "grp-held".to_string(),
+            op_type: JournalOpType::Backup,
+            state: JournalState::Planned,
+            host_id: Some("host-rec".to_string()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("ssd_hot".to_string()),
+            src_rel_path: Some("missing-src.jpg".to_string()),
+            dst_storage_id: Some("ssd_hot".to_string()),
+            dst_rel_path: Some("held-dst.jpg".to_string()),
+            expected_algo: None,
+            expected_hash: None,
+            actual_hash: None,
+            byte_size: None,
+            error_message: None,
+        })
+        .unwrap();
+    drop(cat_db);
+    let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+    raw_conn
+        .execute(
+            "DELETE FROM journal_pending WHERE id = ?1",
+            rusqlite::params![held_id],
+        )
+        .unwrap();
+    drop(raw_conn);
+
+    // Case 2: recoverable entry whose journal_pending row disappears between ro-check and lock.
+    let cat_db = Database::open(&db_path).unwrap();
+    let src_data = b"race-pending-src";
+    std::fs::write(storage_root.join("race.jpg"), src_data).unwrap();
+    let src_hash = blake3::hash(src_data).to_hex().to_string();
+    let race_id = cat_db
+        .insert_journal_entry(&JournalEntryInput {
+            op_group_id: "grp-race".to_string(),
+            op_type: JournalOpType::Backup,
+            state: JournalState::Planned,
+            host_id: Some("host-rec".to_string()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("ssd_hot".to_string()),
+            src_rel_path: Some("race.jpg".to_string()),
+            dst_storage_id: Some("ssd_hot".to_string()),
+            dst_rel_path: Some("race_dst.jpg".to_string()),
+            expected_algo: Some("blake3".to_string()),
+            expected_hash: Some(src_hash),
+            actual_hash: None,
+            byte_size: Some(src_data.len() as i64),
+            error_message: None,
+        })
+        .unwrap();
+    drop(cat_db);
+
+    let lock_dir = SafetyLockDir::for_catalog_db(&db_path).unwrap();
+    let jobs_db_path = JobsDatabase::default_path_for_catalog(&db_path);
+    let jdb = JobsDatabase::open_or_create(&jobs_db_path).unwrap();
+    let held_job = create_dead_live_job(
+        &jdb,
+        &db_path,
+        &cat_id,
+        &lock_dir,
+        "backup",
+        ResumePolicy::Auto,
+        r#"{"schema_version":1,"argv":["backup","--to=ssd_hot"]}"#,
+        Some("grp-held"),
+    );
+
+    // Dry-run must block grp-held with PENDING_JOURNAL and leave jobs.db untouched.
+    let dry = run_resume_interrupted(&cfg_path, &cfg, &jobs_db_path, true, false).unwrap();
+    assert_eq!(dry.recovered_and_queued, 0);
+    assert_eq!(dry.blocked, 1);
+    assert_eq!(dry.items[0].error_code.as_deref(), Some("PENDING_JOURNAL"));
+    assert_eq!(
+        jdb.get_job(&held_job.job_id).unwrap().unwrap().state,
+        JobState::Running
+    );
+
+    // Real run must block grp-held with PENDING_JOURNAL.
+    let real = run_resume_interrupted(&cfg_path, &cfg, &jobs_db_path, false, true).unwrap();
+    assert_eq!(real.recovered_and_queued, 0);
+    assert_eq!(real.blocked, 1);
+    let held_after = jdb.get_job(&held_job.job_id).unwrap().unwrap();
+    assert_eq!(held_after.state, JobState::Blocked);
+    assert_eq!(held_after.error_code.as_deref(), Some("PENDING_JOURNAL"));
+
+    // Locked-write re-check must also catch journal_pending disappearing after ro-check.
+    let race_job = create_dead_live_job(
+        &jdb,
+        &db_path,
+        &cat_id,
+        &lock_dir,
+        "backup",
+        ResumePolicy::Auto,
+        r#"{"schema_version":1,"argv":["backup","--to=ssd_hot"]}"#,
+        Some("grp-race"),
+    );
+    let outcome = evaluate_and_recover_job_with_hook(
+        &cfg,
+        &lock_dir,
+        &race_job,
+        false,
+        Some(&|| {
+            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute(
+                    "DELETE FROM journal_pending WHERE id = ?1",
+                    rusqlite::params![race_id],
+                )
+                .unwrap();
+        }),
+    );
+    match outcome {
+        RecoveryCheckOutcome::Block { code, reason } => {
+            assert_eq!(code, "PENDING_JOURNAL");
+            assert!(
+                reason.contains("only_in_history"),
+                "expected mismatch details, got: {reason}"
+            );
+        }
+        RecoveryCheckOutcome::Ready => {
+            panic!("missing journal_pending row must block recovery with PENDING_JOURNAL")
+        }
+    }
+}

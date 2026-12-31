@@ -200,6 +200,42 @@ fn build_recovery_lock_request(job: &JobRecord) -> LockRequest {
     req
 }
 
+enum GroupJournalState {
+    Clean,
+    NeedsRecovery { open_count: usize },
+    Block(RecoveryCheckOutcome),
+}
+
+fn inspect_group_journal_state(db: &Database, op_group_id: &str) -> GroupJournalState {
+    let cons = match db.verify_journal_pending_consistency_for_group(op_group_id) {
+        Ok(c) => c,
+        Err(err) => {
+            return GroupJournalState::Block(RecoveryCheckOutcome::Block {
+                code: "PENDING_JOURNAL",
+                reason: format!(
+                    "failed to verify journal consistency for '{op_group_id}': {err}"
+                ),
+            });
+        }
+    };
+    if !cons.only_in_history.is_empty() || !cons.only_in_pending.is_empty() {
+        return GroupJournalState::Block(RecoveryCheckOutcome::Block {
+            code: "PENDING_JOURNAL",
+            reason: format!(
+                "journal_history/journal_pending mismatch for '{op_group_id}' (only_in_history={:?}, only_in_pending={:?}); run `wingpv journal --recover`",
+                cons.only_in_history, cons.only_in_pending
+            ),
+        });
+    }
+    if cons.open_history_ids.is_empty() && cons.pending_ids.is_empty() {
+        GroupJournalState::Clean
+    } else {
+        GroupJournalState::NeedsRecovery {
+            open_count: cons.open_history_ids.len(),
+        }
+    }
+}
+
 fn evaluate_and_recover_job(
     cfg: &Config,
     lock_dir: &SafetyLockDir,
@@ -241,18 +277,11 @@ fn evaluate_and_recover_job_with_hook(
         return RecoveryCheckOutcome::Ready;
     };
 
-    let pending = match cat_ro.count_pending_journal_for_group(op_group_id) {
-        Ok(n) => n,
-        Err(err) => {
-            return RecoveryCheckOutcome::Block {
-                code: "PENDING_JOURNAL",
-                reason: format!("failed to inspect journal_pending for '{op_group_id}': {err}"),
-            };
-        }
+    let open_count = match inspect_group_journal_state(&cat_ro, op_group_id) {
+        GroupJournalState::Clean => return RecoveryCheckOutcome::Ready,
+        GroupJournalState::Block(outcome) => return outcome,
+        GroupJournalState::NeedsRecovery { open_count } => open_count,
     };
-    if pending == 0 {
-        return RecoveryCheckOutcome::Ready;
-    }
 
     if dry_run {
         let mut req = RecoverRequest::new(&cfg.host.id);
@@ -261,6 +290,20 @@ fn evaluate_and_recover_job_with_hook(
         req.op_group_id = Some(op_group_id);
         return match cat_ro.recover_journal(&req) {
             Ok(rep) => {
+                if !rep.consistency.only_in_history.is_empty()
+                    || !rep.consistency.only_in_pending.is_empty()
+                    || !rep.reference_mismatches.is_empty()
+                {
+                    return RecoveryCheckOutcome::Block {
+                        code: "PENDING_JOURNAL",
+                        reason: format!(
+                            "journal consistency/reference mismatch for '{op_group_id}' (only_in_history={:?}, only_in_pending={:?}, reference_mismatches={}); run `wingpv journal --recover`",
+                            rep.consistency.only_in_history,
+                            rep.consistency.only_in_pending,
+                            rep.reference_mismatches.len()
+                        ),
+                    };
+                }
                 let held = rep
                     .entries
                     .iter()
@@ -275,7 +318,7 @@ fn evaluate_and_recover_job_with_hook(
                     RecoveryCheckOutcome::Block {
                         code: "PENDING_JOURNAL",
                         reason: format!(
-                            "{pending} pending journal entry(ies) for '{op_group_id}'; {held} would remain held"
+                            "{open_count} pending journal entry(ies) for '{op_group_id}'; {held} would remain held"
                         ),
                     }
                 } else {
@@ -335,39 +378,35 @@ fn evaluate_and_recover_job_with_hook(
             reason: err.to_string(),
         };
     }
-    match cat_rw.count_pending_journal_for_group(op_group_id) {
-        Ok(0) => return RecoveryCheckOutcome::Ready,
-        Ok(_) => {}
-        Err(err) => {
-            return RecoveryCheckOutcome::Block {
-                code: "PENDING_JOURNAL",
-                reason: format!("failed to inspect journal_pending for '{op_group_id}': {err}"),
-            };
-        }
+    match inspect_group_journal_state(&cat_rw, op_group_id) {
+        GroupJournalState::Clean => return RecoveryCheckOutcome::Ready,
+        GroupJournalState::Block(outcome) => return outcome,
+        GroupJournalState::NeedsRecovery { .. } => {}
     }
 
     let mut req = RecoverRequest::new(&cfg.host.id);
     req.dry_run = false;
     req.scan_tmp_files = false;
     req.op_group_id = Some(op_group_id);
-    if let Err(err) = cat_rw.recover_journal(&req) {
-        return RecoveryCheckOutcome::Block {
-            code: "PENDING_JOURNAL",
-            reason: format!("journal recovery failed for '{op_group_id}': {err}"),
-        };
-    }
-    match cat_rw.count_pending_journal_for_group(op_group_id) {
-        Ok(0) => RecoveryCheckOutcome::Ready,
-        Ok(remaining) => RecoveryCheckOutcome::Block {
+    let rep = match cat_rw.recover_journal(&req) {
+        Ok(r) => r,
+        Err(err) => {
+            return RecoveryCheckOutcome::Block {
+                code: "PENDING_JOURNAL",
+                reason: format!("journal recovery failed for '{op_group_id}': {err}"),
+            };
+        }
+    };
+    if rep.readiness_after.ready && rep.readiness_after.consistency.pending_ids.is_empty() {
+        RecoveryCheckOutcome::Ready
+    } else {
+        RecoveryCheckOutcome::Block {
             code: "PENDING_JOURNAL",
             reason: format!(
-                "{remaining} pending journal entry(ies) remain unresolved for '{op_group_id}'; run `wingpv journal --recover`"
+                "journal for '{op_group_id}' is not ready after recovery ({}); run `wingpv journal --recover`",
+                rep.readiness_after.blocking_reasons.join("; ")
             ),
-        },
-        Err(err) => RecoveryCheckOutcome::Block {
-            code: "PENDING_JOURNAL",
-            reason: format!("failed to re-check journal_pending for '{op_group_id}': {err}"),
-        },
+        }
     }
 }
 
