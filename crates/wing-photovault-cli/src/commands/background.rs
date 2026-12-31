@@ -132,6 +132,8 @@ pub(crate) fn build_canonical_worker_argv(
             cooldown_every,
             cooldown_secs,
             max_files,
+            max_duration,
+            ac_power_only,
         } => {
             argv.push("scan".to_string());
             if let Some(t) = target.as_deref() {
@@ -149,6 +151,14 @@ pub(crate) fn build_canonical_worker_argv(
             if let Some(n) = max_files {
                 push_kv_flag(&mut argv, "--max-files", &n.to_string());
             }
+            if let Some(raw_dur) = max_duration.as_deref() {
+                let dur = wing_photovault_core::platform::parse_duration_spec(raw_dur)
+                    .map_err(|e| anyhow::anyhow!("invalid --max-duration: {e}"))?;
+                push_kv_flag(&mut argv, "--max-duration", &format!("{}s", dur.as_secs().max(1)));
+            }
+            if *ac_power_only {
+                argv.push("--ac-power-only".to_string());
+            }
         }
         Commands::Verify {
             target,
@@ -156,6 +166,8 @@ pub(crate) fn build_canonical_worker_argv(
             limit,
             cooldown_every,
             cooldown_secs,
+            max_duration,
+            ac_power_only,
             dry_run: _,
         } => {
             argv.push("verify".to_string());
@@ -173,6 +185,14 @@ pub(crate) fn build_canonical_worker_argv(
             }
             if *cooldown_secs > 0 {
                 push_kv_flag(&mut argv, "--cooldown-secs", &cooldown_secs.to_string());
+            }
+            if let Some(raw_dur) = max_duration.as_deref() {
+                let dur = wing_photovault_core::platform::parse_duration_spec(raw_dur)
+                    .map_err(|e| anyhow::anyhow!("invalid --max-duration: {e}"))?;
+                push_kv_flag(&mut argv, "--max-duration", &format!("{}s", dur.as_secs().max(1)));
+            }
+            if *ac_power_only {
+                argv.push("--ac-power-only".to_string());
             }
         }
         Commands::Import(args) => {
@@ -232,6 +252,9 @@ pub(crate) fn build_canonical_worker_argv(
             }
             if args.cooldown_secs > 0 {
                 push_kv_flag(&mut argv, "--cooldown-secs", &args.cooldown_secs.to_string());
+            }
+            if args.ac_power_only {
+                argv.push("--ac-power-only".to_string());
             }
             if args.yes {
                 argv.push("--yes".to_string());

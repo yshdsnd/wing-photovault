@@ -274,6 +274,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("backup", "cooldown_every", UiLang::En) => Some("Pause for `--cooldown-secs` after every N synced files"),
         ("backup", "cooldown_secs", UiLang::Ja) => Some("クールダウン休止の秒数"),
         ("backup", "cooldown_secs", UiLang::En) => Some("Cooldown sleep duration in seconds"),
+        ("backup", "ac_power_only", UiLang::Ja) => Some("AC 電源接続時のみ実行（バッテリー駆動・状態不明時は Fail Closed で保留）"),
+        ("backup", "ac_power_only", UiLang::En) => Some("Require AC power (Fail Closed on battery or unknown power state)"),
         ("backup", "yes", UiLang::Ja) => Some("確認プロンプトを省略して実行（スケジュール実行向け）"),
         ("backup", "yes", UiLang::En) => Some("Skip confirmation prompt (for scheduled runs)"),
         ("backup", "dry_run", UiLang::Ja) => Some("プレビューのみ表示して終了（ファイル・DB 非変更）"),
@@ -338,6 +340,10 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("scan", "cooldown_every", UiLang::Ja) => Some("N 件処理ごとにクールダウン休止（0 で無効、HDD 発熱対策）"),
         ("scan", "cooldown_secs", UiLang::Ja) => Some("`--cooldown-every` 発火時の休止秒数"),
         ("scan", "max_files", UiLang::Ja) => Some("今回の実行で処理する新規・変更ファイルの最大件数"),
+        ("scan", "max_duration", UiLang::Ja) => Some("時間バジェット上限（例: `30s`, `15m`, `1h30m`。超過時は missing 判定をスキップして安全終了）"),
+        ("scan", "max_duration", UiLang::En) => Some("Stop scanning cleanly after this time budget (skips missing marking)"),
+        ("scan", "ac_power_only", UiLang::Ja) => Some("AC 電源接続時のみ実行（バッテリー駆動・状態不明時は Fail Closed で保留）"),
+        ("scan", "ac_power_only", UiLang::En) => Some("Require AC power (Fail Closed on battery or unknown power state)"),
 
         // manifest export
         ("manifest export", "storage_pos", UiLang::Ja) => Some("エクスポート対象のストレージ ID（位置引数）"),
@@ -432,6 +438,10 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("verify", "limit", UiLang::Ja) => Some("ストレージあたりの最大検証ファイル数（0 で無制限）"),
         ("verify", "cooldown_every", UiLang::Ja) => Some("N 件検証ごとに `--cooldown-secs` 秒休止（HDD 発熱対策）"),
         ("verify", "cooldown_secs", UiLang::Ja) => Some("クールダウン休止の秒数"),
+        ("verify", "max_duration", UiLang::Ja) => Some("時間バジェット上限（例: `30s`, `15m`, `1h30m`。超過時は安全終了し次回残分から継続）"),
+        ("verify", "max_duration", UiLang::En) => Some("Stop verifying cleanly after this time budget"),
+        ("verify", "ac_power_only", UiLang::Ja) => Some("AC 電源接続時のみ実行（バッテリー駆動・状態不明時は Fail Closed で保留）"),
+        ("verify", "ac_power_only", UiLang::En) => Some("Require AC power (Fail Closed on battery or unknown power state)"),
         ("verify", "dry_run", UiLang::Ja) => Some("ハッシュ検証のみ行い DB・ジャーナルは更新しない"),
 
         // journal

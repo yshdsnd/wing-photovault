@@ -32,6 +32,8 @@ pub(crate) struct VerifyOpts<'a> {
     pub(crate) limit: Option<usize>,
     pub(crate) cooldown_every: usize,
     pub(crate) cooldown_secs: u64,
+    pub(crate) max_duration: Option<Duration>,
+    pub(crate) ac_power_only: bool,
     pub(crate) dry_run: bool,
     pub(crate) quiet: bool,
 }
@@ -62,6 +64,7 @@ pub(crate) struct VerifyStorageReport {
     pub(crate) io_errors: u64,
     pub(crate) bytes_read: u64,
     pub(crate) elapsed_ms: u128,
+    pub(crate) truncated_by_budget: bool,
     pub(crate) anomalies: Vec<VerifyAnomalyRow>,
 }
 
@@ -122,6 +125,12 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
             if opts.cooldown_secs > 0 {
                 argv.push(format!("--cooldown-secs={}", opts.cooldown_secs));
             }
+            if let Some(dur) = opts.max_duration {
+                argv.push(format!("--max-duration={}s", dur.as_secs().max(1)));
+            }
+            if opts.ac_power_only {
+                argv.push("--ac-power-only".to_string());
+            }
             if safe {
                 super::jobs::build_resumable_args_json("verify", argv)
             } else {
@@ -155,6 +164,23 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
     } else {
         (None, catalog::preview(&cfg)?)
     };
+
+    if opts.ac_power_only {
+        if let Err((code, msg)) = wing_photovault_core::platform::evaluate_ac_power_gate(
+            &wing_photovault_core::platform::detect_ac_power_state(),
+        ) {
+            drop(db);
+            if let Some(session) = job_session {
+                session.finish_blocked(Some(&msg), Some(code));
+            }
+            anyhow::bail!("{msg}");
+        }
+    }
+
+    let deadline = opts.max_duration.map(|d| Instant::now() + d);
+    let mut last_power_check = Instant::now();
+    let mut stopped_by_power: Option<(&'static str, String)> = None;
+    let mut budget_exhausted = false;
 
     let mut reports: Vec<VerifyStorageReport> = Vec::new();
     let op_group_id = job_session
@@ -209,6 +235,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                 io_errors: 0,
                 bytes_read: 0,
                 elapsed_ms: started.elapsed().as_millis(),
+                truncated_by_budget: false,
                 anomalies: Vec::new(),
             });
             continue;
@@ -238,6 +265,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                     io_errors: 0,
                     bytes_read: 0,
                     elapsed_ms: started.elapsed().as_millis(),
+                    truncated_by_budget: false,
                     anomalies: Vec::new(),
                 });
                 continue;
@@ -264,6 +292,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                     io_errors: 0,
                     bytes_read: 0,
                     elapsed_ms: started.elapsed().as_millis(),
+                    truncated_by_budget: false,
                     anomalies: Vec::new(),
                 });
                 continue;
@@ -403,14 +432,34 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         } else {
             cfg.performance.db_batch_size.max(256)
         };
+        let chunk_size = if opts.max_duration.is_some() {
+            chunk_size.min(64)
+        } else {
+            chunk_size
+        };
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
             .context("failed to build verify thread pool")?;
 
+        let mut storage_truncated_by_budget = false;
         let mut cand_iter = candidates.into_iter();
         loop {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                storage_truncated_by_budget = true;
+                budget_exhausted = true;
+                break;
+            }
+            if opts.ac_power_only && last_power_check.elapsed() >= Duration::from_secs(10) {
+                last_power_check = Instant::now();
+                if let Err((code, msg)) = wing_photovault_core::platform::evaluate_ac_power_gate(
+                    &wing_photovault_core::platform::detect_ac_power_state(),
+                ) {
+                    stopped_by_power = Some((code, msg));
+                    break;
+                }
+            }
             let chunk: Vec<_> = cand_iter.by_ref().take(chunk_size).collect();
             if chunk.is_empty() {
                 break;
@@ -520,7 +569,33 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                 }
             }
 
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                storage_truncated_by_budget = true;
+                budget_exhausted = true;
+                break;
+            }
+            if opts.ac_power_only && last_power_check.elapsed() >= Duration::from_secs(10) {
+                last_power_check = Instant::now();
+                if let Err((code, msg)) = wing_photovault_core::platform::evaluate_ac_power_gate(
+                    &wing_photovault_core::platform::detect_ac_power_state(),
+                ) {
+                    stopped_by_power = Some((code, msg));
+                    break;
+                }
+            }
+
             if opts.cooldown_every > 0 && opts.cooldown_secs > 0 && cand_iter.len() > 0 {
+                if let Some(dl) = deadline {
+                    let now = Instant::now();
+                    if now >= dl
+                        || dl.saturating_duration_since(now)
+                            <= Duration::from_secs(opts.cooldown_secs)
+                    {
+                        storage_truncated_by_budget = true;
+                        budget_exhausted = true;
+                        break;
+                    }
+                }
                 pb.set_message(format!("cooling down {}s", opts.cooldown_secs));
                 thread::sleep(Duration::from_secs(opts.cooldown_secs));
             }
@@ -542,10 +617,11 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
             io_errors: io_error_count,
             bytes_read: bytes_read_total,
             elapsed_ms: started.elapsed().as_millis(),
+            truncated_by_budget: storage_truncated_by_budget,
             anomalies,
         });
 
-        if stopped_by_control.is_some() {
+        if stopped_by_control.is_some() || stopped_by_power.is_some() || budget_exhausted {
             break;
         }
     }
@@ -564,8 +640,13 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                     println!("{prefix}[{}] OFFLINE (skipped; no files marked missing)", r.storage_id);
                     continue;
                 }
+                let budget_note = if r.truncated_by_budget {
+                    " [budget_reached]"
+                } else {
+                    ""
+                };
                 println!(
-                    "{prefix}[{}] checked={} ok={} corrupted={} modified={} missing={} io_errors={} read={} ({:.2}s)",
+                    "{prefix}[{}] checked={} ok={} corrupted={} modified={} missing={} io_errors={} read={} ({:.2}s){budget_note}",
                     r.storage_id,
                     r.checked,
                     r.ok,
@@ -594,11 +675,18 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
     // Close the SQLite catalog connection before releasing Catalog(Shared).
     drop(db);
 
+    if let Some((code, msg)) = stopped_by_power {
+        if let Some(session) = job_session {
+            session.finish_blocked(Some(&msg), Some(code));
+        }
+        anyhow::bail!("{msg}");
+    }
     if let Some(session) = job_session {
         if let Some(ctrl) = stopped_by_control {
             session.finish_control(ctrl, Some("verify stopped by control request"));
         } else {
-            session.finish_completed(None);
+            let msg = budget_exhausted.then_some("verify stopped cleanly at --max-duration budget");
+            session.finish_completed(msg);
         }
     }
 

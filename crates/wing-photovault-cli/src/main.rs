@@ -111,7 +111,14 @@ fn run_main() -> Result<()> {
             cooldown_every,
             cooldown_secs,
             max_files,
+            max_duration,
+            ac_power_only,
         } => {
+            let max_duration = max_duration
+                .as_deref()
+                .map(wing_photovault_core::platform::parse_duration_spec)
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("invalid --max-duration: {e}"))?;
             let resolved_storage = resolve_storage_only_target(
                 &config_path,
                 target.as_deref(),
@@ -126,6 +133,8 @@ fn run_main() -> Result<()> {
                     cooldown_every,
                     cooldown_secs,
                     max_files,
+                    max_duration,
+                    ac_power_only,
                     quiet: cli.quiet,
                     format: cli.format,
                 },
@@ -205,8 +214,15 @@ fn run_main() -> Result<()> {
             limit,
             cooldown_every,
             cooldown_secs,
+            max_duration,
+            ac_power_only,
             dry_run,
         } => {
+            let max_duration = max_duration
+                .as_deref()
+                .map(wing_photovault_core::platform::parse_duration_spec)
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("invalid --max-duration: {e}"))?;
             let (resolved_storage, resolved_path) = resolve_storage_and_path_target(
                 &config_path,
                 target.as_deref(),
@@ -222,6 +238,8 @@ fn run_main() -> Result<()> {
                     limit: (limit > 0).then_some(limit),
                     cooldown_every,
                     cooldown_secs,
+                    max_duration,
+                    ac_power_only,
                     dry_run,
                     quiet: cli.quiet,
                 },

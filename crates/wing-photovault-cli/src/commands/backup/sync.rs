@@ -40,6 +40,7 @@ pub(crate) struct SyncBackupOpts<'a> {
     pub(crate) limit: Option<usize>,
     pub(crate) cooldown_every: usize,
     pub(crate) cooldown_secs: u64,
+    pub(crate) ac_power_only: bool,
     pub(crate) dry_run: bool,
     pub(crate) quiet: bool,
     pub(crate) emit_output: bool,
@@ -259,6 +260,9 @@ pub(crate) fn cmd_sync_backup(
             if opts.cooldown_secs > 0 {
                 argv.push(format!("--cooldown-secs={}", opts.cooldown_secs));
             }
+            if opts.ac_power_only {
+                argv.push("--ac-power-only".to_string());
+            }
             if safe {
                 crate::commands::jobs::build_resumable_args_json("backup", argv)
             } else {
@@ -294,6 +298,18 @@ pub(crate) fn cmd_sync_backup(
     } else {
         (None, catalog::preview(&cfg)?)
     };
+
+    if opts.ac_power_only {
+        if let Err((code, msg)) = wing_photovault_core::platform::evaluate_ac_power_gate(
+            &wing_photovault_core::platform::detect_ac_power_state(),
+        ) {
+            drop(db);
+            if let Some(session) = job_session {
+                session.finish_blocked(Some(&msg), Some(code));
+            }
+            anyhow::bail!("{msg}");
+        }
+    }
 
     verify_storage_volume(&db, dst_storage, "destination backup")?;
     let op_group_id = job_session

@@ -930,3 +930,74 @@ fn daemon_autostart_dry_run_install_and_uninstall_are_pure() {
     assert_eq!(un_json["dry_run"], true);
     assert_eq!(un_json["changed"], false);
 }
+
+#[test]
+fn scan_and_verify_max_duration_enforces_validation_and_skips_missing_marking() {
+    let vault = TestVault::new("max-duration-budget");
+    vault.write_file("ssd_hot", "2026/IMG_0001.JPG", b"budget-photo-1");
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    // Invalid specs fail closed immediately.
+    let bad_scan = vault.run(&["scan", "ssd_hot", "--max-duration", "0s"]);
+    assert!(!bad_scan.status.success());
+    let bad_verify = vault.run(&["verify", "ssd_hot", "--max-duration", "bogus"]);
+    assert!(!bad_verify.status.success());
+
+    // Delete IMG_0001.JPG from disk and add 40 new files so scan would normally mark IMG_0001 missing
+    // if reconciliation ran. With --max-duration 1s and cooldown 2s per file, scan must stop early
+    // AND keep IMG_0001.JPG as present (skip missing sweep).
+    std::fs::remove_file(vault.ssd_hot.join("2026/IMG_0001.JPG")).unwrap();
+    for i in 2..=41 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/IMG_{i:04}.JPG"),
+            format!("budget-photo-{i}").as_bytes(),
+        );
+    }
+
+    let scan_json = vault.run_json(&[
+        "scan",
+        "ssd_hot",
+        "--cooldown-every",
+        "1",
+        "--cooldown-secs",
+        "2",
+        "--max-duration",
+        "1s",
+    ]);
+    assert_eq!(scan_json[0]["files_missing"], 0, "scan_json={scan_json}");
+    let stats_after_scan = vault.run_json(&["stats"]);
+    let ssd_hot_stats = stats_after_scan["by_storage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["storage_id"] == "ssd_hot")
+        .unwrap();
+    assert_eq!(
+        ssd_hot_stats["missing_files"], 0,
+        "truncated scan must not mark unseen files missing: {stats_after_scan}"
+    );
+
+    // Restore IMG_0001.JPG and run verify with --max-duration 1s + cooldown 2s per file.
+    vault.write_file("ssd_hot", "2026/IMG_0001.JPG", b"budget-photo-1");
+    vault.run_ok(&["scan", "ssd_hot"]);
+    let verify_json = vault.run_json(&[
+        "verify",
+        "ssd_hot",
+        "--cooldown-every",
+        "1",
+        "--cooldown-secs",
+        "2",
+        "--max-duration",
+        "1s",
+    ]);
+    assert_eq!(
+        verify_json[0]["truncated_by_budget"], true,
+        "verify_json={verify_json}"
+    );
+    let checked = verify_json[0]["checked"].as_u64().unwrap();
+    assert!(
+        (1..41).contains(&checked),
+        "expected verify to stop mid-way within budget, got checked={checked}: {verify_json}"
+    );
+}

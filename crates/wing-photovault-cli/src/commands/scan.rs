@@ -85,6 +85,8 @@ pub(crate) struct ScanOpts<'a> {
     pub(crate) cooldown_every: usize,
     pub(crate) cooldown_secs: u64,
     pub(crate) max_files: Option<usize>,
+    pub(crate) max_duration: Option<Duration>,
+    pub(crate) ac_power_only: bool,
     pub(crate) quiet: bool,
     pub(crate) format: OutputFormat,
 }
@@ -97,6 +99,8 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         cooldown_every,
         cooldown_secs,
         max_files,
+        max_duration,
+        ac_power_only,
         quiet,
         format,
     } = opts;
@@ -146,6 +150,12 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         if let Some(n) = max_files {
             argv.push(format!("--max-files={n}"));
         }
+        if let Some(dur) = max_duration {
+            argv.push(format!("--max-duration={}s", dur.as_secs().max(1)));
+        }
+        if ac_power_only {
+            argv.push("--ac-power-only".to_string());
+        }
         if safe {
             super::jobs::build_resumable_args_json("scan", argv)
         } else {
@@ -178,6 +188,21 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         },
     )?;
 
+    if ac_power_only {
+        if let Err((code, msg)) = wing_photovault_core::platform::evaluate_ac_power_gate(
+            &wing_photovault_core::platform::detect_ac_power_state(),
+        ) {
+            drop(db);
+            job_session.finish_blocked(Some(&msg), Some(code));
+            anyhow::bail!("{msg}");
+        }
+    }
+
+    let deadline = max_duration.map(|d| Instant::now() + d);
+    let mut last_power_check = Instant::now();
+    let mut stopped_by_power: Option<(&'static str, String)> = None;
+    let mut budget_exhausted = false;
+
     let mut summaries = Vec::new();
     let mode = if full || !cfg.scan.incremental {
         "full"
@@ -193,6 +218,19 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         if ctrl != ControlRequest::None {
             stopped_by_control = Some(ctrl);
             break;
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            budget_exhausted = true;
+            break;
+        }
+        if ac_power_only && last_power_check.elapsed() >= Duration::from_secs(10) {
+            last_power_check = Instant::now();
+            if let Err((code, msg)) = wing_photovault_core::platform::evaluate_ac_power_gate(
+                &wing_photovault_core::platform::detect_ac_power_state(),
+            ) {
+                stopped_by_power = Some((code, msg));
+                break;
+            }
         }
         // For multi-storage scans, lock one storage at a time so scanning HDD never blocks
         // concurrent imports to NVMe.
@@ -332,6 +370,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         let bytes_counter = AtomicU64::new(0);
         let discovered_counter = AtomicU64::new(0);
         let truncated_by_max_files = AtomicBool::new(false);
+        let truncated_by_budget = AtomicBool::new(false);
         let walker_done = AtomicBool::new(false);
         let in_flight = AtomicUsize::new(0);
         let gate = PauseGate::new();
@@ -489,6 +528,9 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             let emit_plain_progress = !quiet && !stderr_is_tty;
             let job_session_ref = &mut job_session;
             let stopped_ref = &mut stopped_by_control;
+            let stopped_power_ref = &mut stopped_by_power;
+            let budget_flag_ref = &truncated_by_budget;
+            let last_power_ref = &mut last_power_check;
 
             let drain_res: Result<()> = (|| {
                 for msg in done_rx {
@@ -587,6 +629,25 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                         break;
                     }
 
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        budget_flag_ref.store(true, Ordering::Release);
+                        gate_ref.stop();
+                        break;
+                    }
+
+                    if ac_power_only && last_power_ref.elapsed() >= Duration::from_secs(10) {
+                        *last_power_ref = Instant::now();
+                        if let Err((code, msg)) =
+                            wing_photovault_core::platform::evaluate_ac_power_gate(
+                                &wing_photovault_core::platform::detect_ac_power_state(),
+                            )
+                        {
+                            *stopped_power_ref = Some((code, msg));
+                            gate_ref.stop();
+                            break;
+                        }
+                    }
+
                     if cooldown_enabled && processed_since_cooldown >= cooldown_every {
                         if !batch_inputs.is_empty() {
                             let report = db.upsert_scanned_batch(&batch_inputs, scan_run_id)?;
@@ -603,6 +664,14 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                         let more_pending = !walker_done_ref.load(Ordering::Acquire)
                             || in_flight_ref.load(Ordering::Acquire) > 0;
                         if more_pending {
+                            if let Some(dl) = deadline {
+                                let now = Instant::now();
+                                if now >= dl || dl.saturating_duration_since(now) <= Duration::from_secs(cooldown_secs) {
+                                    budget_flag_ref.store(true, Ordering::Release);
+                                    gate_ref.stop();
+                                    break;
+                                }
+                            }
                             gate_ref.pause();
                             pb_ref.set_message(format!(
                                 "cooling down {}s ({} done)",
@@ -654,13 +723,25 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             break;
         }
 
+        if let Some((_, ref msg)) = stopped_by_power {
+            // Safety invariant: never run reconcile_scan / mark unseen files missing on power pause.
+            summary.status = "paused_power".into();
+            db.finish_scan_run(&summary, Some(msg))?;
+            summaries.push(summary);
+            break;
+        }
+
         if summary.error_count != 0 {
             summary.status = "failed".into();
             db.finish_scan_run(&summary, Some("incomplete discovery; missing sweep skipped"))?;
             summaries.push(summary);
             continue;
         }
-        if !truncated_by_max_files.load(Ordering::Acquire) {
+        let hit_budget = truncated_by_budget.load(Ordering::Acquire);
+        if hit_budget {
+            budget_exhausted = true;
+        }
+        if !truncated_by_max_files.load(Ordering::Acquire) && !hit_budget {
             use wing_photovault_db::{IdentityRequirement, StoragePolicy};
             anyhow::ensure!(std::fs::read(config_path)? == config_bytes, "configuration changed during scan");
             let live = db.verify_live_for_operation(
@@ -699,7 +780,8 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             Default::default()
         };
         summary.raw_jpeg_merged = pair_report.pairs_merged;
-        db.finish_scan_run(&summary, None)?;
+        let finish_msg = hit_budget.then_some("truncated by --max-duration; missing sweep skipped");
+        db.finish_scan_run(&summary, finish_msg)?;
 
         if !quiet {
             eprintln!(
@@ -727,6 +809,9 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             "scan completed"
         );
         summaries.push(summary);
+        if budget_exhausted {
+            break;
+        }
     }
 
     if !export_jsonl
@@ -769,12 +854,18 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
     // Close the writable SQLite catalog connection before releasing Catalog(Shared).
     drop(db);
 
+    if let Some((code, msg)) = stopped_by_power {
+        job_session.finish_blocked(Some(&msg), Some(code));
+        anyhow::bail!("{msg}");
+    }
     if let Some(ctrl) = stopped_by_control {
         job_session.finish_control(ctrl, Some("scan stopped by control request"));
         return Ok(());
     }
     if summaries.iter().all(|s| s.error_count == 0) {
-        job_session.finish_completed(None);
+        let msg = budget_exhausted
+            .then_some("scan stopped cleanly at --max-duration budget (missing sweep skipped)");
+        job_session.finish_completed(msg);
         Ok(())
     } else {
         job_session.finish_failed(Some("incomplete scan"), Some("SCAN_ERRORS"));
