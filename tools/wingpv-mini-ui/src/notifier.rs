@@ -226,6 +226,13 @@ impl DispatcherInner {
             || self.overflow_attention > 0
             || self.overflow_completed > 0
     }
+
+    fn clear_pending(&mut self) {
+        self.attention_queue.clear();
+        self.completed_queue.clear();
+        self.overflow_attention = 0;
+        self.overflow_completed = 0;
+    }
 }
 
 fn default_os_sender() -> NotifySender {
@@ -277,14 +284,24 @@ impl NotificationDispatcher {
         }
     }
 
+    /// Drop all unsent queued notifications and overflow counters immediately.
+    /// An already in-flight delivery finishes, and nothing queued prior will be delivered.
+    pub(crate) fn clear_pending(&self) {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.clear_pending();
+        }
+    }
+
     pub(crate) fn enqueue_batch(&self, batch: PendingNotificationBatch, enabled: bool) {
+        if !enabled {
+            self.clear_pending();
+            return;
+        }
         if batch.is_empty() {
             return;
         }
         if !self.bypass_env_skip && should_skip_notifications(enabled) {
-            return;
-        }
-        if !enabled {
             return;
         }
 

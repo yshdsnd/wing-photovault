@@ -239,9 +239,34 @@ pub(crate) fn detect_job_transitions(
 
 const MAX_NOTIFIED_TERMINAL_ENTRIES: usize = 512;
 
+/// Unique fingerprint for a single terminal/attention event of a job so:
+/// - Reconnects or repeated snapshots with the same timestamps never re-notify.
+/// - A resumed job that transitions back into the same terminal state (e.g. `blocked` -> `blocked`)
+///   between polls with a newer attempt/update timestamp notifies again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminalEventKey {
+    state: String,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+    updated_at: i64,
+}
+
+impl TerminalEventKey {
+    pub(crate) fn from_job(job: &DaemonJobSummary) -> Self {
+        Self {
+            state: job.state.clone(),
+            started_at: job.started_at,
+            finished_at: job.finished_at,
+            updated_at: job.updated_at,
+        }
+    }
+}
+
 /// Detect terminal/attention job transitions after initial baseline establishment.
 ///
 /// - Normal transitions (`prev` non-terminal -> terminal) always emit.
+/// - Retried transitions where the same job ends up in the same terminal state between polls
+///   (different `TerminalEventKey`) also emit (`from_state = "retried"`).
 /// - Short-lived jobs that started AND finished between polls (absent from `prev`) emit when
 ///   their completion/update timestamp is newer than `baseline_ts_ns` (or when `baseline_ts_ns == 0`
 ///   from an initially empty history).
@@ -249,7 +274,7 @@ const MAX_NOTIFIED_TERMINAL_ENTRIES: usize = 512;
 ///   while clearing a job ID as soon as it re-enters a non-terminal state (e.g. resumed job).
 pub(crate) fn detect_job_transitions_with_baseline(
     prev: &HashMap<String, String>,
-    notified_terminal: &mut HashMap<String, String>,
+    notified_terminal: &mut HashMap<String, TerminalEventKey>,
     baseline_ts_ns: i64,
     current: &[DaemonJobSummary],
 ) -> Vec<JobTransitionEvent> {
@@ -259,21 +284,25 @@ pub(crate) fn detect_job_transitions_with_baseline(
             notified_terminal.remove(&job.job_id);
             continue;
         }
-        if notified_terminal.get(&job.job_id).map(String::as_str) == Some(job.state.as_str()) {
+        let key = TerminalEventKey::from_job(job);
+        if notified_terminal.get(&job.job_id) == Some(&key) {
             continue;
         }
         if let Some(prev_state) = prev.get(&job.job_id) {
-            if !is_terminal_state(prev_state) || prev_state != &job.state {
-                events.push(JobTransitionEvent {
-                    job_id: job.job_id.clone(),
-                    op_type: job.op_type.clone(),
-                    from_state: prev_state.clone(),
-                    to_state: job.state.clone(),
-                    message: job.message.clone(),
-                    error_code: job.error_code.clone(),
-                });
-                notified_terminal.insert(job.job_id.clone(), job.state.clone());
-            }
+            let from_state = if prev_state == &job.state {
+                "retried".to_string()
+            } else {
+                prev_state.clone()
+            };
+            events.push(JobTransitionEvent {
+                job_id: job.job_id.clone(),
+                op_type: job.op_type.clone(),
+                from_state,
+                to_state: job.state.clone(),
+                message: job.message.clone(),
+                error_code: job.error_code.clone(),
+            });
+            notified_terminal.insert(job.job_id.clone(), key);
         } else {
             let event_ts = job.finished_at.unwrap_or(job.updated_at);
             if baseline_ts_ns > 0 && event_ts > 0 && event_ts <= baseline_ts_ns {
@@ -287,7 +316,7 @@ pub(crate) fn detect_job_transitions_with_baseline(
                 message: job.message.clone(),
                 error_code: job.error_code.clone(),
             });
-            notified_terminal.insert(job.job_id.clone(), job.state.clone());
+            notified_terminal.insert(job.job_id.clone(), key);
         }
     }
     if notified_terminal.len() > MAX_NOTIFIED_TERMINAL_ENTRIES {
@@ -578,7 +607,7 @@ struct MonitorInner {
     ctx: Option<egui::Context>,
     snapshot: JobsSnapshot,
     prev_states: HashMap<String, String>,
-    notified_terminal_states: HashMap<String, String>,
+    notified_terminal_states: HashMap<String, TerminalEventKey>,
     baseline_ts_ns: i64,
     states_initialized: bool,
     pending_notifications: PendingNotificationBatch,
@@ -1038,7 +1067,7 @@ fn update_snapshot_jobs(
                 guard.notified_terminal_states = jobs
                     .iter()
                     .filter(|j| is_terminal_state(&j.state))
-                    .map(|j| (j.job_id.clone(), j.state.clone()))
+                    .map(|j| (j.job_id.clone(), TerminalEventKey::from_job(j)))
                     .collect();
                 guard.states_initialized = true;
             }

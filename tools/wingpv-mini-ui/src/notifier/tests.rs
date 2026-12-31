@@ -165,3 +165,54 @@ fn dispatcher_uses_single_worker_coalesces_completed_bursts_and_prioritizes_atte
     assert_eq!(got[3].severity, NotificationSeverity::Completed);
     assert!(got[3].summary.contains("25 件"), "summary={}", got[3].summary);
 }
+
+#[test]
+fn disabling_notifications_clears_queued_items_and_overflow() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let gate_rx = Arc::new(Mutex::new(gate_rx));
+    let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+    let delivered_cb = Arc::clone(&delivered);
+    let first_blocked = Arc::new(AtomicBool::new(true));
+    let first_cb = Arc::clone(&first_blocked);
+
+    let sender: NotifySender = Arc::new(move |payload| {
+        if first_cb.swap(false, Ordering::SeqCst) {
+            let _ = started_tx.send(());
+            let _ = gate_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
+        }
+        delivered_cb.lock().unwrap().push(payload.body);
+    });
+
+    let dispatcher = NotificationDispatcher::with_sender(sender);
+    let make_fail = |id: &str| JobTransitionEvent {
+        job_id: id.to_string(),
+        op_type: "backup".to_string(),
+        from_state: "running".to_string(),
+        to_state: "failed".to_string(),
+        message: None,
+        error_code: None,
+    };
+
+    let mut batch = PendingNotificationBatch::default();
+    batch.push(make_fail("fail-1"));
+    batch.push(make_fail("fail-2"));
+    dispatcher.enqueue_batch(batch, true);
+
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first notification started");
+
+    // Turn notifications off while fail-1 is in-flight and fail-2 is waiting in queue.
+    dispatcher.enqueue_batch(PendingNotificationBatch::default(), false);
+    let _ = gate_tx.send(());
+    thread::sleep(Duration::from_millis(120));
+    drop(dispatcher);
+
+    let got = delivered.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "only in-flight fail-1 should be delivered, got={got:?}");
+    assert!(got[0].contains("fail-1"));
+}

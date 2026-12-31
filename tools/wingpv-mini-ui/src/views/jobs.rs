@@ -141,7 +141,11 @@ pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mu
             });
 
             ui.separator();
-            ui.checkbox(&mut app.notifications_enabled, "OS 通知");
+            if ui.checkbox(&mut app.notifications_enabled, "OS 通知").changed()
+                && !app.notifications_enabled
+            {
+                app.notifier.clear_pending();
+            }
             if app.tray.is_active() {
                 ui.checkbox(&mut app.close_to_tray, "閉じる時にトレイへ格納");
             }

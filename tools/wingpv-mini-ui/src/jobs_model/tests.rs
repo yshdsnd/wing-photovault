@@ -946,3 +946,65 @@ fn cancelled_and_completed_flood_never_evicts_failed_notifications() {
     assert_eq!(att_batch.attention.len(), MAX_RECENT_TRANSITIONS);
     assert_eq!(att_batch.overflow_attention, 5);
 }
+
+#[test]
+fn reblocked_same_job_between_polls_notifies_while_reconnect_does_not_duplicate() {
+    let monitor = JobsMonitor::default();
+    {
+        let (lock, _) = &*monitor.shared;
+        lock.lock().unwrap().generation = 1;
+    }
+
+    let mut blocked_1 = sample_job("job-x", "blocked");
+    blocked_1.started_at = Some(90);
+    blocked_1.updated_at = 100;
+    blocked_1.finished_at = Some(100);
+
+    // 1. Initial baseline snapshot -> 0 notifications.
+    update_snapshot_jobs(
+        &monitor.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![blocked_1.clone()],
+        None,
+    );
+    assert!(monitor.drain_pending_notifications().is_empty());
+
+    // 2. Reconnect / identical snapshot -> 0 notifications (no duplicate).
+    update_snapshot_jobs(
+        &monitor.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![blocked_1],
+        None,
+    );
+    assert!(monitor.drain_pending_notifications().is_empty());
+
+    // 3. Same job resumed and re-blocked between polls (newer timestamps, never saw queued/running).
+    let mut blocked_2 = sample_job("job-x", "blocked");
+    blocked_2.started_at = Some(190);
+    blocked_2.updated_at = 200;
+    blocked_2.finished_at = Some(200);
+    update_snapshot_jobs(
+        &monitor.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![blocked_2.clone()],
+        None,
+    );
+    let batch = monitor.drain_pending_notifications();
+    assert_eq!(batch.attention.len(), 1);
+    assert_eq!(batch.attention[0].job_id, "job-x");
+    assert_eq!(batch.attention[0].from_state, "retried");
+    assert_eq!(batch.attention[0].to_state, "blocked");
+
+    // 4. Reconnect with the same updated attempt snapshot -> 0 notifications.
+    update_snapshot_jobs(
+        &monitor.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![blocked_2],
+        None,
+    );
+    assert!(monitor.drain_pending_notifications().is_empty());
+}
