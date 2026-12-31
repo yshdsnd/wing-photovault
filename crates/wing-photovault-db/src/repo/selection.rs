@@ -1,5 +1,14 @@
 use super::*;
 
+fn max_attempt_ts(verified_ns: Option<i64>, failed_ns: Option<i64>) -> Option<i64> {
+    match (verified_ns, failed_ns) {
+        (Some(v), Some(f)) => Some(v.max(f)),
+        (Some(v), None) => Some(v),
+        (None, Some(f)) => Some(f),
+        (None, None) => None,
+    }
+}
+
 fn backup_candidate_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncBackupCandidateRow> {
     let mk_str: String = r.get(12)?;
     let media_kind = match mk_str.as_str() {
@@ -255,79 +264,154 @@ impl Database {
         Ok(out)
     }
 
-    pub fn select_storage_verify_staleness(
+    /// Fetch the most recent failed `verify` attempt timestamp (`journal_history.created_at`)
+    /// per `file_id`, scoped strictly to `storage_ids` so unrelated storages' history is never
+    /// scanned or aggregated.
+    pub fn select_verify_last_failed_by_file(
         &self,
-        storage_id: &str,
-        older_than_iso: Option<&str>,
-    ) -> DbResult<StorageVerifyStaleness> {
-        let mut sql = String::from(
-            "WITH verify_attempts AS (
-                 SELECT file_id, MAX(created_at) AS last_failed_at
-                 FROM journal_history
-                 WHERE op_type = 'verify' AND file_id IS NOT NULL
-                 GROUP BY file_id
-             ),
-             eligible AS (
-                 SELECT CASE
-                            WHEN f.last_verified_at IS NULL THEN va.last_failed_at
-                            WHEN va.last_failed_at IS NULL THEN f.last_verified_at
-                            WHEN f.last_verified_at >= va.last_failed_at THEN f.last_verified_at
-                            ELSE va.last_failed_at
-                        END AS effective_attempt_at
-                 FROM files f
-                 JOIN storage_config sc ON sc.storage_key = f.storage_key
-                 LEFT JOIN verify_attempts va ON va.file_id = f.id
-                 WHERE sc.id = ?
-                   AND f.presence = 'present'
-                   AND f.content_id IS NOT NULL",
-        );
-        let mut binds: Vec<rusqlite::types::Value> = vec![storage_id.to_string().into()];
-        if let Some(cutoff) = older_than_iso {
-            sql.push_str(" AND (f.last_verified_at IS NULL OR f.last_verified_at < ?)");
-            binds.push(crate::repo::parse_rfc3339_utc_input(cutoff)?.into());
+        storage_ids: &[&str],
+    ) -> DbResult<std::collections::HashMap<i64, i64>> {
+        let mut out = std::collections::HashMap::new();
+        if storage_ids.is_empty() {
+            return Ok(out);
         }
-        sql.push_str(
-            " )
-             SELECT COALESCE(SUM(CASE WHEN effective_attempt_at IS NULL THEN 1 ELSE 0 END), 0),
-                    MIN(effective_attempt_at)
-             FROM eligible",
+        let placeholders = vec!["?"; storage_ids.len()].join(",");
+        let sql = format!(
+            "SELECT file_id, MAX(created_at)
+             FROM journal_history
+             WHERE op_type = 'verify'
+               AND file_id IS NOT NULL
+               AND src_storage_id IN ({placeholders})
+             GROUP BY file_id"
         );
-        let (unattempted_count, oldest_attempt_at_ns): (i64, Option<i64>) =
-            self.conn
-                .query_row(&sql, rusqlite::params_from_iter(binds), |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
-        Ok(StorageVerifyStaleness {
-            unattempted_count: unattempted_count.max(0) as u64,
-            oldest_attempt_at_ns,
-        })
+        let binds: Vec<rusqlite::types::Value> = storage_ids
+            .iter()
+            .map(|id| (*id).to_string().into())
+            .collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (file_id, ts) = row?;
+            out.insert(file_id, ts);
+        }
+        Ok(out)
     }
 
-    pub fn select_verify_candidates_with_path(
+    /// Compute per-storage verify staleness for all `storage_ids` in a single query over `files`,
+    /// reusing the pre-fetched `last_failed_by_file` map without touching `journal_history`.
+    pub fn select_storage_verify_staleness_batch(
+        &self,
+        storage_ids: &[&str],
+        older_than_iso: Option<&str>,
+        last_failed_by_file: &std::collections::HashMap<i64, i64>,
+    ) -> DbResult<std::collections::HashMap<String, StorageVerifyStaleness>> {
+        let mut out: std::collections::HashMap<String, StorageVerifyStaleness> = storage_ids
+            .iter()
+            .map(|id| ((*id).to_string(), StorageVerifyStaleness::default()))
+            .collect();
+        if storage_ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = vec!["?"; storage_ids.len()].join(",");
+        let mut binds: Vec<rusqlite::types::Value> = storage_ids
+            .iter()
+            .map(|id| (*id).to_string().into())
+            .collect();
+        let cutoff_ns = older_than_iso
+            .map(crate::repo::parse_rfc3339_utc_input)
+            .transpose()?;
+
+        if last_failed_by_file.is_empty() {
+            let mut sql = format!(
+                "SELECT sc.id,
+                        COALESCE(SUM(CASE WHEN f.last_verified_at IS NULL THEN 1 ELSE 0 END), 0),
+                        MIN(f.last_verified_at)
+                 FROM files f
+                 JOIN storage_config sc ON sc.storage_key = f.storage_key
+                 WHERE sc.id IN ({placeholders})
+                   AND f.presence = 'present'
+                   AND f.content_id IS NOT NULL"
+            );
+            if let Some(cutoff) = cutoff_ns {
+                sql.push_str(" AND (f.last_verified_at IS NULL OR f.last_verified_at < ?)");
+                binds.push(cutoff.into());
+            }
+            sql.push_str(" GROUP BY sc.id");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (sid, unattempted, oldest) = row?;
+                out.insert(
+                    sid,
+                    StorageVerifyStaleness {
+                        unattempted_count: unattempted.max(0) as u64,
+                        oldest_attempt_at_ns: oldest,
+                    },
+                );
+            }
+            return Ok(out);
+        }
+
+        let mut sql = format!(
+            "SELECT sc.id, f.id, f.last_verified_at
+             FROM files f
+             JOIN storage_config sc ON sc.storage_key = f.storage_key
+             WHERE sc.id IN ({placeholders})
+               AND f.presence = 'present'
+               AND f.content_id IS NOT NULL"
+        );
+        if let Some(cutoff) = cutoff_ns {
+            sql.push_str(" AND (f.last_verified_at IS NULL OR f.last_verified_at < ?)");
+            binds.push(cutoff.into());
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (sid, file_id, last_verified_ns) = row?;
+            let effective = max_attempt_ts(last_verified_ns, last_failed_by_file.get(&file_id).copied());
+            let entry = out.entry(sid).or_default();
+            match effective {
+                None => entry.unattempted_count += 1,
+                Some(ts) => {
+                    entry.oldest_attempt_at_ns = Some(match entry.oldest_attempt_at_ns {
+                        Some(cur) => cur.min(ts),
+                        None => ts,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Select verify candidates for `storage_id`, reusing the pre-fetched `last_failed_by_file`
+    /// map so `journal_history` is never re-aggregated per storage.
+    pub fn select_verify_candidates_with_attempts(
         &self,
         storage_id: &str,
         path_prefix: Option<&str>,
         older_than_iso: Option<&str>,
         limit: Option<usize>,
+        last_failed_by_file: &std::collections::HashMap<i64, i64>,
     ) -> DbResult<Vec<VerifyCandidateRow>> {
         let mut sql = String::from(
-            "WITH verify_attempts AS (
-                 SELECT file_id, MAX(created_at) AS last_failed_at
-                 FROM journal_history
-                 WHERE op_type = 'verify' AND file_id IS NOT NULL
-                 GROUP BY file_id
-             )
-             SELECT f.id, f.asset_id, f.content_id, (SELECT id FROM storage_config WHERE storage_key=f.storage_key), f.rel_path,
-                    f.byte_size, f.mtime_ns, c.hash_algo, c.hash_hex, f.last_verified_at,
-                    CASE
-                        WHEN f.last_verified_at IS NULL THEN va.last_failed_at
-                        WHEN va.last_failed_at IS NULL THEN f.last_verified_at
-                        WHEN f.last_verified_at >= va.last_failed_at THEN f.last_verified_at
-                        ELSE va.last_failed_at
-                    END AS effective_attempt_at
+            "SELECT f.id, f.asset_id, f.content_id, (SELECT id FROM storage_config WHERE storage_key=f.storage_key), f.rel_path,
+                    f.byte_size, f.mtime_ns, c.hash_algo, c.hash_hex, f.last_verified_at
              FROM files f
              JOIN contents c ON c.id = f.content_id
-             LEFT JOIN verify_attempts va ON va.file_id = f.id
              WHERE (SELECT id FROM storage_config WHERE storage_key=f.storage_key) = ?
                AND f.presence = 'present'
                AND f.content_id IS NOT NULL",
@@ -349,14 +433,17 @@ impl Database {
             sql.push_str(" AND (f.last_verified_at IS NULL OR f.last_verified_at < ?)");
             binds.push(crate::repo::parse_rfc3339_utc_input(cutoff)?.into());
         }
-        sql.push_str(
-            " ORDER BY CASE WHEN effective_attempt_at IS NULL THEN 0 ELSE 1 END,
-                       effective_attempt_at ASC, f.id ASC",
-        );
-        if let Some(lim) = limit {
-            if lim > 0 {
-                sql.push_str(" LIMIT ?");
-                binds.push((lim as i64).into());
+        let has_failed_attempts = !last_failed_by_file.is_empty();
+        if !has_failed_attempts {
+            sql.push_str(
+                " ORDER BY CASE WHEN f.last_verified_at IS NULL THEN 0 ELSE 1 END,
+                           f.last_verified_at ASC, f.id ASC",
+            );
+            if let Some(lim) = limit {
+                if lim > 0 {
+                    sql.push_str(" LIMIT ?");
+                    binds.push((lim as i64).into());
+                }
             }
         }
 
@@ -367,25 +454,68 @@ impl Database {
                 "sha256" => HashAlgorithm::Sha256,
                 _ => HashAlgorithm::Blake3,
             };
-            Ok(VerifyCandidateRow {
-                file_id: r.get(0)?,
-                asset_id: r.get(1)?,
-                content_id: r.get(2)?,
-                storage_id: r.get(3)?,
-                rel_path: r.get(4)?,
-                byte_size: r.get::<_, i64>(5)?.max(0) as u64,
-                mtime_ns: r.get(6)?,
-                hash_algo,
-                expected_hash: r.get(8)?,
-                last_verified_at: r.get::<_, Option<i64>>(9)?.map(format_utc_ns),
-                last_attempted_at: r.get::<_, Option<i64>>(10)?.map(format_utc_ns),
-            })
+            let last_verified_ns: Option<i64> = r.get(9)?;
+            Ok((
+                last_verified_ns,
+                VerifyCandidateRow {
+                    file_id: r.get(0)?,
+                    asset_id: r.get(1)?,
+                    content_id: r.get(2)?,
+                    storage_id: r.get(3)?,
+                    rel_path: r.get(4)?,
+                    byte_size: r.get::<_, i64>(5)?.max(0) as u64,
+                    mtime_ns: r.get(6)?,
+                    hash_algo,
+                    expected_hash: r.get(8)?,
+                    last_verified_at: last_verified_ns.map(format_utc_ns),
+                    last_attempted_at: None,
+                },
+            ))
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        if !has_failed_attempts {
+            let mut out = Vec::new();
+            for row in rows {
+                let (_, mut item) = row?;
+                item.last_attempted_at = item.last_verified_at.clone();
+                out.push(item);
+            }
+            return Ok(out);
         }
-        Ok(out)
+
+        let mut keyed: Vec<(Option<i64>, VerifyCandidateRow)> = Vec::new();
+        for row in rows {
+            let (last_verified_ns, mut item) = row?;
+            let effective_ns = max_attempt_ts(
+                last_verified_ns,
+                last_failed_by_file.get(&item.file_id).copied(),
+            );
+            item.last_attempted_at = effective_ns.map(format_utc_ns);
+            keyed.push((effective_ns, item));
+        }
+        keyed.sort_by_key(|(eff, item)| (eff.is_some(), *eff, item.file_id));
+        if let Some(lim) = limit {
+            if lim > 0 {
+                keyed.truncate(lim);
+            }
+        }
+        Ok(keyed.into_iter().map(|(_, item)| item).collect())
+    }
+
+    pub fn select_verify_candidates_with_path(
+        &self,
+        storage_id: &str,
+        path_prefix: Option<&str>,
+        older_than_iso: Option<&str>,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<VerifyCandidateRow>> {
+        let last_failed_by_file = self.select_verify_last_failed_by_file(&[storage_id])?;
+        self.select_verify_candidates_with_attempts(
+            storage_id,
+            path_prefix,
+            older_than_iso,
+            limit,
+            &last_failed_by_file,
+        )
     }
 
     pub fn record_verify_ok_batch(&mut self, file_ids: &[i64]) -> DbResult<u64> {
@@ -870,3 +1000,6 @@ impl Database {
         Ok(results)
     }
 }
+
+#[cfg(test)]
+mod tests;

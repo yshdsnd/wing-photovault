@@ -191,21 +191,29 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
     let mut budget_exhausted = false;
 
     let mut targets = targets;
+    let target_ids: Vec<&str> = targets.iter().map(|s| s.id.as_str()).collect();
+    let last_failed_by_file = db.select_verify_last_failed_by_file(&target_ids)?;
     let multi_storage_budgeted =
         opts.max_duration.is_some() && opts.storage_filter.is_none() && targets.len() > 1;
     let mut staleness_by_storage: HashMap<String, wing_photovault_db::StorageVerifyStaleness> =
         HashMap::new();
     let mut run_unattempted_pass = false;
     if multi_storage_budgeted {
+        staleness_by_storage = db.select_storage_verify_staleness_batch(
+            &target_ids,
+            cutoff_iso.as_deref(),
+            &last_failed_by_file,
+        )?;
         let mut indexed: Vec<(usize, &StorageConfig, wing_photovault_db::StorageVerifyStaleness)> =
             Vec::with_capacity(targets.len());
         for (idx, storage) in targets.into_iter().enumerate() {
-            let staleness =
-                db.select_storage_verify_staleness(&storage.id, cutoff_iso.as_deref())?;
+            let staleness = staleness_by_storage
+                .get(&storage.id)
+                .copied()
+                .unwrap_or_default();
             if storage.root.is_dir() && staleness.unattempted_count > 0 {
                 run_unattempted_pass = true;
             }
-            staleness_by_storage.insert(storage.id.clone(), staleness);
             indexed.push((idx, storage, staleness));
         }
         indexed.sort_by_key(|(idx, _, s)| {
@@ -377,11 +385,12 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                 db.upsert_storage(storage, &cfg.host.id, StorageStatus::Online)?;
             }
 
-            let mut candidates = db.select_verify_candidates_with_path(
+            let mut candidates = db.select_verify_candidates_with_attempts(
                 &storage.id,
                 opts.path_prefix,
                 cutoff_iso.as_deref(),
                 remaining_limit,
+                &last_failed_by_file,
             )?;
             if unattempted_only {
                 candidates.retain(|c| c.last_attempted_at.is_none());
