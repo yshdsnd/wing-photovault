@@ -207,3 +207,49 @@ fn verify_candidates_bounded_top_n_matches_unbounded_sort() {
         vec![s2_b, s2_a]
     );
 }
+
+#[test]
+fn verify_candidates_with_usize_max_limit_does_not_overflow_or_overallocate() {
+    let db = Database::open_in_memory().unwrap();
+    db.upsert_host("h1", "Host", "windows").unwrap();
+    db.upsert_storage(&storage("dirty"), "h1", StorageStatus::Online)
+        .unwrap();
+    db.upsert_storage(&storage("clean"), "h1", StorageStatus::Online)
+        .unwrap();
+
+    let dirty_id = insert_file(&db, "dirty", "a.jpg", None);
+    insert_verify_failure(&db, "dirty", dirty_id, 1000);
+    let clean_id = insert_file(&db, "clean", "b.jpg", None);
+
+    let failed = db
+        .select_verify_last_failed_by_storage(&["dirty", "clean"])
+        .unwrap();
+    assert!(failed.contains_key("dirty"));
+    assert!(!failed.contains_key("clean"));
+
+    let dirty_rows = db
+        .select_verify_candidates_with_attempts(
+            "dirty",
+            None,
+            None,
+            Some(usize::MAX),
+            failed.get("dirty"),
+        )
+        .unwrap();
+    assert_eq!(dirty_rows.len(), 1);
+    assert_eq!(dirty_rows[0].file_id, dirty_id);
+    assert_eq!(dirty_rows[0].last_attempted_at, Some(format_utc_ns(1000)));
+
+    let clean_rows = db
+        .select_verify_candidates_with_attempts(
+            "clean",
+            None,
+            None,
+            Some(usize::MAX),
+            failed.get("clean"),
+        )
+        .unwrap();
+    assert_eq!(clean_rows.len(), 1);
+    assert_eq!(clean_rows[0].file_id, clean_id);
+    assert!(clean_rows[0].last_attempted_at.is_none());
+}

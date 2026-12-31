@@ -476,7 +476,7 @@ impl Database {
             );
             if let Some(lim) = effective_limit {
                 sql.push_str(" LIMIT ?");
-                binds.push((lim as i64).into());
+                binds.push((lim.min(i64::MAX as usize) as i64).into());
             }
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
@@ -519,7 +519,7 @@ impl Database {
             );
             let mut stmt = self.conn.prepare(&key_sql)?;
             let mut heap: std::collections::BinaryHeap<(bool, Option<i64>, i64)> =
-                std::collections::BinaryHeap::with_capacity(lim);
+                std::collections::BinaryHeap::new();
             let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
             })?;
