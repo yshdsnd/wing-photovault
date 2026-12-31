@@ -163,6 +163,7 @@ pub(crate) fn cmd_backup(
                     limit,
                     cooldown_every: args.cooldown_every,
                     cooldown_secs: args.cooldown_secs,
+                    ac_power_only: args.ac_power_only,
                     dry_run: args.dry_run,
                     quiet,
                     emit_output: emit_per_target,

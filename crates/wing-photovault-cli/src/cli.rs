@@ -135,6 +135,14 @@ pub(crate) enum Commands {
         /// Process at most N new/changed files in this run (skips missing-file marking when truncated)
         #[arg(long)]
         max_files: Option<usize>,
+
+        /// Stop scanning cleanly after this time budget (e.g. `30s`, `15m`, `1h30m`; skips missing marking)
+        #[arg(long = "max-duration", value_name = "DURATION")]
+        max_duration: Option<String>,
+
+        /// Require AC power (Fail Closed on battery or unknown power state)
+        #[arg(long = "ac-power-only")]
+        ac_power_only: bool,
     },
 
     /// Inspect, preview, link, or unlink exported/enhanced derivatives (JPEG / Enhanced DNG) against their original logical Assets
@@ -214,6 +222,14 @@ pub(crate) enum Commands {
         /// Cooldown pause duration in seconds when `--cooldown-every` is enabled
         #[arg(long, default_value_t = 0)]
         cooldown_secs: u64,
+
+        /// Stop verifying cleanly after this time budget (e.g. `30s`, `15m`, `1h30m`)
+        #[arg(long = "max-duration", value_name = "DURATION")]
+        max_duration: Option<String>,
+
+        /// Require AC power (Fail Closed on battery or unknown power state)
+        #[arg(long = "ac-power-only")]
+        ac_power_only: bool,
 
         /// Compute and check hashes without updating DB timestamps, presence, or operation journal
         #[arg(short = 'n', long)]
@@ -1081,6 +1097,10 @@ pub(crate) struct BackupArgs {
     /// クールダウン休止の秒数
     #[arg(long, default_value_t = 0)]
     pub(crate) cooldown_secs: u64,
+
+    /// Require AC power (Fail Closed on battery or unknown power state)
+    #[arg(long = "ac-power-only")]
+    pub(crate) ac_power_only: bool,
 
     /// 確認プロンプトを省略して実行（スケジュール実行向け）
     #[arg(long)]

@@ -930,3 +930,273 @@ fn daemon_autostart_dry_run_install_and_uninstall_are_pure() {
     assert_eq!(un_json["dry_run"], true);
     assert_eq!(un_json["changed"], false);
 }
+
+#[test]
+fn scan_and_verify_max_duration_enforces_validation_and_skips_missing_marking() {
+    let vault = TestVault::new("max-duration-budget");
+    vault.write_file("ssd_hot", "2026/IMG_0001.JPG", b"budget-photo-1");
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    // Invalid specs fail closed immediately.
+    let bad_scan = vault.run(&["scan", "ssd_hot", "--max-duration", "0s"]);
+    assert!(!bad_scan.status.success());
+    let bad_verify = vault.run(&["verify", "ssd_hot", "--max-duration", "bogus"]);
+    assert!(!bad_verify.status.success());
+
+    // Delete IMG_0001.JPG from disk and add 40 new files so scan would normally mark IMG_0001 missing
+    // if reconciliation ran. With --max-duration 1s and cooldown 2s per file, scan must stop early
+    // AND keep IMG_0001.JPG as present (skip missing sweep).
+    std::fs::remove_file(vault.ssd_hot.join("2026/IMG_0001.JPG")).unwrap();
+    for i in 2..=41 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/IMG_{i:04}.JPG"),
+            format!("budget-photo-{i}").as_bytes(),
+        );
+    }
+
+    let scan_json = vault.run_json(&[
+        "scan",
+        "ssd_hot",
+        "--cooldown-every",
+        "1",
+        "--cooldown-secs",
+        "2",
+        "--max-duration",
+        "1s",
+    ]);
+    assert_eq!(scan_json[0]["files_missing"], 0, "scan_json={scan_json}");
+    let stats_after_scan = vault.run_json(&["stats"]);
+    let ssd_hot_stats = stats_after_scan["by_storage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["storage_id"] == "ssd_hot")
+        .unwrap();
+    assert_eq!(
+        ssd_hot_stats["missing_files"], 0,
+        "truncated scan must not mark unseen files missing: {stats_after_scan}"
+    );
+
+    // Restore IMG_0001.JPG and run verify with --max-duration 1s + cooldown 2s per file.
+    vault.write_file("ssd_hot", "2026/IMG_0001.JPG", b"budget-photo-1");
+    vault.run_ok(&["scan", "ssd_hot"]);
+    let verify_json = vault.run_json(&[
+        "verify",
+        "ssd_hot",
+        "--cooldown-every",
+        "1",
+        "--cooldown-secs",
+        "2",
+        "--max-duration",
+        "1s",
+    ]);
+    assert_eq!(
+        verify_json[0]["truncated_by_budget"], true,
+        "verify_json={verify_json}"
+    );
+    let checked = verify_json[0]["checked"].as_u64().unwrap();
+    assert!(
+        (1..41).contains(&checked),
+        "expected verify to stop mid-way within budget, got checked={checked}: {verify_json}"
+    );
+}
+
+#[test]
+fn max_duration_u64_max_fails_cleanly_without_registering_jobs() {
+    let vault = TestVault::new("max-duration-overflow");
+    vault.write_file("ssd_hot", "2026/IMG_0001.JPG", b"overflow-check-1");
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let before_count = wing_photovault_db::JobsDatabase::open_or_create(&jobs_path)
+        .unwrap()
+        .list_jobs(&wing_photovault_db::JobFilter::default())
+        .unwrap()
+        .len();
+
+    let bad_scan = vault.run(&["scan", "ssd_hot", "--max-duration", "18446744073709551615"]);
+    assert!(!bad_scan.status.success());
+    let bad_verify = vault.run(&["verify", "ssd_hot", "--max-duration", "18446744073709551615"]);
+    assert!(!bad_verify.status.success());
+
+    let after_count = wing_photovault_db::JobsDatabase::open_or_create(&jobs_path)
+        .unwrap()
+        .list_jobs(&wing_photovault_db::JobFilter::default())
+        .unwrap()
+        .len();
+    assert_eq!(after_count, before_count, "invalid --max-duration must not register jobs");
+}
+
+#[test]
+fn verify_preserves_cooldown_interval_when_max_duration_is_set() {
+    let vault = TestVault::new("verify-cooldown-interval");
+    for i in 1..=80 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/IMG_{i:04}.JPG"),
+            format!("cooldown-check-{i}").as_bytes(),
+        );
+    }
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    // With cooldown-every=80 and cooldown-secs=30, verifying 80 files must NOT insert an early
+    // cooldown or truncate at chunk size 64.
+    let started = Instant::now();
+    let verify_json = vault.run_json(&[
+        "verify",
+        "ssd_hot",
+        "--cooldown-every",
+        "80",
+        "--cooldown-secs",
+        "30",
+        "--max-duration",
+        "10s",
+    ]);
+    let elapsed = started.elapsed();
+    assert_eq!(verify_json[0]["checked"], 80, "verify_json={verify_json}");
+    assert_eq!(
+        verify_json[0]["truncated_by_budget"], false,
+        "verify_json={verify_json}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "verify should not have slept for cooldown; elapsed={elapsed:?}"
+    );
+}
+
+#[test]
+fn verify_multi_storage_short_budget_advances_to_second_storage() {
+    let vault = TestVault::new("verify-multi-storage-budget");
+    for i in 1..=3 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/HOT_{i:02}.JPG"),
+            format!("hot-file-{i}").as_bytes(),
+        );
+        vault.write_file(
+            "hdd_archive",
+            &format!("2026/ARC_{i:02}.JPG"),
+            format!("arc-file-{i}").as_bytes(),
+        );
+    }
+    vault.run_ok(&["scan", "ssd_hot"]);
+    vault.run_ok(&["scan", "hdd_archive"]);
+
+    let mut saw_hdd_verified = false;
+    for _ in 0..8 {
+        let rep = vault.run_json(&[
+            "verify",
+            "--cooldown-every",
+            "1",
+            "--cooldown-secs",
+            "2",
+            "--max-duration",
+            "1s",
+        ]);
+        if rep
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["storage_id"] == "hdd_archive" && r["checked"].as_u64().unwrap_or(0) > 0)
+        {
+            saw_hdd_verified = true;
+            break;
+        }
+    }
+    assert!(
+        saw_hdd_verified,
+        "repeated short-budget multi-storage verify runs must advance to hdd_archive"
+    );
+}
+
+#[test]
+fn verify_multi_storage_short_budget_advances_past_modified_files() {
+    let vault = TestVault::new("verify-multi-storage-modified");
+    vault.write_file("ssd_hot", "a.jpg", b"hot-a-orig");
+    vault.write_file("ssd_hot", "b.jpg", b"hot-b-orig");
+    vault.write_file("hdd_archive", "a.jpg", b"arc-a-orig");
+    vault.write_file("hdd_archive", "b.jpg", b"arc-b-orig");
+    vault.run_ok(&["scan", "ssd_hot"]);
+    vault.run_ok(&["scan", "hdd_archive"]);
+
+    // Snapshot last_verified_at before verify (scan initializes it on ingest).
+    let read_last_verified = || -> std::collections::BTreeMap<(String, String), Option<i64>> {
+        let conn = rusqlite::Connection::open_with_flags(
+            &vault.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT sc.id, f.rel_path, f.last_verified_at
+                 FROM files f
+                 JOIN storage_config sc ON sc.storage_key = f.storage_key",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get(2)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let before_verified = read_last_verified();
+
+    // Modify both files on ssd_hot externally with different sizes/contents.
+    vault.write_file("ssd_hot", "a.jpg", b"hot-a-modified-longer-content");
+    vault.write_file("ssd_hot", "b.jpg", b"hot-b-mod");
+
+    let mut modified_paths = std::collections::BTreeSet::new();
+    let mut hdd_ok_count = 0u64;
+    for _ in 0..5 {
+        let rep = vault.run_json(&[
+            "verify",
+            "--cooldown-every",
+            "1",
+            "--cooldown-secs",
+            "30",
+            "--max-duration",
+            "5s",
+        ]);
+        for s in rep.as_array().unwrap() {
+            if s["storage_id"] == "ssd_hot" {
+                for anom in s["anomalies"].as_array().unwrap() {
+                    if anom["kind"] == "modified" {
+                        modified_paths.insert(anom["rel_path"].as_str().unwrap().to_string());
+                    }
+                }
+            } else if s["storage_id"] == "hdd_archive" {
+                hdd_ok_count += s["ok"].as_u64().unwrap_or(0);
+            }
+        }
+    }
+
+    assert!(
+        modified_paths.contains("a.jpg") && modified_paths.contains("b.jpg"),
+        "expected both modified ssd_hot files to be attempted, got {modified_paths:?}"
+    );
+    assert!(
+        hdd_ok_count >= 2,
+        "expected both hdd_archive files to be verified despite modified ssd_hot files, got hdd_ok_count={hdd_ok_count}"
+    );
+
+    // Ensure last_verified_at stays unchanged for modified files and advances for verified hdd_archive files.
+    let after_verified = read_last_verified();
+    for (key, before_ts) in before_verified {
+        let after_ts = after_verified.get(&key).copied().flatten();
+        if key.0 == "ssd_hot" {
+            assert_eq!(
+                after_ts, before_ts,
+                "modified file {}/{} must keep last_verified_at unchanged",
+                key.0, key.1
+            );
+        } else if key.0 == "hdd_archive" {
+            assert!(
+                after_ts > before_ts,
+                "healthy file {}/{} should have updated last_verified_at (before={before_ts:?}, after={after_ts:?})",
+                key.0, key.1
+            );
+        }
+    }
+}

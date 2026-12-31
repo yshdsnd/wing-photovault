@@ -112,6 +112,7 @@ SD / CFexpress カードや任意フォルダから、ハッシュ検証付き�
   - `--skip-exported`: 親 Asset の原本が宛先障害ドメインにバックアップ済みの場合のみ、`role = 'exported'` 派生ファイルを安全スキップ
   - `--no-sidecars`: `.xmp` / `.thm` サイドカーを除外（既定: 同梱）
   - `--cooldown-every <N>` / `--cooldown-secs <N>`: HDD 温度保護のクールダウン設定
+  - `--ac-power-only`: AC 電源接続時のみ実行（バッテリー駆動・判定不能時は Fail Closed で保留 / `ON_BATTERY`・`POWER_STATE_UNKNOWN`）
 - 複数 NAS 容量分割・安全ガード（`[[storages]]` 設定）:
   - `backup_domain = "<NAME>"`: 複数 NAS で 1 系統のバックアップを容量分割構成（同一ドメイン内のいずれかにコピーがあればバックアップ済みと判定し、過去分の重複コピーを防ぐ。`failure_domain` とは独立、省略時は `failure_domain` へフォールバック）
   - `sealed = true`: 満杯になった Managed Backup の新規書き込みを凍結（既存バックアップの参照・`--restore` 元・集計対象としては有効）
@@ -397,6 +398,8 @@ wingpv missing --status eligible --prune -n
   - `--export-jsonl`: スキャン結果を JSONL 出力
   - `--cooldown-every <N>` / `--cooldown-secs <N>`: HDD 温度保護のクールダウン設定
   - `--max-files <N>`: 最大処理ファイル数制限
+  - `--max-duration <DURATION>`: 時間バジェット上限（例: `30s`, `15m`, `1h30m`）。打ち切り時は `missing` 判定をスキップして安全終了
+  - `--ac-power-only`: AC 電源接続時のみ実行（バッテリー駆動・判定不能時は Fail Closed で保留 / `ON_BATTERY`・`POWER_STATE_UNKNOWN`）
 
 ### `wingpv verify [TARGET]`
 ディスク上の実ファイルからハッシュを再計算し、ビットロット（サイレント破損）や欠損を検証します。
@@ -404,6 +407,8 @@ wingpv missing --status eligible --prune -n
 - 固有オプション:
   - `--older-than-days <N>`: 最終検証から指定日数以上経過したファイルのみ検証
   - `--cooldown-every <N>` / `--cooldown-secs <N>`: HDD 温度保護のクールダウン設定
+  - `--max-duration <DURATION>`: 時間バジェット上限（例: `30s`, `15m`, `1h30m`）。到達時は `truncated_by_budget=true` で安全終了し、次回実行時に残分から継続
+  - `--ac-power-only`: AC 電源接続時のみ実行（バッテリー駆動・判定不能時は Fail Closed で保留 / `ON_BATTERY`・`POWER_STATE_UNKNOWN`）
 
 ### `wingpv move [SRC_TARGET] [DST_STORAGE]`
 イベント／フォルダ単位で `Hot ↔ Warm ↔ Archive` 間の階層移動（降格・昇格・容量確保カスケード順送り）を行います（Asset ID・評価・タグ・Pin 完全維持、検証コピー完了後にのみ元削除。バックアップからの呼び戻しは非破壊コピーの `wingpv backup --restore` を使用）。

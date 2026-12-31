@@ -26,8 +26,8 @@ pub use model::{
     QuarantineRecordInput, QuarantineRecordRow, RestoreCommitMode, Relocation, ScanRunSummary,
     SeedBenchmarkReport, SidecarConflict, SidecarLinkReport, StatsFilter, StatsReport,
     StatusReport, StorageCoverageReport, StorageCoverageSegment, StorageCoverageStorage,
-    StorageStatsRow, SyncBackupCandidateRow, TrashRecordInput, TrashRecordRow, TrashSummary,
-    UnlinkAffectedFile, UnlinkDerivativePlan, UnlinkDerivativeResult, UpsertFileInput,
-    VaultRestoreDest, VerifyCandidateRow, YearStatsRow,
+    StorageStatsRow, StorageVerifyStaleness, SyncBackupCandidateRow, TrashRecordInput,
+    TrashRecordRow, TrashSummary, UnlinkAffectedFile, UnlinkDerivativePlan, UnlinkDerivativeResult,
+    UpsertFileInput, VaultRestoreDest, VerifyCandidateRow, YearStatsRow,
 };
 pub use repo::*;

@@ -3,9 +3,9 @@ use super::*;
 #[test]
 fn queued_job_args_accepts_allowlisted_worker_commands() {
     for (op, argv) in [
-        ("scan", vec!["scan", "ssd_hot"]),
-        ("verify", vec!["verify", "hdd_archive", "--cooldown-every", "1"]),
-        ("backup", vec!["backup", "--to", "nas_backup"]),
+        ("scan", vec!["scan", "ssd_hot", "--max-duration=30m", "--ac-power-only"]),
+        ("verify", vec!["verify", "hdd_archive", "--cooldown-every", "1", "--max-duration=15m", "--ac-power-only"]),
+        ("backup", vec!["backup", "--to", "nas_backup", "--ac-power-only"]),
         ("move", vec!["move", "ssd_hot:2026", "--to", "ssd_warm", "--yes"]),
         ("import", vec!["import", "/card", "--to", "ssd_hot"]),
     ] {

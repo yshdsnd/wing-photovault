@@ -90,3 +90,171 @@ fn resolve_cli_date_range_normalizes_and_rejects_inverted_bounds() {
     let err = resolve_cli_date_range(None, Some("2026-05-01"), Some("2026-04-01")).unwrap_err();
     assert!(err.to_string().contains("invalid date range"));
 }
+
+#[test]
+fn cmd_sync_backup_stops_mid_run_on_battery_and_commits_in_flight_copy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tempfile::tempdir;
+    use wing_photovault_core::platform::PowerSourceState;
+    use wing_photovault_db::{JobFilter, JobState, JobsDatabase};
+
+    use crate::cli::OutputFormat;
+    use crate::commands::scan::{cmd_scan, ScanOpts};
+    use super::sync::{cmd_sync_backup_with_power_check, SyncBackupOpts};
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("vault.db");
+    let src_dir = tmp.path().join("ssd_hot");
+    let dst_dir = tmp.path().join("nas_backup");
+    std::fs::create_dir_all(src_dir.join("2026")).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    for i in 1..=5 {
+        std::fs::write(
+            src_dir.join(format!("2026/IMG_{i:04}.JPG")),
+            format!("backup-power-photo-{i}").as_bytes(),
+        )
+        .unwrap();
+    }
+
+    let cfg_path = tmp.path().join("wing-photovault.toml");
+    let cfg_toml = format!(
+        r#"
+[host]
+id = "unit-test-host"
+name = "Unit Test Host"
+
+[general]
+db_path = '{}'
+
+[exif]
+backend = "native"
+
+[performance]
+nvme_workers = 1
+hdd_workers = 1
+nas_workers = 1
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "hdd"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-1"
+
+[[storages]]
+id = "nas_backup"
+root = '{}'
+media = "hdd"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-1"
+"#,
+        db_path.display().to_string().replace('\\', "/"),
+        src_dir.display().to_string().replace('\\', "/"),
+        dst_dir.display().to_string().replace('\\', "/"),
+    );
+    std::fs::write(&cfg_path, cfg_toml).unwrap();
+    drop(wing_photovault_db::Database::create_new(&db_path).unwrap());
+
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: Some("ssd_hot"),
+            full: false,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            max_duration: None,
+            ac_power_only: false,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+
+    // Calls 0 (pre-flight) and 1 (post-plan) return AcOnline; call 2+ (after first copy) returns OnBattery.
+    let checks = AtomicUsize::new(0);
+    let err = cmd_sync_backup_with_power_check(
+        &cfg_path,
+        SyncBackupOpts {
+            dst_storage_id: "nas_backup",
+            from_storage_id: Some("ssd_hot"),
+            from_path_prefix: None,
+            path_contains: None,
+            path_regex: None,
+            include_sidecars: true,
+            skip_exported: false,
+            limit: None,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            ac_power_only: true,
+            dry_run: false,
+            quiet: true,
+            emit_output: false,
+        },
+        OutputFormat::Json,
+        || {
+            if checks.fetch_add(1, Ordering::SeqCst) < 2 {
+                PowerSourceState::AcOnline
+            } else {
+                PowerSourceState::OnBattery
+            }
+        },
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("battery"),
+        "expected battery power error, got: {err}"
+    );
+
+    // At least 1 in-flight file was committed cleanly, and not all 5 were copied.
+    let copied_on_disk = std::fs::read_dir(dst_dir.join("2026"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .count();
+    assert!(
+        (1..5).contains(&copied_on_disk),
+        "expected partial backup committed before stopping, got {copied_on_disk} files"
+    );
+
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (status,): (String,) = conn
+        .query_row(
+            "SELECT status FROM scan_runs WHERE mode = 'sync-backup' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?,)),
+        )
+        .unwrap();
+    assert_eq!(status, "paused_power");
+
+    let db = wing_photovault_db::Database::open_read_only(&db_path).unwrap();
+    let committed_journals = db
+        .list_journal_entries(&wing_photovault_db::JournalFilter {
+            op_type: Some(wing_photovault_db::JournalOpType::Backup.as_str().to_string()),
+            state: Some(wing_photovault_db::JournalState::Committed.as_str().to_string()),
+            ..Default::default()
+        })
+        .unwrap()
+        .len();
+    assert_eq!(committed_journals, copied_on_disk);
+
+    let jobs_path = JobsDatabase::default_path_for_catalog(&db_path);
+    let jobs_db = JobsDatabase::open_or_create(&jobs_path).unwrap();
+    let jobs = jobs_db.list_jobs(&JobFilter::default()).unwrap();
+    let backup_job = jobs
+        .iter()
+        .find(|j| j.op_type == "backup")
+        .expect("backup job recorded");
+    assert_eq!(backup_job.state, JobState::Blocked);
+    assert_eq!(backup_job.error_code.as_deref(), Some("ON_BATTERY"));
+}

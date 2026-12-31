@@ -40,6 +40,7 @@ pub(crate) struct SyncBackupOpts<'a> {
     pub(crate) limit: Option<usize>,
     pub(crate) cooldown_every: usize,
     pub(crate) cooldown_secs: u64,
+    pub(crate) ac_power_only: bool,
     pub(crate) dry_run: bool,
     pub(crate) quiet: bool,
     pub(crate) emit_output: bool,
@@ -178,6 +179,25 @@ pub(crate) fn cmd_sync_backup(
     opts: SyncBackupOpts<'_>,
     format: OutputFormat,
 ) -> Result<SyncBackupReport> {
+    cmd_sync_backup_with_power_check(
+        config_path,
+        opts,
+        format,
+        wing_photovault_core::platform::detect_ac_power_state,
+        Duration::from_secs(10),
+    )
+}
+
+pub(crate) fn cmd_sync_backup_with_power_check<F>(
+    config_path: &Path,
+    opts: SyncBackupOpts<'_>,
+    format: OutputFormat,
+    power_check: F,
+    power_check_interval: Duration,
+) -> Result<SyncBackupReport>
+where
+    F: Fn() -> wing_photovault_core::platform::PowerSourceState,
+{
     let started = Instant::now();
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
@@ -259,6 +279,9 @@ pub(crate) fn cmd_sync_backup(
             if opts.cooldown_secs > 0 {
                 argv.push(format!("--cooldown-secs={}", opts.cooldown_secs));
             }
+            if opts.ac_power_only {
+                argv.push("--ac-power-only".to_string());
+            }
             if safe {
                 crate::commands::jobs::build_resumable_args_json("backup", argv)
             } else {
@@ -294,6 +317,18 @@ pub(crate) fn cmd_sync_backup(
     } else {
         (None, catalog::preview(&cfg)?)
     };
+
+    if opts.ac_power_only {
+        if let Err((code, msg)) =
+            wing_photovault_core::platform::evaluate_ac_power_gate(&power_check())
+        {
+            drop(db);
+            if let Some(session) = job_session {
+                session.finish_blocked(Some(&msg), Some(code));
+            }
+            anyhow::bail!("{msg}");
+        }
+    }
 
     verify_storage_volume(&db, dst_storage, "destination backup")?;
     let op_group_id = job_session
@@ -453,6 +488,21 @@ pub(crate) fn cmd_sync_backup(
         Vec::new()
     };
 
+    // Re-check AC power after candidate planning and dynamic source lock acquisition, before
+    // starting a scan run or spawning copy workers.
+    if opts.ac_power_only {
+        if let Err((code, msg)) =
+            wing_photovault_core::platform::evaluate_ac_power_gate(&power_check())
+        {
+            drop(_src_storage_locks);
+            drop(db);
+            if let Some(session) = job_session {
+                session.finish_blocked(Some(&msg), Some(code));
+            }
+            anyhow::bail!("{msg}");
+        }
+    }
+
     let workers = resolve_sync_workers(
         &cfg,
         dst_storage,
@@ -501,8 +551,13 @@ pub(crate) fn cmd_sync_backup(
     let dry_run_flag = opts.dry_run;
     let stop_requested = AtomicBool::new(false);
     let mut stopped_by_control: Option<ControlRequest> = None;
+    let mut stopped_by_power: Option<(&'static str, String)> = None;
+    let mut last_power_check = Instant::now();
     let job_session_ref = &mut job_session;
     let stopped_ref = &mut stopped_by_control;
+    let stopped_power_ref = &mut stopped_by_power;
+    let last_power_ref = &mut last_power_check;
+    let ac_power_only = opts.ac_power_only;
 
     let scope_res: Result<()> = thread::scope(|s| {
         for _ in 0..workers {
@@ -534,7 +589,43 @@ pub(crate) fn cmd_sync_backup(
         }
         drop(tx);
 
-        for (task, copy_res) in rx {
+        loop {
+            let recv_msg = rx.recv_timeout(Duration::from_millis(500));
+            let (task, copy_res) = match recv_msg {
+                Ok(item) => item,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(session) = job_session_ref.as_mut() {
+                        if stopped_ref.is_none() && stopped_power_ref.is_none() {
+                            let ctrl = session.poll_control();
+                            if ctrl != ControlRequest::None {
+                                *stopped_ref = Some(ctrl);
+                                stop_requested.store(true, Ordering::Release);
+                                if let Ok(mut guard) = task_queue.lock() {
+                                    guard.clear();
+                                }
+                            }
+                        }
+                    }
+                    if ac_power_only
+                        && stopped_ref.is_none()
+                        && stopped_power_ref.is_none()
+                        && last_power_ref.elapsed() >= power_check_interval
+                    {
+                        *last_power_ref = Instant::now();
+                        if let Err((code, msg)) =
+                            wing_photovault_core::platform::evaluate_ac_power_gate(&power_check())
+                        {
+                            *stopped_power_ref = Some((code, msg));
+                            stop_requested.store(true, Ordering::Release);
+                            if let Ok(mut guard) = task_queue.lock() {
+                                guard.clear();
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let cand = task.cand;
             pb.inc(1);
             match copy_res.status {
@@ -690,7 +781,7 @@ pub(crate) fn cmd_sync_backup(
                     eta_secs: None,
                     message: None,
                 });
-                if stopped_ref.is_none() {
+                if stopped_ref.is_none() && stopped_power_ref.is_none() {
                     let ctrl = session.poll_control();
                     if ctrl != ControlRequest::None {
                         *stopped_ref = Some(ctrl);
@@ -702,11 +793,29 @@ pub(crate) fn cmd_sync_backup(
                 }
             }
 
+            if ac_power_only
+                && stopped_ref.is_none()
+                && stopped_power_ref.is_none()
+                && last_power_ref.elapsed() >= power_check_interval
+            {
+                *last_power_ref = Instant::now();
+                if let Err((code, msg)) =
+                    wing_photovault_core::platform::evaluate_ac_power_gate(&power_check())
+                {
+                    *stopped_power_ref = Some((code, msg));
+                    stop_requested.store(true, Ordering::Release);
+                    if let Ok(mut guard) = task_queue.lock() {
+                        guard.clear();
+                    }
+                }
+            }
+
             since_cooldown += 1;
             if opts.cooldown_every > 0
                 && opts.cooldown_secs > 0
                 && since_cooldown >= opts.cooldown_every
                 && stopped_ref.is_none()
+                && stopped_power_ref.is_none()
             {
                 thread::sleep(Duration::from_secs(opts.cooldown_secs));
                 since_cooldown = 0;
@@ -728,12 +837,20 @@ pub(crate) fn cmd_sync_backup(
         )?;
         if let Some(rid) = scan_run_id {
             let _ = db.link_sidecar_files(&dst_storage.id)?;
-            let run_status = match stopped_by_control {
-                Some(ControlRequest::Pause) => "paused",
-                Some(ControlRequest::Cancel) => "cancelled",
-                _ if report.has_failures() || report.stopped_min_free_gb => "failed",
-                _ => "completed",
+            let run_status = if stopped_by_power.is_some() {
+                "paused_power"
+            } else {
+                match stopped_by_control {
+                    Some(ControlRequest::Pause) => "paused",
+                    Some(ControlRequest::Cancel) => "cancelled",
+                    _ if report.has_failures() || report.stopped_min_free_gb => "failed",
+                    _ => "completed",
+                }
             };
+            let run_msg = stopped_by_power
+                .as_ref()
+                .map(|(_, msg)| msg.as_str())
+                .or_else(|| stopped_by_control.map(|_| "stopped by job control request"));
             db.finish_scan_run(
                 &ScanRunSummary {
                     relocations: Vec::new(),
@@ -752,7 +869,7 @@ pub(crate) fn cmd_sync_backup(
                     error_count: report.errors + report.conflicts,
                     raw_jpeg_merged: 0,
                 },
-                stopped_by_control.map(|_| "stopped by job control request"),
+                run_msg,
             )?;
             if total_db_added + total_db_updated > 0 {
                 refresh_summaries_with_spinner(&db, opts.quiet);
@@ -762,9 +879,19 @@ pub(crate) fn cmd_sync_backup(
 
     report.elapsed_ms = started.elapsed().as_millis();
 
+    if opts.emit_output {
+        render_sync_backup_report(&report, format)?;
+    }
+
     // Close the SQLite catalog connection before releasing Catalog(Shared).
     drop(db);
 
+    if let Some((code, msg)) = stopped_by_power {
+        if let Some(session) = job_session {
+            session.finish_blocked(Some(&msg), Some(code));
+        }
+        anyhow::bail!("{msg}");
+    }
     if let Some(session) = job_session {
         if let Some(ctrl) = stopped_by_control {
             session.finish_control(ctrl, Some("backup stopped by control request"));
@@ -778,9 +905,6 @@ pub(crate) fn cmd_sync_backup(
         }
     }
 
-    if opts.emit_output {
-        render_sync_backup_report(&report, format)?;
-    }
     Ok(report)
 }
 
