@@ -540,6 +540,9 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("jobs", "state", UiLang::Ja) => Some("ジョブ状態で絞り込み（カンマ区切りまたは複数回指定可、例: `running,paused`）"),
         ("jobs", "limit", UiLang::Ja) => Some("最大表示件数（0 で全件）"),
         ("jobs", "detect_interrupted", UiLang::Ja) => Some("現在カタログ・ホストの試行ロックを検査し、異常終了した実行中ジョブを `interrupted` へ更新してから一覧表示"),
+        ("jobs", "resume_interrupted", UiLang::Ja) => Some("`op_group_id` 単位の未完了ジャーナルを安全に復旧し、再開可能な中断ジョブを再キュー投入"),
+        ("jobs", "dry_run", UiLang::Ja) => Some("jobs.db やカタログ DB を変更せずに `--resume-interrupted` の判定結果のみプレビュー"),
+        ("jobs", "no_dispatch", UiLang::Ja) => Some("`--resume-interrupted` 時にディスパッチャーや daemon を起動せず再キュー投入のみ実施"),
         ("jobs show", "job_id", UiLang::Ja) => Some("詳細を表示するジョブ ID"),
         ("jobs follow", "job_id", UiLang::Ja) => Some("進捗・状態変化を追従するジョブ ID"),
         ("jobs follow", "interval_ms", UiLang::Ja) => Some("ポーリング間隔（ミリ秒、50〜10000）"),
@@ -555,6 +558,7 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("daemon run", "interval_ms", UiLang::Ja) => Some("稼働中のスケジュール監視間隔（ミリ秒、50〜5000）"),
         ("daemon run", "idle_interval_ms", UiLang::Ja) => Some("アイドル時の低負荷待機間隔（ミリ秒、100〜30000）"),
         ("daemon run", "idle_exit_secs", UiLang::Ja) => Some("購読者なし・アイドル継続 N 秒後に自動終了（0 = 常駐継続）"),
+        ("daemon run", "resume_interrupted", UiLang::Ja) => Some("起動・ディスパッチ開始前に再開可能な中断ジョブを安全に復旧・再キュー投入"),
         ("daemon stop", "timeout_ms", UiLang::Ja) => Some("停止完了を待機する最大時間（ミリ秒）"),
 
         _ => None,

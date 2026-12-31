@@ -32,6 +32,9 @@ fn default_list_args() -> JobsArgs {
         state: vec![],
         limit: 50,
         detect_interrupted: false,
+        resume_interrupted: false,
+        dry_run: false,
+        no_dispatch: false,
     }
 }
 

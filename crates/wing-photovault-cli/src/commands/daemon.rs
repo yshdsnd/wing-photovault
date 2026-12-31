@@ -36,7 +36,8 @@ use wing_photovault_db::JobsDatabase;
 
 use crate::cli::{DaemonArgs, DaemonSubcommand, OutputFormat};
 use crate::commands::jobs::{
-    canonical_catalog_path_string, resolve_jobs_db_path, JobDispatcher, JobRunReport,
+    canonical_catalog_path_string, resolve_jobs_db_path, run_resume_interrupted, JobDispatcher,
+    JobRunReport,
 };
 use crate::common::print_json;
 
@@ -453,12 +454,14 @@ pub(crate) fn cmd_daemon(config_path: &Path, args: &DaemonArgs, format: OutputFo
             interval_ms,
             idle_interval_ms,
             idle_exit_secs,
+            resume_interrupted,
         } => cmd_daemon_run(
             config_path,
             &cfg,
             *interval_ms,
             *idle_interval_ms,
             *idle_exit_secs,
+            *resume_interrupted,
             format,
         ),
         DaemonSubcommand::Status => cmd_daemon_status(&cfg, format),
@@ -473,6 +476,7 @@ fn cmd_daemon_run(
     interval_ms: u64,
     idle_interval_ms: u64,
     idle_exit_secs: u64,
+    resume_interrupted: bool,
     format: OutputFormat,
 ) -> Result<()> {
     if !(50..=5000).contains(&interval_ms) {
@@ -501,6 +505,24 @@ fn cmd_daemon_run(
             jobs_db_path.display()
         )
     })?;
+    if resume_interrupted {
+        // Re-queue eligible interrupted jobs with `no_dispatch = true` because this daemon
+        // is about to dispatch them on tick 1.
+        match run_resume_interrupted(config_path, cfg, &jobs_db_path, false, true) {
+            Ok(rec) => {
+                tracing::info!(
+                    detected = rec.detected_interrupted,
+                    requeued = rec.recovered_and_queued,
+                    blocked = rec.blocked,
+                    skipped = rec.skipped,
+                    "daemon startup interrupted job recovery complete"
+                );
+            }
+            Err(err) => {
+                warn!(error = %err, "daemon startup interrupted job recovery failed");
+            }
+        }
+    }
     let endpoint = IpcEndpoint::for_catalog_path(&catalog_path);
     let listener = IpcListener::bind(&endpoint)
         .with_context(|| format!("failed to bind Local IPC endpoint '{}'", endpoint.display()))?;

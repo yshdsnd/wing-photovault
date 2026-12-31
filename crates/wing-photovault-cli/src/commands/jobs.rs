@@ -1,4 +1,6 @@
+mod resume_interrupted;
 mod runner;
+pub(crate) use resume_interrupted::run_resume_interrupted;
 pub(crate) use runner::{
     JobDispatcher, JobRunReport, QueuedJobArgs, QUEUED_JOB_ARGS_SCHEMA_VERSION,
 };
@@ -315,7 +317,28 @@ pub(crate) fn cmd_jobs(
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
     let jobs_db_path = resolve_jobs_db_path(&cfg);
 
+    if args.subcommand.is_some()
+        && (args.resume_interrupted || args.dry_run || args.no_dispatch)
+    {
+        anyhow::bail!(
+            "--resume-interrupted, --dry-run, and --no-dispatch cannot be combined with a `jobs` subcommand"
+        );
+    }
+    if !args.resume_interrupted && (args.dry_run || args.no_dispatch) {
+        anyhow::bail!("--dry-run and --no-dispatch require --resume-interrupted");
+    }
+
     match &args.subcommand {
+        None if args.resume_interrupted => {
+            let report = resume_interrupted::run_resume_interrupted(
+                config_path,
+                &cfg,
+                &jobs_db_path,
+                args.dry_run,
+                args.no_dispatch,
+            )?;
+            resume_interrupted::emit_resume_interrupted_report(&report, format)
+        }
         None => cmd_jobs_list(&cfg, &jobs_db_path, args, format),
         Some(JobsSubcommand::Show { job_id }) => cmd_jobs_show(&jobs_db_path, job_id, format),
         Some(JobsSubcommand::Follow {

@@ -520,12 +520,19 @@ pub(super) fn recover_journal_inner(
         .collect();
     let mismatch_ids: BTreeSet<i64> = reference_mismatches.iter().map(|m| m.journal_id).collect();
 
-    let open_rows = db.list_journal_entries(&JournalFilter {
-        op_type: None,
-        state: None,
-        incomplete_only: true,
-        limit: req.limit,
-    })?;
+    let open_rows: Vec<JournalRow> = db
+        .list_journal_entries(&JournalFilter {
+            op_type: None,
+            state: None,
+            incomplete_only: true,
+            limit: req.limit,
+        })?
+        .into_iter()
+        .filter(|row| match req.op_group_id {
+            Some(gid) => row.op_group_id == gid,
+            None => true,
+        })
+        .collect();
 
     let mut entries = Vec::with_capacity(open_rows.len());
     let mut retained_artifacts = Vec::new();

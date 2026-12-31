@@ -147,6 +147,8 @@ pub struct RecoverRequest<'a> {
     pub dry_run: bool,
     pub scan_tmp_files: bool,
     pub limit: Option<usize>,
+    /// When set, restrict recovery strictly to open journal entries matching this `op_group_id`.
+    pub op_group_id: Option<&'a str>,
     pub cleanup_candidates: &'a [OwnedTmpCandidate],
 }
 
@@ -158,6 +160,7 @@ impl<'a> RecoverRequest<'a> {
             dry_run: true,
             scan_tmp_files: true,
             limit: None,
+            op_group_id: None,
             cleanup_candidates: &[],
         }
     }

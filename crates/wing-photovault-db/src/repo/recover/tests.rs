@@ -1978,3 +1978,64 @@ fn legacy_ingest_op_type_row_recovers_identically_to_import() {
         db.get_journal_entry(j_import).unwrap().unwrap().state
     );
 }
+
+#[test]
+fn recover_journal_op_group_id_scopes_strictly_to_target_group() {
+    let (_dir, db, src_root, _dst_root) = seed_env();
+    let data = b"GROUP-SCOPE-DATA";
+    let (aid, _, fid, hash) = seed_file_record(&db, "hot", "g.jpg", data);
+    fs::write(src_root.join("g.jpg"), data).unwrap();
+
+    let j_target = insert_open_journal(
+        &db,
+        JournalOpType::Backup,
+        JournalState::Planned,
+        Some(aid),
+        Some(fid),
+        Some(("hot", "g.jpg")),
+        Some(("archive", "g1.jpg")),
+        &hash,
+        data.len() as i64,
+    );
+    let j_other = insert_open_journal(
+        &db,
+        JournalOpType::Backup,
+        JournalState::Planned,
+        Some(aid),
+        Some(fid),
+        Some(("hot", "g.jpg")),
+        Some(("archive", "g2.jpg")),
+        &hash,
+        data.len() as i64,
+    );
+    db.conn()
+        .execute(
+            "UPDATE journal_history SET op_group_id = 'grp-target' WHERE id = ?1",
+            params![j_target],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE journal_history SET op_group_id = 'grp-other' WHERE id = ?1",
+            params![j_other],
+        )
+        .unwrap();
+
+    let mut req = RecoverRequest::new("h1");
+    req.dry_run = false;
+    req.scan_tmp_files = false;
+    req.op_group_id = Some("grp-target");
+    let rep = db.recover_journal(&req).unwrap();
+
+    assert_eq!(rep.entries.len(), 1);
+    assert_eq!(rep.entries[0].journal_id, j_target);
+    assert_eq!(
+        db.get_journal_entry(j_target).unwrap().unwrap().state,
+        "rolled_back"
+    );
+    assert_eq!(
+        db.get_journal_entry(j_other).unwrap().unwrap().state,
+        "planned",
+        "unrelated op_group_id must remain untouched"
+    );
+}
