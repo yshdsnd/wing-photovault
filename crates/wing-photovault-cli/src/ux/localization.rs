@@ -580,9 +580,11 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("daemon run", "idle_exit_secs", UiLang::Ja) => Some("購読者なし・アイドル継続 N 秒後に自動終了（0 = 常駐継続）"),
         ("daemon run", "resume_interrupted", UiLang::Ja) => Some("起動・ディスパッチ開始前に再開可能な中断ジョブを安全に復旧・再キュー投入"),
         ("daemon stop", "timeout_ms", UiLang::Ja) => Some("停止完了を待機する最大時間（ミリ秒）"),
+        ("daemon autostart status", "entry_id", UiLang::Ja) => Some("設定ファイル消失時などに対象の entry_id を直接指定して確認"),
         ("daemon autostart install", "dry_run", UiLang::Ja) => Some("OS 設定を変更せず登録予定の内容をプレビュー"),
         ("daemon autostart install", "no_resume_interrupted", UiLang::Ja) => Some("ログオン時起動コマンドから `--resume-interrupted` を外す"),
         ("daemon autostart uninstall", "dry_run", UiLang::Ja) => Some("OS 設定を変更せず削除対象をプレビュー"),
+        ("daemon autostart uninstall", "entry_id", UiLang::Ja) => Some("設定ファイル消失・破損時に対象の entry_id を直接指定して削除"),
 
         _ => None,
     }

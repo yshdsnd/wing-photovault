@@ -81,6 +81,14 @@ pub struct JobTransitionEvent {
     pub error_code: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RecoveryPreviewSummary {
+    pub(crate) detected_interrupted: u64,
+    pub(crate) recovered_and_queued: u64,
+    pub(crate) blocked: u64,
+    pub(crate) skipped: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct JobsSnapshot {
     pub loading: bool,
@@ -90,6 +98,8 @@ pub struct JobsSnapshot {
     pub last_action: Option<(bool, String)>,
     pub recent_transitions: Vec<JobTransitionEvent>,
     pub external_config_changed: bool,
+    pub(crate) recovery_in_progress: bool,
+    pub(crate) last_recovery_preview: Option<RecoveryPreviewSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,6 +394,22 @@ pub(crate) fn job_state_label_and_color(
 }
 
 /// Returns `(active, queued, attention)` counts across the given jobs.
+pub(crate) fn parse_resume_interrupted_preview(stdout: &str) -> Option<RecoveryPreviewSummary> {
+    let v = serde_json::from_str::<serde_json::Value>(stdout).ok()?;
+    Some(RecoveryPreviewSummary {
+        detected_interrupted: v
+            .get("detected_interrupted")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0),
+        recovered_and_queued: v
+            .get("recovered_and_queued")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0),
+        blocked: v.get("blocked").and_then(|x| x.as_u64()).unwrap_or(0),
+        skipped: v.get("skipped").and_then(|x| x.as_u64()).unwrap_or(0),
+    })
+}
+
 pub(crate) fn format_resume_interrupted_summary(dry_run: bool, stdout: &str) -> String {
     let prefix = if dry_run {
         "復旧プレビュー: "
@@ -725,6 +751,8 @@ impl JobsMonitor {
                 guard.snapshot.recent_transitions.clear();
                 guard.snapshot.source = MonitorSource::Disconnected;
                 guard.snapshot.external_config_changed = false;
+                guard.snapshot.recovery_in_progress = false;
+                guard.snapshot.last_recovery_preview = None;
             }
             let spawn = if guard.worker_started {
                 false
@@ -816,20 +844,53 @@ impl JobsMonitor {
         cvar.notify_all();
     }
 
+    /// Run `wingpv jobs --resume-interrupted` (optionally `--dry-run`) against the active
+    /// catalog. Enforces single-flight per monitor target so rapid clicks cannot overlap or
+    /// let an older preview overwrite a newer execution result.
     pub fn resume_interrupted(&self, dry_run: bool, ctx: egui::Context) {
         let (generation, target, cached_catalog) = {
             let (lock, _) = &*self.shared;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.snapshot.recovery_in_progress {
+                return;
+            }
             let Some(t) = guard.target.clone() else {
                 return;
             };
+            guard.snapshot.recovery_in_progress = true;
             (guard.generation, t, guard.resolved_catalog_path.clone())
         };
+        ctx.request_repaint();
+
+        struct RecoveryInFlightGuard {
+            shared: Arc<(Mutex<MonitorInner>, Condvar)>,
+            generation: u64,
+            ctx: egui::Context,
+        }
+        impl Drop for RecoveryInFlightGuard {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.shared;
+                if let Ok(mut guard) = lock.lock() {
+                    if guard.generation == self.generation {
+                        guard.snapshot.recovery_in_progress = false;
+                    }
+                }
+                cvar.notify_all();
+                self.ctx.request_repaint();
+            }
+        }
+
         let shared = Arc::clone(&self.shared);
+        let guard_ctx = ctx.clone();
         thread::spawn(move || {
+            let _in_flight = RecoveryInFlightGuard {
+                shared: Arc::clone(&shared),
+                generation,
+                ctx: guard_ctx,
+            };
             let expected = cached_catalog
                 .or_else(|| resolve_catalog_path_off_lock(&shared, generation, &target));
-            let outcome = match verify_target_config_matches_disk(
+            let (outcome, preview_update) = match verify_target_config_matches_disk(
                 &shared,
                 &target,
                 expected.as_deref(),
@@ -858,7 +919,15 @@ impl JobsMonitor {
                     match cmd.output() {
                         Ok(out) if out.status.success() => {
                             let stdout = String::from_utf8_lossy(&out.stdout);
-                            (true, format_resume_interrupted_summary(dry_run, &stdout))
+                            let preview = if dry_run {
+                                Some(parse_resume_interrupted_preview(&stdout))
+                            } else {
+                                Some(None)
+                            };
+                            (
+                                (true, format_resume_interrupted_summary(dry_run, &stdout)),
+                                preview,
+                            )
                         }
                         Ok(out) => {
                             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -867,11 +936,17 @@ impl JobsMonitor {
                             } else {
                                 stderr
                             };
-                            (false, format!("中断ジョブ復旧に失敗しました: {detail}"))
+                            (
+                                (false, format!("中断ジョブ復旧に失敗しました: {detail}")),
+                                None,
+                            )
                         }
                         Err(e) => (
-                            false,
-                            format!("中断ジョブ復旧の呼び出しに失敗しました: {e}"),
+                            (
+                                false,
+                                format!("中断ジョブ復旧の呼び出しに失敗しました: {e}"),
+                            ),
+                            None,
                         ),
                     }
                 }
@@ -881,6 +956,9 @@ impl JobsMonitor {
                 if let Ok(mut guard) = lock.lock() {
                     if guard.generation == generation {
                         guard.snapshot.last_action = Some(outcome);
+                        if let Some(preview) = preview_update {
+                            guard.snapshot.last_recovery_preview = preview;
+                        }
                         guard.refresh_requested = true;
                     }
                 }

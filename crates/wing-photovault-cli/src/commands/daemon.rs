@@ -449,6 +449,10 @@ struct DaemonStopOutput {
 }
 
 pub(crate) fn cmd_daemon(config_path: &Path, args: &DaemonArgs, format: OutputFormat) -> Result<()> {
+    // Allow `daemon autostart status/uninstall` to run even when config is missing or corrupted.
+    if let DaemonSubcommand::Autostart(a) = &args.subcommand {
+        return autostart::run_daemon_autostart(config_path, a, format);
+    }
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
     match &args.subcommand {
@@ -469,7 +473,7 @@ pub(crate) fn cmd_daemon(config_path: &Path, args: &DaemonArgs, format: OutputFo
         DaemonSubcommand::Status => cmd_daemon_status(&cfg, format),
         DaemonSubcommand::Stop { timeout_ms } => cmd_daemon_stop(&cfg, *timeout_ms, format),
         DaemonSubcommand::Watch => cmd_daemon_watch(&cfg, format),
-        DaemonSubcommand::Autostart(a) => autostart::run_daemon_autostart(config_path, a, format),
+        DaemonSubcommand::Autostart(_) => unreachable!("handled before Config::load"),
     }
 }
 

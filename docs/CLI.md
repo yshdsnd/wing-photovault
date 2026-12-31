@@ -494,9 +494,9 @@ wingpv missing --status eligible --prune -n
 | `daemon status` | `[G]` | ローカル IPC 経由で稼働状況（PID・アイドル状態・実行中/待機中件数・購読者数等）を表示 |
 | `daemon stop` | `[G]` | `--timeout-ms <MS>`（既定: `5000`）: ローカル IPC 経由で安全停止を要求し、ロック解放を待機 |
 | `daemon watch` | `[G]` | ローカル IPC でスナップショット＋差分イベント（`snapshot`/`upsert`/`remove`/`shutdown`）を購読表示 |
-| `daemon autostart status` | `[G]` | 現在の設定に対する OS ログオン時自動起動の登録状態を確認（Windows: `HKCU\...\Run`、macOS: `~/Library/LaunchAgents`、Linux/FreeBSD: `~/.config/autostart`） |
+| `daemon autostart status` | `[G]` | `--entry-id <ID>`: 現在の設定に対する OS ログオン時自動起動の登録状態を確認（設定消失・破損時は `--entry-id` 指定で確認可。Windows: `HKCU\...\Run`、macOS: `~/Library/LaunchAgents`、Linux/FreeBSD: `~/.config/autostart`） |
 | `daemon autostart install` | `[G]` | `-n` / `--dry-run`, `--no-resume-interrupted`: 管理者権限なしで現ユーザー向けのログオン時自動起動を登録（既定で `daemon run --resume-interrupted`） |
-| `daemon autostart uninstall` | `[G]` | `-n` / `--dry-run`: 現在の設定向けのログオン時自動起動登録を削除 |
+| `daemon autostart uninstall` | `[G]` | `-n` / `--dry-run`, `--entry-id <ID>`: 現在の設定向けのログオン時自動起動登録を削除（設定消失・破損時も `--entry-id` 指定で削除可） |
 
 ### バックグラウンド実行（`-b` / `--background`, `-f` / `--foreground`）
 既定は全コマンドフォアグラウンド実行です。以下のグローバルフラグおよび設定でジョブキュー経由のバックグラウンド実行に切り替えられます。

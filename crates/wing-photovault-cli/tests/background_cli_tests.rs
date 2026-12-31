@@ -878,4 +878,55 @@ fn daemon_autostart_dry_run_install_and_uninstall_are_pure() {
     assert_eq!(dry_un["action"], "uninstall", "dry_un={dry_un}");
     assert_eq!(dry_un["dry_run"], true, "dry_un={dry_un}");
     assert_eq!(dry_un["changed"], false, "dry_un={dry_un}");
+
+    // `status` and `uninstall` must work with `--entry-id` even when `--config` does not exist.
+    let missing_cfg = vault.root_dir.join("missing-config.toml");
+    let custom_id = "wingpv-daemon-0123456789ab";
+    let st_out = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            missing_cfg.to_str().unwrap(),
+            "--format",
+            "json",
+            "daemon",
+            "autostart",
+            "status",
+            "--entry-id",
+            custom_id,
+        ])
+        .output()
+        .expect("run autostart status with missing config");
+    assert!(
+        st_out.status.success(),
+        "status failed: stderr={}",
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    let st_json: serde_json::Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_json["entry_id"], custom_id);
+    assert_eq!(st_json["installed"], false);
+
+    let un_out = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            missing_cfg.to_str().unwrap(),
+            "--format",
+            "json",
+            "daemon",
+            "autostart",
+            "uninstall",
+            "--dry-run",
+            "--entry-id",
+            custom_id,
+        ])
+        .output()
+        .expect("run autostart uninstall dry-run with missing config");
+    assert!(
+        un_out.status.success(),
+        "uninstall dry-run failed: stderr={}",
+        String::from_utf8_lossy(&un_out.stderr)
+    );
+    let un_json: serde_json::Value = serde_json::from_slice(&un_out.stdout).unwrap();
+    assert_eq!(un_json["entry_id"], custom_id);
+    assert_eq!(un_json["dry_run"], true);
+    assert_eq!(un_json["changed"], false);
 }

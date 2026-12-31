@@ -1031,4 +1031,60 @@ fn format_resume_interrupted_summary_formats_dry_run_real_and_fallback() {
 
     let fallback = format_resume_interrupted_summary(false, "not-json");
     assert_eq!(fallback, "中断ジョブ復旧: 実行が完了しました。");
+
+    let parsed = parse_resume_interrupted_preview(
+        r#"{"dry_run":true,"detected_interrupted":4,"recovered_and_queued":2,"blocked":1,"skipped":1}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.detected_interrupted, 4);
+    assert_eq!(parsed.recovered_and_queued, 2);
+    assert_eq!(parsed.blocked, 1);
+    assert_eq!(parsed.skipped, 1);
+    assert_eq!(parse_resume_interrupted_preview("bad"), None);
+}
+
+#[test]
+fn resume_interrupted_enforces_single_flight_per_target() {
+    let monitor = JobsMonitor::default();
+    let dir = test_tempdir("single-flight-recovery");
+    let (cfg_path, db_path) = write_minimal_vault(dir.path(), "sf_rec", "sf-host");
+    let ctx = egui::Context::default();
+    let cfg_bytes = std::fs::read(&cfg_path).unwrap();
+    monitor.configure(
+        PathBuf::from("nonexistent-wingpv-single-flight"),
+        cfg_path,
+        db_path.to_string_lossy().into_owned(),
+        cfg_bytes,
+        ctx.clone(),
+    );
+
+    // Pre-mark recovery_in_progress to verify a concurrent click returns without overwriting state.
+    {
+        let (lock, _) = &*monitor.shared;
+        let mut g = lock.lock().unwrap();
+        g.snapshot.recovery_in_progress = true;
+        g.snapshot.last_action = Some((true, "sentinel".to_string()));
+    }
+    monitor.resume_interrupted(true, ctx.clone());
+    assert_eq!(
+        monitor.snapshot().last_action,
+        Some((true, "sentinel".to_string())),
+        "second call while recovery_in_progress must be ignored"
+    );
+
+    // Release flag and verify a real call runs, reports error, and clears recovery_in_progress.
+    {
+        let (lock, _) = &*monitor.shared;
+        lock.lock().unwrap().snapshot.recovery_in_progress = false;
+    }
+    monitor.resume_interrupted(false, ctx);
+    wait_for_cond(
+        Duration::from_secs(3),
+        "single-flight recovery clears flag after error",
+        || {
+            let s = monitor.snapshot();
+            !s.recovery_in_progress && matches!(s.last_action, Some((false, _)))
+        },
+    );
+    monitor.clear();
 }
