@@ -7,7 +7,7 @@ mod types;
 pub use types::{
     ControlRequest, JobAttempt, JobFilter, JobPriority, JobProgressUpdate, JobRecord,
     JobResourceSpec, JobState, NewJobInput, PauseReason, ResourceKind, ResumePolicy,
-    SchedulableJob,
+    SchedulableJob, ScheduleRunRecord, ScheduleTriggerInput, ScheduleTriggerOutcome,
 };
 
 use std::collections::HashMap;
@@ -22,9 +22,27 @@ use wing_photovault_core::safety_lock::{LockMode, LockRequest, SafetyLockDir, Sa
 use crate::error::{DbError, DbResult};
 use crate::repo::time::now_utc_ns;
 
-pub const JOBS_SCHEMA_VERSION: i64 = 1;
-const JOBS_MIGRATION_NAME: &str = "jobs_v1_initial";
+pub const JOBS_SCHEMA_VERSION: i64 = 2;
+const JOBS_V1_MIGRATION_NAME: &str = "jobs_v1_initial";
+const JOBS_MIGRATION_NAME: &str = "jobs_v2_schedules";
 const JOBS_SCHEMA_SQL: &str = include_str!("jobs/schema.sql");
+const JOBS_V1_TO_V2_SQL: &str = "
+CREATE TABLE IF NOT EXISTS schedule_runs (
+    catalog_path TEXT NOT NULL CHECK(length(catalog_path) > 0),
+    host_id TEXT NOT NULL CHECK(length(host_id) > 0),
+    task_id TEXT NOT NULL CHECK(length(task_id) > 0),
+    last_triggered_at INTEGER,
+    last_job_id TEXT REFERENCES jobs(job_id) ON DELETE SET NULL,
+    last_outcome TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK(consecutive_failures >= 0),
+    coalesced_missed INTEGER NOT NULL DEFAULT 0 CHECK(coalesced_missed >= 0),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(catalog_path, host_id, task_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_schedule_runs_catalog_host ON schedule_runs(catalog_path, host_id);
+INSERT OR REPLACE INTO schema_migrations VALUES (2, 'jobs_v2_schedules', unixepoch() * 1000000000);
+PRAGMA user_version = 2;
+";
 
 fn configure_jobs_conn(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(
@@ -37,6 +55,24 @@ fn configure_jobs_conn(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
+fn check_jobs_migration(conn: &Connection, version: i64, expected_name: &str) -> DbResult<()> {
+    let migration_ok: Option<String> = conn
+        .query_row(
+            "SELECT name FROM schema_migrations WHERE version = ?1",
+            params![version],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| DbError::UnsupportedSchema(format!("jobs.db missing schema_migrations: {e}")))?;
+    if migration_ok.as_deref() != Some(expected_name) {
+        return Err(DbError::UnsupportedSchema(format!(
+            "jobs.db schema_migrations mismatch for v{version}: got {:?}, expected {:?}",
+            migration_ok, expected_name
+        )));
+    }
+    Ok(())
+}
+
 fn validate_jobs_schema(conn: &Connection) -> DbResult<()> {
     let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if uv != JOBS_SCHEMA_VERSION {
@@ -44,21 +80,35 @@ fn validate_jobs_schema(conn: &Connection) -> DbResult<()> {
             "jobs.db user_version={uv}, expected {JOBS_SCHEMA_VERSION}"
         )));
     }
-    let migration_ok: Option<String> = conn
-        .query_row(
-            "SELECT name FROM schema_migrations WHERE version = ?1",
-            params![JOBS_SCHEMA_VERSION],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| DbError::UnsupportedSchema(format!("jobs.db missing schema_migrations: {e}")))?;
-    if migration_ok.as_deref() != Some(JOBS_MIGRATION_NAME) {
-        return Err(DbError::UnsupportedSchema(format!(
-            "jobs.db schema_migrations mismatch: got {:?}, expected {:?}",
-            migration_ok, JOBS_MIGRATION_NAME
-        )));
+    check_jobs_migration(conn, JOBS_SCHEMA_VERSION, JOBS_MIGRATION_NAME)
+}
+
+fn validate_jobs_schema_allow_v1_read_only(conn: &Connection) -> DbResult<()> {
+    let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match uv {
+        1 => check_jobs_migration(conn, 1, JOBS_V1_MIGRATION_NAME),
+        JOBS_SCHEMA_VERSION => check_jobs_migration(conn, JOBS_SCHEMA_VERSION, JOBS_MIGRATION_NAME),
+        other => Err(DbError::UnsupportedSchema(format!(
+            "jobs.db user_version={other}, expected 1 or {JOBS_SCHEMA_VERSION}"
+        ))),
     }
-    Ok(())
+}
+
+fn validate_or_migrate_jobs_schema(conn: &Connection) -> DbResult<()> {
+    let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match uv {
+        1 => {
+            check_jobs_migration(conn, 1, JOBS_V1_MIGRATION_NAME)?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            tx.execute_batch(JOBS_V1_TO_V2_SQL)?;
+            tx.commit()?;
+            validate_jobs_schema(conn)
+        }
+        JOBS_SCHEMA_VERSION => check_jobs_migration(conn, JOBS_SCHEMA_VERSION, JOBS_MIGRATION_NAME),
+        other => Err(DbError::UnsupportedSchema(format!(
+            "jobs.db user_version={other}, expected {JOBS_SCHEMA_VERSION}"
+        ))),
+    }
 }
 
 fn i64_to_u64(val: i64) -> u64 {
@@ -277,7 +327,7 @@ impl JobsDatabase {
             conn.execute_batch(JOBS_SCHEMA_SQL)?;
             validate_jobs_schema(&conn)?;
         } else {
-            validate_jobs_schema(&conn)?;
+            validate_or_migrate_jobs_schema(&conn)?;
             configure_jobs_conn(&conn)?;
         }
         Ok(Self { conn })
@@ -293,7 +343,7 @@ impl JobsDatabase {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
-        validate_jobs_schema(&conn)?;
+        validate_or_migrate_jobs_schema(&conn)?;
         configure_jobs_conn(&conn)?;
         Ok(Self { conn })
     }
@@ -305,7 +355,7 @@ impl JobsDatabase {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
-        validate_jobs_schema(&conn)?;
+        validate_jobs_schema_allow_v1_read_only(&conn)?;
         Ok(Self { conn })
     }
 
@@ -1943,6 +1993,276 @@ impl JobsDatabase {
             )?,
         };
         Ok(deleted as u64)
+    }
+
+    /// List persisted schedule run states for `(catalog_path, host_id)`.
+    /// Returns an empty list cleanly if inspecting an unmigrated read-only v1 `jobs.db`.
+    pub fn list_schedule_runs(
+        &self,
+        catalog_path: &str,
+        host_id: &str,
+    ) -> DbResult<Vec<ScheduleRunRecord>> {
+        let uv: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if uv < 2 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT catalog_path, host_id, task_id, last_triggered_at, last_job_id,
+                    last_outcome, consecutive_failures, coalesced_missed, updated_at
+             FROM schedule_runs
+             WHERE catalog_path = ?1 AND host_id = ?2
+             ORDER BY task_id ASC",
+        )?;
+        let rows = stmt.query_map(params![catalog_path, host_id], |r| {
+            Ok(ScheduleRunRecord {
+                catalog_path: r.get(0)?,
+                host_id: r.get(1)?,
+                task_id: r.get(2)?,
+                last_triggered_at: r.get(3)?,
+                last_job_id: r.get(4)?,
+                last_outcome: r.get(5)?,
+                consecutive_failures: r.get::<_, i64>(6)?.max(0) as u32,
+                coalesced_missed: i64_to_u64(r.get(7)?),
+                updated_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Reset `consecutive_failures` to 0 for a scheduled task so auto-triggering can resume.
+    /// Returns `true` if a matching `schedule_runs` row existed.
+    pub fn reset_schedule_failures(
+        &self,
+        catalog_path: &str,
+        host_id: &str,
+        task_id: &str,
+    ) -> DbResult<bool> {
+        let now = now_utc_ns()?;
+        let updated = self.conn.execute(
+            "UPDATE schedule_runs
+             SET consecutive_failures = 0, updated_at = ?4
+             WHERE catalog_path = ?1 AND host_id = ?2 AND task_id = ?3",
+            params![catalog_path, host_id, task_id, now],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Atomically evaluate and (when due and eligible) enqueue a single run of a periodic task.
+    ///
+    /// Guarantees:
+    /// - Overlap prevention: if the task's previous job is still active, returns `SkippedActive`.
+    /// - Idempotent outcome reconciliation: increments `consecutive_failures` once per `Failed`
+    ///   run, resets to 0 on `Completed`, and leaves unchanged on `Blocked`/`Cancelled`/`Interrupted`.
+    /// - Consecutive failure halt: returns `SkippedMaxFailures` once `consecutive_failures >= max`.
+    /// - Offline/sleep coalescing: multiple missed intervals produce **at most 1** queued job,
+    ///   recording the skipped count in `coalesced_missed`.
+    /// - Backpressure: respects `max_queued_jobs` without advancing `last_triggered_at`.
+    pub fn try_trigger_scheduled_task(
+        &self,
+        input: &ScheduleTriggerInput,
+    ) -> DbResult<ScheduleTriggerOutcome> {
+        if input.task_id.trim().is_empty() {
+            return Err(DbError::InvalidInput("task_id must not be empty".into()));
+        }
+        if input.every_ns <= 0 {
+            return Err(DbError::InvalidInput("every_ns must be > 0".into()));
+        }
+        if input.max_consecutive_failures == 0 {
+            return Err(DbError::InvalidInput(
+                "max_consecutive_failures must be >= 1".into(),
+            ));
+        }
+        if input.max_queued_jobs == 0 {
+            return Err(DbError::InvalidInput("max_queued_jobs must be >= 1".into()));
+        }
+
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        struct ExistingScheduleRow {
+            last_triggered_at: Option<i64>,
+            last_job_id: Option<String>,
+            last_outcome: Option<String>,
+            consecutive_failures: i64,
+        }
+        let existing: Option<ExistingScheduleRow> = tx
+            .query_row(
+                "SELECT last_triggered_at, last_job_id, last_outcome, consecutive_failures
+                 FROM schedule_runs
+                 WHERE catalog_path = ?1 AND host_id = ?2 AND task_id = ?3",
+                params![input.job.catalog_path, input.job.host_id, input.task_id],
+                |r| {
+                    Ok(ExistingScheduleRow {
+                        last_triggered_at: r.get(0)?,
+                        last_job_id: r.get(1)?,
+                        last_outcome: r.get(2)?,
+                        consecutive_failures: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let (last_triggered_at, last_job_id, mut last_outcome, mut consecutive_failures) =
+            match existing {
+                Some(row) => (
+                    row.last_triggered_at,
+                    row.last_job_id,
+                    row.last_outcome,
+                    row.consecutive_failures.max(0) as u32,
+                ),
+                None => (None, None, None, 0u32),
+            };
+
+        if let Some(ref prev_job_id) = last_job_id {
+            let prev_state_raw: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM jobs WHERE job_id = ?1",
+                    params![prev_job_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = prev_state_raw {
+                let state = JobState::parse(&raw)?;
+                if matches!(
+                    state,
+                    JobState::Queued
+                        | JobState::Running
+                        | JobState::Pausing
+                        | JobState::Paused
+                        | JobState::Cancelling
+                        | JobState::Recovering
+                ) {
+                    return Ok(ScheduleTriggerOutcome::SkippedActive {
+                        job_id: prev_job_id.clone(),
+                    });
+                }
+                if last_outcome.is_none() {
+                    match state {
+                        JobState::Completed => {
+                            consecutive_failures = 0;
+                            last_outcome = Some("completed".to_string());
+                        }
+                        JobState::Failed => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            last_outcome = Some("failed".to_string());
+                        }
+                        JobState::Blocked => last_outcome = Some("blocked".to_string()),
+                        JobState::Cancelled => last_outcome = Some("cancelled".to_string()),
+                        JobState::Interrupted => last_outcome = Some("interrupted".to_string()),
+                        _ => {}
+                    }
+                    tx.execute(
+                        "UPDATE schedule_runs
+                         SET last_outcome = ?4, consecutive_failures = ?5, updated_at = ?6
+                         WHERE catalog_path = ?1 AND host_id = ?2 AND task_id = ?3",
+                        params![
+                            input.job.catalog_path,
+                            input.job.host_id,
+                            input.task_id,
+                            last_outcome,
+                            i64::from(consecutive_failures),
+                            input.now_ns
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        if consecutive_failures >= input.max_consecutive_failures {
+            tx.commit()?;
+            return Ok(ScheduleTriggerOutcome::SkippedMaxFailures {
+                consecutive_failures,
+            });
+        }
+
+        let coalesced_missed = if let Some(prev_ts) = last_triggered_at {
+            let elapsed = input.now_ns.saturating_sub(prev_ts);
+            if elapsed < input.every_ns {
+                tx.commit()?;
+                return Ok(ScheduleTriggerOutcome::NotDue {
+                    next_due_at: prev_ts.saturating_add(input.every_ns),
+                });
+            }
+            ((elapsed / input.every_ns) as u64).saturating_sub(1)
+        } else {
+            0
+        };
+
+        let queued_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM jobs
+             WHERE catalog_path = ?1 AND host_id = ?2 AND state = 'queued'",
+            params![input.job.catalog_path, input.job.host_id],
+            |r| r.get(0),
+        )?;
+        let queued_usize = queued_count.max(0) as usize;
+        if queued_usize >= input.max_queued_jobs {
+            tx.commit()?;
+            return Ok(ScheduleTriggerOutcome::SkippedQueueFull {
+                queued_count: queued_usize,
+                max_queued_jobs: input.max_queued_jobs,
+            });
+        }
+
+        let job_id = Uuid::now_v7().to_string();
+        tx.execute(
+            "INSERT INTO jobs (
+                job_id, catalog_path, catalog_id, host_id, op_type, op_group_id,
+                args_json, state, pause_reason, control_request, priority, resume_policy,
+                progress_done, bytes_done, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, 'queued', NULL, 'none', ?8, ?9,
+                0, 0, ?10, ?10
+             )",
+            params![
+                job_id,
+                input.job.catalog_path,
+                input.job.catalog_id,
+                input.job.host_id,
+                input.job.op_type,
+                input.job.op_group_id,
+                input.job.args_json,
+                input.job.priority.as_str(),
+                input.job.resume_policy.as_str(),
+                input.now_ns,
+            ],
+        )?;
+        for res in &input.job.resources {
+            tx.execute(
+                "INSERT INTO job_resources (job_id, resource_kind, resource_id, lock_mode)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![job_id, res.kind.as_str(), res.id, res.mode.as_str()],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO schedule_runs (
+                catalog_path, host_id, task_id, last_triggered_at, last_job_id,
+                last_outcome, consecutive_failures, coalesced_missed, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?4)
+             ON CONFLICT(catalog_path, host_id, task_id) DO UPDATE SET
+                last_triggered_at = excluded.last_triggered_at,
+                last_job_id = excluded.last_job_id,
+                last_outcome = NULL,
+                consecutive_failures = excluded.consecutive_failures,
+                coalesced_missed = excluded.coalesced_missed,
+                updated_at = excluded.updated_at",
+            params![
+                input.job.catalog_path,
+                input.job.host_id,
+                input.task_id,
+                input.now_ns,
+                job_id,
+                i64::from(consecutive_failures),
+                u64_to_i64(coalesced_missed),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(ScheduleTriggerOutcome::Enqueued {
+            job_id,
+            coalesced_missed,
+        })
     }
 }
 

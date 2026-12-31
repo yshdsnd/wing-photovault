@@ -12,6 +12,7 @@ fn rejects_external_backup_with_managed_access_mode() {
         stats: StatsConfig::default(),
         trash: TrashConfig::default(),
         jobs: JobsConfig::default(),
+        schedule: ScheduleConfig::default(),
         storages: vec![StorageConfig {
             id: "nas_ext".into(),
             root: PathBuf::from(r"\\eagle\photos"),
@@ -90,6 +91,7 @@ fn rejects_negative_gear_prices_in_stats_config() {
         stats,
         trash: TrashConfig::default(),
         jobs: JobsConfig::default(),
+        schedule: ScheduleConfig::default(),
         storages: vec![],
     };
     assert!(cfg.validate().is_err());
@@ -109,6 +111,7 @@ fn rejects_non_positive_crop_factor_in_stats_config() {
         stats,
         trash: TrashConfig::default(),
         jobs: JobsConfig::default(),
+        schedule: ScheduleConfig::default(),
         storages: vec![],
     };
     assert!(cfg.validate().is_err());
@@ -187,6 +190,7 @@ fn per_storage_io_workers_override_and_validation_works() {
         stats: StatsConfig::default(),
         trash: TrashConfig::default(),
         jobs: JobsConfig::default(),
+        schedule: ScheduleConfig::default(),
         storages: vec![bad],
     };
     assert!(cfg.validate().is_err());
@@ -246,4 +250,126 @@ fn validates_jobs_queue_and_concurrency_limits_and_effective_io_group() {
     assert_eq!(st.effective_io_group(), "hdd_part1");
     st.io_group = Some("  hdd-disk-a ".into());
     assert_eq!(st.effective_io_group(), "hdd-disk-a");
+}
+
+#[test]
+fn validates_schedule_config_fail_closed() {
+    let hot = StorageConfig {
+        id: "ssd_hot".into(),
+        root: PathBuf::from("/mnt/hot"),
+        media: MediaType::Nvme,
+        tier: StorageTier::Hot,
+        access_mode: AccessMode::Managed,
+        backup_mode: BackupMode::None,
+        failure_domain: Some("pc-1".into()),
+        backup_domain: None,
+        sealed: false,
+        min_free_gb: None,
+        volume_id: None,
+        priority: None,
+        io_workers: None,
+        io_group: None,
+        exclude_paths: vec![],
+    };
+    let bk_ro = StorageConfig {
+        id: "nas_ext".into(),
+        root: PathBuf::from("/mnt/ext"),
+        media: MediaType::Nas,
+        tier: StorageTier::Backup,
+        access_mode: AccessMode::ReadOnly,
+        backup_mode: BackupMode::External,
+        failure_domain: Some("nas-ext".into()),
+        backup_domain: None,
+        sealed: false,
+        min_free_gb: None,
+        volume_id: None,
+        priority: None,
+        io_workers: None,
+        io_group: None,
+        exclude_paths: vec![],
+    };
+    let bk_ok = StorageConfig {
+        id: "nas_bk".into(),
+        root: PathBuf::from("/mnt/bk"),
+        media: MediaType::Nas,
+        tier: StorageTier::Backup,
+        access_mode: AccessMode::Managed,
+        backup_mode: BackupMode::Managed,
+        failure_domain: Some("nas-bk".into()),
+        backup_domain: None,
+        sealed: false,
+        min_free_gb: None,
+        volume_id: None,
+        priority: None,
+        io_workers: None,
+        io_group: None,
+        exclude_paths: vec![],
+    };
+
+    let base_task = |id: &str, op: &str, every: &str| ScheduleTaskConfig {
+        id: id.into(),
+        op: op.into(),
+        enabled: true,
+        every: every.into(),
+        target: None,
+        to: None,
+        max_duration: None,
+        ac_power_only: false,
+        cooldown_every: None,
+        cooldown_secs: None,
+        older_than_days: None,
+        full: false,
+        max_consecutive_failures: 3,
+    };
+
+    let valid = Config {
+        storages: vec![hot.clone(), bk_ro.clone(), bk_ok.clone()],
+        schedule: ScheduleConfig {
+            enabled: true,
+            tasks: vec![
+                ScheduleTaskConfig {
+                    target: Some("ssd_hot".into()),
+                    max_duration: Some("30m".into()),
+                    ac_power_only: true,
+                    ..base_task("daily-verify", "verify", "1d")
+                },
+                ScheduleTaskConfig {
+                    to: Some("nas_bk".into()),
+                    ..base_task("nightly-backup", "backup", "12h")
+                },
+            ],
+        },
+        ..Default::default()
+    };
+    assert!(valid.validate().is_ok());
+
+    // Reject duplicate ID
+    let mut dup = valid.clone();
+    dup.schedule.tasks[1].id = "daily-verify".into();
+    assert!(dup.validate().is_err());
+
+    // Reject invalid op
+    let mut bad_op = valid.clone();
+    bad_op.schedule.tasks[0].op = "trash".into();
+    assert!(bad_op.validate().is_err());
+
+    // Reject external read-only backup destination
+    let mut bad_to = valid.clone();
+    bad_to.schedule.tasks[1].to = Some("nas_ext".into());
+    assert!(bad_to.validate().is_err());
+
+    // Reject max_duration on backup
+    let mut bad_dur = valid.clone();
+    bad_dur.schedule.tasks[1].max_duration = Some("10m".into());
+    assert!(bad_dur.validate().is_err());
+
+    // Reject invalid id starting with '-'
+    let mut bad_id = valid.clone();
+    bad_id.schedule.tasks[0].id = "-bad".into();
+    assert!(bad_id.validate().is_err());
+
+    // Reject zero max_consecutive_failures
+    let mut zero_fail = valid;
+    zero_fail.schedule.tasks[0].max_consecutive_failures = 0;
+    assert!(zero_fail.validate().is_err());
 }

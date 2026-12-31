@@ -1200,3 +1200,117 @@ fn verify_multi_storage_short_budget_advances_past_modified_files() {
         }
     }
 }
+
+#[test]
+fn schedule_status_and_tick_dry_run_are_pure_and_do_not_create_jobs_db() {
+    let vault = TestVault::new("schedule-pure");
+    let toml_append = r#"
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "hourly-scan"
+op = "scan"
+every = "1h"
+target = "ssd_hot"
+"#;
+    let mut cfg = fs::read_to_string(&vault.config_path).unwrap();
+    cfg.push_str(toml_append);
+    fs::write(&vault.config_path, cfg).unwrap();
+
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+    assert!(!jobs_path.exists());
+
+    let st = vault.run_json(&["schedule", "status"]);
+    assert_eq!(st.as_array().unwrap().len(), 1, "st={st}");
+    assert_eq!(st[0]["id"], "hourly-scan");
+    assert_eq!(st[0]["due"], true);
+    assert!(!jobs_path.exists(), "schedule status must not create jobs.db");
+
+    let dry = vault.run_json(&["schedule", "tick", "--dry-run"]);
+    assert_eq!(dry["dry_run"], true, "dry={dry}");
+    assert_eq!(dry["would_enqueue"], 1, "dry={dry}");
+    assert_eq!(dry["enqueued"], 0, "dry={dry}");
+    assert_eq!(dry["tasks"][0]["outcome"], "would_enqueue");
+    assert!(
+        !jobs_path.exists(),
+        "schedule tick --dry-run must not create jobs.db"
+    );
+}
+
+#[test]
+fn schedule_tick_enqueues_coalesces_missed_prevents_overlap_and_daemon_dispatches() {
+    let vault = TestVault::new("schedule-e2e");
+    vault.write_file("ssd_hot", "2026/IMG_0300.JPG", b"sched-photo-0300");
+
+    let toml_append = r#"
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "frequent-scan"
+op = "scan"
+every = "10s"
+target = "ssd_hot"
+"#;
+    let mut cfg = fs::read_to_string(&vault.config_path).unwrap();
+    cfg.push_str(toml_append);
+    fs::write(&vault.config_path, cfg).unwrap();
+
+    // 1. First tick enqueues one job (no_dispatch) and a second immediate tick skips due to overlap.
+    let t1 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t1["enqueued"], 1, "t1={t1}");
+    let job_id_1 = t1["tasks"][0]["job_id"].as_str().unwrap().to_string();
+
+    let t2 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t2["enqueued"], 0, "t2={t2}");
+    assert_eq!(t2["tasks"][0]["outcome"], "skipped_active", "t2={t2}");
+
+    // 2. Start daemon: it dispatches job_id_1 and completes it.
+    let mut daemon = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "daemon",
+            "run",
+            "--interval-ms",
+            "50",
+            "--idle-interval-ms",
+            "100",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon for schedule e2e");
+
+    wait_for_job_completed(&vault, &job_id_1, Duration::from_secs(20));
+    let _ = vault.run(&["daemon", "stop"]);
+    let _ = daemon.wait();
+
+    // 3. Backdate last_triggered_at by 55s (> 5 intervals) -> tick coalesces missed runs to 1 job.
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let backdated = chrono::Utc::now().timestamp_nanos_opt().unwrap() - 55_000_000_000i64;
+    {
+        let conn = rusqlite::Connection::open(&jobs_path).unwrap();
+        conn.execute(
+            "UPDATE schedule_runs SET last_triggered_at = ?1 WHERE task_id = 'frequent-scan'",
+            rusqlite::params![backdated],
+        )
+        .unwrap();
+    }
+    let t3 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t3["enqueued"], 1, "t3={t3}");
+    let missed = t3["tasks"][0]["coalesced_missed"].as_u64().unwrap();
+    assert!(missed >= 4, "expected coalesced_missed >= 4, got {t3}");
+
+    // 4. Verify reset works on configured task and rejects unknown task ID.
+    let reset_ok = vault.run_json(&["schedule", "reset", "frequent-scan"]);
+    assert_eq!(reset_ok["reset"], true, "reset_ok={reset_ok}");
+    let reset_bad = vault.run(&["schedule", "reset", "nonexistent-task"]);
+    assert!(!reset_bad.status.success());
+
+    let stats = vault.run_json(&["stats"]);
+    assert_eq!(stats["total_present_files"], 1, "stats={stats}");
+}

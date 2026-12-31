@@ -36,6 +36,20 @@ fn finalize_duration(raw: &str, total_secs: u64) -> Result<Duration, String> {
 /// Rejects empty strings, zero durations, negative values, unknown units, `u64` overflow, and
 /// durations exceeding the supported maximum or overflowing `Instant`.
 pub fn parse_duration_spec(raw: &str) -> Result<Duration, String> {
+    parse_duration_inner(raw, false)
+}
+
+/// Parse a positive periodic schedule interval such as `"30m"`, `"6h"`, `"1d"`, `"7d"`,
+/// `"1d12h"`, or plain integer seconds `"3600"`.
+///
+/// Supports `s`, `m`, `h`, and `d` (`86_400s`), while rejecting empty strings, zero durations,
+/// negative values, unknown units, overflow, and intervals above 365 days.
+pub fn parse_schedule_interval(raw: &str) -> Result<Duration, String> {
+    parse_duration_inner(raw, true)
+}
+
+fn parse_duration_inner(raw: &str, allow_days: bool) -> Result<Duration, String> {
+    let supported = if allow_days { "s, m, h, d" } else { "s, m, h" };
     let s = raw.trim();
     if s.is_empty() {
         return Err("duration must not be empty (examples: 30s, 15m, 2h, 1h30m)".to_string());
@@ -64,7 +78,7 @@ pub fn parse_duration_spec(raw: &str) -> Result<Duration, String> {
         }
         if digits.is_empty() {
             return Err(format!(
-                "invalid duration '{raw}': expected number before unit '{ch}' (examples: 30s, 15m, 2h, 1h30m)"
+                "invalid duration '{raw}': expected number before unit '{ch}' (supported: {supported})"
             ));
         }
         let val = digits
@@ -75,9 +89,10 @@ pub fn parse_duration_spec(raw: &str) -> Result<Duration, String> {
             's' | 'S' => 1,
             'm' | 'M' => 60,
             'h' | 'H' => 3600,
+            'd' | 'D' if allow_days => 86_400,
             other => {
                 return Err(format!(
-                    "unknown duration unit '{other}' in '{raw}' (supported: s, m, h)"
+                    "unknown duration unit '{other}' in '{raw}' (supported: {supported})"
                 ));
             }
         };
@@ -90,7 +105,7 @@ pub fn parse_duration_spec(raw: &str) -> Result<Duration, String> {
     }
     if !digits.is_empty() {
         return Err(format!(
-            "missing unit suffix for trailing number '{digits}' in '{raw}' (supported: s, m, h)"
+            "missing unit suffix for trailing number '{digits}' in '{raw}' (supported: {supported})"
         ));
     }
     finalize_duration(raw, total_secs)

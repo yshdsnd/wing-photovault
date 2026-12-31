@@ -351,6 +351,7 @@ pub(crate) fn load_config_or_default(path: &Path) -> Result<Config> {
             stats: Default::default(),
             trash: Default::default(),
             jobs: Default::default(),
+            schedule: Default::default(),
             storages: Vec::new(),
         })
     }

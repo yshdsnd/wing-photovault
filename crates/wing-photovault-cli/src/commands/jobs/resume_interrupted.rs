@@ -447,7 +447,7 @@ fn collect_dead_live_jobs_ro(
 }
 
 #[cfg(not(test))]
-fn spawn_standalone_dispatcher(config_path: &Path) -> Result<()> {
+pub(crate) fn spawn_standalone_dispatcher(config_path: &Path) -> Result<()> {
     let exe = std::env::current_exe().context("failed to resolve current wingpv executable")?;
     let mut cmd = Command::new(exe);
     cmd.arg("--config")

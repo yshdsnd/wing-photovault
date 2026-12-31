@@ -595,6 +595,9 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("daemon autostart install", "no_resume_interrupted", UiLang::Ja) => Some("ログオン時起動コマンドから `--resume-interrupted` を外す"),
         ("daemon autostart uninstall", "dry_run", UiLang::Ja) => Some("OS 設定を変更せず削除対象をプレビュー"),
         ("daemon autostart uninstall", "entry_id", UiLang::Ja) => Some("設定ファイル消失・破損時に対象の entry_id を直接指定して削除"),
+        ("schedule tick", "dry_run", UiLang::Ja) => Some("jobs.db を変更せずに投入予定の定期タスクのみプレビュー"),
+        ("schedule tick", "no_dispatch", UiLang::Ja) => Some("常駐マネージャーへの通知や単独ディスパッチャ起動を行わずキュー投入のみ行う"),
+        ("schedule reset", "task_id", UiLang::Ja) => Some("`[[schedule.tasks]].id` で定義された対象タスク ID"),
 
         _ => None,
     }
@@ -699,6 +702,14 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("daemon autostart install", UiLang::En) => Some("Register per-user OS logon autostart (`wingpv daemon run --resume-interrupted`)"),
         ("daemon autostart uninstall", UiLang::Ja) => Some("OS ログオン時自動起動の登録を削除"),
         ("daemon autostart uninstall", UiLang::En) => Some("Remove per-user OS logon autostart for this config"),
+        ("schedule", UiLang::Ja) => Some("[上級] `[schedule]` で定義した定期実行タスクの確認・評価・失敗回数リセット"),
+        ("schedule", UiLang::En) => Some("[expert] Inspect and trigger periodic scheduled tasks defined in `[schedule]`"),
+        ("schedule status", UiLang::Ja) => Some("定期実行タスクの設定と実行履歴・次回予定を表示（読み取り専用）"),
+        ("schedule status", UiLang::En) => Some("Show configured periodic tasks and their persisted run state (read-only)"),
+        ("schedule tick", UiLang::Ja) => Some("期限到来の定期タスクを評価し、各タスク最大 1 件をキュー投入"),
+        ("schedule tick", UiLang::En) => Some("Evaluate due periodic tasks and enqueue at most one job per task"),
+        ("schedule reset", UiLang::Ja) => Some("連続失敗により停止した定期タスクの失敗カウンタを 0 にリセット"),
+        ("schedule reset", UiLang::En) => Some("Reset consecutive failure count for a scheduled task"),
         _ => None,
     }
 }

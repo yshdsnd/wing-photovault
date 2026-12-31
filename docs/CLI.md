@@ -503,6 +503,29 @@ wingpv missing --status eligible --prune -n
 | `daemon autostart install` | `[G]` | `-n` / `--dry-run`, `--no-resume-interrupted`: 管理者権限なしで現ユーザー向けのログオン時自動起動を登録（既定で `daemon run --resume-interrupted`） |
 | `daemon autostart uninstall` | `[G]` | `-n` / `--dry-run`, `--entry-id <ID>`: 現在の設定向けのログオン時自動起動登録を削除（設定消失・破損時も `--entry-id` 指定で削除可） |
 
+### 定期実行（`wingpv schedule` / `[schedule]` 設定）
+`wing-photovault.toml` の `[schedule]` / `[[schedule.tasks]]` で定義した `scan` / `verify` / `backup` を `jobs.db`（v2 `schedule_runs`）で管理し、多重起動防止・スリープ/オフライン復帰時の未実行分 1 回集約・連続失敗上限（`max_consecutive_failures`）による自動停止を行います。`wingpv daemon run` 稼働中は自動評価され、単独でも `wingpv schedule tick` で評価できます。
+
+| コマンド | 区分 | 説明 |
+|---|---|---|
+| `schedule status` | `[G]` | 設定済みの定期タスク・前回結果・連続失敗回数・集約スキップ数・次回予定を表示（読み取り専用、`jobs.db` 未作成でも可） |
+| `schedule tick` | `[G]` | `-n` / `--dry-run`, `--no-dispatch`: 期限到来の定期タスクを評価し、各タスク最大 1 件をキュー投入（`-n` は `jobs.db` 非作成・非変更） |
+| `schedule reset <TASK_ID>` | `[G]` | 連続失敗上限で停止した定期タスクの失敗カウンタを `0` にリセット |
+
+```toml
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "daily-verify"
+op = "verify"                # scan | verify | backup
+every = "1d"                 # s, m, h, d（最大 365d）
+target = "hdd_archive"       # 任意（verify/backup は storage:prefix も可）
+max_duration = "30m"         # scan / verify のみ
+ac_power_only = true         # AC 電源接続時のみ実行（Fail Closed）
+max_consecutive_failures = 3 # 連続 failed 停止上限（既定 3）
+```
+
 ### バックグラウンド実行（`-b` / `--background`, `-f` / `--foreground`）
 既定は全コマンドフォアグラウンド実行です。以下のグローバルフラグおよび設定でジョブキュー経由のバックグラウンド実行に切り替えられます。
 

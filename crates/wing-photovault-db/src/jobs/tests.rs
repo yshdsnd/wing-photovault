@@ -1214,3 +1214,185 @@ fn detect_interrupted_preserves_stop_requests_and_try_start_recovery_distinguish
     assert_eq!(c2.control_request, ControlRequest::Cancel);
     let _ = rec_att;
 }
+
+#[test]
+fn jobs_v1_migrates_to_v2_and_schedule_runs_enforce_invariants() {
+    let dir = tempdir().unwrap();
+    let cat_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
+    let jobs_path = dir.path().join("jobs.db");
+
+    // 1. Seed a legacy v1 jobs.db manually and verify read-only open succeeds without migration
+    //    while open_existing upgrades cleanly to v2 preserving existing rows.
+    let v1_sql = "
+PRAGMA foreign_keys = ON;
+BEGIN;
+PRAGMA user_version = 1;
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL) STRICT;
+CREATE TABLE jobs (
+    job_id TEXT PRIMARY KEY CHECK(length(job_id) > 0),
+    catalog_path TEXT NOT NULL CHECK(length(catalog_path) > 0),
+    catalog_id TEXT,
+    host_id TEXT NOT NULL CHECK(length(host_id) > 0),
+    op_type TEXT NOT NULL CHECK(length(op_type) > 0),
+    op_group_id TEXT,
+    args_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','running','pausing','paused','cancelling','cancelled','interrupted','recovering','blocked','completed','failed')),
+    pause_reason TEXT CHECK(pause_reason IS NULL OR pause_reason IN ('user','preempted')),
+    control_request TEXT NOT NULL DEFAULT 'none' CHECK(control_request IN ('none','pause','cancel')),
+    priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('high','normal','low')),
+    resume_policy TEXT NOT NULL DEFAULT 'manual' CHECK(resume_policy IN ('auto','manual')),
+    phase TEXT,
+    progress_done INTEGER NOT NULL DEFAULT 0,
+    progress_total INTEGER,
+    progress_unit TEXT,
+    bytes_done INTEGER NOT NULL DEFAULT 0,
+    bytes_total INTEGER,
+    rate_bps INTEGER,
+    eta_secs INTEGER,
+    message TEXT,
+    error_code TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER
+) STRICT;
+CREATE TABLE job_attempts (
+    attempt_id TEXT PRIMARY KEY CHECK(length(attempt_id) > 0),
+    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    attempt_no INTEGER NOT NULL CHECK(attempt_no >= 1),
+    worker_token TEXT NOT NULL CHECK(length(worker_token) > 0),
+    pid INTEGER NOT NULL CHECK(pid >= 0),
+    started_at INTEGER NOT NULL,
+    heartbeat_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    exit_code INTEGER,
+    error_message TEXT,
+    UNIQUE(job_id, attempt_no)
+) STRICT;
+CREATE TABLE job_resources (
+    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    resource_kind TEXT NOT NULL CHECK(resource_kind IN ('catalog','storage','io_group')),
+    resource_id TEXT NOT NULL,
+    lock_mode TEXT NOT NULL CHECK(lock_mode IN ('shared','exclusive')),
+    PRIMARY KEY(job_id, resource_kind, resource_id)
+) STRICT, WITHOUT ROWID;
+INSERT INTO schema_migrations VALUES (1, 'jobs_v1_initial', 100);
+COMMIT;
+";
+    {
+        let conn = Connection::open(&jobs_path).unwrap();
+        conn.execute_batch(v1_sql).unwrap();
+    }
+    let cat_str = cat_path.to_string_lossy().into_owned();
+    let ro = JobsDatabase::open_read_only(&jobs_path).unwrap();
+    assert!(ro.list_schedule_runs(&cat_str, "host-win").unwrap().is_empty());
+    drop(ro);
+
+    let jdb = JobsDatabase::open_existing(&jobs_path).unwrap();
+    let uv: i64 = jdb.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(uv, JOBS_SCHEMA_VERSION);
+
+    let every_ns = 3_600_000_000_000i64; // 1h
+    let make_in = |now_ns: i64, max_q: usize| ScheduleTriggerInput {
+        task_id: "nightly-verify".into(),
+        every_ns,
+        max_consecutive_failures: 2,
+        max_queued_jobs: max_q,
+        now_ns,
+        job: sample_job_input(&cat_path, None),
+    };
+
+    // 2. First trigger enqueues immediately with coalesced_missed=0.
+    let t0 = 1_000_000_000_000i64;
+    let first_id = match jdb.try_trigger_scheduled_task(&make_in(t0, 2)).unwrap() {
+        ScheduleTriggerOutcome::Enqueued {
+            job_id,
+            coalesced_missed: 0,
+        } => job_id,
+        other => panic!("expected Enqueued(0), got {other:?}"),
+    };
+
+    // 3. Overlap prevention: while job is queued/running, skip even after 10 intervals.
+    match jdb
+        .try_trigger_scheduled_task(&make_in(t0 + every_ns * 10, 2))
+        .unwrap()
+    {
+        ScheduleTriggerOutcome::SkippedActive { ref job_id } if job_id == &first_id => {}
+        other => panic!("expected SkippedActive, got {other:?}"),
+    }
+
+    // Complete first job -> NotDue before 1h.
+    let (_, g1) = jdb.start_attempt(&first_id, 100, &lock_dir).unwrap();
+    jdb.transition_state(&first_id, JobState::Completed, None, None, None)
+        .unwrap();
+    drop(g1);
+    match jdb
+        .try_trigger_scheduled_task(&make_in(t0 + every_ns / 2, 2))
+        .unwrap()
+    {
+        ScheduleTriggerOutcome::NotDue { next_due_at } => assert_eq!(next_due_at, t0 + every_ns),
+        other => panic!("expected NotDue, got {other:?}"),
+    }
+
+    // 4. Sleep coalescing: 4 intervals elapsed -> enqueue 1 job with coalesced_missed=3.
+    let t1 = t0 + every_ns * 4;
+    let second_id = match jdb.try_trigger_scheduled_task(&make_in(t1, 2)).unwrap() {
+        ScheduleTriggerOutcome::Enqueued {
+            job_id,
+            coalesced_missed: 3,
+        } => job_id,
+        other => panic!("expected Enqueued(3), got {other:?}"),
+    };
+
+    // 5. Queue backpressure does not advance last_triggered_at.
+    let (_, g2) = jdb.start_attempt(&second_id, 101, &lock_dir).unwrap();
+    jdb.transition_state(&second_id, JobState::Failed, None, None, Some("ERR"))
+        .unwrap();
+    drop(g2);
+    let _blocker = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
+    let t2 = t1 + every_ns;
+    match jdb.try_trigger_scheduled_task(&make_in(t2, 1)).unwrap() {
+        ScheduleTriggerOutcome::SkippedQueueFull { .. } => {}
+        other => panic!("expected SkippedQueueFull, got {other:?}"),
+    }
+    // Calling again still sees consecutive_failures == 1 (no double increment).
+    let runs = jdb.list_schedule_runs(&cat_str, "host-win").unwrap();
+    assert_eq!(runs[0].consecutive_failures, 1);
+    assert_eq!(runs[0].last_triggered_at, Some(t1));
+
+    // Raise queue limit -> runs again, fails second time -> hits max_consecutive_failures=2.
+    let third_id = match jdb.try_trigger_scheduled_task(&make_in(t2, 5)).unwrap() {
+        ScheduleTriggerOutcome::Enqueued { job_id, .. } => job_id,
+        other => panic!("expected Enqueued, got {other:?}"),
+    };
+    let (_, g3) = jdb.start_attempt(&third_id, 102, &lock_dir).unwrap();
+    jdb.transition_state(&third_id, JobState::Failed, None, None, Some("ERR"))
+        .unwrap();
+    drop(g3);
+
+    match jdb
+        .try_trigger_scheduled_task(&make_in(t2 + every_ns * 2, 5))
+        .unwrap()
+    {
+        ScheduleTriggerOutcome::SkippedMaxFailures {
+            consecutive_failures: 2,
+        } => {}
+        other => panic!("expected SkippedMaxFailures(2), got {other:?}"),
+    }
+
+    // Reset failures allows auto-triggering again.
+    assert!(jdb
+        .reset_schedule_failures(&cat_str, "host-win", "nightly-verify")
+        .unwrap());
+    match jdb
+        .try_trigger_scheduled_task(&make_in(t2 + every_ns * 2, 5))
+        .unwrap()
+    {
+        ScheduleTriggerOutcome::Enqueued {
+            coalesced_missed: 1,
+            ..
+        } => {}
+        other => panic!("expected Enqueued after reset, got {other:?}"),
+    }
+}

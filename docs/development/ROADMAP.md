@@ -24,7 +24,7 @@
 | **6-3** | バックグラウンド実行 | **完了**（6-3）。`-b` / `--background`、`-f` / `--foreground`、`[jobs].default_background`（TTY+text 時のみ有効）、常駐マネージャー起動連携／単独ワーカー起動、起動時のカード抜去注意メッセージを実装 | 完了 |
 | **6-4** | Mini UI・常駐監視 | **完了**（6-4a PR #198 / 6-4b PR #199）。`wingpv-mini-ui` を拡張し（UI/Core 分離原則を維持、`--mini-ui-protocol=2` へ更新）、ジョブ監視・プログレスバー・速度・ETA・安全な協調制御・バックグラウンド投入（6-4a）、タスクトレイ常駐バッジ・OS 標準通知・二重起動防止（6-4b）を実装 | 高 |
 | **6-5** | 中断・復旧・再開 | **完了**（6-5a PR #200 / 6-5b PR #201）。ファイル／バッチ境界での安全な `pause` / `resume` / `cancel` と、`wingpv jobs --resume-interrupted` / `daemon run --resume-interrupted`（`op_group_id` 限定ジャーナル復旧・`scan`/`verify`/`backup` 自動再開・Fail Closed 検証）（6-5a）、OS ログオン時スタートアップ連携（`daemon autostart`）・Mini UI 復旧導線・`docs/CLI.md` 整備（6-5b）を実装 | 高 |
-| **6-6** | 定期実行・時間バジェット・割り込み | **進行中**（6-6a 実装済み / 6-6b〜6-6c 未着手）。`--max-duration`（`scan` 打ち切り時は `missing` 判定をスキップ、`verify` は残分から継続）・`--ac-power-only`（Fail Closed 電源連動）（6-6a）、定期実行ポリシー・`jobs.db` スケジュール履歴・スリープ復帰集約（6-6b）、協調的割り込み強化・E2E・ドキュメント（6-6c）を段階実装する | 中 |
+| **6-6** | 定期実行・時間バジェット・割り込み | **進行中**（6-6a PR #202 / 6-6b 実装済み / 6-6c 未着手）。`--max-duration`（`scan` 打ち切り時は `missing` 判定をスキップ、`verify` は残分から継続）・`--ac-power-only`（Fail Closed 電源連動）（6-6a）、定期実行ポリシー・`jobs.db` v2 スケジュール履歴・スリープ復帰集約（6-6b）、協調的割り込み強化・E2E・ドキュメント（6-6c）を段階実装する | 中 |
 | **6-7** | NAS ローカルスキャン SSH キック | SMB ボトルネックを避け、SSH 経由で NAS ローカルの `wingpv` / `wingpv-agent` を起動〜自動 `manifest import` 連携。`wingpv-agent` への構造化進捗出力追加、公開鍵認証・ホスト鍵検証（`StrictHostKeyChecking=yes` / `BatchMode=yes`）・最小権限・コマンドインジェクション対策を必須とする | 中 |
 | **6-8** | 統合試験・性能評価 | ストレージ切断・プロセス強制終了の障害注入、競合試験、実データ性能確認、Phase 7 接続要件（検索応答維持・GUI 終了後もジョブ継続）を検証する | 高 |
 
@@ -59,8 +59,8 @@
 #### 6-6（進行中）
 | ID | 状態 | 主な内容 |
 |---|---|---|
-| **6-6a** | 完了（PR 作成中） | `parse_duration_spec`・クロスプラットフォーム AC 電源検知（`wing-photovault-core`）、`scan` / `verify` への `--max-duration`（`scan` 打ち切り時は `missing` 判定スキップ・`verify` は `truncated_by_budget` 報告）、`scan` / `verify` / `backup` への `--ac-power-only`（Fail Closed `ON_BATTERY` / `POWER_STATE_UNKNOWN`） |
-| **6-6b** | 未着手 | 定期実行ポリシー（`[schedule]` 設定・`jobs.db` 実行履歴・多重起動防止・オフライン/スリープ復帰時の未実行分 1 回集約） |
+| **6-6a** | 完了（PR #202） | `parse_duration_spec`・クロスプラットフォーム AC 電源検知（`wing-photovault-core`）、`scan` / `verify` への `--max-duration`（`scan` 打ち切り時は `missing` 判定スキップ・`verify` は `truncated_by_budget` 報告・試行履歴ベース進行・有界トップ N）、`scan` / `verify` / `backup` への `--ac-power-only`（Fail Closed `ON_BATTERY` / `POWER_STATE_UNKNOWN`） |
+| **6-6b** | 完了（PR 作成中） | 定期実行ポリシー（`[schedule]` 設定・`parse_schedule_interval`・`jobs.db` v2 `schedule_runs` 移行・多重起動防止・オフライン/スリープ復帰時の未実行分 1 回集約・連続失敗上限停止・`daemon run` 自動評価・`wingpv schedule status/tick/reset` CLI） |
 | **6-6c** | 未着手 | 長時間 `verify` / `scan` への `import` / `backup` 協調的割り込み強化・E2E・ドキュメント整備 |
 
 ### 完了条件案（目標）

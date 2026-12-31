@@ -37,6 +37,7 @@ use commands::{
     move_cmd::cmd_move_dispatch,
     quarantine::{cmd_quarantine, cmd_restore, QuarantineOpts},
     scan::{cmd_scan, ScanOpts},
+    schedule::cmd_schedule,
     stats::{cmd_stats, StatsRequest},
     status::cmd_status,
     verify::{cmd_verify, VerifyOpts},
@@ -516,6 +517,7 @@ fn run_main() -> Result<()> {
         Commands::Move(args) => cmd_move_dispatch(&config_path, &args, cli.quiet, cli.format),
         Commands::Jobs(args) => cmd_jobs(&config_path, &args, cli.format),
         Commands::Daemon(args) => cmd_daemon(&config_path, &args, cli.format),
+        Commands::Schedule(args) => cmd_schedule(&config_path, &args, cli.format),
     };
     if let Err(ref err) = res {
         common::job_session::block_unadopted_job_on_error(&config_path, err);

@@ -302,7 +302,8 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
 
 pub mod power;
 pub use power::{
-    detect_ac_power_state, evaluate_ac_power_gate, parse_duration_spec, PowerSourceState,
+    detect_ac_power_state, evaluate_ac_power_gate, parse_duration_spec, parse_schedule_interval,
+    PowerSourceState,
 };
 
 #[cfg(test)]

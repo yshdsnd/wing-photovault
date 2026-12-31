@@ -1,7 +1,7 @@
--- Phase 6-1a dedicated job ledger schema (v1). Separate from Catalog DB (Schema v11).
+-- Phase 6-1a / 6-6b dedicated job ledger schema (v2). Separate from Catalog DB (Schema v11).
 PRAGMA foreign_keys = ON;
 BEGIN;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -73,5 +73,21 @@ CREATE INDEX idx_jobs_catalog_host_state ON jobs(catalog_path, host_id, state);
 CREATE INDEX idx_jobs_op_group ON jobs(op_group_id) WHERE op_group_id IS NOT NULL;
 CREATE INDEX idx_job_attempts_job ON job_attempts(job_id, attempt_no DESC);
 
+CREATE TABLE schedule_runs (
+    catalog_path TEXT NOT NULL CHECK(length(catalog_path) > 0),
+    host_id TEXT NOT NULL CHECK(length(host_id) > 0),
+    task_id TEXT NOT NULL CHECK(length(task_id) > 0),
+    last_triggered_at INTEGER,
+    last_job_id TEXT REFERENCES jobs(job_id) ON DELETE SET NULL,
+    last_outcome TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK(consecutive_failures >= 0),
+    coalesced_missed INTEGER NOT NULL DEFAULT 0 CHECK(coalesced_missed >= 0),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(catalog_path, host_id, task_id)
+) STRICT;
+
+CREATE INDEX idx_schedule_runs_catalog_host ON schedule_runs(catalog_path, host_id);
+
 INSERT INTO schema_migrations VALUES (1, 'jobs_v1_initial', unixepoch() * 1000000000);
+INSERT INTO schema_migrations VALUES (2, 'jobs_v2_schedules', unixepoch() * 1000000000);
 COMMIT;

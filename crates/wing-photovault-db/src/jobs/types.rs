@@ -318,3 +318,47 @@ pub struct SchedulableJob {
     pub job: JobRecord,
     pub latest_attempt_no: i64,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRunRecord {
+    pub catalog_path: String,
+    pub host_id: String,
+    pub task_id: String,
+    pub last_triggered_at: Option<i64>,
+    pub last_job_id: Option<String>,
+    pub last_outcome: Option<String>,
+    pub consecutive_failures: u32,
+    pub coalesced_missed: u64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduleTriggerInput {
+    pub task_id: String,
+    pub every_ns: i64,
+    pub max_consecutive_failures: u32,
+    pub max_queued_jobs: usize,
+    pub now_ns: i64,
+    pub job: NewJobInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScheduleTriggerOutcome {
+    Enqueued {
+        job_id: String,
+        coalesced_missed: u64,
+    },
+    NotDue {
+        next_due_at: i64,
+    },
+    SkippedActive {
+        job_id: String,
+    },
+    SkippedMaxFailures {
+        consecutive_failures: u32,
+    },
+    SkippedQueueFull {
+        queued_count: usize,
+        max_queued_jobs: usize,
+    },
+}

@@ -615,10 +615,34 @@ fn cmd_daemon_run(
     let mut report = JobRunReport::default();
     let mut observed_wake_gen = 0u64;
     let mut idle_since: Option<Instant> = None;
+    let mut last_schedule_eval: Option<Instant> = None;
 
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
+        }
+
+        if cfg.schedule.enabled
+            && !cfg.schedule.tasks.is_empty()
+            && last_schedule_eval.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            last_schedule_eval = Some(Instant::now());
+            if let Some(now_ns) = chrono::Utc::now().timestamp_nanos_opt() {
+                match crate::commands::schedule::evaluate_due_schedules(
+                    cfg,
+                    Some(dispatcher.jobs_db()),
+                    now_ns,
+                    false,
+                ) {
+                    Ok(sr) if sr.enqueued > 0 => {
+                        tracing::info!(enqueued = sr.enqueued, "enqueued due scheduled tasks");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(error = %err, "failed to evaluate periodic schedules");
+                    }
+                }
+            }
         }
 
         let summary = dispatcher.tick_with_stop(&mut report, Some(&shutdown))?;

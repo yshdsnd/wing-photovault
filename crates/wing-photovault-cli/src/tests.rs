@@ -454,6 +454,7 @@ fn check_report_and_default_import_target_work() {
         stats: Default::default(),
         trash: Default::default(),
         jobs: Default::default(),
+        schedule: Default::default(),
         storages: vec![
             StorageConfig {
                 id: "ssd_warm_d".into(),
