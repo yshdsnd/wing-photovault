@@ -450,8 +450,19 @@ fn uninstall_file_artifact(
     })
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn reg_query_lists_subkey(stdout: &str, full_subkey: &str) -> bool {
+    stdout
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(full_subkey))
+}
+
+#[cfg(windows)]
+const WIN_CURRENT_VERSION_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion";
 #[cfg(windows)]
 const WIN_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const WIN_RUN_KEY_FULL: &str = r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run";
 
 #[cfg(windows)]
 fn format_reg_failure(op: &str, out: &std::process::Output) -> String {
@@ -468,18 +479,31 @@ fn format_reg_failure(op: &str, out: &std::process::Output) -> String {
 }
 
 /// Query the entire `HKCU\...\Run` key so a missing value returns `Ok(None)` unambiguously,
-/// while access-denied / I/O / registry errors return `Err(...)` Fail Closed.
+/// while access-denied / I/O / registry errors return `Err(...)` Fail Closed. On fresh Windows
+/// profiles where the `Run` key itself does not exist yet, confirm its absence via the parent
+/// `CurrentVersion` key without relying on localized `reg.exe` error messages.
 #[cfg(windows)]
 fn query_windows_run_value(entry_id: &str) -> Result<Option<String>> {
     let out = Command::new("reg")
         .args(["query", WIN_RUN_KEY])
         .output()
         .context("failed to execute `reg query`")?;
-    if !out.status.success() {
-        bail!("{}", format_reg_failure("reg query", &out));
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Ok(parse_reg_query_value(&stdout, entry_id));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    Ok(parse_reg_query_value(&stdout, entry_id))
+    if let Ok(parent_out) = Command::new("reg")
+        .args(["query", WIN_CURRENT_VERSION_KEY])
+        .output()
+    {
+        if parent_out.status.success() {
+            let parent_stdout = String::from_utf8_lossy(&parent_out.stdout);
+            if !reg_query_lists_subkey(&parent_stdout, WIN_RUN_KEY_FULL) {
+                return Ok(None);
+            }
+        }
+    }
+    bail!("{}", format_reg_failure("reg query", &out));
 }
 
 #[cfg(windows)]

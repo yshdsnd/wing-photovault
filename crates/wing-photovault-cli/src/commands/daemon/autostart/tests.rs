@@ -115,6 +115,17 @@ fn windows_run_command_formatting_and_reg_query_parsing() {
         parse_reg_query_value(&sample_stdout, "wingpv-daemon-missing"),
         None
     );
+
+    let parent_with_run = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\run\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce\r\n";
+    let parent_without_run = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce\r\n";
+    assert!(reg_query_lists_subkey(
+        parent_with_run,
+        r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run"
+    ));
+    assert!(!reg_query_lists_subkey(
+        parent_without_run,
+        r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run"
+    ));
 }
 
 #[test]
