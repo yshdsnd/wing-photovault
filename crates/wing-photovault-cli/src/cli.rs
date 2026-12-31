@@ -421,6 +421,40 @@ pub(crate) enum Commands {
 
     /// Resident job manager with single-instance guard and Local IPC (`run`, `status`, `stop`, `watch`)
     Daemon(Box<DaemonArgs>),
+
+    /// Inspect and trigger periodic scheduled tasks defined in `[schedule]` (`status`, `tick`, `reset`)
+    Schedule(Box<ScheduleArgs>),
+}
+
+#[derive(Debug, Args)]
+#[command(infer_subcommands = true)]
+pub(crate) struct ScheduleArgs {
+    #[command(subcommand)]
+    pub(crate) subcommand: ScheduleSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ScheduleSubcommand {
+    /// Show configured periodic tasks and their persisted run state (read-only)
+    Status,
+
+    /// Evaluate due periodic tasks and enqueue at most one job per task
+    Tick {
+        /// Preview which tasks would be enqueued without mutating jobs.db
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+
+        /// Enqueue due tasks without waking the daemon or spawning a standalone dispatcher
+        #[arg(long = "no-dispatch")]
+        no_dispatch: bool,
+    },
+
+    /// Reset consecutive failure count for a scheduled task so auto-triggering can resume
+    Reset {
+        /// Task ID defined in `[[schedule.tasks]].id`
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+    },
 }
 
 #[derive(Debug, Args)]

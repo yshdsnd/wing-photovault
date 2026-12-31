@@ -108,6 +108,7 @@ fn creates_brand_new_config_and_rejects_invalid_external_mutation() {
         stats: StatsConfig::default(),
         trash: crate::config::TrashConfig::default(),
         jobs: crate::config::JobsConfig::default(),
+        schedule: crate::config::ScheduleConfig::default(),
         storages: vec![mk_storage(
             "nas_saturn",
             r"\\saturn.local\Public\Photo",

@@ -30,6 +30,25 @@ fn parse_duration_spec_accepts_valid_and_rejects_invalid() {
 }
 
 #[test]
+fn parse_schedule_interval_supports_days_and_rejects_invalid() {
+    assert_eq!(parse_schedule_interval("1d").unwrap(), Duration::from_secs(86_400));
+    assert_eq!(
+        parse_schedule_interval("1d12h").unwrap(),
+        Duration::from_secs(86_400 + 43_200)
+    );
+    assert_eq!(parse_schedule_interval("7d").unwrap(), Duration::from_secs(7 * 86_400));
+    assert_eq!(parse_schedule_interval("30m").unwrap(), Duration::from_secs(1800));
+    assert_eq!(parse_schedule_interval("3600").unwrap(), Duration::from_secs(3600));
+
+    assert!(parse_schedule_interval("").is_err());
+    assert!(parse_schedule_interval("0d").is_err());
+    assert!(parse_schedule_interval("-1d").is_err());
+    assert!(parse_schedule_interval("2w").is_err());
+    assert!(parse_schedule_interval("366d").is_err());
+    assert!(parse_schedule_interval("18446744073709551615").is_err());
+}
+
+#[test]
 fn evaluate_ac_power_gate_enforces_fail_closed() {
     assert!(evaluate_ac_power_gate(&PowerSourceState::AcOnline).is_ok());
 

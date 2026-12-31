@@ -28,6 +28,8 @@ pub struct Config {
     #[serde(default)]
     pub jobs: JobsConfig,
     #[serde(default)]
+    pub schedule: ScheduleConfig,
+    #[serde(default)]
     pub storages: Vec<StorageConfig>,
 }
 
@@ -107,6 +109,80 @@ fn default_max_queued_jobs() -> usize {
 
 fn default_max_concurrent_jobs() -> usize {
     2
+}
+
+/// `[schedule]` configuration for periodic background maintenance tasks (Phase 6-6b).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleConfig {
+    /// Master switch for periodic scheduling (`true` by default; no tasks run until configured).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Periodic task definitions (`[[schedule.tasks]]`).
+    #[serde(default)]
+    pub tasks: Vec<ScheduleTaskConfig>,
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tasks: Vec::new(),
+        }
+    }
+}
+
+/// Single periodic task definition (`[[schedule.tasks]]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleTaskConfig {
+    /// Unique task identifier (`1..=64` ASCII `[A-Za-z0-9_-]`, not starting with `-`).
+    pub id: String,
+    /// Allowlisted operation type: `"scan"`, `"verify"`, or `"backup"`.
+    pub op: String,
+    /// Whether this task is active (`true` by default).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Recurrence interval (e.g. `"30m"`, `"6h"`, `"1d"`, `"7d"`, or plain seconds).
+    pub every: String,
+    /// Optional target storage ID (or `storage:prefix` for `verify`/`backup`).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Required destination Managed Backup storage ID for `backup` tasks.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Optional `--max-duration` budget (`scan` / `verify` only).
+    #[serde(default)]
+    pub max_duration: Option<String>,
+    /// When `true`, enqueue the task with `--ac-power-only` (Fail Closed).
+    #[serde(default)]
+    pub ac_power_only: bool,
+    /// Optional `--cooldown-every` setting.
+    #[serde(default)]
+    pub cooldown_every: Option<usize>,
+    /// Optional `--cooldown-secs` setting.
+    #[serde(default)]
+    pub cooldown_secs: Option<u64>,
+    /// Optional `--older-than-days` setting (`verify` only).
+    #[serde(default)]
+    pub older_than_days: Option<u64>,
+    /// Optional `--full` flag (`scan` only).
+    #[serde(default)]
+    pub full: bool,
+    /// Stop auto-triggering after this many consecutive `failed` runs (default: 3).
+    #[serde(default = "default_max_consecutive_failures")]
+    pub max_consecutive_failures: u32,
+}
+
+fn default_max_consecutive_failures() -> u32 {
+    3
+}
+
+fn is_valid_schedule_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -547,6 +623,169 @@ impl Config {
                 return Err(CoreError::ConfigInvalid(format!(
                     "jobs.retention_days={} is out of representable timestamp range",
                     self.jobs.retention_days
+                )));
+            }
+        }
+        let mut task_ids = HashSet::new();
+        for task in &self.schedule.tasks {
+            if !is_valid_schedule_task_id(&task.id) {
+                return Err(CoreError::ConfigInvalid(format!(
+                    "schedule task id '{}' is invalid (use 1..=64 ASCII letters, digits, '_', or '-', not starting with '-')",
+                    task.id
+                )));
+            }
+            if !task_ids.insert(task.id.as_str()) {
+                return Err(CoreError::ConfigInvalid(format!(
+                    "duplicate schedule task id: '{}'",
+                    task.id
+                )));
+            }
+            let op = task.op.as_str();
+            if !matches!(op, "scan" | "verify" | "backup") {
+                return Err(CoreError::ConfigInvalid(format!(
+                    "schedule task '{}' has unsupported op '{}' (allowed: scan, verify, backup)",
+                    task.id, task.op
+                )));
+            }
+            crate::platform::parse_schedule_interval(&task.every).map_err(|e| {
+                CoreError::ConfigInvalid(format!(
+                    "schedule task '{}' has invalid every '{}': {e}",
+                    task.id, task.every
+                ))
+            })?;
+            if task.max_consecutive_failures == 0 {
+                return Err(CoreError::ConfigInvalid(format!(
+                    "schedule task '{}' max_consecutive_failures must be >= 1",
+                    task.id
+                )));
+            }
+            if let Some(raw_dur) = task.max_duration.as_deref() {
+                if !matches!(op, "scan" | "verify") {
+                    return Err(CoreError::ConfigInvalid(format!(
+                        "schedule task '{}' (op='{}') does not support max_duration",
+                        task.id, task.op
+                    )));
+                }
+                crate::platform::parse_duration_spec(raw_dur).map_err(|e| {
+                    CoreError::ConfigInvalid(format!(
+                        "schedule task '{}' has invalid max_duration '{}': {e}",
+                        task.id, raw_dur
+                    ))
+                })?;
+            }
+            if let Some(target) = task.target.as_deref() {
+                if target.trim().is_empty() || target.starts_with('-') {
+                    return Err(CoreError::ConfigInvalid(format!(
+                        "schedule task '{}' has invalid target '{target}'",
+                        task.id
+                    )));
+                }
+                if op == "scan" {
+                    if target.contains([':', '/', '\\']) {
+                        return Err(CoreError::ConfigInvalid(format!(
+                            "schedule task '{}' (op='scan') target must be a storage ID without path prefix: '{target}'",
+                            task.id
+                        )));
+                    }
+                    if !self.storages.is_empty() && !self.storages.iter().any(|s| s.id == target) {
+                        return Err(CoreError::ConfigInvalid(format!(
+                            "schedule task '{}' target storage '{target}' is not configured",
+                            task.id
+                        )));
+                    }
+                } else {
+                    let (st_id, prefix_opt) = match target.split_once(':') {
+                        Some((id, prefix)) => (id, Some(prefix)),
+                        None => (target, None),
+                    };
+                    if st_id.trim().is_empty() {
+                        return Err(CoreError::ConfigInvalid(format!(
+                            "schedule task '{}' has empty storage ID in target '{target}'",
+                            task.id
+                        )));
+                    }
+                    if let Some(prefix) = prefix_opt {
+                        if prefix.trim().is_empty()
+                            || prefix.starts_with(['/', '\\'])
+                            || prefix
+                                .split(['/', '\\'])
+                                .any(|seg| seg == "..")
+                        {
+                            return Err(CoreError::ConfigInvalid(format!(
+                                "schedule task '{}' has invalid path prefix in target '{target}'",
+                                task.id
+                            )));
+                        }
+                    }
+                    if !self.storages.is_empty() && !self.storages.iter().any(|s| s.id == st_id) {
+                        return Err(CoreError::ConfigInvalid(format!(
+                            "schedule task '{}' target storage '{st_id}' is not configured",
+                            task.id
+                        )));
+                    }
+                }
+            }
+            if let Some(to) = task.to.as_deref() {
+                if op != "backup" {
+                    return Err(CoreError::ConfigInvalid(format!(
+                        "schedule task '{}' (op='{}') does not support 'to'",
+                        task.id, task.op
+                    )));
+                }
+                if to.trim().is_empty() || to.starts_with('-') {
+                    return Err(CoreError::ConfigInvalid(format!(
+                        "schedule task '{}' has invalid destination 'to' = '{to}'",
+                        task.id
+                    )));
+                }
+                if !self.storages.is_empty() {
+                    let Some(dst) = self.storages.iter().find(|s| s.id == to) else {
+                        return Err(CoreError::ConfigInvalid(format!(
+                            "schedule task '{}' backup destination '{to}' is not configured",
+                            task.id
+                        )));
+                    };
+                    if dst.tier != StorageTier::Backup
+                        || dst.backup_mode != BackupMode::Managed
+                        || dst.access_mode != AccessMode::Managed
+                        || dst.sealed
+                    {
+                        return Err(CoreError::ConfigInvalid(format!(
+                            "schedule task '{}' backup destination '{to}' must be a writable, non-sealed tier='backup' managed backup storage",
+                            task.id
+                        )));
+                    }
+                }
+            } else if op == "backup" {
+                return Err(CoreError::ConfigInvalid(format!(
+                    "schedule task '{}' (op='backup') requires an explicit writable 'to' backup storage ID",
+                    task.id
+                )));
+            }
+            if let Some(days) = task.older_than_days {
+                if op != "verify" {
+                    return Err(CoreError::ConfigInvalid(format!(
+                        "schedule task '{}' (op='{}') does not support older_than_days",
+                        task.id, task.op
+                    )));
+                }
+                let valid = i64::try_from(days)
+                    .ok()
+                    .and_then(chrono::TimeDelta::try_days)
+                    .and_then(|d| chrono::Utc::now().checked_sub_signed(d))
+                    .and_then(|dt| dt.timestamp_nanos_opt())
+                    .is_some();
+                if !valid {
+                    return Err(CoreError::ConfigInvalid(format!(
+                        "schedule task '{}' older_than_days={days} is out of representable timestamp range",
+                        task.id
+                    )));
+                }
+            }
+            if task.full && op != "scan" {
+                return Err(CoreError::ConfigInvalid(format!(
+                    "schedule task '{}' (op='{}') does not support full = true",
+                    task.id, task.op
                 )));
             }
         }

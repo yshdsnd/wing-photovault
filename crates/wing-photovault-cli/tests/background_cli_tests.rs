@@ -1200,3 +1200,323 @@ fn verify_multi_storage_short_budget_advances_past_modified_files() {
         }
     }
 }
+
+#[test]
+fn schedule_status_and_tick_dry_run_are_pure_and_do_not_create_jobs_db() {
+    let vault = TestVault::new("schedule-pure");
+    let toml_append = r#"
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "hourly-scan"
+op = "scan"
+every = "1h"
+target = "ssd_hot"
+"#;
+    let mut cfg = fs::read_to_string(&vault.config_path).unwrap();
+    cfg.push_str(toml_append);
+    fs::write(&vault.config_path, cfg).unwrap();
+
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+    assert!(!jobs_path.exists());
+
+    let st = vault.run_json(&["schedule", "status"]);
+    assert_eq!(st.as_array().unwrap().len(), 1, "st={st}");
+    assert_eq!(st[0]["id"], "hourly-scan");
+    assert_eq!(st[0]["due"], true);
+    assert!(!jobs_path.exists(), "schedule status must not create jobs.db");
+
+    let dry = vault.run_json(&["schedule", "tick", "--dry-run"]);
+    assert_eq!(dry["dry_run"], true, "dry={dry}");
+    assert_eq!(dry["would_enqueue"], 1, "dry={dry}");
+    assert_eq!(dry["enqueued"], 0, "dry={dry}");
+    assert_eq!(dry["tasks"][0]["outcome"], "would_enqueue");
+    assert!(
+        !jobs_path.exists(),
+        "schedule tick --dry-run must not create jobs.db"
+    );
+}
+
+#[test]
+fn schedule_tick_enqueues_coalesces_missed_prevents_overlap_and_daemon_dispatches() {
+    let vault = TestVault::new("schedule-e2e");
+    vault.write_file("ssd_hot", "2026/IMG_0300.JPG", b"sched-photo-0300");
+
+    let toml_append = r#"
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "frequent-scan"
+op = "scan"
+every = "10s"
+target = "ssd_hot"
+"#;
+    let mut cfg = fs::read_to_string(&vault.config_path).unwrap();
+    cfg.push_str(toml_append);
+    fs::write(&vault.config_path, cfg).unwrap();
+
+    // 1. First tick enqueues one job (no_dispatch) and a second immediate tick skips due to overlap.
+    let t1 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t1["enqueued"], 1, "t1={t1}");
+    let job_id_1 = t1["tasks"][0]["job_id"].as_str().unwrap().to_string();
+
+    let t2 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t2["enqueued"], 0, "t2={t2}");
+    assert_eq!(t2["tasks"][0]["outcome"], "skipped_active", "t2={t2}");
+
+    // 2. Start daemon: it dispatches job_id_1 and completes it.
+    let mut daemon = Command::new(wingpv_bin())
+        .args([
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "daemon",
+            "run",
+            "--interval-ms",
+            "50",
+            "--idle-interval-ms",
+            "100",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon for schedule e2e");
+
+    wait_for_job_completed(&vault, &job_id_1, Duration::from_secs(20));
+    let _ = vault.run(&["daemon", "stop"]);
+    let _ = daemon.wait();
+
+    // 3. Backdate last_triggered_at by 55s (> 5 intervals) -> tick coalesces missed runs to 1 job.
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let backdated = chrono::Utc::now().timestamp_nanos_opt().unwrap() - 55_000_000_000i64;
+    {
+        let conn = rusqlite::Connection::open(&jobs_path).unwrap();
+        conn.execute(
+            "UPDATE schedule_runs SET last_triggered_at = ?1 WHERE task_id = 'frequent-scan'",
+            rusqlite::params![backdated],
+        )
+        .unwrap();
+    }
+    let t3 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t3["enqueued"], 1, "t3={t3}");
+    let missed = t3["tasks"][0]["coalesced_missed"].as_u64().unwrap();
+    assert!(missed >= 4, "expected coalesced_missed >= 4, got {t3}");
+
+    // 4. Verify reset works on configured task and rejects unknown task ID.
+    let reset_ok = vault.run_json(&["schedule", "reset", "frequent-scan"]);
+    assert_eq!(reset_ok["reset"], true, "reset_ok={reset_ok}");
+    let reset_bad = vault.run(&["schedule", "reset", "nonexistent-task"]);
+    assert!(!reset_bad.status.success());
+
+    let stats = vault.run_json(&["stats"]);
+    assert_eq!(stats["total_present_files"], 1, "stats={stats}");
+}
+
+#[test]
+fn schedule_status_matches_dry_run_and_catalog_failure_does_not_advance_last_triggered() {
+    let vault = TestVault::new("schedule-consistency");
+    let toml_append = r#"
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "quick-scan"
+op = "scan"
+every = "1s"
+target = "ssd_hot"
+"#;
+    let mut cfg = fs::read_to_string(&vault.config_path).unwrap();
+    cfg.push_str(toml_append);
+    fs::write(&vault.config_path, cfg).unwrap();
+
+    // 1. Enqueue once (no dispatch), wait past `every=1s`, verify status matches dry-run.
+    let t1 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t1["enqueued"], 1, "t1={t1}");
+    thread::sleep(Duration::from_millis(1100));
+    let st = vault.run_json(&["schedule", "status"]);
+    let dry = vault.run_json(&["schedule", "tick", "--dry-run"]);
+    assert_eq!(st[0]["time_due"], true, "st={st}");
+    assert_eq!(st[0]["eligible"], false, "st={st}");
+    assert_eq!(st[0]["due"], false, "st={st}");
+    assert_eq!(st[0]["planned_outcome"], "skipped_active", "st={st}");
+    assert_eq!(dry["tasks"][0]["outcome"], "skipped_active", "dry={dry}");
+
+    // 2. When catalog DB is missing, tick skips with skipped_catalog_unavailable and does NOT
+    //    record last_triggered_at.
+    let vault_nocat = TestVault::new("schedule-nocat");
+    let mut cfg2 = fs::read_to_string(&vault_nocat.config_path).unwrap();
+    cfg2.push_str(toml_append);
+    fs::write(&vault_nocat.config_path, cfg2).unwrap();
+    fs::remove_file(&vault_nocat.db_path).unwrap();
+
+    let t_nc = vault_nocat.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t_nc["enqueued"], 0, "t_nc={t_nc}");
+    assert_eq!(
+        t_nc["tasks"][0]["outcome"], "skipped_catalog_unavailable",
+        "t_nc={t_nc}"
+    );
+    let st_nc = vault_nocat.run_json(&["schedule", "status"]);
+    assert!(
+        st_nc[0]["last_triggered_at"].is_null(),
+        "missing catalog must not advance last_triggered_at: {st_nc}"
+    );
+
+    // 3. Out-of-range verify --older-than-days fails cleanly without panicking.
+    let bad_days = vault.run(&["verify", "ssd_hot", "--older-than-days", "1000000000"]);
+    assert!(!bad_days.status.success());
+    let stderr = String::from_utf8_lossy(&bad_days.stderr);
+    assert!(
+        stderr.contains("out of representable range"),
+        "expected clean range error, got stderr={stderr}"
+    );
+}
+
+#[test]
+fn schedule_multi_task_catalog_unavailable_enqueues_zero_and_keeps_b_timestamp() {
+    let vault = TestVault::new("schedule-multi-nocat");
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+
+    let make_cfg = |a_enabled: bool| {
+        format!(
+            r#"
+[jobs]
+max_queued_jobs = 1
+
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "task-a"
+op = "scan"
+enabled = {a_enabled}
+every = "1s"
+target = "ssd_hot"
+
+[[schedule.tasks]]
+id = "task-b"
+op = "scan"
+enabled = true
+every = "1s"
+target = "ssd_hot"
+"#
+        )
+    };
+    let base_cfg = fs::read_to_string(&vault.config_path).unwrap();
+
+    // 1. Disable A, enqueue and complete B.
+    fs::write(&vault.config_path, format!("{base_cfg}\n{}", make_cfg(false))).unwrap();
+    let t1 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t1["enqueued"], 1, "t1={t1}");
+    vault.run_ok(&["jobs", "run", "--once"]);
+    let st_before = vault.run_json(&["schedule", "status"]);
+    let b_last_before = st_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "task-b")
+        .unwrap()["last_triggered_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Enable A, wait > 1s, make catalog unavailable (missing), run tick --no-dispatch.
+    fs::write(&vault.config_path, format!("{base_cfg}\n{}", make_cfg(true))).unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    fs::remove_file(&vault.db_path).unwrap();
+
+    let t2 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t2["enqueued"], 0, "neither A nor B may enqueue: {t2}");
+    let tasks = t2["tasks"].as_array().unwrap();
+    let a_res = tasks.iter().find(|t| t["id"] == "task-a").unwrap();
+    let b_res = tasks.iter().find(|t| t["id"] == "task-b").unwrap();
+    assert_eq!(a_res["outcome"], "skipped_catalog_unavailable", "t2={t2}");
+    assert_eq!(b_res["outcome"], "skipped_queue_full", "t2={t2}");
+
+    // Confirm B's last_triggered_at did not advance, outcome WAS reconciled, and 0 queued jobs exist.
+    let st_after = vault.run_json(&["schedule", "status"]);
+    let b_after = st_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "task-b")
+        .unwrap();
+    assert_eq!(b_after["last_triggered_at"].as_str(), Some(b_last_before.as_str()));
+    assert_eq!(b_after["last_outcome"].as_str(), Some("completed"));
+    let jobs_db = wing_photovault_db::JobsDatabase::open_read_only(&jobs_path).unwrap();
+    let cat_str = canonical_path_str(&vault.db_path);
+    assert_eq!(jobs_db.count_queued_jobs(&cat_str, "e2e-test-host").unwrap(), 0);
+}
+
+#[test]
+fn schedule_queue_slot_fairness_alternates_between_due_tasks() {
+    let vault = TestVault::new("schedule-fairness");
+    let toml_append = r#"
+[jobs]
+max_queued_jobs = 1
+
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "task-a"
+op = "scan"
+every = "1s"
+target = "ssd_hot"
+
+[[schedule.tasks]]
+id = "task-b"
+op = "scan"
+every = "1s"
+target = "ssd_hot"
+"#;
+    let mut cfg = fs::read_to_string(&vault.config_path).unwrap();
+    cfg.push_str(toml_append);
+    fs::write(&vault.config_path, cfg).unwrap();
+
+    let mut picked = Vec::new();
+    for round in 0..4 {
+        let st = vault.run_json(&["schedule", "status"]);
+        let dry = vault.run_json(&["schedule", "tick", "--dry-run"]);
+        let st_winner = st
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["eligible"] == true)
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .expect("one task eligible in status");
+        let dry_winner = dry["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["outcome"] == "would_enqueue")
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .expect("one task would_enqueue in dry-run");
+        assert_eq!(st_winner, dry_winner, "round={round}: status vs dry-run mismatch");
+
+        let tick = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+        assert_eq!(tick["enqueued"], 1, "round={round}: tick={tick}");
+        let enqueued_id = tick["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["outcome"] == "enqueued")
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .unwrap();
+        assert_eq!(enqueued_id, st_winner, "round={round}: tick vs status mismatch");
+        picked.push(enqueued_id);
+
+        vault.run_ok(&["jobs", "run", "--once"]);
+        if round < 3 {
+            thread::sleep(Duration::from_millis(1100));
+        }
+    }
+
+    assert_eq!(
+        picked,
+        vec!["task-a", "task-b", "task-a", "task-b"],
+        "queue slot must alternate fairly across due tasks"
+    );
+}
