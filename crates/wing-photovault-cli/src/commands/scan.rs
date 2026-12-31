@@ -373,6 +373,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         let truncated_by_budget = AtomicBool::new(false);
         let walker_done = AtomicBool::new(false);
         let in_flight = AtomicUsize::new(0);
+        let pending_results = AtomicUsize::new(0);
         let gate = PauseGate::new();
         let proc_started = Instant::now();
         let meta_session = MetadataSession::new(cfg.exif.clone());
@@ -390,6 +391,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             let truncated_ref = &truncated_by_max_files;
             let walker_done_ref = &walker_done;
             let in_flight_ref = &in_flight;
+            let pending_results_ref = &pending_results;
 
             scope.spawn(move || {
                 let mut queued_for_processing: usize = 0;
@@ -399,7 +401,9 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                     }
                     match ev {
                         Err(err) => {
+                            pending_results_ref.fetch_add(1, Ordering::AcqRel);
                             if done_tx_walker.send(PipelineMsg::DiscoveryError(err)).is_err() {
+                                pending_results_ref.fetch_sub(1, Ordering::AcqRel);
                                 return ControlFlow::Break(());
                             }
                         }
@@ -408,7 +412,9 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                                 index.unchanged_id(&f.rel_path, f.byte_size, f.mtime_ns)
                             }) {
                                 discovered_ref.fetch_add(1, Ordering::Relaxed);
+                                pending_results_ref.fetch_add(1, Ordering::AcqRel);
                                 if done_tx_walker.send(PipelineMsg::Unchanged(id)).is_err() {
+                                    pending_results_ref.fetch_sub(1, Ordering::AcqRel);
                                     return ControlFlow::Break(());
                                 }
                                 return ControlFlow::Continue(());
@@ -506,7 +512,11 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                         Err(err) => PipelineMsg::ProcessError(err.to_string()),
                     };
 
+                    pending_results_ref.fetch_add(1, Ordering::AcqRel);
                     let send_ok = tx_clone.send(msg).is_ok();
+                    if !send_ok {
+                        pending_results_ref.fetch_sub(1, Ordering::AcqRel);
+                    }
                     in_flight_ref.fetch_sub(1, Ordering::AcqRel);
                     if !send_ok {
                         break;
@@ -534,6 +544,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
 
             let drain_res: Result<()> = (|| {
                 for msg in done_rx {
+                    pending_results_ref.fetch_sub(1, Ordering::AcqRel);
                     match msg {
                         PipelineMsg::DiscoveryError(err) => {
                             summary.error_count += 1;
@@ -662,7 +673,8 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                         processed_since_cooldown = 0;
 
                         let more_pending = !walker_done_ref.load(Ordering::Acquire)
-                            || in_flight_ref.load(Ordering::Acquire) > 0;
+                            || in_flight_ref.load(Ordering::Acquire) > 0
+                            || pending_results_ref.load(Ordering::Acquire) > 0;
                         if more_pending {
                             if let Some(dl) = deadline {
                                 let now = Instant::now();
