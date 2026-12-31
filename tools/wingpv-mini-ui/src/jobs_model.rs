@@ -471,6 +471,7 @@ struct MonitorInner {
     snapshot: JobsSnapshot,
     prev_states: HashMap<String, String>,
     states_initialized: bool,
+    pending_notifications: Vec<JobTransitionEvent>,
     ipc_timeouts: IpcSubTimeouts,
     config_check_interval_override: Option<Duration>,
     #[cfg(test)]
@@ -541,6 +542,7 @@ impl JobsMonitor {
                 guard.refresh_requested = true;
                 guard.prev_states.clear();
                 guard.states_initialized = false;
+                guard.pending_notifications.clear();
                 guard.snapshot.loading = true;
                 guard.snapshot.error = None;
                 guard.snapshot.jobs.clear();
@@ -615,6 +617,12 @@ impl JobsMonitor {
         cvar.notify_all();
     }
 
+    pub fn drain_pending_notifications(&self) -> Vec<JobTransitionEvent> {
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut guard.pending_notifications)
+    }
+
     pub fn clear(&self) {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut guard) = lock.lock() {
@@ -624,6 +632,7 @@ impl JobsMonitor {
             guard.refresh_requested = false;
             guard.prev_states.clear();
             guard.states_initialized = false;
+            guard.pending_notifications.clear();
             guard.snapshot = JobsSnapshot::default();
         }
         cvar.notify_all();
@@ -891,7 +900,12 @@ fn update_snapshot_jobs(
             if guard.states_initialized {
                 let transitions = detect_job_transitions(&guard.prev_states, &jobs);
                 for ev in transitions {
+                    guard.pending_notifications.push(ev.clone());
                     guard.snapshot.recent_transitions.insert(0, ev);
+                }
+                if guard.pending_notifications.len() > MAX_RECENT_TRANSITIONS {
+                    let drop_count = guard.pending_notifications.len() - MAX_RECENT_TRANSITIONS;
+                    guard.pending_notifications.drain(..drop_count);
                 }
                 guard
                     .snapshot

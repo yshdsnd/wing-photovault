@@ -2,7 +2,7 @@
 
 ## 現在のフェーズ
 
-Phase 5（大規模性能改善・Schema v11・[F工程リファクタリング](history/phase5/f23-review.md)・外部移動追従と `missing` 判定）を完了し、[ロードマップ](ROADMAP.md) の **Phase 6（常駐バックグラウンド運用・自動化）** を進めている。Phase 6-0〜6-3（ADR 0013、ジョブ台帳 `jobs.db`・Safety Lock・`wingpv jobs`・フォアグラウンド協調制御・スケジューラ／キュー実行・常駐マネージャー＋ローカル IPC・`-b`/`-f` バックグラウンド実行）を完了し、Phase 6-4a（Mini UI ライブジョブ監視・協調制御・`--mini-ui-protocol=2`）を実装した。次は Phase 6-4b（タスクトレイ常駐バッジ・OS 標準通知・二重起動防止）を進める。
+Phase 5（大規模性能改善・Schema v11・[F工程リファクタリング](history/phase5/f23-review.md)・外部移動追従と `missing` 判定）を完了し、[ロードマップ](ROADMAP.md) の **Phase 6（常駐バックグラウンド運用・自動化）** を進めている。Phase 6-0〜6-4（ADR 0013、ジョブ台帳 `jobs.db`・Safety Lock・`wingpv jobs`・フォアグラウンド協調制御・スケジューラ／キュー実行・常駐マネージャー＋ローカル IPC・`-b`/`-f` バックグラウンド実行・Mini UI ライブジョブ監視／協調制御／タスクトレイ常駐バッジ／OS 標準通知／二重起動防止）を完了した。次は Phase 6-5（中断・復旧・再開の段階対応・スタートアップ連携）を進める。
 
 ## リリース前の確認
 

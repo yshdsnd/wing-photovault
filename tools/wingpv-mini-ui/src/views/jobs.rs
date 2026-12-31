@@ -139,6 +139,12 @@ pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mu
                     app.jobs_monitor.start_daemon(ctx.clone());
                 }
             });
+
+            ui.separator();
+            ui.checkbox(&mut app.notifications_enabled, "OS 通知");
+            if app.tray.is_active() {
+                ui.checkbox(&mut app.close_to_tray, "閉じる時にトレイへ格納");
+            }
         });
 
         if let Some((ok, msg)) = &snap.last_action {

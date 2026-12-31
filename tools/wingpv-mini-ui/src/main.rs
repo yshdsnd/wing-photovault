@@ -7,8 +7,11 @@ mod app;
 mod check_model;
 mod config_model;
 mod jobs_model;
+mod notifier;
 mod runner;
 mod setup_view;
+mod single_instance;
+mod tray;
 mod ui_common;
 mod views;
 
@@ -19,6 +22,21 @@ use eframe::egui;
 use crate::app::WingUiApp;
 
 fn main() -> eframe::Result<()> {
+    let _instance_guard = match single_instance::SingleInstanceGuard::acquire_default() {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("{err}");
+            if !notifier::is_headless_environment() {
+                let _ = rfd::MessageDialog::new()
+                    .set_title("WING PhotoVault")
+                    .set_description(err.to_string())
+                    .set_level(rfd::MessageLevel::Info)
+                    .show();
+            }
+            return Ok(());
+        }
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("WING PhotoVault")
@@ -32,7 +50,8 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             configure_japanese_fonts(&cc.egui_ctx);
-            Ok(Box::new(WingUiApp::new()))
+            let tray = tray::TrayController::try_new(cc.egui_ctx.clone());
+            Ok(Box::new(WingUiApp::new().with_tray(tray)))
         }),
     )
 }
