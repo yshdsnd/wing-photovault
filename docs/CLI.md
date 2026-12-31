@@ -508,8 +508,8 @@ wingpv missing --status eligible --prune -n
 
 | コマンド | 区分 | 説明 |
 |---|---|---|
-| `schedule status` | `[G]` | 設定済みの定期タスク・前回結果・連続失敗回数・集約スキップ数・次回予定を表示（読み取り専用、`jobs.db` 未作成でも可） |
-| `schedule tick` | `[G]` | `-n` / `--dry-run`, `--no-dispatch`: 期限到来の定期タスクを評価し、各タスク最大 1 件をキュー投入（`-n` は `jobs.db` 非作成・非変更） |
+| `schedule status` | `[G]` | 設定済みの定期タスク・前回ジョブ実状態・精算後結果・連続失敗回数・`time_due` / `eligible` / `planned_outcome`・次回予定を表示（読み取り専用、`jobs.db` 未作成でも可） |
+| `schedule tick` | `[G]` | `-n` / `--dry-run`, `--no-dispatch`: 期限到来の定期タスクを評価し、各タスク最大 1 件をキュー投入（`-n` は `jobs.db` 非作成・非変更。`catalog_id` 取得失敗時は投入せず `last_triggered_at` を維持） |
 | `schedule reset <TASK_ID>` | `[G]` | 連続失敗上限で停止した定期タスクの失敗カウンタを `0` にリセット |
 
 ```toml
@@ -520,7 +520,8 @@ enabled = true
 id = "daily-verify"
 op = "verify"                # scan | verify | backup
 every = "1d"                 # s, m, h, d（最大 365d）
-target = "hdd_archive"       # 任意（verify/backup は storage:prefix も可）
+target = "hdd_archive"       # 任意（scan はストレージ ID のみ、verify/backup は storage:prefix も可）
+# to = "nas_backup"          # op = "backup" 時は必須（書き込み可能な非 sealed Managed Backup）
 max_duration = "30m"         # scan / verify のみ
 ac_power_only = true         # AC 電源接続時のみ実行（Fail Closed）
 max_consecutive_failures = 3 # 連続 failed 停止上限（既定 3）

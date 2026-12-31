@@ -1314,3 +1314,62 @@ target = "ssd_hot"
     let stats = vault.run_json(&["stats"]);
     assert_eq!(stats["total_present_files"], 1, "stats={stats}");
 }
+
+#[test]
+fn schedule_status_matches_dry_run_and_catalog_failure_does_not_advance_last_triggered() {
+    let vault = TestVault::new("schedule-consistency");
+    let toml_append = r#"
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "quick-scan"
+op = "scan"
+every = "1s"
+target = "ssd_hot"
+"#;
+    let mut cfg = fs::read_to_string(&vault.config_path).unwrap();
+    cfg.push_str(toml_append);
+    fs::write(&vault.config_path, cfg).unwrap();
+
+    // 1. Enqueue once (no dispatch), wait past `every=1s`, verify status matches dry-run.
+    let t1 = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t1["enqueued"], 1, "t1={t1}");
+    thread::sleep(Duration::from_millis(1100));
+    let st = vault.run_json(&["schedule", "status"]);
+    let dry = vault.run_json(&["schedule", "tick", "--dry-run"]);
+    assert_eq!(st[0]["time_due"], true, "st={st}");
+    assert_eq!(st[0]["eligible"], false, "st={st}");
+    assert_eq!(st[0]["due"], false, "st={st}");
+    assert_eq!(st[0]["planned_outcome"], "skipped_active", "st={st}");
+    assert_eq!(dry["tasks"][0]["outcome"], "skipped_active", "dry={dry}");
+
+    // 2. When catalog DB is missing, tick skips with skipped_catalog_unavailable and does NOT
+    //    record last_triggered_at.
+    let vault_nocat = TestVault::new("schedule-nocat");
+    let mut cfg2 = fs::read_to_string(&vault_nocat.config_path).unwrap();
+    cfg2.push_str(toml_append);
+    fs::write(&vault_nocat.config_path, cfg2).unwrap();
+    fs::remove_file(&vault_nocat.db_path).unwrap();
+
+    let t_nc = vault_nocat.run_json(&["schedule", "tick", "--no-dispatch"]);
+    assert_eq!(t_nc["enqueued"], 0, "t_nc={t_nc}");
+    assert_eq!(
+        t_nc["tasks"][0]["outcome"], "skipped_catalog_unavailable",
+        "t_nc={t_nc}"
+    );
+    let st_nc = vault_nocat.run_json(&["schedule", "status"]);
+    assert!(
+        st_nc[0]["last_triggered_at"].is_null(),
+        "missing catalog must not advance last_triggered_at: {st_nc}"
+    );
+
+    // 3. Out-of-range verify --older-than-days fails cleanly without panicking.
+    let bad_days = vault.run(&["verify", "ssd_hot", "--older-than-days", "1000000000"]);
+    assert!(!bad_days.status.success());
+    let stderr = String::from_utf8_lossy(&bad_days.stderr);
+    assert!(
+        stderr.contains("out of representable range"),
+        "expected clean range error, got stderr={stderr}"
+    );
+}

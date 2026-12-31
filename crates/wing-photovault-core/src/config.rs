@@ -680,9 +680,44 @@ impl Config {
                         task.id
                     )));
                 }
-                if !self.storages.is_empty() {
-                    let st_id = target.split(':').next().unwrap_or(target);
-                    if !self.storages.iter().any(|s| s.id == st_id) {
+                if op == "scan" {
+                    if target.contains([':', '/', '\\']) {
+                        return Err(CoreError::ConfigInvalid(format!(
+                            "schedule task '{}' (op='scan') target must be a storage ID without path prefix: '{target}'",
+                            task.id
+                        )));
+                    }
+                    if !self.storages.is_empty() && !self.storages.iter().any(|s| s.id == target) {
+                        return Err(CoreError::ConfigInvalid(format!(
+                            "schedule task '{}' target storage '{target}' is not configured",
+                            task.id
+                        )));
+                    }
+                } else {
+                    let (st_id, prefix_opt) = match target.split_once(':') {
+                        Some((id, prefix)) => (id, Some(prefix)),
+                        None => (target, None),
+                    };
+                    if st_id.trim().is_empty() {
+                        return Err(CoreError::ConfigInvalid(format!(
+                            "schedule task '{}' has empty storage ID in target '{target}'",
+                            task.id
+                        )));
+                    }
+                    if let Some(prefix) = prefix_opt {
+                        if prefix.trim().is_empty()
+                            || prefix.starts_with(['/', '\\'])
+                            || prefix
+                                .split(['/', '\\'])
+                                .any(|seg| seg == "..")
+                        {
+                            return Err(CoreError::ConfigInvalid(format!(
+                                "schedule task '{}' has invalid path prefix in target '{target}'",
+                                task.id
+                            )));
+                        }
+                    }
+                    if !self.storages.is_empty() && !self.storages.iter().any(|s| s.id == st_id) {
                         return Err(CoreError::ConfigInvalid(format!(
                             "schedule task '{}' target storage '{st_id}' is not configured",
                             task.id
@@ -710,24 +745,42 @@ impl Config {
                             task.id
                         )));
                     };
-                    if dst.backup_mode != BackupMode::Managed
+                    if dst.tier != StorageTier::Backup
+                        || dst.backup_mode != BackupMode::Managed
                         || dst.access_mode != AccessMode::Managed
                         || dst.sealed
                     {
                         return Err(CoreError::ConfigInvalid(format!(
-                            "schedule task '{}' backup destination '{to}' must be a writable, non-sealed managed backup storage",
+                            "schedule task '{}' backup destination '{to}' must be a writable, non-sealed tier='backup' managed backup storage",
                             task.id
                         )));
                     }
                 }
-            } else if op == "backup" && task.target.is_none() {
-                // `backup` without `to` is allowed (all online managed backups)
-            }
-            if task.older_than_days.is_some() && op != "verify" {
+            } else if op == "backup" {
                 return Err(CoreError::ConfigInvalid(format!(
-                    "schedule task '{}' (op='{}') does not support older_than_days",
-                    task.id, task.op
+                    "schedule task '{}' (op='backup') requires an explicit writable 'to' backup storage ID",
+                    task.id
                 )));
+            }
+            if let Some(days) = task.older_than_days {
+                if op != "verify" {
+                    return Err(CoreError::ConfigInvalid(format!(
+                        "schedule task '{}' (op='{}') does not support older_than_days",
+                        task.id, task.op
+                    )));
+                }
+                let valid = i64::try_from(days)
+                    .ok()
+                    .and_then(chrono::TimeDelta::try_days)
+                    .and_then(|d| chrono::Utc::now().checked_sub_signed(d))
+                    .and_then(|dt| dt.timestamp_nanos_opt())
+                    .is_some();
+                if !valid {
+                    return Err(CoreError::ConfigInvalid(format!(
+                        "schedule task '{}' older_than_days={days} is out of representable timestamp range",
+                        task.id
+                    )));
+                }
             }
             if task.full && op != "scan" {
                 return Err(CoreError::ConfigInvalid(format!(

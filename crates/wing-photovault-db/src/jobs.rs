@@ -1995,6 +1995,28 @@ impl JobsDatabase {
         Ok(deleted as u64)
     }
 
+    /// Fetch states for a batch of `job_id`s in chunked read-only queries.
+    pub fn get_job_states_batch(&self, job_ids: &[String]) -> DbResult<HashMap<String, JobState>> {
+        let mut out = HashMap::new();
+        if job_ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in job_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!("SELECT job_id, state FROM jobs WHERE job_id IN ({placeholders})");
+            let binds: Vec<rusqlite::types::Value> = chunk.iter().cloned().map(Into::into).collect();
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (jid, raw) = row?;
+                out.insert(jid, JobState::parse(&raw)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// List persisted schedule run states for `(catalog_path, host_id)`.
     /// Returns an empty list cleanly if inspecting an unmigrated read-only v1 `jobs.db`.
     pub fn list_schedule_runs(
@@ -2115,6 +2137,7 @@ impl JobsDatabase {
                 None => (None, None, None, 0u32),
             };
 
+        let mut prev_resumable_job_id: Option<String> = None;
         if let Some(ref prev_job_id) = last_job_id {
             let prev_state_raw: Option<String> = tx
                 .query_row(
@@ -2138,34 +2161,44 @@ impl JobsDatabase {
                         job_id: prev_job_id.clone(),
                     });
                 }
-                if last_outcome.is_none() {
-                    match state {
+                let is_finalized = matches!(
+                    last_outcome.as_deref(),
+                    Some("completed" | "failed" | "cancelled")
+                );
+                if matches!(state, JobState::Blocked | JobState::Interrupted) {
+                    prev_resumable_job_id = Some(prev_job_id.clone());
+                }
+                if !is_finalized {
+                    let next_outcome = match state {
                         JobState::Completed => {
                             consecutive_failures = 0;
-                            last_outcome = Some("completed".to_string());
+                            Some("completed".to_string())
                         }
                         JobState::Failed => {
                             consecutive_failures = consecutive_failures.saturating_add(1);
-                            last_outcome = Some("failed".to_string());
+                            Some("failed".to_string())
                         }
-                        JobState::Blocked => last_outcome = Some("blocked".to_string()),
-                        JobState::Cancelled => last_outcome = Some("cancelled".to_string()),
-                        JobState::Interrupted => last_outcome = Some("interrupted".to_string()),
-                        _ => {}
+                        JobState::Blocked => Some("blocked".to_string()),
+                        JobState::Cancelled => Some("cancelled".to_string()),
+                        JobState::Interrupted => Some("interrupted".to_string()),
+                        _ => last_outcome.clone(),
+                    };
+                    if next_outcome != last_outcome {
+                        last_outcome = next_outcome;
+                        tx.execute(
+                            "UPDATE schedule_runs
+                             SET last_outcome = ?4, consecutive_failures = ?5, updated_at = ?6
+                             WHERE catalog_path = ?1 AND host_id = ?2 AND task_id = ?3",
+                            params![
+                                input.job.catalog_path,
+                                input.job.host_id,
+                                input.task_id,
+                                last_outcome,
+                                i64::from(consecutive_failures),
+                                input.now_ns
+                            ],
+                        )?;
                     }
-                    tx.execute(
-                        "UPDATE schedule_runs
-                         SET last_outcome = ?4, consecutive_failures = ?5, updated_at = ?6
-                         WHERE catalog_path = ?1 AND host_id = ?2 AND task_id = ?3",
-                        params![
-                            input.job.catalog_path,
-                            input.job.host_id,
-                            input.task_id,
-                            last_outcome,
-                            i64::from(consecutive_failures),
-                            input.now_ns
-                        ],
-                    )?;
                 }
             }
         }
@@ -2206,6 +2239,23 @@ impl JobsDatabase {
         }
 
         let job_id = Uuid::now_v7().to_string();
+        // If the previous run is still sitting in a resumable state (`blocked` / `interrupted`)
+        // and we are now replacing it with a newer scheduled run, cancel it atomically so a later
+        // manual resume cannot create an overlapping execution.
+        if let Some(ref old_id) = prev_resumable_job_id {
+            let msg = format!("superseded by newer scheduled run {job_id}");
+            tx.execute(
+                "UPDATE jobs
+                 SET state = 'cancelled',
+                     control_request = 'none',
+                     message = ?2,
+                     error_code = 'SUPERSEDED_BY_SCHEDULE',
+                     updated_at = ?3,
+                     finished_at = ?3
+                 WHERE job_id = ?1 AND state IN ('blocked', 'interrupted')",
+                params![old_id, msg, input.now_ns],
+            )?;
+        }
         tx.execute(
             "INSERT INTO jobs (
                 job_id, catalog_path, catalog_id, host_id, op_type, op_group_id,

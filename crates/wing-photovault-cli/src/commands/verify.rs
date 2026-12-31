@@ -85,9 +85,24 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         anyhow::bail!("no matching storages configured in {}", config_path.display());
     }
 
-    let cutoff_iso = opts.older_than_days.map(|days| {
-        (chrono::Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339()
-    });
+    let cutoff_iso = opts
+        .older_than_days
+        .map(|days| -> Result<String> {
+            let days_i64 = i64::try_from(days).map_err(|_| {
+                anyhow::anyhow!("invalid --older-than-days={days}: out of representable range")
+            })?;
+            let delta = chrono::TimeDelta::try_days(days_i64).ok_or_else(|| {
+                anyhow::anyhow!("invalid --older-than-days={days}: out of representable range")
+            })?;
+            let dt = chrono::Utc::now().checked_sub_signed(delta).ok_or_else(|| {
+                anyhow::anyhow!("invalid --older-than-days={days}: out of representable range")
+            })?;
+            if dt.timestamp_nanos_opt().is_none() {
+                anyhow::bail!("invalid --older-than-days={days}: out of representable range");
+            }
+            Ok(dt.to_rfc3339())
+        })
+        .transpose()?;
     let deadline = opts
         .max_duration
         .map(|d| {

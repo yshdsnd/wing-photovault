@@ -369,7 +369,37 @@ fn validates_schedule_config_fail_closed() {
     assert!(bad_id.validate().is_err());
 
     // Reject zero max_consecutive_failures
-    let mut zero_fail = valid;
+    let mut zero_fail = valid.clone();
     zero_fail.schedule.tasks[0].max_consecutive_failures = 0;
     assert!(zero_fail.validate().is_err());
+
+    // Reject backup without explicit `to`
+    let mut no_to = valid.clone();
+    no_to.schedule.tasks[1].to = None;
+    assert!(no_to.validate().is_err());
+
+    // Reject backup targeting non-backup tier storage
+    let mut hot_to = valid.clone();
+    hot_to.schedule.tasks[1].to = Some("ssd_hot".into());
+    assert!(hot_to.validate().is_err());
+
+    // Reject scan target with path prefix
+    let mut scan_prefix = valid.clone();
+    scan_prefix.schedule.tasks.push(ScheduleTaskConfig {
+        target: Some("ssd_hot:2026".into()),
+        ..base_task("bad-scan", "scan", "1h")
+    });
+    assert!(scan_prefix.validate().is_err());
+
+    // Accept verify target with safe prefix, reject traversal prefix
+    let mut verify_prefix = valid.clone();
+    verify_prefix.schedule.tasks[0].target = Some("ssd_hot:2026/01".into());
+    assert!(verify_prefix.validate().is_ok());
+    verify_prefix.schedule.tasks[0].target = Some("ssd_hot:../escape".into());
+    assert!(verify_prefix.validate().is_err());
+
+    // Reject out-of-range older_than_days
+    let mut bad_days = valid;
+    bad_days.schedule.tasks[0].older_than_days = Some(1_000_000_000);
+    assert!(bad_days.validate().is_err());
 }

@@ -1396,3 +1396,86 @@ COMMIT;
         other => panic!("expected Enqueued after reset, got {other:?}"),
     }
 }
+
+#[test]
+fn schedule_reconciles_resumed_blocked_job_and_supersedes_stale_blocked_job() {
+    let dir = tempdir().unwrap();
+    let cat_path = dir.path().join("catalog.db");
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
+    let jobs_path = dir.path().join("jobs.db");
+    let jdb = JobsDatabase::open_or_create(&jobs_path).unwrap();
+    let cat_str = cat_path.to_string_lossy().into_owned();
+    let every_ns = 3_600_000_000_000i64;
+    let t0 = 1_000_000_000_000i64;
+    let make_in = |now_ns: i64| ScheduleTriggerInput {
+        task_id: "ac-verify".into(),
+        every_ns,
+        max_consecutive_failures: 2,
+        max_queued_jobs: 5,
+        now_ns,
+        job: sample_job_input(&cat_path, None),
+    };
+
+    // Case A: Blocked -> reconciled -> resumed -> Failed MUST increment consecutive_failures.
+    let j1 = match jdb.try_trigger_scheduled_task(&make_in(t0)).unwrap() {
+        ScheduleTriggerOutcome::Enqueued { job_id, .. } => job_id,
+        other => panic!("expected Enqueued, got {other:?}"),
+    };
+    let (_, g1) = jdb.start_attempt(&j1, 200, &lock_dir).unwrap();
+    jdb.transition_state(&j1, JobState::Blocked, None, Some("battery"), Some("ON_BATTERY"))
+        .unwrap();
+    drop(g1);
+    assert!(matches!(
+        jdb.try_trigger_scheduled_task(&make_in(t0 + 10)).unwrap(),
+        ScheduleTriggerOutcome::NotDue { .. }
+    ));
+    let runs_blocked = jdb.list_schedule_runs(&cat_str, "host-win").unwrap();
+    assert_eq!(runs_blocked[0].last_outcome.as_deref(), Some("blocked"));
+    assert_eq!(runs_blocked[0].consecutive_failures, 0);
+
+    // Resume the SAME job and fail it.
+    jdb.transition_state(&j1, JobState::Queued, None, None, None)
+        .unwrap();
+    let (_, g1b) = jdb.start_attempt(&j1, 201, &lock_dir).unwrap();
+    jdb.transition_state(&j1, JobState::Failed, None, Some("boom"), Some("ERR"))
+        .unwrap();
+    drop(g1b);
+    assert!(matches!(
+        jdb.try_trigger_scheduled_task(&make_in(t0 + 20)).unwrap(),
+        ScheduleTriggerOutcome::NotDue { .. }
+    ));
+    let runs_failed = jdb.list_schedule_runs(&cat_str, "host-win").unwrap();
+    assert_eq!(runs_failed[0].last_outcome.as_deref(), Some("failed"));
+    assert_eq!(runs_failed[0].consecutive_failures, 1);
+
+    // Case B: Blocked job superseded by next scheduled interval is atomically cancelled.
+    let j2 = match jdb
+        .try_trigger_scheduled_task(&make_in(t0 + every_ns))
+        .unwrap()
+    {
+        ScheduleTriggerOutcome::Enqueued { job_id, .. } => job_id,
+        other => panic!("expected Enqueued, got {other:?}"),
+    };
+    let (_, g2) = jdb.start_attempt(&j2, 202, &lock_dir).unwrap();
+    jdb.transition_state(&j2, JobState::Blocked, None, Some("battery"), Some("ON_BATTERY"))
+        .unwrap();
+    drop(g2);
+
+    let j3 = match jdb
+        .try_trigger_scheduled_task(&make_in(t0 + every_ns * 2))
+        .unwrap()
+    {
+        ScheduleTriggerOutcome::Enqueued { job_id, .. } => job_id,
+        other => panic!("expected Enqueued, got {other:?}"),
+    };
+    assert_ne!(j2, j3);
+    let old = jdb.get_job(&j2).unwrap().unwrap();
+    assert_eq!(old.state, JobState::Cancelled);
+    assert_eq!(old.error_code.as_deref(), Some("SUPERSEDED_BY_SCHEDULE"));
+    assert!(jdb
+        .transition_state(&j2, JobState::Queued, None, None, None)
+        .is_err());
+
+    let states = jdb.get_job_states_batch(&[j1, j2, j3.clone()]).unwrap();
+    assert_eq!(states.get(&j3), Some(&JobState::Queued));
+}
