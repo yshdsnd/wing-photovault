@@ -1449,3 +1449,74 @@ target = "ssd_hot"
     let cat_str = canonical_path_str(&vault.db_path);
     assert_eq!(jobs_db.count_queued_jobs(&cat_str, "e2e-test-host").unwrap(), 0);
 }
+
+#[test]
+fn schedule_queue_slot_fairness_alternates_between_due_tasks() {
+    let vault = TestVault::new("schedule-fairness");
+    let toml_append = r#"
+[jobs]
+max_queued_jobs = 1
+
+[schedule]
+enabled = true
+
+[[schedule.tasks]]
+id = "task-a"
+op = "scan"
+every = "1s"
+target = "ssd_hot"
+
+[[schedule.tasks]]
+id = "task-b"
+op = "scan"
+every = "1s"
+target = "ssd_hot"
+"#;
+    let mut cfg = fs::read_to_string(&vault.config_path).unwrap();
+    cfg.push_str(toml_append);
+    fs::write(&vault.config_path, cfg).unwrap();
+
+    let mut picked = Vec::new();
+    for round in 0..4 {
+        let st = vault.run_json(&["schedule", "status"]);
+        let dry = vault.run_json(&["schedule", "tick", "--dry-run"]);
+        let st_winner = st
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["eligible"] == true)
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .expect("one task eligible in status");
+        let dry_winner = dry["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["outcome"] == "would_enqueue")
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .expect("one task would_enqueue in dry-run");
+        assert_eq!(st_winner, dry_winner, "round={round}: status vs dry-run mismatch");
+
+        let tick = vault.run_json(&["schedule", "tick", "--no-dispatch"]);
+        assert_eq!(tick["enqueued"], 1, "round={round}: tick={tick}");
+        let enqueued_id = tick["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["outcome"] == "enqueued")
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .unwrap();
+        assert_eq!(enqueued_id, st_winner, "round={round}: tick vs status mismatch");
+        picked.push(enqueued_id);
+
+        vault.run_ok(&["jobs", "run", "--once"]);
+        if round < 3 {
+            thread::sleep(Duration::from_millis(1100));
+        }
+    }
+
+    assert_eq!(
+        picked,
+        vec!["task-a", "task-b", "task-a", "task-b"],
+        "queue slot must alternate fairly across due tasks"
+    );
+}

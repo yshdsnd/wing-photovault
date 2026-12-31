@@ -109,6 +109,7 @@ struct InspectedScheduleTask<'a> {
     coalesced_missed: u64,
     time_due: bool,
     eligible: bool,
+    dispatch_rank: Option<usize>,
     planned_outcome: &'static str,
     active_job_id: Option<String>,
     needs_reconcile: bool,
@@ -212,7 +213,8 @@ fn inspect_schedule_tasks<'a>(
     let mut simulated_queued = queued_count;
 
     let mut out = Vec::with_capacity(cfg.schedule.tasks.len());
-    for task in &cfg.schedule.tasks {
+    let mut ready_indices: Vec<(usize, bool, i64, u64)> = Vec::new();
+    for (idx, task) in cfg.schedule.tasks.iter().enumerate() {
         let every_ns = interval_ns(&task.every)?;
         let run = runs_by_id.get(&task.id);
         let last_triggered_at = run.and_then(|r| r.last_triggered_at);
@@ -264,17 +266,15 @@ fn inspect_schedule_tasks<'a>(
             }
         };
 
-        let (eligible, planned_outcome, detail) = if !cfg.schedule.enabled || !task.enabled {
-            (false, "disabled", None)
+        let (planned_outcome, detail) = if !cfg.schedule.enabled || !task.enabled {
+            ("disabled", None)
         } else if active_job_id.is_some() {
             (
-                false,
                 "skipped_active",
                 Some("previous scheduled job is still active".to_string()),
             )
         } else if consecutive_failures >= task.max_consecutive_failures {
             (
-                false,
                 "skipped_max_failures",
                 Some(format!(
                     "halted after {consecutive_failures}/{} consecutive failures",
@@ -282,19 +282,15 @@ fn inspect_schedule_tasks<'a>(
                 )),
             )
         } else if !time_due {
-            (false, "not_due", None)
-        } else if simulated_queued >= cfg.jobs.max_queued_jobs {
-            (
-                false,
-                "skipped_queue_full",
-                Some(format!(
-                    "queue full ({simulated_queued}/{})",
-                    cfg.jobs.max_queued_jobs
-                )),
-            )
+            ("not_due", None)
         } else {
-            simulated_queued += 1;
-            (true, "would_enqueue", None)
+            ready_indices.push((
+                idx,
+                last_triggered_at.is_some(),
+                next_due_at.unwrap_or(i64::MIN),
+                missed_if_now,
+            ));
+            ("skipped_queue_full", None)
         };
 
         out.push(InspectedScheduleTask {
@@ -306,14 +302,37 @@ fn inspect_schedule_tasks<'a>(
             last_job_state,
             last_outcome,
             consecutive_failures,
-            coalesced_missed: if eligible { missed_if_now } else { stored_missed },
+            coalesced_missed: stored_missed,
             time_due,
-            eligible,
+            eligible: false,
+            dispatch_rank: None,
             planned_outcome,
             active_job_id,
             needs_reconcile,
             detail,
         });
+    }
+
+    // Allocate available queue slots fairly: never-run tasks first, then oldest `next_due_at`
+    // (longest waiting), tie-breaking by config order. Shared across status, dry-run, and tick.
+    ready_indices.sort_by_key(|&(idx, has_run, due_ts, _)| (has_run, due_ts, idx));
+    for (rank, (idx, _, _, missed_if_now)) in ready_indices.into_iter().enumerate() {
+        let item = &mut out[idx];
+        item.dispatch_rank = Some(rank);
+        if simulated_queued < cfg.jobs.max_queued_jobs {
+            simulated_queued += 1;
+            item.eligible = true;
+            item.planned_outcome = "would_enqueue";
+            item.coalesced_missed = missed_if_now;
+            item.detail = None;
+        } else {
+            item.eligible = false;
+            item.planned_outcome = "skipped_queue_full";
+            item.detail = Some(format!(
+                "queue full ({simulated_queued}/{})",
+                cfg.jobs.max_queued_jobs
+            ));
+        }
     }
     Ok(out)
 }
@@ -515,26 +534,36 @@ pub(crate) fn evaluate_due_schedules(
 
     let db = jobs_db.context("jobs_db is required when dry_run is false")?;
     let mut catalog_id_cache: Option<Result<String, String>> = None;
+    let mut order: Vec<usize> = (0..inspected.len()).collect();
+    order.sort_by_key(|&i| {
+        (
+            inspected[i].dispatch_rank.is_none(),
+            inspected[i].dispatch_rank.unwrap_or(usize::MAX),
+            i,
+        )
+    });
+    let mut results_by_idx: Vec<Option<ScheduleTaskTickResult>> = vec![None; inspected.len()];
 
-    for item in inspected {
+    for idx in order {
+        let item = &inspected[idx];
         report.evaluated += 1;
 
         // Avoid opening the catalog DB or acquiring any `BEGIN IMMEDIATE` write lock for tasks
         // that are disabled, still active, or neither due nor awaiting outcome reconciliation.
         if !item.task.enabled || item.active_job_id.is_some() {
             report.skipped += 1;
-            report.tasks.push(ScheduleTaskTickResult {
+            results_by_idx[idx] = Some(ScheduleTaskTickResult {
                 id: item.task.id.clone(),
                 op: item.task.op.clone(),
                 outcome: item.planned_outcome.to_string(),
-                job_id: item.active_job_id,
+                job_id: item.active_job_id.clone(),
                 coalesced_missed: 0,
                 next_due_at: if item.planned_outcome == "not_due" {
                     item.next_due_at.map(format_ns)
                 } else {
                     None
                 },
-                detail: item.detail,
+                detail: item.detail.clone(),
             });
             continue;
         }
@@ -547,18 +576,18 @@ pub(crate) fn evaluate_due_schedules(
                 db.reconcile_scheduled_task(&catalog_path, &cfg.host.id, &item.task.id, now_ns)?;
             }
             report.skipped += 1;
-            report.tasks.push(ScheduleTaskTickResult {
+            results_by_idx[idx] = Some(ScheduleTaskTickResult {
                 id: item.task.id.clone(),
                 op: item.task.op.clone(),
                 outcome: item.planned_outcome.to_string(),
-                job_id: item.active_job_id,
+                job_id: item.active_job_id.clone(),
                 coalesced_missed: 0,
                 next_due_at: if item.planned_outcome == "not_due" {
                     item.next_due_at.map(format_ns)
                 } else {
                     None
                 },
-                detail: item.detail,
+                detail: item.detail.clone(),
             });
             continue;
         }
@@ -579,7 +608,7 @@ pub(crate) fn evaluate_due_schedules(
                     )?;
                 }
                 report.skipped += 1;
-                report.tasks.push(ScheduleTaskTickResult {
+                results_by_idx[idx] = Some(ScheduleTaskTickResult {
                     id: item.task.id.clone(),
                     op: item.task.op.clone(),
                     outcome: "skipped_catalog_unavailable".to_string(),
@@ -601,13 +630,13 @@ pub(crate) fn evaluate_due_schedules(
             now_ns,
             job,
         })?;
-        match outcome {
+        results_by_idx[idx] = Some(match outcome {
             ScheduleTriggerOutcome::Enqueued {
                 job_id,
                 coalesced_missed,
             } => {
                 report.enqueued += 1;
-                report.tasks.push(ScheduleTaskTickResult {
+                ScheduleTaskTickResult {
                     id: item.task.id.clone(),
                     op: item.task.op.clone(),
                     outcome: "enqueued".to_string(),
@@ -615,11 +644,11 @@ pub(crate) fn evaluate_due_schedules(
                     coalesced_missed,
                     next_due_at: None,
                     detail: None,
-                });
+                }
             }
             ScheduleTriggerOutcome::NotDue { next_due_at } => {
                 report.skipped += 1;
-                report.tasks.push(ScheduleTaskTickResult {
+                ScheduleTaskTickResult {
                     id: item.task.id.clone(),
                     op: item.task.op.clone(),
                     outcome: "not_due".to_string(),
@@ -627,11 +656,11 @@ pub(crate) fn evaluate_due_schedules(
                     coalesced_missed: 0,
                     next_due_at: Some(format_ns(next_due_at)),
                     detail: None,
-                });
+                }
             }
             ScheduleTriggerOutcome::SkippedActive { job_id } => {
                 report.skipped += 1;
-                report.tasks.push(ScheduleTaskTickResult {
+                ScheduleTaskTickResult {
                     id: item.task.id.clone(),
                     op: item.task.op.clone(),
                     outcome: "skipped_active".to_string(),
@@ -639,13 +668,13 @@ pub(crate) fn evaluate_due_schedules(
                     coalesced_missed: 0,
                     next_due_at: None,
                     detail: Some("previous scheduled job is still active".to_string()),
-                });
+                }
             }
             ScheduleTriggerOutcome::SkippedMaxFailures {
                 consecutive_failures,
             } => {
                 report.skipped += 1;
-                report.tasks.push(ScheduleTaskTickResult {
+                ScheduleTaskTickResult {
                     id: item.task.id.clone(),
                     op: item.task.op.clone(),
                     outcome: "skipped_max_failures".to_string(),
@@ -656,14 +685,14 @@ pub(crate) fn evaluate_due_schedules(
                         "halted after {consecutive_failures}/{} consecutive failures",
                         item.task.max_consecutive_failures
                     )),
-                });
+                }
             }
             ScheduleTriggerOutcome::SkippedQueueFull {
                 queued_count,
                 max_queued_jobs,
             } => {
                 report.skipped += 1;
-                report.tasks.push(ScheduleTaskTickResult {
+                ScheduleTaskTickResult {
                     id: item.task.id.clone(),
                     op: item.task.op.clone(),
                     outcome: "skipped_queue_full".to_string(),
@@ -671,10 +700,11 @@ pub(crate) fn evaluate_due_schedules(
                     coalesced_missed: 0,
                     next_due_at: None,
                     detail: Some(format!("queue full ({queued_count}/{max_queued_jobs})")),
-                });
+                }
             }
-        }
+        });
     }
+    report.tasks = results_by_idx.into_iter().flatten().collect();
     Ok(report)
 }
 
