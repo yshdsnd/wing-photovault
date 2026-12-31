@@ -1109,3 +1109,94 @@ fn verify_multi_storage_short_budget_advances_to_second_storage() {
         "repeated short-budget multi-storage verify runs must advance to hdd_archive"
     );
 }
+
+#[test]
+fn verify_multi_storage_short_budget_advances_past_modified_files() {
+    let vault = TestVault::new("verify-multi-storage-modified");
+    vault.write_file("ssd_hot", "a.jpg", b"hot-a-orig");
+    vault.write_file("ssd_hot", "b.jpg", b"hot-b-orig");
+    vault.write_file("hdd_archive", "a.jpg", b"arc-a-orig");
+    vault.write_file("hdd_archive", "b.jpg", b"arc-b-orig");
+    vault.run_ok(&["scan", "ssd_hot"]);
+    vault.run_ok(&["scan", "hdd_archive"]);
+
+    // Snapshot last_verified_at before verify (scan initializes it on ingest).
+    let read_last_verified = || -> std::collections::BTreeMap<(String, String), Option<i64>> {
+        let conn = rusqlite::Connection::open_with_flags(
+            &vault.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT sc.id, f.rel_path, f.last_verified_at
+                 FROM files f
+                 JOIN storage_config sc ON sc.storage_key = f.storage_key",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get(2)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let before_verified = read_last_verified();
+
+    // Modify both files on ssd_hot externally with different sizes/contents.
+    vault.write_file("ssd_hot", "a.jpg", b"hot-a-modified-longer-content");
+    vault.write_file("ssd_hot", "b.jpg", b"hot-b-mod");
+
+    let mut modified_paths = std::collections::BTreeSet::new();
+    let mut hdd_ok_count = 0u64;
+    for _ in 0..5 {
+        let rep = vault.run_json(&[
+            "verify",
+            "--cooldown-every",
+            "1",
+            "--cooldown-secs",
+            "30",
+            "--max-duration",
+            "5s",
+        ]);
+        for s in rep.as_array().unwrap() {
+            if s["storage_id"] == "ssd_hot" {
+                for anom in s["anomalies"].as_array().unwrap() {
+                    if anom["kind"] == "modified" {
+                        modified_paths.insert(anom["rel_path"].as_str().unwrap().to_string());
+                    }
+                }
+            } else if s["storage_id"] == "hdd_archive" {
+                hdd_ok_count += s["ok"].as_u64().unwrap_or(0);
+            }
+        }
+    }
+
+    assert!(
+        modified_paths.contains("a.jpg") && modified_paths.contains("b.jpg"),
+        "expected both modified ssd_hot files to be attempted, got {modified_paths:?}"
+    );
+    assert!(
+        hdd_ok_count >= 2,
+        "expected both hdd_archive files to be verified despite modified ssd_hot files, got hdd_ok_count={hdd_ok_count}"
+    );
+
+    // Ensure last_verified_at stays unchanged for modified files and advances for verified hdd_archive files.
+    let after_verified = read_last_verified();
+    for (key, before_ts) in before_verified {
+        let after_ts = after_verified.get(&key).copied().flatten();
+        if key.0 == "ssd_hot" {
+            assert_eq!(
+                after_ts, before_ts,
+                "modified file {}/{} must keep last_verified_at unchanged",
+                key.0, key.1
+            );
+        } else if key.0 == "hdd_archive" {
+            assert!(
+                after_ts > before_ts,
+                "healthy file {}/{} should have updated last_verified_at (before={before_ts:?}, after={after_ts:?})",
+                key.0, key.1
+            );
+        }
+    }
+}

@@ -261,27 +261,45 @@ impl Database {
         older_than_iso: Option<&str>,
     ) -> DbResult<StorageVerifyStaleness> {
         let mut sql = String::from(
-            "SELECT COALESCE(SUM(CASE WHEN f.last_verified_at IS NULL THEN 1 ELSE 0 END), 0),
-                    MIN(f.last_verified_at)
-             FROM files f
-             JOIN storage_config sc ON sc.storage_key = f.storage_key
-             WHERE sc.id = ?
-               AND f.presence = 'present'
-               AND f.content_id IS NOT NULL",
+            "WITH verify_attempts AS (
+                 SELECT file_id, MAX(created_at) AS last_failed_at
+                 FROM journal_history
+                 WHERE op_type = 'verify' AND file_id IS NOT NULL
+                 GROUP BY file_id
+             ),
+             eligible AS (
+                 SELECT CASE
+                            WHEN f.last_verified_at IS NULL THEN va.last_failed_at
+                            WHEN va.last_failed_at IS NULL THEN f.last_verified_at
+                            WHEN f.last_verified_at >= va.last_failed_at THEN f.last_verified_at
+                            ELSE va.last_failed_at
+                        END AS effective_attempt_at
+                 FROM files f
+                 JOIN storage_config sc ON sc.storage_key = f.storage_key
+                 LEFT JOIN verify_attempts va ON va.file_id = f.id
+                 WHERE sc.id = ?
+                   AND f.presence = 'present'
+                   AND f.content_id IS NOT NULL",
         );
         let mut binds: Vec<rusqlite::types::Value> = vec![storage_id.to_string().into()];
         if let Some(cutoff) = older_than_iso {
             sql.push_str(" AND (f.last_verified_at IS NULL OR f.last_verified_at < ?)");
             binds.push(crate::repo::parse_rfc3339_utc_input(cutoff)?.into());
         }
-        let (unverified_count, oldest_verified_at_ns): (i64, Option<i64>) =
+        sql.push_str(
+            " )
+             SELECT COALESCE(SUM(CASE WHEN effective_attempt_at IS NULL THEN 1 ELSE 0 END), 0),
+                    MIN(effective_attempt_at)
+             FROM eligible",
+        );
+        let (unattempted_count, oldest_attempt_at_ns): (i64, Option<i64>) =
             self.conn
                 .query_row(&sql, rusqlite::params_from_iter(binds), |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?;
         Ok(StorageVerifyStaleness {
-            unverified_count: unverified_count.max(0) as u64,
-            oldest_verified_at_ns,
+            unattempted_count: unattempted_count.max(0) as u64,
+            oldest_attempt_at_ns,
         })
     }
 
@@ -293,10 +311,23 @@ impl Database {
         limit: Option<usize>,
     ) -> DbResult<Vec<VerifyCandidateRow>> {
         let mut sql = String::from(
-            "SELECT f.id, f.asset_id, f.content_id, (SELECT id FROM storage_config WHERE storage_key=f.storage_key), f.rel_path,
-                    f.byte_size, f.mtime_ns, c.hash_algo, c.hash_hex, f.last_verified_at
+            "WITH verify_attempts AS (
+                 SELECT file_id, MAX(created_at) AS last_failed_at
+                 FROM journal_history
+                 WHERE op_type = 'verify' AND file_id IS NOT NULL
+                 GROUP BY file_id
+             )
+             SELECT f.id, f.asset_id, f.content_id, (SELECT id FROM storage_config WHERE storage_key=f.storage_key), f.rel_path,
+                    f.byte_size, f.mtime_ns, c.hash_algo, c.hash_hex, f.last_verified_at,
+                    CASE
+                        WHEN f.last_verified_at IS NULL THEN va.last_failed_at
+                        WHEN va.last_failed_at IS NULL THEN f.last_verified_at
+                        WHEN f.last_verified_at >= va.last_failed_at THEN f.last_verified_at
+                        ELSE va.last_failed_at
+                    END AS effective_attempt_at
              FROM files f
              JOIN contents c ON c.id = f.content_id
+             LEFT JOIN verify_attempts va ON va.file_id = f.id
              WHERE (SELECT id FROM storage_config WHERE storage_key=f.storage_key) = ?
                AND f.presence = 'present'
                AND f.content_id IS NOT NULL",
@@ -319,8 +350,8 @@ impl Database {
             binds.push(crate::repo::parse_rfc3339_utc_input(cutoff)?.into());
         }
         sql.push_str(
-            " ORDER BY CASE WHEN f.last_verified_at IS NULL THEN 0 ELSE 1 END,
-                       f.last_verified_at ASC, f.id ASC",
+            " ORDER BY CASE WHEN effective_attempt_at IS NULL THEN 0 ELSE 1 END,
+                       effective_attempt_at ASC, f.id ASC",
         );
         if let Some(lim) = limit {
             if lim > 0 {
@@ -347,6 +378,7 @@ impl Database {
                 hash_algo,
                 expected_hash: r.get(8)?,
                 last_verified_at: r.get::<_, Option<i64>>(9)?.map(format_utc_ns),
+                last_attempted_at: r.get::<_, Option<i64>>(10)?.map(format_utc_ns),
             })
         })?;
         let mut out = Vec::new();

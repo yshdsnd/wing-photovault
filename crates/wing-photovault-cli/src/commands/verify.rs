@@ -195,23 +195,23 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         opts.max_duration.is_some() && opts.storage_filter.is_none() && targets.len() > 1;
     let mut staleness_by_storage: HashMap<String, wing_photovault_db::StorageVerifyStaleness> =
         HashMap::new();
-    let mut run_unverified_pass = false;
+    let mut run_unattempted_pass = false;
     if multi_storage_budgeted {
         let mut indexed: Vec<(usize, &StorageConfig, wing_photovault_db::StorageVerifyStaleness)> =
             Vec::with_capacity(targets.len());
         for (idx, storage) in targets.into_iter().enumerate() {
             let staleness =
                 db.select_storage_verify_staleness(&storage.id, cutoff_iso.as_deref())?;
-            if storage.root.is_dir() && staleness.unverified_count > 0 {
-                run_unverified_pass = true;
+            if storage.root.is_dir() && staleness.unattempted_count > 0 {
+                run_unattempted_pass = true;
             }
             staleness_by_storage.insert(storage.id.clone(), staleness);
             indexed.push((idx, storage, staleness));
         }
         indexed.sort_by_key(|(idx, _, s)| {
             (
-                s.unverified_count == 0,
-                s.oldest_verified_at_ns.unwrap_or(i64::MAX),
+                s.unattempted_count == 0,
+                s.oldest_attempt_at_ns.unwrap_or(i64::MAX),
                 *idx,
             )
         });
@@ -231,21 +231,21 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         .unwrap_or(op_group_id);
     let mut stopped_by_control: Option<ControlRequest> = None;
 
-    let passes: &[bool] = if run_unverified_pass {
+    let passes: &[bool] = if run_unattempted_pass {
         &[true, false]
     } else {
         &[false]
     };
 
-    'passes: for &unverified_only in passes {
+    'passes: for &unattempted_only in passes {
         for &storage in &targets {
             if offline_storages.contains(&storage.id) {
                 continue;
             }
-            if unverified_only
+            if unattempted_only
                 && staleness_by_storage
                     .get(&storage.id)
-                    .is_some_and(|s| s.unverified_count == 0)
+                    .is_some_and(|s| s.unattempted_count == 0)
             {
                 continue;
             }
@@ -383,12 +383,12 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                 cutoff_iso.as_deref(),
                 remaining_limit,
             )?;
-            if unverified_only {
-                candidates.retain(|c| c.last_verified_at.is_none());
+            if unattempted_only {
+                candidates.retain(|c| c.last_attempted_at.is_none());
             } else if !checked_in_pass1.is_empty() {
                 candidates.retain(|c| !checked_in_pass1.contains(&c.file_id));
             }
-            if multi_storage_budgeted && !unverified_only && candidates.is_empty() {
+            if multi_storage_budgeted && !unattempted_only && candidates.is_empty() {
                 // Avoid creating a spurious empty report on pass 2 if pass 1 already covered it.
                 if report_index_by_storage.contains_key(&storage.id) {
                     continue;
@@ -568,7 +568,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                         file_id,
                         bytes_read,
                     } => {
-                        if unverified_only {
+                        if unattempted_only {
                             checked_in_pass1.insert(file_id);
                         }
                         ok_count += 1;
@@ -583,7 +583,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                             message,
                             bytes_read,
                         } = *anom;
-                        if unverified_only {
+                        if unattempted_only {
                             checked_in_pass1.insert(cand.file_id);
                         }
                         bytes_read_total += bytes_read;
