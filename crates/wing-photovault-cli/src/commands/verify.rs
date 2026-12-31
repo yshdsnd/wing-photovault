@@ -1,5 +1,6 @@
 use crate::cli::*;
 use crate::common::*;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::thread;
@@ -87,6 +88,14 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
     let cutoff_iso = opts.older_than_days.map(|days| {
         (chrono::Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339()
     });
+    let deadline = opts
+        .max_duration
+        .map(|d| {
+            Instant::now().checked_add(d).ok_or_else(|| {
+                anyhow::anyhow!("invalid --max-duration: duration overflows system clock")
+            })
+        })
+        .transpose()?;
     let op_group_id = format!("verify-{}", chrono::Utc::now().timestamp_millis());
 
     let (mut job_session, mut db): (Option<JobSession>, _) = if !opts.dry_run {
@@ -177,12 +186,44 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         }
     }
 
-    let deadline = opts.max_duration.map(|d| Instant::now() + d);
     let mut last_power_check = Instant::now();
     let mut stopped_by_power: Option<(&'static str, String)> = None;
     let mut budget_exhausted = false;
 
+    let mut targets = targets;
+    let multi_storage_budgeted =
+        opts.max_duration.is_some() && opts.storage_filter.is_none() && targets.len() > 1;
+    let mut staleness_by_storage: HashMap<String, wing_photovault_db::StorageVerifyStaleness> =
+        HashMap::new();
+    let mut run_unverified_pass = false;
+    if multi_storage_budgeted {
+        let mut indexed: Vec<(usize, &StorageConfig, wing_photovault_db::StorageVerifyStaleness)> =
+            Vec::with_capacity(targets.len());
+        for (idx, storage) in targets.into_iter().enumerate() {
+            let staleness =
+                db.select_storage_verify_staleness(&storage.id, cutoff_iso.as_deref())?;
+            if storage.root.is_dir() && staleness.unverified_count > 0 {
+                run_unverified_pass = true;
+            }
+            staleness_by_storage.insert(storage.id.clone(), staleness);
+            indexed.push((idx, storage, staleness));
+        }
+        indexed.sort_by_key(|(idx, _, s)| {
+            (
+                s.unverified_count == 0,
+                s.oldest_verified_at_ns.unwrap_or(i64::MAX),
+                *idx,
+            )
+        });
+        targets = indexed.into_iter().map(|(_, s, _)| s).collect();
+    }
+
     let mut reports: Vec<VerifyStorageReport> = Vec::new();
+    let mut report_index_by_storage: HashMap<String, usize> = HashMap::new();
+    let mut offline_storages: HashSet<String> = HashSet::new();
+    let mut checked_in_pass1: HashSet<i64> = HashSet::new();
+    let mut checked_count_by_storage: HashMap<String, usize> = HashMap::new();
+
     let op_group_id = job_session
         .as_ref()
         .and_then(|s| s.op_group_id())
@@ -190,127 +231,171 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         .unwrap_or(op_group_id);
     let mut stopped_by_control: Option<ControlRequest> = None;
 
-    for storage in targets {
-        let _storage_lock = if let Some(session) = job_session.as_mut() {
-            let ctrl = session.poll_control_now();
-            if ctrl != ControlRequest::None {
-                stopped_by_control = Some(ctrl);
-                break;
+    let passes: &[bool] = if run_unverified_pass {
+        &[true, false]
+    } else {
+        &[false]
+    };
+
+    'passes: for &unverified_only in passes {
+        for &storage in &targets {
+            if offline_storages.contains(&storage.id) {
+                continue;
             }
-            if opts.storage_filter.is_none() {
-                match session.acquire_storage_lock(&storage.id, LockMode::Shared) {
-                    Ok(g) => Some(g),
-                    Err(err) => {
-                        let msg = err.to_string();
-                        drop(db);
-                        if let Some(s) = job_session.take() {
-                            s.finish_blocked(Some(&msg), Some("LOCK_BUSY"));
+            if unverified_only
+                && staleness_by_storage
+                    .get(&storage.id)
+                    .is_some_and(|s| s.unverified_count == 0)
+            {
+                continue;
+            }
+            let remaining_limit = opts.limit.map(|lim| {
+                lim.saturating_sub(checked_count_by_storage.get(&storage.id).copied().unwrap_or(0))
+            });
+            if remaining_limit == Some(0) {
+                continue;
+            }
+
+            let _storage_lock = if let Some(session) = job_session.as_mut() {
+                let ctrl = session.poll_control_now();
+                if ctrl != ControlRequest::None {
+                    stopped_by_control = Some(ctrl);
+                    break 'passes;
+                }
+                if opts.storage_filter.is_none() {
+                    match session.acquire_storage_lock(&storage.id, LockMode::Shared) {
+                        Ok(g) => Some(g),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            drop(db);
+                            if let Some(s) = job_session.take() {
+                                s.finish_blocked(Some(&msg), Some("LOCK_BUSY"));
+                            }
+                            return Err(err);
                         }
-                        return Err(err);
                     }
+                } else {
+                    None
                 }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
-        let started = Instant::now();
-        // Offline != Missing invariant: never mark files missing if storage root is unreachable.
-        if !storage.root.is_dir() {
+            let started = Instant::now();
+            // Offline != Missing invariant: never mark files missing if storage root is unreachable.
+            if !storage.root.is_dir() {
+                if !opts.dry_run {
+                    db.upsert_storage(storage, &cfg.host.id, StorageStatus::Offline)?;
+                }
+                warn!(storage_id = %storage.id, root = %storage.root.display(), "storage offline; skipping verify");
+                offline_storages.insert(storage.id.clone());
+                let idx = reports.len();
+                reports.push(VerifyStorageReport {
+                    storage_id: storage.id.clone(),
+                    skipped_offline: true,
+                    dry_run: opts.dry_run,
+                    checked: 0,
+                    ok: 0,
+                    corrupted: 0,
+                    modified: 0,
+                    missing: 0,
+                    io_errors: 0,
+                    bytes_read: 0,
+                    elapsed_ms: started.elapsed().as_millis(),
+                    truncated_by_budget: false,
+                    anomalies: Vec::new(),
+                });
+                report_index_by_storage.insert(storage.id.clone(), idx);
+                continue;
+            }
+
+            let expected_vid = resolve_expected_volume_id(&db, storage);
+            match verify_volume_identity(&storage.root, expected_vid.as_deref()) {
+                VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
+                VolumeCheck::MissingMarker { expected } => {
+                    if !opts.dry_run {
+                        db.upsert_storage(storage, &cfg.host.id, StorageStatus::Offline)?;
+                    }
+                    warn!(
+                        storage_id = %storage.id,
+                        expected_volume_id = %expected,
+                        "volume_id marker missing (Fail Closed); skipping verify"
+                    );
+                    offline_storages.insert(storage.id.clone());
+                    let idx = reports.len();
+                    reports.push(VerifyStorageReport {
+                        storage_id: storage.id.clone(),
+                        skipped_offline: true,
+                        dry_run: opts.dry_run,
+                        checked: 0,
+                        ok: 0,
+                        corrupted: 0,
+                        modified: 0,
+                        missing: 0,
+                        io_errors: 0,
+                        bytes_read: 0,
+                        elapsed_ms: started.elapsed().as_millis(),
+                        truncated_by_budget: false,
+                        anomalies: Vec::new(),
+                    });
+                    report_index_by_storage.insert(storage.id.clone(), idx);
+                    continue;
+                }
+                VolumeCheck::Mismatch { expected, found } => {
+                    if !opts.dry_run {
+                        db.upsert_storage(storage, &cfg.host.id, StorageStatus::Offline)?;
+                    }
+                    warn!(
+                        storage_id = %storage.id,
+                        expected_volume_id = %expected,
+                        found_volume_id = %found,
+                        "wrong removable volume mounted (Fail Closed); skipping verify"
+                    );
+                    offline_storages.insert(storage.id.clone());
+                    let idx = reports.len();
+                    reports.push(VerifyStorageReport {
+                        storage_id: storage.id.clone(),
+                        skipped_offline: true,
+                        dry_run: opts.dry_run,
+                        checked: 0,
+                        ok: 0,
+                        corrupted: 0,
+                        modified: 0,
+                        missing: 0,
+                        io_errors: 0,
+                        bytes_read: 0,
+                        elapsed_ms: started.elapsed().as_millis(),
+                        truncated_by_budget: false,
+                        anomalies: Vec::new(),
+                    });
+                    report_index_by_storage.insert(storage.id.clone(), idx);
+                    continue;
+                }
+            }
+
             if !opts.dry_run {
-                db.upsert_storage(storage, &cfg.host.id, StorageStatus::Offline)?;
+                db.upsert_storage(storage, &cfg.host.id, StorageStatus::Online)?;
             }
-            warn!(storage_id = %storage.id, root = %storage.root.display(), "storage offline; skipping verify");
-            reports.push(VerifyStorageReport {
-                storage_id: storage.id.clone(),
-                skipped_offline: true,
-                dry_run: opts.dry_run,
-                checked: 0,
-                ok: 0,
-                corrupted: 0,
-                modified: 0,
-                missing: 0,
-                io_errors: 0,
-                bytes_read: 0,
-                elapsed_ms: started.elapsed().as_millis(),
-                truncated_by_budget: false,
-                anomalies: Vec::new(),
-            });
-            continue;
-        }
 
-        let expected_vid = resolve_expected_volume_id(&db, storage);
-        match verify_volume_identity(&storage.root, expected_vid.as_deref()) {
-            VolumeCheck::Matched(_) | VolumeCheck::Unconstrained { .. } => {}
-            VolumeCheck::MissingMarker { expected } => {
-                if !opts.dry_run {
-                    db.upsert_storage(storage, &cfg.host.id, StorageStatus::Offline)?;
+            let mut candidates = db.select_verify_candidates_with_path(
+                &storage.id,
+                opts.path_prefix,
+                cutoff_iso.as_deref(),
+                remaining_limit,
+            )?;
+            if unverified_only {
+                candidates.retain(|c| c.last_verified_at.is_none());
+            } else if !checked_in_pass1.is_empty() {
+                candidates.retain(|c| !checked_in_pass1.contains(&c.file_id));
+            }
+            if multi_storage_budgeted && !unverified_only && candidates.is_empty() {
+                // Avoid creating a spurious empty report on pass 2 if pass 1 already covered it.
+                if report_index_by_storage.contains_key(&storage.id) {
+                    continue;
                 }
-                warn!(
-                    storage_id = %storage.id,
-                    expected_volume_id = %expected,
-                    "volume_id marker missing (Fail Closed); skipping verify"
-                );
-                reports.push(VerifyStorageReport {
-                    storage_id: storage.id.clone(),
-                    skipped_offline: true,
-                    dry_run: opts.dry_run,
-                    checked: 0,
-                    ok: 0,
-                    corrupted: 0,
-                    modified: 0,
-                    missing: 0,
-                    io_errors: 0,
-                    bytes_read: 0,
-                    elapsed_ms: started.elapsed().as_millis(),
-                    truncated_by_budget: false,
-                    anomalies: Vec::new(),
-                });
-                continue;
             }
-            VolumeCheck::Mismatch { expected, found } => {
-                if !opts.dry_run {
-                    db.upsert_storage(storage, &cfg.host.id, StorageStatus::Offline)?;
-                }
-                warn!(
-                    storage_id = %storage.id,
-                    expected_volume_id = %expected,
-                    found_volume_id = %found,
-                    "wrong removable volume mounted (Fail Closed); skipping verify"
-                );
-                reports.push(VerifyStorageReport {
-                    storage_id: storage.id.clone(),
-                    skipped_offline: true,
-                    dry_run: opts.dry_run,
-                    checked: 0,
-                    ok: 0,
-                    corrupted: 0,
-                    modified: 0,
-                    missing: 0,
-                    io_errors: 0,
-                    bytes_read: 0,
-                    elapsed_ms: started.elapsed().as_millis(),
-                    truncated_by_budget: false,
-                    anomalies: Vec::new(),
-                });
-                continue;
-            }
-        }
-
-        if !opts.dry_run {
-            db.upsert_storage(storage, &cfg.host.id, StorageStatus::Online)?;
-        }
-
-        let candidates = db.select_verify_candidates_with_path(
-            &storage.id,
-            opts.path_prefix,
-            cutoff_iso.as_deref(),
-            opts.limit,
-        )?;
-        let total = candidates.len() as u64;
-        let workers = cfg.performance.workers_for_storage(storage).max(1);
+            let total = candidates.len() as u64;
+            let workers = cfg.performance.workers_for_storage(storage).max(1);
 
         let pb = if opts.quiet || total == 0 {
             ProgressBar::hidden()
@@ -427,16 +512,15 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         let mut bytes_read_total = 0u64;
         let mut anomalies: Vec<VerifyAnomalyRow> = Vec::new();
 
-        let chunk_size = if opts.cooldown_every > 0 && opts.cooldown_secs > 0 {
+        let cooldown_enabled = opts.cooldown_every > 0 && opts.cooldown_secs > 0;
+        let base_chunk_size = if opts.max_duration.is_some() {
+            64
+        } else if cooldown_enabled {
             opts.cooldown_every
         } else {
             cfg.performance.db_batch_size.max(256)
         };
-        let chunk_size = if opts.max_duration.is_some() {
-            chunk_size.min(64)
-        } else {
-            chunk_size
-        };
+        let mut processed_since_cooldown: usize = 0;
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
@@ -460,10 +544,20 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                     break;
                 }
             }
-            let chunk: Vec<_> = cand_iter.by_ref().take(chunk_size).collect();
+            let take_n = if cooldown_enabled {
+                let remaining_until_cooldown = opts
+                    .cooldown_every
+                    .saturating_sub(processed_since_cooldown)
+                    .max(1);
+                base_chunk_size.min(remaining_until_cooldown)
+            } else {
+                base_chunk_size
+            };
+            let chunk: Vec<_> = cand_iter.by_ref().take(take_n).collect();
             if chunk.is_empty() {
                 break;
             }
+            let chunk_len = chunk.len();
             let results: Vec<CheckResult> =
                 pool.install(|| chunk.into_par_iter().map(check_one).collect());
 
@@ -474,6 +568,9 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                         file_id,
                         bytes_read,
                     } => {
+                        if unverified_only {
+                            checked_in_pass1.insert(file_id);
+                        }
                         ok_count += 1;
                         bytes_read_total += bytes_read;
                         ok_ids.push(file_id);
@@ -486,6 +583,9 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                             message,
                             bytes_read,
                         } = *anom;
+                        if unverified_only {
+                            checked_in_pass1.insert(cand.file_id);
+                        }
                         bytes_read_total += bytes_read;
                         match kind {
                             "corrupted" => {
@@ -584,20 +684,24 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                 }
             }
 
-            if opts.cooldown_every > 0 && opts.cooldown_secs > 0 && cand_iter.len() > 0 {
-                if let Some(dl) = deadline {
-                    let now = Instant::now();
-                    if now >= dl
-                        || dl.saturating_duration_since(now)
-                            <= Duration::from_secs(opts.cooldown_secs)
-                    {
-                        storage_truncated_by_budget = true;
-                        budget_exhausted = true;
-                        break;
+            processed_since_cooldown += chunk_len;
+            if cooldown_enabled && processed_since_cooldown >= opts.cooldown_every {
+                processed_since_cooldown = 0;
+                if cand_iter.len() > 0 {
+                    if let Some(dl) = deadline {
+                        let now = Instant::now();
+                        if now >= dl
+                            || dl.saturating_duration_since(now)
+                                <= Duration::from_secs(opts.cooldown_secs)
+                        {
+                            storage_truncated_by_budget = true;
+                            budget_exhausted = true;
+                            break;
+                        }
                     }
+                    pb.set_message(format!("cooling down {}s", opts.cooldown_secs));
+                    thread::sleep(Duration::from_secs(opts.cooldown_secs));
                 }
-                pb.set_message(format!("cooling down {}s", opts.cooldown_secs));
-                thread::sleep(Duration::from_secs(opts.cooldown_secs));
             }
         }
 
@@ -605,24 +709,42 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
 
         let checked_total =
             ok_count + corrupted_count + modified_count + missing_count + io_error_count;
-        reports.push(VerifyStorageReport {
-            storage_id: storage.id.clone(),
-            skipped_offline: false,
-            dry_run: opts.dry_run,
-            checked: checked_total,
-            ok: ok_count,
-            corrupted: corrupted_count,
-            modified: modified_count,
-            missing: missing_count,
-            io_errors: io_error_count,
-            bytes_read: bytes_read_total,
-            elapsed_ms: started.elapsed().as_millis(),
-            truncated_by_budget: storage_truncated_by_budget,
-            anomalies,
-        });
+        *checked_count_by_storage.entry(storage.id.clone()).or_default() += checked_total as usize;
+        if let Some(&idx) = report_index_by_storage.get(&storage.id) {
+            let existing = &mut reports[idx];
+            existing.checked += checked_total;
+            existing.ok += ok_count;
+            existing.corrupted += corrupted_count;
+            existing.modified += modified_count;
+            existing.missing += missing_count;
+            existing.io_errors += io_error_count;
+            existing.bytes_read += bytes_read_total;
+            existing.elapsed_ms += started.elapsed().as_millis();
+            existing.truncated_by_budget |= storage_truncated_by_budget;
+            existing.anomalies.extend(anomalies);
+        } else {
+            let idx = reports.len();
+            reports.push(VerifyStorageReport {
+                storage_id: storage.id.clone(),
+                skipped_offline: false,
+                dry_run: opts.dry_run,
+                checked: checked_total,
+                ok: ok_count,
+                corrupted: corrupted_count,
+                modified: modified_count,
+                missing: missing_count,
+                io_errors: io_error_count,
+                bytes_read: bytes_read_total,
+                elapsed_ms: started.elapsed().as_millis(),
+                truncated_by_budget: storage_truncated_by_budget,
+                anomalies,
+            });
+            report_index_by_storage.insert(storage.id.clone(), idx);
+        }
 
         if stopped_by_control.is_some() || stopped_by_power.is_some() || budget_exhausted {
-            break;
+            break 'passes;
+        }
         }
     }
 

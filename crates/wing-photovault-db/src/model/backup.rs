@@ -22,6 +22,12 @@ pub struct SyncBackupCandidateRow {
     pub partial_hash: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StorageVerifyStaleness {
+    pub unverified_count: u64,
+    pub oldest_verified_at_ns: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifyCandidateRow {
     pub file_id: i64,

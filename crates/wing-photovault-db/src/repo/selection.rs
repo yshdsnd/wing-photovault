@@ -255,6 +255,36 @@ impl Database {
         Ok(out)
     }
 
+    pub fn select_storage_verify_staleness(
+        &self,
+        storage_id: &str,
+        older_than_iso: Option<&str>,
+    ) -> DbResult<StorageVerifyStaleness> {
+        let mut sql = String::from(
+            "SELECT COALESCE(SUM(CASE WHEN f.last_verified_at IS NULL THEN 1 ELSE 0 END), 0),
+                    MIN(f.last_verified_at)
+             FROM files f
+             JOIN storage_config sc ON sc.storage_key = f.storage_key
+             WHERE sc.id = ?
+               AND f.presence = 'present'
+               AND f.content_id IS NOT NULL",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = vec![storage_id.to_string().into()];
+        if let Some(cutoff) = older_than_iso {
+            sql.push_str(" AND (f.last_verified_at IS NULL OR f.last_verified_at < ?)");
+            binds.push(crate::repo::parse_rfc3339_utc_input(cutoff)?.into());
+        }
+        let (unverified_count, oldest_verified_at_ns): (i64, Option<i64>) =
+            self.conn
+                .query_row(&sql, rusqlite::params_from_iter(binds), |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+        Ok(StorageVerifyStaleness {
+            unverified_count: unverified_count.max(0) as u64,
+            oldest_verified_at_ns,
+        })
+    }
+
     pub fn select_verify_candidates_with_path(
         &self,
         storage_id: &str,

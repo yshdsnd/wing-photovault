@@ -25,6 +25,8 @@ fn parse_duration_spec_accepts_valid_and_rejects_invalid() {
     assert!(parse_duration_spec("m").is_err());
     assert!(parse_duration_spec("1h30").is_err());
     assert!(parse_duration_spec("999999999999999999999h").is_err());
+    assert!(parse_duration_spec("18446744073709551615").is_err());
+    assert!(parse_duration_spec("18446744073709551615s").is_err());
 }
 
 #[test]
@@ -43,7 +45,18 @@ fn evaluate_ac_power_gate_enforces_fail_closed() {
 #[test]
 fn platform_power_parsers_cover_all_os_formats() {
     // Windows WMI BatteryStatus
-    assert_eq!(parse_windows_battery_statuses(""), PowerSourceState::AcOnline);
+    assert_eq!(
+        parse_windows_battery_statuses("NO_BATTERY\r\n"),
+        PowerSourceState::AcOnline
+    );
+    assert!(matches!(
+        parse_windows_battery_statuses(""),
+        PowerSourceState::Unknown(_)
+    ));
+    assert!(matches!(
+        parse_windows_battery_statuses("   \r\n"),
+        PowerSourceState::Unknown(_)
+    ));
     assert_eq!(
         parse_windows_battery_statuses("2\r\n"),
         PowerSourceState::AcOnline
@@ -96,6 +109,47 @@ fn platform_power_parsers_cover_all_os_formats() {
     std::fs::write(ac.join("online"), "1\n").unwrap();
     assert_eq!(
         parse_linux_power_supply_dir(dir.path()),
+        PowerSourceState::AcOnline
+    );
+
+    // Linux Fail-Closed when battery/type read fails or mains reports offline without online source
+    let dir_err_with_offline = tempdir().unwrap();
+    let ac2 = dir_err_with_offline.path().join("AC");
+    std::fs::create_dir_all(&ac2).unwrap();
+    std::fs::write(ac2.join("type"), "Mains\n").unwrap();
+    std::fs::write(ac2.join("online"), "0\n").unwrap();
+    let bat_unreadable = dir_err_with_offline.path().join("BAT0");
+    std::fs::create_dir_all(&bat_unreadable).unwrap(); // missing `type`
+    assert!(matches!(
+        parse_linux_power_supply_dir(dir_err_with_offline.path()),
+        PowerSourceState::Unknown(_)
+    ));
+
+    let dir_unreadable_only = tempdir().unwrap();
+    std::fs::create_dir_all(dir_unreadable_only.path().join("BAT0")).unwrap();
+    assert!(matches!(
+        parse_linux_power_supply_dir(dir_unreadable_only.path()),
+        PowerSourceState::Unknown(_)
+    ));
+
+    let dir_offline_only = tempdir().unwrap();
+    let ac3 = dir_offline_only.path().join("AC");
+    std::fs::create_dir_all(&ac3).unwrap();
+    std::fs::write(ac3.join("type"), "Mains\n").unwrap();
+    std::fs::write(ac3.join("online"), "0\n").unwrap();
+    assert!(matches!(
+        parse_linux_power_supply_dir(dir_offline_only.path()),
+        PowerSourceState::Unknown(_)
+    ));
+
+    let dir_online_with_unreadable = tempdir().unwrap();
+    let ac4 = dir_online_with_unreadable.path().join("AC");
+    std::fs::create_dir_all(&ac4).unwrap();
+    std::fs::write(ac4.join("type"), "Mains\n").unwrap();
+    std::fs::write(ac4.join("online"), "1\n").unwrap();
+    std::fs::create_dir_all(dir_online_with_unreadable.path().join("BAT0")).unwrap();
+    assert_eq!(
+        parse_linux_power_supply_dir(dir_online_with_unreadable.path()),
         PowerSourceState::AcOnline
     );
 

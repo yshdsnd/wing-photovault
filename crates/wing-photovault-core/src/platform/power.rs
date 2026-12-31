@@ -13,10 +13,28 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+/// Maximum supported duration budget (1 year) to prevent `Instant::now() + d` overflow across
+/// all target platforms.
+const MAX_DURATION_SECS: u64 = 365 * 24 * 3600;
+
+fn finalize_duration(raw: &str, total_secs: u64) -> Result<Duration, String> {
+    if total_secs == 0 {
+        return Err("duration must be greater than zero".to_string());
+    }
+    let dur = Duration::from_secs(total_secs);
+    if total_secs > MAX_DURATION_SECS || std::time::Instant::now().checked_add(dur).is_none() {
+        return Err(format!(
+            "duration exceeds supported maximum or overflows system clock: '{raw}'"
+        ));
+    }
+    Ok(dur)
+}
+
 /// Parse a positive duration specification such as `"30s"`, `"15m"`, `"2h"`, `"1h30m"`,
 /// `"90m30s"`, or plain integer seconds `"120"`.
 ///
-/// Rejects empty strings, zero durations, negative values, unknown units, and `u64` overflow.
+/// Rejects empty strings, zero durations, negative values, unknown units, `u64` overflow, and
+/// durations exceeding the supported maximum or overflowing `Instant`.
 pub fn parse_duration_spec(raw: &str) -> Result<Duration, String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -31,10 +49,7 @@ pub fn parse_duration_spec(raw: &str) -> Result<Duration, String> {
         let secs = s
             .parse::<u64>()
             .map_err(|_| format!("duration overflows u64 seconds: '{raw}'"))?;
-        if secs == 0 {
-            return Err("duration must be greater than zero".to_string());
-        }
-        return Ok(Duration::from_secs(secs));
+        return finalize_duration(raw, secs);
     }
 
     let mut total_secs: u64 = 0;
@@ -78,10 +93,7 @@ pub fn parse_duration_spec(raw: &str) -> Result<Duration, String> {
             "missing unit suffix for trailing number '{digits}' in '{raw}' (supported: s, m, h)"
         ));
     }
-    if total_secs == 0 {
-        return Err("duration must be greater than zero".to_string());
-    }
-    Ok(Duration::from_secs(total_secs))
+    finalize_duration(raw, total_secs)
 }
 
 /// Detected host power source for `--ac-power-only` scheduling gates.
@@ -110,16 +122,20 @@ pub fn evaluate_ac_power_gate(state: &PowerSourceState) -> Result<(), (&'static 
     }
 }
 
-/// Parse comma-separated WMI `Win32_Battery.BatteryStatus` codes.
+/// Parse Windows WMI `Win32_Battery.BatteryStatus` query output.
 ///
-/// - Empty output (desktop/server with no battery) -> `AcOnline`.
+/// - Explicit `NO_BATTERY` sentinel (successful query returning 0 instances) -> `AcOnline`.
+/// - Empty output -> `Unknown` (Fail Closed; query failure must never pass as AC online).
 /// - `2` (AC/Other), `6`/`7`/`8`/`9` (Charging) -> `AcOnline`.
 /// - `1`, `3`, `4`, `5`, `11` (Discharging / battery states) -> `OnBattery`.
 #[cfg(any(windows, test))]
 pub fn parse_windows_battery_statuses(stdout: &str) -> PowerSourceState {
     let trimmed = stdout.trim();
-    if trimmed.is_empty() {
+    if trimmed.eq_ignore_ascii_case("NO_BATTERY") {
         return PowerSourceState::AcOnline;
+    }
+    if trimmed.is_empty() {
+        return PowerSourceState::Unknown("empty power query output".to_string());
     }
     let mut saw_battery = false;
     let mut saw_ac = false;
@@ -172,25 +188,71 @@ pub fn parse_linux_power_supply_dir(dir: &Path) -> PowerSourceState {
     let mut mains_online = false;
     let mut mains_offline = false;
     let mut battery_discharging = false;
-    for entry in entries.flatten() {
+    let mut had_read_error: Option<String> = None;
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                if had_read_error.is_none() {
+                    had_read_error = Some(format!(
+                        "failed to enumerate '{}': {err}",
+                        dir.display()
+                    ));
+                }
+                continue;
+            }
+        };
         let p = entry.path();
         let kind = match fs::read_to_string(p.join("type")) {
             Ok(k) => k.trim().to_string(),
-            Err(_) => continue,
+            Err(err) => {
+                if had_read_error.is_none() {
+                    had_read_error = Some(format!(
+                        "failed to read '{}': {err}",
+                        p.join("type").display()
+                    ));
+                }
+                continue;
+            }
         };
         if kind.eq_ignore_ascii_case("Mains") || kind.eq_ignore_ascii_case("AC") {
-            if let Ok(online) = fs::read_to_string(p.join("online")) {
-                match online.trim() {
+            match fs::read_to_string(p.join("online")) {
+                Ok(online) => match online.trim() {
                     "1" => mains_online = true,
                     "0" => mains_offline = true,
-                    _ => {}
+                    other => {
+                        if had_read_error.is_none() {
+                            had_read_error = Some(format!(
+                                "unexpected online value '{other}' in '{}'",
+                                p.join("online").display()
+                            ));
+                        }
+                    }
+                },
+                Err(err) => {
+                    if had_read_error.is_none() {
+                        had_read_error = Some(format!(
+                            "failed to read '{}': {err}",
+                            p.join("online").display()
+                        ));
+                    }
                 }
             }
         } else if kind.eq_ignore_ascii_case("Battery") {
             saw_battery = true;
-            if let Ok(status) = fs::read_to_string(p.join("status")) {
-                if status.trim().eq_ignore_ascii_case("Discharging") {
-                    battery_discharging = true;
+            match fs::read_to_string(p.join("status")) {
+                Ok(status) => {
+                    if status.trim().eq_ignore_ascii_case("Discharging") {
+                        battery_discharging = true;
+                    }
+                }
+                Err(err) => {
+                    if had_read_error.is_none() {
+                        had_read_error = Some(format!(
+                            "failed to read '{}': {err}",
+                            p.join("status").display()
+                        ));
+                    }
                 }
             }
         }
@@ -199,6 +261,12 @@ pub fn parse_linux_power_supply_dir(dir: &Path) -> PowerSourceState {
         PowerSourceState::AcOnline
     } else if saw_battery && (mains_offline || battery_discharging) {
         PowerSourceState::OnBattery
+    } else if mains_offline {
+        PowerSourceState::Unknown(
+            "mains power supply reported offline without online AC source".to_string(),
+        )
+    } else if let Some(err) = had_read_error {
+        PowerSourceState::Unknown(err)
     } else if !saw_battery {
         PowerSourceState::AcOnline
     } else {
@@ -225,7 +293,7 @@ pub fn detect_ac_power_state() -> PowerSourceState {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -ExpandProperty BatteryStatus) -join ','",
+                "try { $b = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction Stop); if ($b.Count -eq 0) { [Console]::Out.WriteLine('NO_BATTERY') } else { [Console]::Out.WriteLine(($b | ForEach-Object { $_.BatteryStatus }) -join ',') } } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }",
             ])
             .output();
         match out {

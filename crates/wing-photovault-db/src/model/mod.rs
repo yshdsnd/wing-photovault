@@ -10,7 +10,8 @@ mod journal;
 mod scan;
 mod stats;
 pub use backup::{
-    BackupCopyLocation, ConflictFileDetail, SyncBackupCandidateRow, VerifyCandidateRow,
+    BackupCopyLocation, ConflictFileDetail, StorageVerifyStaleness, SyncBackupCandidateRow,
+    VerifyCandidateRow,
 };
 pub use boxes::{
     QuarantineRecordInput, QuarantineRecordRow, RestoreCommitMode, TrashRecordInput,

@@ -1001,3 +1001,111 @@ fn scan_and_verify_max_duration_enforces_validation_and_skips_missing_marking() 
         "expected verify to stop mid-way within budget, got checked={checked}: {verify_json}"
     );
 }
+
+#[test]
+fn max_duration_u64_max_fails_cleanly_without_registering_jobs() {
+    let vault = TestVault::new("max-duration-overflow");
+    vault.write_file("ssd_hot", "2026/IMG_0001.JPG", b"overflow-check-1");
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+    let before_count = wing_photovault_db::JobsDatabase::open_or_create(&jobs_path)
+        .unwrap()
+        .list_jobs(&wing_photovault_db::JobFilter::default())
+        .unwrap()
+        .len();
+
+    let bad_scan = vault.run(&["scan", "ssd_hot", "--max-duration", "18446744073709551615"]);
+    assert!(!bad_scan.status.success());
+    let bad_verify = vault.run(&["verify", "ssd_hot", "--max-duration", "18446744073709551615"]);
+    assert!(!bad_verify.status.success());
+
+    let after_count = wing_photovault_db::JobsDatabase::open_or_create(&jobs_path)
+        .unwrap()
+        .list_jobs(&wing_photovault_db::JobFilter::default())
+        .unwrap()
+        .len();
+    assert_eq!(after_count, before_count, "invalid --max-duration must not register jobs");
+}
+
+#[test]
+fn verify_preserves_cooldown_interval_when_max_duration_is_set() {
+    let vault = TestVault::new("verify-cooldown-interval");
+    for i in 1..=80 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/IMG_{i:04}.JPG"),
+            format!("cooldown-check-{i}").as_bytes(),
+        );
+    }
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    // With cooldown-every=80 and cooldown-secs=30, verifying 80 files must NOT insert an early
+    // cooldown or truncate at chunk size 64.
+    let started = Instant::now();
+    let verify_json = vault.run_json(&[
+        "verify",
+        "ssd_hot",
+        "--cooldown-every",
+        "80",
+        "--cooldown-secs",
+        "30",
+        "--max-duration",
+        "10s",
+    ]);
+    let elapsed = started.elapsed();
+    assert_eq!(verify_json[0]["checked"], 80, "verify_json={verify_json}");
+    assert_eq!(
+        verify_json[0]["truncated_by_budget"], false,
+        "verify_json={verify_json}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "verify should not have slept for cooldown; elapsed={elapsed:?}"
+    );
+}
+
+#[test]
+fn verify_multi_storage_short_budget_advances_to_second_storage() {
+    let vault = TestVault::new("verify-multi-storage-budget");
+    for i in 1..=3 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/HOT_{i:02}.JPG"),
+            format!("hot-file-{i}").as_bytes(),
+        );
+        vault.write_file(
+            "hdd_archive",
+            &format!("2026/ARC_{i:02}.JPG"),
+            format!("arc-file-{i}").as_bytes(),
+        );
+    }
+    vault.run_ok(&["scan", "ssd_hot"]);
+    vault.run_ok(&["scan", "hdd_archive"]);
+
+    let mut saw_hdd_verified = false;
+    for _ in 0..8 {
+        let rep = vault.run_json(&[
+            "verify",
+            "--cooldown-every",
+            "1",
+            "--cooldown-secs",
+            "2",
+            "--max-duration",
+            "1s",
+        ]);
+        if rep
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["storage_id"] == "hdd_archive" && r["checked"].as_u64().unwrap_or(0) > 0)
+        {
+            saw_hdd_verified = true;
+            break;
+        }
+    }
+    assert!(
+        saw_hdd_verified,
+        "repeated short-budget multi-storage verify runs must advance to hdd_archive"
+    );
+}

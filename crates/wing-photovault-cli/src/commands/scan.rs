@@ -91,6 +91,14 @@ pub(crate) struct ScanOpts<'a> {
     pub(crate) format: OutputFormat,
 }
 
+pub(crate) fn should_run_reconcile_scan(
+    truncated_by_max_files: bool,
+    truncated_by_budget: bool,
+    deadline_reached: bool,
+) -> bool {
+    !truncated_by_max_files && !truncated_by_budget && !deadline_reached
+}
+
 pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
     let ScanOpts {
         storage_filter,
@@ -173,6 +181,14 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         })
         .to_string()
     });
+    let deadline = max_duration
+        .map(|d| {
+            Instant::now().checked_add(d).ok_or_else(|| {
+                anyhow::anyhow!("invalid --max-duration: duration overflows system clock")
+            })
+        })
+        .transpose()?;
+
     let (mut job_session, db) = JobSession::start(
         &cfg,
         JobSessionSpec {
@@ -198,7 +214,6 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         }
     }
 
-    let deadline = max_duration.map(|d| Instant::now() + d);
     let mut last_power_check = Instant::now();
     let mut stopped_by_power: Option<(&'static str, String)> = None;
     let mut budget_exhausted = false;
@@ -389,6 +404,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             let gate_ref = &gate;
             let discovered_ref = &discovered_counter;
             let truncated_ref = &truncated_by_max_files;
+            let budget_walker_ref = &truncated_by_budget;
             let walker_done_ref = &walker_done;
             let in_flight_ref = &in_flight;
             let pending_results_ref = &pending_results;
@@ -397,6 +413,10 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                 let mut queued_for_processing: usize = 0;
                 walk_storage_files(storage, allowed_exts_ref, cfg.scan.follow_symlinks, |ev| {
                     if !gate_ref.wait_if_paused() {
+                        return ControlFlow::Break(());
+                    }
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        budget_walker_ref.store(true, Ordering::Release);
                         return ControlFlow::Break(());
                     }
                     match ev {
@@ -723,6 +743,14 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         pipeline_result?;
         summary.files_scanned = discovered_counter.load(Ordering::Relaxed);
 
+        // Re-check control requests, AC power, and deadline after the pipeline drains so an
+        // empty/slow share walk or trailing DB flush never falls through into `reconcile_scan`.
+        if stopped_by_control.is_none() {
+            let ctrl = job_session.poll_control_now();
+            if ctrl != ControlRequest::None {
+                stopped_by_control = Some(ctrl);
+            }
+        }
         if let Some(ctrl) = stopped_by_control {
             // Safety invariant: never run reconcile_scan / mark unseen files missing on pause/cancel.
             summary.status = match ctrl {
@@ -735,6 +763,13 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             break;
         }
 
+        if stopped_by_power.is_none() && ac_power_only {
+            if let Err((code, msg)) = wing_photovault_core::platform::evaluate_ac_power_gate(
+                &wing_photovault_core::platform::detect_ac_power_state(),
+            ) {
+                stopped_by_power = Some((code, msg));
+            }
+        }
         if let Some((_, ref msg)) = stopped_by_power {
             // Safety invariant: never run reconcile_scan / mark unseen files missing on power pause.
             summary.status = "paused_power".into();
@@ -749,11 +784,19 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             summaries.push(summary);
             continue;
         }
+        let deadline_reached = deadline.is_some_and(|dl| Instant::now() >= dl);
+        if deadline_reached {
+            truncated_by_budget.store(true, Ordering::Release);
+        }
         let hit_budget = truncated_by_budget.load(Ordering::Acquire);
         if hit_budget {
             budget_exhausted = true;
         }
-        if !truncated_by_max_files.load(Ordering::Acquire) && !hit_budget {
+        if should_run_reconcile_scan(
+            truncated_by_max_files.load(Ordering::Acquire),
+            hit_budget,
+            deadline_reached,
+        ) {
             use wing_photovault_db::{IdentityRequirement, StoragePolicy};
             anyhow::ensure!(std::fs::read(config_path)? == config_bytes, "configuration changed during scan");
             let live = db.verify_live_for_operation(
@@ -884,3 +927,6 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         anyhow::bail!("incomplete scan");
     }
 }
+
+#[cfg(test)]
+mod tests;
