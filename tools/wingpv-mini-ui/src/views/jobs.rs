@@ -131,6 +131,11 @@ pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mu
                 if ui.button("今すぐ更新").clicked() {
                     app.jobs_monitor.request_refresh();
                 }
+                ui.add_enabled_ui(!snap.recovery_in_progress, |ui| {
+                    if ui.button("中断チェック (Dry-run)").clicked() {
+                        app.jobs_monitor.resume_interrupted(true, ctx.clone());
+                    }
+                });
                 if daemon_connected {
                     if ui.button("常駐マネージャー停止").clicked() {
                         app.jobs_monitor.stop_daemon(ctx.clone());
@@ -139,6 +144,10 @@ pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mu
                     app.jobs_monitor.start_daemon(ctx.clone());
                 }
             });
+            if snap.recovery_in_progress {
+                ui.spinner();
+                ui.small("復旧処理中...");
+            }
 
             ui.separator();
             if ui.checkbox(&mut app.notifications_enabled, "OS 通知").changed()
@@ -172,6 +181,41 @@ pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mu
                 "running" | "pausing" | "cancelling" | "recovering" | "queued" | "paused"
             )
         });
+    let interrupted_count = snap
+        .jobs
+        .iter()
+        .filter(|j| j.state == "interrupted")
+        .count();
+
+    let preview_has_findings = snap.last_recovery_preview.is_some_and(|p| {
+        p.detected_interrupted > 0 || p.recovered_and_queued > 0 || p.blocked > 0
+    });
+
+    if interrupted_count > 0 || preview_has_findings {
+        let banner_text = match snap.last_recovery_preview {
+            Some(p) if preview_has_findings => format!(
+                "中断チェック結果（カタログ全件対象）: 検出 {} 件 / 再開可能 {} 件 / 保留 {} 件。以下の一括操作は対象カタログ内の全中断ジョブ（表示上限外を含む）を処理します（import / move / キャンセル・手動停止要求は保留）。",
+                p.detected_interrupted, p.recovered_and_queued, p.blocked
+            ),
+            _ => format!(
+                "中断されたジョブが {interrupted_count} 件あります。以下の一括操作は対象カタログ内の全中断ジョブ（表示上限外を含む）を Fail Closed で検証・復旧します（import / move / キャンセル・手動停止要求は保留）。"
+            ),
+        };
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(COLOR_ERR, banner_text);
+                ui.add_enabled_ui(target_ready && !snap.recovery_in_progress, |ui| {
+                    if ui.button("中断チェック (Dry-run)").clicked() {
+                        app.jobs_monitor.resume_interrupted(true, ctx.clone());
+                    }
+                    if ui.button("全中断ジョブを一括復旧・再開").clicked() {
+                        app.jobs_monitor.resume_interrupted(false, ctx.clone());
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
 
     egui::ScrollArea::vertical()
         .id_salt("jobs_monitor_scroll")
@@ -342,7 +386,7 @@ fn render_job_card(
         if actions.show_interrupted_recovery_hint {
             ui.colored_label(
                 COLOR_ERR,
-                "復旧が必要です: 「整理・保守 → ジャーナル復旧」または wingpv journal --recover を実行してください。",
+                "復旧が必要です: 上部の「中断チェック (Dry-run)」「全中断ジョブを一括復旧・再開」（対象カタログの全中断ジョブを一括処理）または `wingpv jobs --resume-interrupted` / `wingpv journal --recover` を実行してください。",
             );
         }
         if actions.show_non_resumable_hint {

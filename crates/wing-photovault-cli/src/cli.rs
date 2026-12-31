@@ -447,6 +447,48 @@ pub(crate) enum DaemonSubcommand {
 
     /// Subscribe to daemon snapshot and live delta job events over Local IPC
     Watch,
+
+    /// Manage per-user OS logon autostart for `wingpv daemon run`
+    Autostart(DaemonAutostartArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(infer_subcommands = true)]
+pub(crate) struct DaemonAutostartArgs {
+    #[command(subcommand)]
+    pub(crate) action: DaemonAutostartAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DaemonAutostartAction {
+    /// Show whether OS logon autostart is installed for this config
+    Status {
+        /// Check a specific autostart entry ID even if the config file was removed
+        #[arg(long = "entry-id")]
+        entry_id: Option<String>,
+    },
+
+    /// Register per-user OS logon autostart (`wingpv daemon run --resume-interrupted`)
+    Install {
+        /// Preview the autostart entry without modifying OS settings
+        #[arg(short = 'n', long = "dry-run")]
+        dry_run: bool,
+
+        /// Do not pass `--resume-interrupted` to `daemon run` on logon
+        #[arg(long = "no-resume-interrupted")]
+        no_resume_interrupted: bool,
+    },
+
+    /// Remove per-user OS logon autostart for this config
+    Uninstall {
+        /// Preview removal without modifying OS settings
+        #[arg(short = 'n', long = "dry-run")]
+        dry_run: bool,
+
+        /// Remove a specific autostart entry ID even if the config file was removed or corrupted
+        #[arg(long = "entry-id")]
+        entry_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]

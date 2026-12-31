@@ -1008,3 +1008,83 @@ fn reblocked_same_job_between_polls_notifies_while_reconnect_does_not_duplicate(
     );
     assert!(monitor.drain_pending_notifications().is_empty());
 }
+
+#[test]
+fn format_resume_interrupted_summary_formats_dry_run_real_and_fallback() {
+    let dry = format_resume_interrupted_summary(
+        true,
+        r#"{"dry_run":true,"detected_interrupted":3,"recovered_and_queued":1,"blocked":2,"skipped":0}"#,
+    );
+    assert_eq!(
+        dry,
+        "復旧プレビュー: 検出 3 件 / 再開可能 1 件 / 保留 2 件 / スキップ 0 件"
+    );
+
+    let real = format_resume_interrupted_summary(
+        false,
+        r#"{"dry_run":false,"detected_interrupted":2,"recovered_and_queued":1,"blocked":1,"skipped":0,"dispatch_mode":"daemon"}"#,
+    );
+    assert_eq!(
+        real,
+        "中断ジョブ復旧: 検出 2 件 / 再キュー 1 件 / 保留 1 件 / スキップ 0 件 (dispatch=daemon)"
+    );
+
+    let fallback = format_resume_interrupted_summary(false, "not-json");
+    assert_eq!(fallback, "中断ジョブ復旧: 実行が完了しました。");
+
+    let parsed = parse_resume_interrupted_preview(
+        r#"{"dry_run":true,"detected_interrupted":4,"recovered_and_queued":2,"blocked":1,"skipped":1}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.detected_interrupted, 4);
+    assert_eq!(parsed.recovered_and_queued, 2);
+    assert_eq!(parsed.blocked, 1);
+    assert_eq!(parsed.skipped, 1);
+    assert_eq!(parse_resume_interrupted_preview("bad"), None);
+}
+
+#[test]
+fn resume_interrupted_enforces_single_flight_per_target() {
+    let monitor = JobsMonitor::default();
+    let dir = test_tempdir("single-flight-recovery");
+    let (cfg_path, db_path) = write_minimal_vault(dir.path(), "sf_rec", "sf-host");
+    let ctx = egui::Context::default();
+    let cfg_bytes = std::fs::read(&cfg_path).unwrap();
+    monitor.configure(
+        PathBuf::from("nonexistent-wingpv-single-flight"),
+        cfg_path,
+        db_path.to_string_lossy().into_owned(),
+        cfg_bytes,
+        ctx.clone(),
+    );
+
+    // Pre-mark recovery_in_progress to verify a concurrent click returns without overwriting state.
+    {
+        let (lock, _) = &*monitor.shared;
+        let mut g = lock.lock().unwrap();
+        g.snapshot.recovery_in_progress = true;
+        g.snapshot.last_action = Some((true, "sentinel".to_string()));
+    }
+    monitor.resume_interrupted(true, ctx.clone());
+    assert_eq!(
+        monitor.snapshot().last_action,
+        Some((true, "sentinel".to_string())),
+        "second call while recovery_in_progress must be ignored"
+    );
+
+    // Release flag and verify a real call runs, reports error, and clears recovery_in_progress.
+    {
+        let (lock, _) = &*monitor.shared;
+        lock.lock().unwrap().snapshot.recovery_in_progress = false;
+    }
+    monitor.resume_interrupted(false, ctx);
+    wait_for_cond(
+        Duration::from_secs(3),
+        "single-flight recovery clears flag after error",
+        || {
+            let s = monitor.snapshot();
+            !s.recovery_in_progress && matches!(s.last_action, Some((false, _)))
+        },
+    );
+    monitor.clear();
+}

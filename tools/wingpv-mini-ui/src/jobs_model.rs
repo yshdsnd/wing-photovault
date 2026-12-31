@@ -81,6 +81,14 @@ pub struct JobTransitionEvent {
     pub error_code: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RecoveryPreviewSummary {
+    pub(crate) detected_interrupted: u64,
+    pub(crate) recovered_and_queued: u64,
+    pub(crate) blocked: u64,
+    pub(crate) skipped: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct JobsSnapshot {
     pub loading: bool,
@@ -90,6 +98,8 @@ pub struct JobsSnapshot {
     pub last_action: Option<(bool, String)>,
     pub recent_transitions: Vec<JobTransitionEvent>,
     pub external_config_changed: bool,
+    pub(crate) recovery_in_progress: bool,
+    pub(crate) last_recovery_preview: Option<RecoveryPreviewSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,6 +394,57 @@ pub(crate) fn job_state_label_and_color(
 }
 
 /// Returns `(active, queued, attention)` counts across the given jobs.
+pub(crate) fn parse_resume_interrupted_preview(stdout: &str) -> Option<RecoveryPreviewSummary> {
+    let v = serde_json::from_str::<serde_json::Value>(stdout).ok()?;
+    Some(RecoveryPreviewSummary {
+        detected_interrupted: v
+            .get("detected_interrupted")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0),
+        recovered_and_queued: v
+            .get("recovered_and_queued")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0),
+        blocked: v.get("blocked").and_then(|x| x.as_u64()).unwrap_or(0),
+        skipped: v.get("skipped").and_then(|x| x.as_u64()).unwrap_or(0),
+    })
+}
+
+pub(crate) fn format_resume_interrupted_summary(dry_run: bool, stdout: &str) -> String {
+    let prefix = if dry_run {
+        "復旧プレビュー: "
+    } else {
+        "中断ジョブ復旧: "
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        return format!("{prefix}実行が完了しました。");
+    };
+    let detected = v
+        .get("detected_interrupted")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let queued = v
+        .get("recovered_and_queued")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let blocked = v.get("blocked").and_then(|x| x.as_u64()).unwrap_or(0);
+    let skipped = v.get("skipped").and_then(|x| x.as_u64()).unwrap_or(0);
+    if dry_run {
+        format!(
+            "{prefix}検出 {detected} 件 / 再開可能 {queued} 件 / 保留 {blocked} 件 / スキップ {skipped} 件"
+        )
+    } else {
+        let dispatch = v
+            .get("dispatch_mode")
+            .and_then(|x| x.as_str())
+            .map(|m| format!(" (dispatch={m})"))
+            .unwrap_or_default();
+        format!(
+            "{prefix}検出 {detected} 件 / 再キュー {queued} 件 / 保留 {blocked} 件 / スキップ {skipped} 件{dispatch}"
+        )
+    }
+}
+
 pub(crate) fn count_job_buckets(jobs: &[DaemonJobSummary]) -> (usize, usize, usize) {
     let mut active = 0usize;
     let mut queued = 0usize;
@@ -690,6 +751,8 @@ impl JobsMonitor {
                 guard.snapshot.recent_transitions.clear();
                 guard.snapshot.source = MonitorSource::Disconnected;
                 guard.snapshot.external_config_changed = false;
+                guard.snapshot.recovery_in_progress = false;
+                guard.snapshot.last_recovery_preview = None;
             }
             let spawn = if guard.worker_started {
                 false
@@ -779,6 +842,130 @@ impl JobsMonitor {
             guard.snapshot = JobsSnapshot::default();
         }
         cvar.notify_all();
+    }
+
+    /// Run `wingpv jobs --resume-interrupted` (optionally `--dry-run`) against the active
+    /// catalog. Enforces single-flight per monitor target so rapid clicks cannot overlap or
+    /// let an older preview overwrite a newer execution result.
+    pub fn resume_interrupted(&self, dry_run: bool, ctx: egui::Context) {
+        let (generation, target, cached_catalog) = {
+            let (lock, _) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.snapshot.recovery_in_progress {
+                return;
+            }
+            let Some(t) = guard.target.clone() else {
+                return;
+            };
+            guard.snapshot.recovery_in_progress = true;
+            (guard.generation, t, guard.resolved_catalog_path.clone())
+        };
+        ctx.request_repaint();
+
+        struct RecoveryInFlightGuard {
+            shared: Arc<(Mutex<MonitorInner>, Condvar)>,
+            generation: u64,
+            ctx: egui::Context,
+        }
+        impl Drop for RecoveryInFlightGuard {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.shared;
+                if let Ok(mut guard) = lock.lock() {
+                    if guard.generation == self.generation {
+                        guard.snapshot.recovery_in_progress = false;
+                    }
+                }
+                cvar.notify_all();
+                self.ctx.request_repaint();
+            }
+        }
+
+        let shared = Arc::clone(&self.shared);
+        let guard_ctx = ctx.clone();
+        thread::spawn(move || {
+            let _in_flight = RecoveryInFlightGuard {
+                shared: Arc::clone(&shared),
+                generation,
+                ctx: guard_ctx,
+            };
+            let expected = cached_catalog
+                .or_else(|| resolve_catalog_path_off_lock(&shared, generation, &target));
+            let (outcome, preview_update) = match verify_target_config_matches_disk(
+                &shared,
+                &target,
+                expected.as_deref(),
+            ) {
+                Err(err) => {
+                    mark_external_config_changed(&shared, generation, Some(err));
+                    return;
+                }
+                Ok(_) => {
+                    let mut args = vec![
+                        "--config".to_string(),
+                        target.config_path.to_string_lossy().into_owned(),
+                        "--format".to_string(),
+                        "json".to_string(),
+                        "jobs".to_string(),
+                        "--resume-interrupted".to_string(),
+                    ];
+                    if dry_run {
+                        args.push("--dry-run".to_string());
+                    }
+                    let work_dir = target
+                        .config_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+                    let mut cmd = build_cli_command(&target.bin_path, &args, work_dir);
+                    match cmd.output() {
+                        Ok(out) if out.status.success() => {
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            let preview = if dry_run {
+                                Some(parse_resume_interrupted_preview(&stdout))
+                            } else {
+                                Some(None)
+                            };
+                            (
+                                (true, format_resume_interrupted_summary(dry_run, &stdout)),
+                                preview,
+                            )
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            let detail = if stderr.is_empty() {
+                                format!("exit={}", out.status)
+                            } else {
+                                stderr
+                            };
+                            (
+                                (false, format!("中断ジョブ復旧に失敗しました: {detail}")),
+                                None,
+                            )
+                        }
+                        Err(e) => (
+                            (
+                                false,
+                                format!("中断ジョブ復旧の呼び出しに失敗しました: {e}"),
+                            ),
+                            None,
+                        ),
+                    }
+                }
+            };
+            {
+                let (lock, cvar) = &*shared;
+                if let Ok(mut guard) = lock.lock() {
+                    if guard.generation == generation {
+                        guard.snapshot.last_action = Some(outcome);
+                        if let Some(preview) = preview_update {
+                            guard.snapshot.last_recovery_preview = preview;
+                        }
+                        guard.refresh_requested = true;
+                    }
+                }
+                cvar.notify_all();
+            }
+            ctx.request_repaint();
+        });
     }
 
     pub fn send_control(&self, action: JobControlAction, job_id: String, ctx: egui::Context) {
