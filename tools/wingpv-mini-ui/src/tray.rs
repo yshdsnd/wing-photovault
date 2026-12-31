@@ -48,11 +48,23 @@ fn should_skip_tray() -> bool {
     should_skip_tray_with(|k| std::env::var(k).ok(), cfg!(test), check_unix_display)
 }
 
-pub(crate) fn compute_tray_status(source: &MonitorSource, jobs: &[DaemonJobSummary]) -> TrayStatus {
+pub(crate) fn compute_tray_status(
+    source: &MonitorSource,
+    jobs: &[DaemonJobSummary],
+    monitor_error: Option<&str>,
+) -> TrayStatus {
     if matches!(source, MonitorSource::Disconnected) {
         return TrayStatus {
             badge: TrayBadgeState::Disconnected,
             tooltip: "WING PhotoVault — 未接続".to_string(),
+        };
+    }
+
+    if let Some(err) = monitor_error.filter(|s| !s.trim().is_empty()) {
+        let brief: String = err.trim().chars().take(80).collect();
+        return TrayStatus {
+            badge: TrayBadgeState::Attention,
+            tooltip: format!("WING PhotoVault — 監視エラー (要確認): {brief}"),
         };
     }
 

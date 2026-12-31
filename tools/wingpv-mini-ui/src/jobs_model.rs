@@ -164,8 +164,55 @@ fn is_terminal_state(state: &str) -> bool {
     )
 }
 
+pub(crate) fn is_attention_state(state: &str) -> bool {
+    matches!(state, "failed" | "blocked" | "interrupted")
+}
+
+pub(crate) fn is_notifiable_state(state: &str) -> bool {
+    state == "completed" || is_attention_state(state)
+}
+
+/// Priority-separated, filtered pending notification batch drained by the UI loop.
+///
+/// Only notifiable states (`completed`, `failed`, `blocked`, `interrupted`) enter this batch —
+/// `cancelled` is excluded so user-initiated cancellations can never evict attention alerts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingNotificationBatch {
+    pub attention: Vec<JobTransitionEvent>,
+    pub completed: Vec<JobTransitionEvent>,
+    pub overflow_attention: usize,
+    pub overflow_completed: usize,
+}
+
+impl PendingNotificationBatch {
+    pub(crate) fn push(&mut self, ev: JobTransitionEvent) {
+        if !is_notifiable_state(&ev.to_state) {
+            return;
+        }
+        if is_attention_state(&ev.to_state) {
+            if self.attention.len() < MAX_RECENT_TRANSITIONS {
+                self.attention.push(ev);
+            } else {
+                self.overflow_attention = self.overflow_attention.saturating_add(1);
+            }
+        } else if self.completed.len() < MAX_RECENT_TRANSITIONS {
+            self.completed.push(ev);
+        } else {
+            self.overflow_completed = self.overflow_completed.saturating_add(1);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.attention.is_empty()
+            && self.completed.is_empty()
+            && self.overflow_attention == 0
+            && self.overflow_completed == 0
+    }
+}
+
 /// Detect transitions from previously non-terminal states into terminal/attention states.
 /// Jobs absent from `prev` (such as on initial snapshot load) never emit false positives.
+#[cfg(test)]
 pub(crate) fn detect_job_transitions(
     prev: &HashMap<String, String>,
     current: &[DaemonJobSummary],
@@ -186,6 +233,67 @@ pub(crate) fn detect_job_transitions(
                 error_code: job.error_code.clone(),
             });
         }
+    }
+    events
+}
+
+const MAX_NOTIFIED_TERMINAL_ENTRIES: usize = 512;
+
+/// Detect terminal/attention job transitions after initial baseline establishment.
+///
+/// - Normal transitions (`prev` non-terminal -> terminal) always emit.
+/// - Short-lived jobs that started AND finished between polls (absent from `prev`) emit when
+///   their completion/update timestamp is newer than `baseline_ts_ns` (or when `baseline_ts_ns == 0`
+///   from an initially empty history).
+/// - `notified_terminal` suppresses duplicate notifications across reconnects or repeated snapshots,
+///   while clearing a job ID as soon as it re-enters a non-terminal state (e.g. resumed job).
+pub(crate) fn detect_job_transitions_with_baseline(
+    prev: &HashMap<String, String>,
+    notified_terminal: &mut HashMap<String, String>,
+    baseline_ts_ns: i64,
+    current: &[DaemonJobSummary],
+) -> Vec<JobTransitionEvent> {
+    let mut events = Vec::new();
+    for job in current {
+        if !is_terminal_state(&job.state) {
+            notified_terminal.remove(&job.job_id);
+            continue;
+        }
+        if notified_terminal.get(&job.job_id).map(String::as_str) == Some(job.state.as_str()) {
+            continue;
+        }
+        if let Some(prev_state) = prev.get(&job.job_id) {
+            if !is_terminal_state(prev_state) || prev_state != &job.state {
+                events.push(JobTransitionEvent {
+                    job_id: job.job_id.clone(),
+                    op_type: job.op_type.clone(),
+                    from_state: prev_state.clone(),
+                    to_state: job.state.clone(),
+                    message: job.message.clone(),
+                    error_code: job.error_code.clone(),
+                });
+                notified_terminal.insert(job.job_id.clone(), job.state.clone());
+            }
+        } else {
+            let event_ts = job.finished_at.unwrap_or(job.updated_at);
+            if baseline_ts_ns > 0 && event_ts > 0 && event_ts <= baseline_ts_ns {
+                continue;
+            }
+            events.push(JobTransitionEvent {
+                job_id: job.job_id.clone(),
+                op_type: job.op_type.clone(),
+                from_state: "new".to_string(),
+                to_state: job.state.clone(),
+                message: job.message.clone(),
+                error_code: job.error_code.clone(),
+            });
+            notified_terminal.insert(job.job_id.clone(), job.state.clone());
+        }
+    }
+    if notified_terminal.len() > MAX_NOTIFIED_TERMINAL_ENTRIES {
+        let live_ids: std::collections::HashSet<&str> =
+            current.iter().map(|j| j.job_id.as_str()).collect();
+        notified_terminal.retain(|id, _| live_ids.contains(id.as_str()));
     }
     events
 }
@@ -470,8 +578,10 @@ struct MonitorInner {
     ctx: Option<egui::Context>,
     snapshot: JobsSnapshot,
     prev_states: HashMap<String, String>,
+    notified_terminal_states: HashMap<String, String>,
+    baseline_ts_ns: i64,
     states_initialized: bool,
-    pending_notifications: Vec<JobTransitionEvent>,
+    pending_notifications: PendingNotificationBatch,
     ipc_timeouts: IpcSubTimeouts,
     config_check_interval_override: Option<Duration>,
     #[cfg(test)]
@@ -541,8 +651,10 @@ impl JobsMonitor {
                 guard.resolved_catalog_path = None;
                 guard.refresh_requested = true;
                 guard.prev_states.clear();
+                guard.notified_terminal_states.clear();
+                guard.baseline_ts_ns = 0;
                 guard.states_initialized = false;
-                guard.pending_notifications.clear();
+                guard.pending_notifications = PendingNotificationBatch::default();
                 guard.snapshot.loading = true;
                 guard.snapshot.error = None;
                 guard.snapshot.jobs.clear();
@@ -617,7 +729,7 @@ impl JobsMonitor {
         cvar.notify_all();
     }
 
-    pub fn drain_pending_notifications(&self) -> Vec<JobTransitionEvent> {
+    pub fn drain_pending_notifications(&self) -> PendingNotificationBatch {
         let (lock, _) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut guard.pending_notifications)
@@ -631,8 +743,10 @@ impl JobsMonitor {
             guard.resolved_catalog_path = None;
             guard.refresh_requested = false;
             guard.prev_states.clear();
+            guard.notified_terminal_states.clear();
+            guard.baseline_ts_ns = 0;
             guard.states_initialized = false;
-            guard.pending_notifications.clear();
+            guard.pending_notifications = PendingNotificationBatch::default();
             guard.snapshot = JobsSnapshot::default();
         }
         cvar.notify_all();
@@ -898,20 +1012,34 @@ fn update_snapshot_jobs(
         }
         if error.is_none() {
             if guard.states_initialized {
-                let transitions = detect_job_transitions(&guard.prev_states, &jobs);
+                let mut notified = std::mem::take(&mut guard.notified_terminal_states);
+                let baseline_ts = guard.baseline_ts_ns;
+                let transitions = detect_job_transitions_with_baseline(
+                    &guard.prev_states,
+                    &mut notified,
+                    baseline_ts,
+                    &jobs,
+                );
+                guard.notified_terminal_states = notified;
                 for ev in transitions {
                     guard.pending_notifications.push(ev.clone());
                     guard.snapshot.recent_transitions.insert(0, ev);
-                }
-                if guard.pending_notifications.len() > MAX_RECENT_TRANSITIONS {
-                    let drop_count = guard.pending_notifications.len() - MAX_RECENT_TRANSITIONS;
-                    guard.pending_notifications.drain(..drop_count);
                 }
                 guard
                     .snapshot
                     .recent_transitions
                     .truncate(MAX_RECENT_TRANSITIONS);
             } else {
+                guard.baseline_ts_ns = jobs
+                    .iter()
+                    .map(|j| j.finished_at.unwrap_or(j.updated_at))
+                    .max()
+                    .unwrap_or(0);
+                guard.notified_terminal_states = jobs
+                    .iter()
+                    .filter(|j| is_terminal_state(&j.state))
+                    .map(|j| (j.job_id.clone(), j.state.clone()))
+                    .collect();
                 guard.states_initialized = true;
             }
             guard.prev_states = jobs

@@ -28,8 +28,12 @@ fn sample_job(id: &str, state: &str) -> DaemonJobSummary {
 }
 
 #[test]
-fn compute_tray_status_maps_sources_and_job_buckets() {
-    let disc = compute_tray_status(&MonitorSource::Disconnected, &[sample_job("j1", "running")]);
+fn compute_tray_status_maps_sources_errors_and_job_buckets() {
+    let disc = compute_tray_status(
+        &MonitorSource::Disconnected,
+        &[sample_job("j1", "running")],
+        None,
+    );
     assert_eq!(disc.badge, TrayBadgeState::Disconnected);
     assert!(disc.tooltip.contains("未接続"));
 
@@ -38,17 +42,33 @@ fn compute_tray_status_maps_sources_and_job_buckets() {
             endpoint: "pipe".to_string(),
         },
         &[sample_job("j1", "completed")],
+        None,
     );
     assert_eq!(ipc_idle.badge, TrayBadgeState::Idle);
     assert!(ipc_idle.tooltip.contains("常駐接続"));
 
-    let cli_idle = compute_tray_status(&MonitorSource::CliPolling, &[]);
+    let cli_idle = compute_tray_status(&MonitorSource::CliPolling, &[], None);
     assert_eq!(cli_idle.badge, TrayBadgeState::Idle);
     assert!(cli_idle.tooltip.contains("CLI 監視"));
+
+    // Monitor error on CliPolling must report Attention (never Idle), even with empty/completed jobs.
+    let cli_err = compute_tray_status(
+        &MonitorSource::CliPolling,
+        &[],
+        Some("wingpv jobs exited with error"),
+    );
+    assert_eq!(cli_err.badge, TrayBadgeState::Attention);
+    assert!(cli_err.tooltip.contains("監視エラー"));
+    assert!(cli_err.tooltip.contains("wingpv jobs"));
+
+    // Once error clears, status recovers to Idle.
+    let recovered = compute_tray_status(&MonitorSource::CliPolling, &[], None);
+    assert_eq!(recovered.badge, TrayBadgeState::Idle);
 
     let running = compute_tray_status(
         &MonitorSource::CliPolling,
         &[sample_job("j1", "running"), sample_job("j2", "queued")],
+        None,
     );
     assert_eq!(running.badge, TrayBadgeState::Running);
     assert!(running.tooltip.contains("実行中: 1"));
@@ -57,6 +77,7 @@ fn compute_tray_status_maps_sources_and_job_buckets() {
     let attention = compute_tray_status(
         &MonitorSource::CliPolling,
         &[sample_job("j1", "running"), sample_job("j2", "failed")],
+        None,
     );
     assert_eq!(attention.badge, TrayBadgeState::Attention);
     assert!(attention.tooltip.contains("要確認: 1"));

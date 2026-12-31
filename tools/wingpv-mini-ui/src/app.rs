@@ -78,6 +78,7 @@ pub(crate) struct WingUiApp {
 
     // Phase 6-4b resident tray & OS native notification preferences
     pub(crate) tray: TrayController,
+    pub(crate) notifier: notifier::NotificationDispatcher,
     pub(crate) notifications_enabled: bool,
     pub(crate) close_to_tray: bool,
     pub(crate) force_quit: bool,
@@ -208,6 +209,7 @@ impl WingUiApp {
             jobs_monitor: JobsMonitor::default(),
             initial_check_triggered: false,
             tray: TrayController::inactive(),
+            notifier: notifier::NotificationDispatcher::new(),
             notifications_enabled: true,
             close_to_tray: false,
             force_quit: false,
@@ -565,11 +567,15 @@ impl eframe::App for WingUiApp {
             }
         }
         self.sync_jobs_monitor(ctx);
-        for ev in self.jobs_monitor.drain_pending_notifications() {
-            notifier::dispatch_job_notification(&ev, self.notifications_enabled);
-        }
+        let batch = self.jobs_monitor.drain_pending_notifications();
+        self.notifier
+            .enqueue_batch(batch, self.notifications_enabled);
         let tray_snap = self.jobs_monitor.snapshot();
-        let tray_status = tray::compute_tray_status(&tray_snap.source, &tray_snap.jobs);
+        let tray_status = tray::compute_tray_status(
+            &tray_snap.source,
+            &tray_snap.jobs,
+            tray_snap.error.as_deref(),
+        );
         self.tray.update_status(&tray_status);
 
         views::chrome::render_top_bar(self, ctx);
