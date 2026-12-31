@@ -469,15 +469,34 @@ wingpv missing --status eligible --prune -n
 - 共通グループ: `[G]` `[P]`
 - 固有オプション: `--with-exiftool`, `--db-scale <N>`
 
+### `wingpv jobs [subcommand]`
+ジョブ台帳（`jobs.db`）の参照・協調制御・中断検出・安全復旧・キュー実行を行います。
+
+| コマンド / オプション | 共通 | 説明 |
+|---|---|---|
+| `jobs` | `[G]` | 現在のカタログの非終端ジョブを一覧（`--all`: 終端含む、`--all-catalogs`: 全カタログ、`--state <LIST>`: 状態フィルタ、`--limit <N>`） |
+| `jobs --detect-interrupted` | `[G]` | OS ロックが解放されたまま残った実行中ジョブを `interrupted` として検出（停止要求 `cancel` / `pause` は保持） |
+| `jobs --resume-interrupted` | `[G]` | `-n` / `--dry-run`, `--no-dispatch`: 中断ジョブを Fail Closed で検証し、`op_group_id` 限定でジャーナル整合性確認・復旧の上、Stage 1 許可リスト（`scan` / `verify` / `backup` かつ `resume_policy=auto`）を再キュー投入。`import` / `move` / `manual` / キャンセル・ユーザー一時停止要求 / `journal_history` と `journal_pending` 不整合は `Blocked` 保留 |
+| `jobs show <JOB_ID>` | `[G]` | ジョブ詳細と試行履歴を表示 |
+| `jobs follow <JOB_ID>` | `[G]` | 完了・終端状態まで進捗を監視 |
+| `jobs pause <JOB_ID>` | `[G]` | 安全な処理境界での一時停止を要求 |
+| `jobs resume <JOB_ID>` | `[G]` | `paused` / `blocked` ジョブの再検証付き再開（`resumable=true` のみ） |
+| `jobs cancel <JOB_ID>` | `[G]` | 安全な処理境界でのキャンセルを要求 |
+| `jobs run` | `[G]` | 待機キューを優先度・`io_group` 調停ルールで実行 |
+| `jobs purge` | `[G]` | 終端ジョブ履歴の整理（既定: 現在のカタログのみ） |
+
 ### `wingpv daemon <subcommand>`
-常駐ジョブマネージャーを起動・監視・停止します（二重起動防止・低負荷待機・ローカル IPC によるスナップショット＋差分購読）。TCP ネットワークリスナーは開かず、現ユーザー限定 ACL（Windows Named Pipe / Unix Domain Socket）で保護します。
+常駐ジョブマネージャーを起動・監視・停止・自動起動設定します（二重起動防止・低負荷待機・ローカル IPC によるスナップショット＋差分購読）。TCP ネットワークリスナーは開かず、現ユーザー限定 ACL（Windows Named Pipe / Unix Domain Socket）で保護します。
 
 | サブコマンド | 共通 | 固有オプション・機能 |
 |---|---|---|
-| `daemon run` | `[G]` | `--interval-ms <50..5000>`（既定: `250`）, `--idle-interval-ms <100..30000>`（既定: `1500`）, `--idle-exit-secs <N>`（既定: `0` = 常駐継続）: 二重起動防止ロック（`daemon.lock`）とローカル IPC をバインドし、待機ジョブを調停・実行 |
+| `daemon run` | `[G]` | `--interval-ms <50..5000>`（既定: `250`）, `--idle-interval-ms <100..30000>`（既定: `1500`）, `--idle-exit-secs <N>`（既定: `0` = 常駐継続）, `--resume-interrupted`: 単一インスタンスロック取得後・ディスパッチ開始前に再開可能な中断ジョブを安全に復旧・再キュー投入 |
 | `daemon status` | `[G]` | ローカル IPC 経由で稼働状況（PID・アイドル状態・実行中/待機中件数・購読者数等）を表示 |
 | `daemon stop` | `[G]` | `--timeout-ms <MS>`（既定: `5000`）: ローカル IPC 経由で安全停止を要求し、ロック解放を待機 |
 | `daemon watch` | `[G]` | ローカル IPC でスナップショット＋差分イベント（`snapshot`/`upsert`/`remove`/`shutdown`）を購読表示 |
+| `daemon autostart status` | `[G]` | 現在の設定に対する OS ログオン時自動起動の登録状態を確認（Windows: `HKCU\...\Run`、macOS: `~/Library/LaunchAgents`、Linux/FreeBSD: `~/.config/autostart`） |
+| `daemon autostart install` | `[G]` | `-n` / `--dry-run`, `--no-resume-interrupted`: 管理者権限なしで現ユーザー向けのログオン時自動起動を登録（既定で `daemon run --resume-interrupted`） |
+| `daemon autostart uninstall` | `[G]` | `-n` / `--dry-run`: 現在の設定向けのログオン時自動起動登録を削除 |
 
 ### バックグラウンド実行（`-b` / `--background`, `-f` / `--foreground`）
 既定は全コマンドフォアグラウンド実行です。以下のグローバルフラグおよび設定でジョブキュー経由のバックグラウンド実行に切り替えられます。

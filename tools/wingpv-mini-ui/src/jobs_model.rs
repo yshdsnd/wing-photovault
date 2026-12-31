@@ -384,6 +384,41 @@ pub(crate) fn job_state_label_and_color(
 }
 
 /// Returns `(active, queued, attention)` counts across the given jobs.
+pub(crate) fn format_resume_interrupted_summary(dry_run: bool, stdout: &str) -> String {
+    let prefix = if dry_run {
+        "復旧プレビュー: "
+    } else {
+        "中断ジョブ復旧: "
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        return format!("{prefix}実行が完了しました。");
+    };
+    let detected = v
+        .get("detected_interrupted")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let queued = v
+        .get("recovered_and_queued")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let blocked = v.get("blocked").and_then(|x| x.as_u64()).unwrap_or(0);
+    let skipped = v.get("skipped").and_then(|x| x.as_u64()).unwrap_or(0);
+    if dry_run {
+        format!(
+            "{prefix}検出 {detected} 件 / 再開可能 {queued} 件 / 保留 {blocked} 件 / スキップ {skipped} 件"
+        )
+    } else {
+        let dispatch = v
+            .get("dispatch_mode")
+            .and_then(|x| x.as_str())
+            .map(|m| format!(" (dispatch={m})"))
+            .unwrap_or_default();
+        format!(
+            "{prefix}検出 {detected} 件 / 再キュー {queued} 件 / 保留 {blocked} 件 / スキップ {skipped} 件{dispatch}"
+        )
+    }
+}
+
 pub(crate) fn count_job_buckets(jobs: &[DaemonJobSummary]) -> (usize, usize, usize) {
     let mut active = 0usize;
     let mut queued = 0usize;
@@ -779,6 +814,80 @@ impl JobsMonitor {
             guard.snapshot = JobsSnapshot::default();
         }
         cvar.notify_all();
+    }
+
+    pub fn resume_interrupted(&self, dry_run: bool, ctx: egui::Context) {
+        let (generation, target, cached_catalog) = {
+            let (lock, _) = &*self.shared;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(t) = guard.target.clone() else {
+                return;
+            };
+            (guard.generation, t, guard.resolved_catalog_path.clone())
+        };
+        let shared = Arc::clone(&self.shared);
+        thread::spawn(move || {
+            let expected = cached_catalog
+                .or_else(|| resolve_catalog_path_off_lock(&shared, generation, &target));
+            let outcome = match verify_target_config_matches_disk(
+                &shared,
+                &target,
+                expected.as_deref(),
+            ) {
+                Err(err) => {
+                    mark_external_config_changed(&shared, generation, Some(err));
+                    return;
+                }
+                Ok(_) => {
+                    let mut args = vec![
+                        "--config".to_string(),
+                        target.config_path.to_string_lossy().into_owned(),
+                        "--format".to_string(),
+                        "json".to_string(),
+                        "jobs".to_string(),
+                        "--resume-interrupted".to_string(),
+                    ];
+                    if dry_run {
+                        args.push("--dry-run".to_string());
+                    }
+                    let work_dir = target
+                        .config_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+                    let mut cmd = build_cli_command(&target.bin_path, &args, work_dir);
+                    match cmd.output() {
+                        Ok(out) if out.status.success() => {
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            (true, format_resume_interrupted_summary(dry_run, &stdout))
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            let detail = if stderr.is_empty() {
+                                format!("exit={}", out.status)
+                            } else {
+                                stderr
+                            };
+                            (false, format!("中断ジョブ復旧に失敗しました: {detail}"))
+                        }
+                        Err(e) => (
+                            false,
+                            format!("中断ジョブ復旧の呼び出しに失敗しました: {e}"),
+                        ),
+                    }
+                }
+            };
+            {
+                let (lock, cvar) = &*shared;
+                if let Ok(mut guard) = lock.lock() {
+                    if guard.generation == generation {
+                        guard.snapshot.last_action = Some(outcome);
+                        guard.refresh_requested = true;
+                    }
+                }
+                cvar.notify_all();
+            }
+            ctx.request_repaint();
+        });
     }
 
     pub fn send_control(&self, action: JobControlAction, job_id: String, ctx: egui::Context) {

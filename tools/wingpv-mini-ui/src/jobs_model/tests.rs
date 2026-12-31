@@ -1008,3 +1008,27 @@ fn reblocked_same_job_between_polls_notifies_while_reconnect_does_not_duplicate(
     );
     assert!(monitor.drain_pending_notifications().is_empty());
 }
+
+#[test]
+fn format_resume_interrupted_summary_formats_dry_run_real_and_fallback() {
+    let dry = format_resume_interrupted_summary(
+        true,
+        r#"{"dry_run":true,"detected_interrupted":3,"recovered_and_queued":1,"blocked":2,"skipped":0}"#,
+    );
+    assert_eq!(
+        dry,
+        "復旧プレビュー: 検出 3 件 / 再開可能 1 件 / 保留 2 件 / スキップ 0 件"
+    );
+
+    let real = format_resume_interrupted_summary(
+        false,
+        r#"{"dry_run":false,"detected_interrupted":2,"recovered_and_queued":1,"blocked":1,"skipped":0,"dispatch_mode":"daemon"}"#,
+    );
+    assert_eq!(
+        real,
+        "中断ジョブ復旧: 検出 2 件 / 再キュー 1 件 / 保留 1 件 / スキップ 0 件 (dispatch=daemon)"
+    );
+
+    let fallback = format_resume_interrupted_summary(false, "not-json");
+    assert_eq!(fallback, "中断ジョブ復旧: 実行が完了しました。");
+}

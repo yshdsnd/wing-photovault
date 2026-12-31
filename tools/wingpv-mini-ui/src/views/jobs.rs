@@ -172,6 +172,33 @@ pub(crate) fn render_jobs_view(app: &mut WingUiApp, ctx: &egui::Context, ui: &mu
                 "running" | "pausing" | "cancelling" | "recovering" | "queued" | "paused"
             )
         });
+    let interrupted_count = snap
+        .jobs
+        .iter()
+        .filter(|j| j.state == "interrupted")
+        .count();
+
+    if interrupted_count > 0 {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    COLOR_ERR,
+                    format!(
+                        "中断されたジョブが {interrupted_count} 件あります。安全検査（Fail Closed）の上で復旧・再開できます（import / move / キャンセル・手動停止要求は保留）。"
+                    ),
+                );
+                ui.add_enabled_ui(target_ready, |ui| {
+                    if ui.button("復旧プレビュー (Dry-run)").clicked() {
+                        app.jobs_monitor.resume_interrupted(true, ctx.clone());
+                    }
+                    if ui.button("中断ジョブを復旧・再開").clicked() {
+                        app.jobs_monitor.resume_interrupted(false, ctx.clone());
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
 
     egui::ScrollArea::vertical()
         .id_salt("jobs_monitor_scroll")
@@ -340,10 +367,17 @@ fn render_job_card(
         });
 
         if actions.show_interrupted_recovery_hint {
-            ui.colored_label(
-                COLOR_ERR,
-                "復旧が必要です: 「整理・保守 → ジャーナル復旧」または wingpv journal --recover を実行してください。",
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    COLOR_ERR,
+                    "復旧が必要です: 「中断ジョブを復旧・再開」（`wingpv jobs --resume-interrupted`）または未解決ジャーナルがある場合は `wingpv journal --recover` を実行してください。",
+                );
+                ui.add_enabled_ui(target_ready, |ui| {
+                    if ui.small_button("復旧・再開").clicked() {
+                        app.jobs_monitor.resume_interrupted(false, ctx.clone());
+                    }
+                });
+            });
         }
         if actions.show_non_resumable_hint {
             let hint = if job.state == "running" {

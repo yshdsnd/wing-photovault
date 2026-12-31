@@ -834,3 +834,48 @@ fn daemon_run_resume_interrupted_recovers_and_completes_scan() {
     let stats = vault.run_json(&["stats"]);
     assert_eq!(stats["total_present_files"], 1, "stats={stats}");
 }
+
+#[test]
+fn daemon_autostart_dry_run_install_and_uninstall_are_pure() {
+    let vault = TestVault::new("daemon-autostart-dry-run");
+
+    let dry_in = vault.run_json(&["daemon", "autostart", "install", "--dry-run"]);
+    assert_eq!(dry_in["action"], "install", "dry_in={dry_in}");
+    assert_eq!(dry_in["dry_run"], true, "dry_in={dry_in}");
+    assert_eq!(dry_in["changed"], false, "dry_in={dry_in}");
+    assert!(
+        dry_in["entry_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("wingpv-daemon-"),
+        "dry_in={dry_in}"
+    );
+    assert!(
+        dry_in["command"]
+            .as_str()
+            .unwrap()
+            .contains("--resume-interrupted"),
+        "dry_in={dry_in}"
+    );
+
+    let dry_in_no_res = vault.run_json(&[
+        "daemon",
+        "autostart",
+        "install",
+        "--dry-run",
+        "--no-resume-interrupted",
+    ]);
+    assert_eq!(dry_in_no_res["dry_run"], true, "dry_in_no_res={dry_in_no_res}");
+    assert!(
+        !dry_in_no_res["command"]
+            .as_str()
+            .unwrap()
+            .contains("--resume-interrupted"),
+        "dry_in_no_res={dry_in_no_res}"
+    );
+
+    let dry_un = vault.run_json(&["daemon", "autostart", "uninstall", "--dry-run"]);
+    assert_eq!(dry_un["action"], "uninstall", "dry_un={dry_un}");
+    assert_eq!(dry_un["dry_run"], true, "dry_un={dry_un}");
+    assert_eq!(dry_un["changed"], false, "dry_un={dry_un}");
+}

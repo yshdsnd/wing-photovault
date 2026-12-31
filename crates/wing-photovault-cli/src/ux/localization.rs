@@ -159,6 +159,26 @@ pub fn localize_cli_command(
                     arg
                 }
             });
+            ns = ns.mut_subcommands(|leaf| {
+                let leaf_key = format!("{} {}", nested_key, leaf.get_name());
+                let mut ls = if let Some(text) = localized_subcommand_about(&leaf_key, lang) {
+                    leaf.about(text)
+                } else {
+                    leaf
+                };
+                ls = ls.mut_args(|arg| {
+                    let id = arg.get_id().as_str().to_string();
+                    if let Some(h) = localized_subcommand_arg_help(&leaf_key, &id, lang)
+                        .or_else(|| localized_subcommand_arg_help(&nested_key, &id, lang))
+                        .or_else(|| localized_subcommand_arg_help(&name, &id, lang))
+                    {
+                        arg.help(h)
+                    } else {
+                        arg
+                    }
+                });
+                ls
+            });
             ns
         });
         if !is_basic && !show_expert {
@@ -560,6 +580,9 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("daemon run", "idle_exit_secs", UiLang::Ja) => Some("購読者なし・アイドル継続 N 秒後に自動終了（0 = 常駐継続）"),
         ("daemon run", "resume_interrupted", UiLang::Ja) => Some("起動・ディスパッチ開始前に再開可能な中断ジョブを安全に復旧・再キュー投入"),
         ("daemon stop", "timeout_ms", UiLang::Ja) => Some("停止完了を待機する最大時間（ミリ秒）"),
+        ("daemon autostart install", "dry_run", UiLang::Ja) => Some("OS 設定を変更せず登録予定の内容をプレビュー"),
+        ("daemon autostart install", "no_resume_interrupted", UiLang::Ja) => Some("ログオン時起動コマンドから `--resume-interrupted` を外す"),
+        ("daemon autostart uninstall", "dry_run", UiLang::Ja) => Some("OS 設定を変更せず削除対象をプレビュー"),
 
         _ => None,
     }
@@ -656,6 +679,14 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("daemon stop", UiLang::En) => Some("Request graceful shutdown of the running daemon over Local IPC"),
         ("daemon watch", UiLang::Ja) => Some("ローカル IPC でジョブスナップショットと差分イベントを購読表示"),
         ("daemon watch", UiLang::En) => Some("Subscribe to daemon snapshot and live delta job events over Local IPC"),
+        ("daemon autostart", UiLang::Ja) => Some("現在の設定向けの OS ログオン時自動起動を管理"),
+        ("daemon autostart", UiLang::En) => Some("Manage per-user OS logon autostart for `wingpv daemon run`"),
+        ("daemon autostart status", UiLang::Ja) => Some("OS ログオン時自動起動の登録状態を確認"),
+        ("daemon autostart status", UiLang::En) => Some("Show whether OS logon autostart is installed for this config"),
+        ("daemon autostart install", UiLang::Ja) => Some("OS ログオン時自動起動を登録（既定で `--resume-interrupted` 付き）"),
+        ("daemon autostart install", UiLang::En) => Some("Register per-user OS logon autostart (`wingpv daemon run --resume-interrupted`)"),
+        ("daemon autostart uninstall", UiLang::Ja) => Some("OS ログオン時自動起動の登録を削除"),
+        ("daemon autostart uninstall", UiLang::En) => Some("Remove per-user OS logon autostart for this config"),
         _ => None,
     }
 }
