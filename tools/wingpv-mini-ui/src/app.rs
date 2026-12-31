@@ -6,12 +6,14 @@ use eframe::egui;
 use crate::check_model::{CheckFetcher, StorageProbe};
 use crate::config_model::ConfigDraft;
 use crate::jobs_model::JobsMonitor;
+use crate::notifier;
 use crate::runner::{
     build_simple_args, detect_wingpv_binary, with_background_flag, BackupParams, CommandRunner,
     FindParams, ImportParams, JournalParams, LinkDerivativesParams, PruneMissingParams,
     QuarantineParams, RecoverParams, ScanParams, StatsUiParams, VerifyParams,
 };
 use crate::setup_view::{render_setup_screen, SetupAction, SetupViewState};
+use crate::tray::{self, TrayAction, TrayController};
 use crate::ui_common::{render_two_step_controls, StepClick};
 use crate::views;
 
@@ -73,6 +75,13 @@ pub(crate) struct WingUiApp {
     pub(crate) storage_probe: StorageProbe,
     pub(crate) jobs_monitor: JobsMonitor,
     pub(crate) initial_check_triggered: bool,
+
+    // Phase 6-4b resident tray & OS native notification preferences
+    pub(crate) tray: TrayController,
+    pub(crate) notifier: notifier::NotificationDispatcher,
+    pub(crate) notifications_enabled: bool,
+    pub(crate) close_to_tray: bool,
+    pub(crate) force_quit: bool,
 
     // Background launch toggles (`-b` / `--background` for real execution only)
     pub(crate) import_bg: bool,
@@ -199,6 +208,11 @@ impl WingUiApp {
             storage_probe: StorageProbe::default(),
             jobs_monitor: JobsMonitor::default(),
             initial_check_triggered: false,
+            tray: TrayController::inactive(),
+            notifier: notifier::NotificationDispatcher::new(),
+            notifications_enabled: true,
+            close_to_tray: false,
+            force_quit: false,
             import_bg: false,
             backup_bg: false,
             verify_bg: false,
@@ -227,6 +241,12 @@ impl WingUiApp {
             import_storage_override: String::new(),
             runner: CommandRunner::default(),
         }
+    }
+
+    pub(crate) fn with_tray(mut self, tray: TrayController) -> Self {
+        self.close_to_tray = tray.is_active();
+        self.tray = tray;
+        self
     }
 
     pub(crate) fn probe_configured_storages(&self, ctx: &egui::Context, force_recheck: bool) {
@@ -510,6 +530,35 @@ impl WingUiApp {
 
 impl eframe::App for WingUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for action in self.tray.drain_actions() {
+            match action {
+                TrayAction::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::OpenJobs => {
+                    self.view = ActiveView::Jobs;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::QuitApp => {
+                    self.force_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.close_to_tray
+            && self.tray.is_active()
+            && !self.force_quit
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
         if !self.initial_check_triggered {
             self.initial_check_triggered = true;
             self.probe_configured_storages(ctx, false);
@@ -518,6 +567,16 @@ impl eframe::App for WingUiApp {
             }
         }
         self.sync_jobs_monitor(ctx);
+        let batch = self.jobs_monitor.drain_pending_notifications();
+        self.notifier
+            .enqueue_batch(batch, self.notifications_enabled);
+        let tray_snap = self.jobs_monitor.snapshot();
+        let tray_status = tray::compute_tray_status(
+            &tray_snap.source,
+            &tray_snap.jobs,
+            tray_snap.error.as_deref(),
+        );
+        self.tray.update_status(&tray_status);
 
         views::chrome::render_top_bar(self, ctx);
         views::chrome::render_sidebar(self, ctx);

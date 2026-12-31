@@ -802,3 +802,209 @@ fn repeated_frames_do_not_scale_config_reads_or_canonicalize_with_frame_count() 
     );
     app.jobs_monitor.clear();
 }
+
+#[test]
+fn short_lived_job_after_initial_empty_snapshot_is_detected_and_deduplicated_on_reconnect() {
+    let monitor = JobsMonitor::default();
+    let gen = 1u64;
+    {
+        let (lock, _) = &*monitor.shared;
+        let mut g = lock.lock().unwrap();
+        g.generation = gen;
+    }
+
+    // 1. Initial empty snapshot establishes baseline without emitting notifications.
+    assert!(update_snapshot_jobs(
+        &monitor.shared,
+        gen,
+        MonitorSource::CliPolling,
+        vec![],
+        None,
+    ));
+    assert!(monitor.drain_pending_notifications().is_empty());
+
+    // 2. Short-lived job started and finished between polls -> MUST be detected & notified.
+    let mut fast_done = sample_job("fast-1", "completed");
+    fast_done.updated_at = 500;
+    fast_done.finished_at = Some(500);
+    assert!(update_snapshot_jobs(
+        &monitor.shared,
+        gen,
+        MonitorSource::CliPolling,
+        vec![fast_done.clone()],
+        None,
+    ));
+    let batch1 = monitor.drain_pending_notifications();
+    assert_eq!(batch1.completed.len(), 1);
+    assert_eq!(batch1.completed[0].job_id, "fast-1");
+
+    // 3. Repeated snapshot / reconnect containing the same terminal job -> NO duplicate.
+    assert!(update_snapshot_jobs(
+        &monitor.shared,
+        gen,
+        MonitorSource::CliPolling,
+        vec![fast_done.clone()],
+        None,
+    ));
+    assert!(monitor.drain_pending_notifications().is_empty());
+
+    // 4. Non-empty baseline ignores older pre-existing history reappearing, notifies new failures.
+    let mut old_hist = sample_job("old-1", "completed");
+    old_hist.updated_at = 100;
+    old_hist.finished_at = Some(100);
+    let monitor2 = JobsMonitor::default();
+    {
+        let (lock, _) = &*monitor2.shared;
+        lock.lock().unwrap().generation = 1;
+    }
+    update_snapshot_jobs(
+        &monitor2.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![old_hist.clone()],
+        None,
+    );
+    assert!(monitor2.drain_pending_notifications().is_empty());
+
+    let mut older_reappear = sample_job("older-0", "completed");
+    older_reappear.updated_at = 50;
+    older_reappear.finished_at = Some(50);
+    let mut new_fail = sample_job("new-fail", "failed");
+    new_fail.updated_at = 250;
+    new_fail.finished_at = Some(250);
+    update_snapshot_jobs(
+        &monitor2.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![old_hist, older_reappear, new_fail],
+        None,
+    );
+    let batch2 = monitor2.drain_pending_notifications();
+    assert_eq!(batch2.completed.len(), 0, "older history row must not notify");
+    assert_eq!(batch2.attention.len(), 1);
+    assert_eq!(batch2.attention[0].job_id, "new-fail");
+
+    // 5. Resumed job re-entering running then completing notifies again.
+    let mut resumed = sample_job("new-fail", "running");
+    resumed.updated_at = 300;
+    resumed.finished_at = None;
+    update_snapshot_jobs(&monitor2.shared, 1, MonitorSource::CliPolling, vec![resumed], None);
+    assert!(monitor2.drain_pending_notifications().is_empty());
+
+    let mut resumed_done = sample_job("new-fail", "completed");
+    resumed_done.updated_at = 350;
+    resumed_done.finished_at = Some(350);
+    update_snapshot_jobs(
+        &monitor2.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![resumed_done],
+        None,
+    );
+    let batch3 = monitor2.drain_pending_notifications();
+    assert_eq!(batch3.completed.len(), 1);
+    assert_eq!(batch3.completed[0].job_id, "new-fail");
+}
+
+#[test]
+fn cancelled_and_completed_flood_never_evicts_failed_notifications() {
+    let ev = |id: &str, to_state: &str| JobTransitionEvent {
+        job_id: id.to_string(),
+        op_type: "backup".to_string(),
+        from_state: "running".to_string(),
+        to_state: to_state.to_string(),
+        message: None,
+        error_code: None,
+    };
+
+    // 1. 1 failed followed by 25 cancelled -> failed preserved, 0 cancelled queued.
+    let mut batch = PendingNotificationBatch::default();
+    batch.push(ev("fail-1", "failed"));
+    for i in 0..25 {
+        batch.push(ev(&format!("cancel-{i}"), "cancelled"));
+    }
+    assert_eq!(batch.attention.len(), 1);
+    assert_eq!(batch.attention[0].job_id, "fail-1");
+    assert_eq!(batch.completed.len(), 0);
+    assert_eq!(batch.overflow_attention, 0);
+    assert_eq!(batch.overflow_completed, 0);
+
+    // 2. 1 failed + 30 completed -> failed preserved, completed capped at 20 with overflow=10.
+    for i in 0..30 {
+        batch.push(ev(&format!("done-{i}"), "completed"));
+    }
+    assert_eq!(batch.attention.len(), 1);
+    assert_eq!(batch.attention[0].job_id, "fail-1");
+    assert_eq!(batch.completed.len(), MAX_RECENT_TRANSITIONS);
+    assert_eq!(batch.overflow_completed, 10);
+
+    // 3. 25 attention events -> capped at 20 with overflow_attention=5.
+    let mut att_batch = PendingNotificationBatch::default();
+    for i in 0..25 {
+        att_batch.push(ev(&format!("att-{i}"), "blocked"));
+    }
+    assert_eq!(att_batch.attention.len(), MAX_RECENT_TRANSITIONS);
+    assert_eq!(att_batch.overflow_attention, 5);
+}
+
+#[test]
+fn reblocked_same_job_between_polls_notifies_while_reconnect_does_not_duplicate() {
+    let monitor = JobsMonitor::default();
+    {
+        let (lock, _) = &*monitor.shared;
+        lock.lock().unwrap().generation = 1;
+    }
+
+    let mut blocked_1 = sample_job("job-x", "blocked");
+    blocked_1.started_at = Some(90);
+    blocked_1.updated_at = 100;
+    blocked_1.finished_at = Some(100);
+
+    // 1. Initial baseline snapshot -> 0 notifications.
+    update_snapshot_jobs(
+        &monitor.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![blocked_1.clone()],
+        None,
+    );
+    assert!(monitor.drain_pending_notifications().is_empty());
+
+    // 2. Reconnect / identical snapshot -> 0 notifications (no duplicate).
+    update_snapshot_jobs(
+        &monitor.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![blocked_1],
+        None,
+    );
+    assert!(monitor.drain_pending_notifications().is_empty());
+
+    // 3. Same job resumed and re-blocked between polls (newer timestamps, never saw queued/running).
+    let mut blocked_2 = sample_job("job-x", "blocked");
+    blocked_2.started_at = Some(190);
+    blocked_2.updated_at = 200;
+    blocked_2.finished_at = Some(200);
+    update_snapshot_jobs(
+        &monitor.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![blocked_2.clone()],
+        None,
+    );
+    let batch = monitor.drain_pending_notifications();
+    assert_eq!(batch.attention.len(), 1);
+    assert_eq!(batch.attention[0].job_id, "job-x");
+    assert_eq!(batch.attention[0].from_state, "retried");
+    assert_eq!(batch.attention[0].to_state, "blocked");
+
+    // 4. Reconnect with the same updated attempt snapshot -> 0 notifications.
+    update_snapshot_jobs(
+        &monitor.shared,
+        1,
+        MonitorSource::CliPolling,
+        vec![blocked_2],
+        None,
+    );
+    assert!(monitor.drain_pending_notifications().is_empty());
+}
