@@ -22,8 +22,11 @@ pub(super) fn extract_uncleaned_tmp_markers(error_message: &str) -> Vec<String> 
     out
 }
 
-pub(super) fn collect_reference_mismatches(db: &Database) -> DbResult<Vec<JournalReferenceMismatch>> {
-    let mut stmt = db.conn().prepare(
+pub(super) fn collect_reference_mismatches_scoped(
+    db: &Database,
+    op_group_id: Option<&str>,
+) -> DbResult<Vec<JournalReferenceMismatch>> {
+    let mut sql = String::from(
         "SELECT h.id,
                 h.host_id, p.host_id,
                 h.asset_id, p.asset_id,
@@ -34,10 +37,17 @@ pub(super) fn collect_reference_mismatches(db: &Database) -> DbResult<Vec<Journa
          JOIN journal_pending p ON p.id = h.id
          LEFT JOIN storage_config sc_src ON sc_src.id = h.src_storage_id
          LEFT JOIN storage_config sc_dst ON sc_dst.id = h.dst_storage_id
-         WHERE h.state IN ('planned', 'copied', 'verified')
-         ORDER BY h.id ASC",
-    )?;
-    let mut rows = stmt.query([])?;
+         WHERE h.state IN ('planned', 'copied', 'verified')",
+    );
+    let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(gid) = op_group_id {
+        sql.push_str(" AND h.op_group_id = ?");
+        binds.push(gid.to_string().into());
+    }
+    sql.push_str(" ORDER BY h.id ASC");
+
+    let mut stmt = db.conn().prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(binds))?;
     let mut mismatches = Vec::new();
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
@@ -98,13 +108,30 @@ pub(super) fn collect_reference_mismatches(db: &Database) -> DbResult<Vec<Journa
 }
 
 pub(super) fn check_journal_health(db: &Database) -> DbResult<JournalHealthReport> {
-    let consistency = db.verify_journal_pending_consistency()?;
-    let reference_mismatches = collect_reference_mismatches(db)?;
-    let failed_journal_count: i64 = db.conn.query_row(
-        "SELECT COUNT(*) FROM journal_history WHERE state = 'failed'",
-        [],
-        |r| r.get(0),
-    )?;
+    check_journal_health_scoped(db, None)
+}
+
+pub(super) fn check_journal_health_scoped(
+    db: &Database,
+    op_group_id: Option<&str>,
+) -> DbResult<JournalHealthReport> {
+    let consistency = match op_group_id {
+        Some(gid) => db.verify_journal_pending_consistency_for_group(gid)?,
+        None => db.verify_journal_pending_consistency()?,
+    };
+    let reference_mismatches = collect_reference_mismatches_scoped(db, op_group_id)?;
+    let failed_journal_count: i64 = match op_group_id {
+        Some(gid) => db.conn.query_row(
+            "SELECT COUNT(*) FROM journal_history WHERE state = 'failed' AND op_group_id = ?1",
+            rusqlite::params![gid],
+            |r| r.get(0),
+        )?,
+        None => db.conn.query_row(
+            "SELECT COUNT(*) FROM journal_history WHERE state = 'failed'",
+            [],
+            |r| r.get(0),
+        )?,
+    };
 
     let mut blocking_reasons = Vec::new();
     if !consistency.only_in_history.is_empty() {

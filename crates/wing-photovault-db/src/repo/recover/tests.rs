@@ -2039,3 +2039,71 @@ fn recover_journal_op_group_id_scopes_strictly_to_target_group() {
         "unrelated op_group_id must remain untouched"
     );
 }
+
+#[test]
+fn recover_journal_op_group_id_applies_before_limit_and_scopes_health() {
+    let (_dir, db, src_root, _dst_root) = seed_env();
+    let data = b"GROUP-LIMIT-DATA";
+    let (aid, _, fid, hash) = seed_file_record(&db, "hot", "gl.jpg", data);
+    fs::write(src_root.join("gl.jpg"), data).unwrap();
+
+    // Insert target group first (older id), then another group (newer id, first in ORDER BY id DESC)
+    let j_target = insert_open_journal(
+        &db,
+        JournalOpType::Backup,
+        JournalState::Planned,
+        Some(aid),
+        Some(fid),
+        Some(("hot", "gl.jpg")),
+        Some(("archive", "gl_target.jpg")),
+        &hash,
+        data.len() as i64,
+    );
+    let j_newer_other = insert_open_journal(
+        &db,
+        JournalOpType::Backup,
+        JournalState::Planned,
+        Some(aid),
+        Some(fid),
+        Some(("hot", "gl.jpg")),
+        Some(("archive", "gl_other.jpg")),
+        &hash,
+        data.len() as i64,
+    );
+    db.conn()
+        .execute(
+            "UPDATE journal_history SET op_group_id = 'grp-old-target' WHERE id = ?1",
+            params![j_target],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE journal_history SET op_group_id = 'grp-new-other' WHERE id = ?1",
+            params![j_newer_other],
+        )
+        .unwrap();
+
+    let mut req = RecoverRequest::new("h1");
+    req.dry_run = false;
+    req.scan_tmp_files = false;
+    req.op_group_id = Some("grp-old-target");
+    req.limit = Some(1);
+    let rep = db.recover_journal(&req).unwrap();
+
+    assert_eq!(rep.entries.len(), 1);
+    assert_eq!(rep.entries[0].journal_id, j_target);
+    assert_eq!(rep.entries[0].action, RecoverAction::RolledBack);
+    assert!(
+        rep.readiness_after.ready,
+        "scoped readiness_after should reflect grp-old-target only"
+    );
+    assert_eq!(
+        db.get_journal_entry(j_newer_other).unwrap().unwrap().state,
+        "planned",
+        "newer unrelated op_group_id must remain untouched"
+    );
+    assert!(
+        !db.check_journal_health().unwrap().ready,
+        "global journal health must still see grp-new-other"
+    );
+}

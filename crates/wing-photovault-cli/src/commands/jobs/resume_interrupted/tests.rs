@@ -359,3 +359,304 @@ fn resume_interrupted_reconciles_matching_op_group_journal_only() {
         "unverified held journal entry must remain planned"
     );
 }
+
+#[test]
+fn resume_interrupted_blocks_cancel_and_user_pause_and_allows_preempted_pause() {
+    let dir = tempdir().unwrap();
+    let (cfg_path, db_path, _) = seed_vault(dir.path(), false);
+    let cfg = Config::load(&cfg_path).unwrap();
+    let cat_id = Database::open_read_only(&db_path)
+        .unwrap()
+        .catalog_id()
+        .unwrap()
+        .unwrap();
+    let lock_dir = SafetyLockDir::for_catalog_db(&db_path).unwrap();
+    let jobs_db_path = JobsDatabase::default_path_for_catalog(&db_path);
+    let jdb = JobsDatabase::open_or_create(&jobs_db_path).unwrap();
+
+    let make_live = |op_type: &str, args: &str| {
+        let j = jdb
+            .create_job(&NewJobInput {
+                catalog_path: canonical_catalog_path_string(&db_path),
+                catalog_id: Some(cat_id.clone()),
+                host_id: "host-rec".to_string(),
+                op_type: op_type.to_string(),
+                op_group_id: None,
+                args_json: args.to_string(),
+                priority: JobPriority::Normal,
+                resume_policy: ResumePolicy::Auto,
+                resources: vec![
+                    JobResourceSpec {
+                        kind: ResourceKind::Catalog,
+                        id: "catalog".to_string(),
+                        mode: LockMode::Shared,
+                    },
+                    JobResourceSpec {
+                        kind: ResourceKind::Storage,
+                        id: "ssd_hot".to_string(),
+                        mode: LockMode::Exclusive,
+                    },
+                ],
+            })
+            .unwrap();
+        let (_att, guard) = jdb.start_attempt(&j.job_id, 7777, &lock_dir).unwrap();
+        (j, guard)
+    };
+
+    // Case A: Direct dry-run & real run on dead Cancelling / user-Pausing / preempted-Pausing
+    let (cancel_a, guard_ca) =
+        make_live("scan", r#"{"schema_version":1,"argv":["scan","ssd_hot"]}"#);
+    jdb.request_control(&cancel_a.job_id, ControlRequest::Cancel, None)
+        .unwrap();
+    drop(guard_ca);
+
+    let (pause_a, guard_pa) =
+        make_live("verify", r#"{"schema_version":1,"argv":["verify","ssd_hot"]}"#);
+    jdb.request_control(
+        &pause_a.job_id,
+        ControlRequest::Pause,
+        Some(PauseReason::User),
+    )
+    .unwrap();
+    drop(guard_pa);
+
+    let (preempt_a, guard_ppa) =
+        make_live("scan", r#"{"schema_version":1,"argv":["scan","ssd_hot"]}"#);
+    jdb.request_control(
+        &preempt_a.job_id,
+        ControlRequest::Pause,
+        Some(PauseReason::Preempted),
+    )
+    .unwrap();
+    drop(guard_ppa);
+
+    let dry = run_resume_interrupted(&cfg_path, &cfg, &jobs_db_path, true, false).unwrap();
+    assert_eq!(dry.recovered_and_queued, 1);
+    assert_eq!(dry.blocked, 2);
+    fn find_item<'a>(rep: &'a ResumeInterruptedReport, id: &str) -> &'a ResumeInterruptedItem {
+        rep.items.iter().find(|i| i.job_id == id).unwrap()
+    }
+    assert_eq!(
+        find_item(&dry, &cancel_a.job_id).error_code.as_deref(),
+        Some("CANCEL_REQUESTED")
+    );
+    assert_eq!(
+        find_item(&dry, &pause_a.job_id).error_code.as_deref(),
+        Some("USER_PAUSE_REQUESTED")
+    );
+    assert_eq!(find_item(&dry, &preempt_a.job_id).next_state, "queued");
+
+    let real = run_resume_interrupted(&cfg_path, &cfg, &jobs_db_path, false, true).unwrap();
+    assert_eq!(real.recovered_and_queued, 1);
+    assert_eq!(real.blocked, 2);
+    assert_eq!(
+        jdb.get_job(&cancel_a.job_id).unwrap().unwrap().error_code.as_deref(),
+        Some("CANCEL_REQUESTED")
+    );
+    assert_eq!(
+        jdb.get_job(&pause_a.job_id).unwrap().unwrap().error_code.as_deref(),
+        Some("USER_PAUSE_REQUESTED")
+    );
+    assert_eq!(
+        jdb.get_job(&preempt_a.job_id).unwrap().unwrap().state,
+        JobState::Queued
+    );
+
+    // Case B: detect_interrupted_jobs runs BEFORE run_resume_interrupted
+    let (cancel_b, guard_cb) =
+        make_live("scan", r#"{"schema_version":1,"argv":["scan","ssd_hot"]}"#);
+    jdb.request_control(&cancel_b.job_id, ControlRequest::Cancel, None)
+        .unwrap();
+    drop(guard_cb);
+
+    let (pause_b, guard_pb) =
+        make_live("verify", r#"{"schema_version":1,"argv":["verify","ssd_hot"]}"#);
+    jdb.request_control(
+        &pause_b.job_id,
+        ControlRequest::Pause,
+        Some(PauseReason::User),
+    )
+    .unwrap();
+    drop(guard_pb);
+
+    let (preempt_b, guard_ppb) =
+        make_live("scan", r#"{"schema_version":1,"argv":["scan","ssd_hot"]}"#);
+    jdb.request_control(
+        &preempt_b.job_id,
+        ControlRequest::Pause,
+        Some(PauseReason::Preempted),
+    )
+    .unwrap();
+    drop(guard_ppb);
+
+    let cat_str = canonical_catalog_path_string(&db_path);
+    let detected = jdb
+        .detect_interrupted_jobs(&cat_str, "host-rec", &lock_dir)
+        .unwrap();
+    assert_eq!(detected.len(), 3);
+
+    let real_b = run_resume_interrupted(&cfg_path, &cfg, &jobs_db_path, false, true).unwrap();
+    assert_eq!(real_b.detected_interrupted, 0);
+    assert_eq!(real_b.recovered_and_queued, 1);
+    assert_eq!(real_b.blocked, 2);
+    assert_eq!(
+        jdb.get_job(&cancel_b.job_id).unwrap().unwrap().error_code.as_deref(),
+        Some("CANCEL_REQUESTED")
+    );
+    assert_eq!(
+        jdb.get_job(&pause_b.job_id).unwrap().unwrap().error_code.as_deref(),
+        Some("USER_PAUSE_REQUESTED")
+    );
+    assert_eq!(
+        jdb.get_job(&preempt_b.job_id).unwrap().unwrap().state,
+        JobState::Queued
+    );
+}
+
+#[test]
+fn evaluate_and_recover_revalidates_catalog_id_after_db_swap_under_lock() {
+    let dir = tempdir().unwrap();
+    let (cfg_path, db_path, storage_root) = seed_vault(dir.path(), false);
+    let cfg = Config::load(&cfg_path).unwrap();
+    let src_data = b"toctou-src";
+    std::fs::write(storage_root.join("a.jpg"), src_data).unwrap();
+    let src_hash = blake3::hash(src_data).to_hex().to_string();
+
+    let cat_db = Database::open(&db_path).unwrap();
+    let orig_cat_id = cat_db.catalog_id().unwrap().unwrap();
+    cat_db
+        .insert_journal_entry(&JournalEntryInput {
+            op_group_id: "grp-swap".to_string(),
+            op_type: JournalOpType::Backup,
+            state: JournalState::Planned,
+            host_id: Some("host-rec".to_string()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("ssd_hot".to_string()),
+            src_rel_path: Some("a.jpg".to_string()),
+            dst_storage_id: Some("ssd_hot".to_string()),
+            dst_rel_path: Some("b.jpg".to_string()),
+            expected_algo: Some("blake3".to_string()),
+            expected_hash: Some(src_hash.clone()),
+            actual_hash: None,
+            byte_size: Some(src_data.len() as i64),
+            error_message: None,
+        })
+        .unwrap();
+    drop(cat_db);
+
+    // Prepare a foreign DB with a different catalog_id containing the same op_group_id row.
+    let foreign_db_path = dir.path().join("foreign.db");
+    let foreign_db = Database::create_new(&foreign_db_path).unwrap();
+    let _ = foreign_db.ensure_catalog_id().unwrap();
+    foreign_db
+        .upsert_host(&cfg.host.id, &cfg.host.name, std::env::consts::OS)
+        .unwrap();
+    for st in &cfg.storages {
+        foreign_db
+            .upsert_storage(st, &cfg.host.id, wing_photovault_core::model::StorageStatus::Online)
+            .unwrap();
+    }
+    let foreign_jid = foreign_db
+        .insert_journal_entry(&JournalEntryInput {
+            op_group_id: "grp-swap".to_string(),
+            op_type: JournalOpType::Backup,
+            state: JournalState::Planned,
+            host_id: Some("host-rec".to_string()),
+            asset_id: None,
+            file_id: None,
+            src_storage_id: Some("ssd_hot".to_string()),
+            src_rel_path: Some("a.jpg".to_string()),
+            dst_storage_id: Some("ssd_hot".to_string()),
+            dst_rel_path: Some("b.jpg".to_string()),
+            expected_algo: Some("blake3".to_string()),
+            expected_hash: Some(src_hash),
+            actual_hash: None,
+            byte_size: Some(src_data.len() as i64),
+            error_message: None,
+        })
+        .unwrap();
+    drop(foreign_db);
+
+    let lock_dir = SafetyLockDir::for_catalog_db(&db_path).unwrap();
+    let jobs_db_path = JobsDatabase::default_path_for_catalog(&db_path);
+    let jdb = JobsDatabase::open_or_create(&jobs_db_path).unwrap();
+    let job = create_dead_live_job(
+        &jdb,
+        &db_path,
+        &orig_cat_id,
+        &lock_dir,
+        "backup",
+        ResumePolicy::Auto,
+        r#"{"schema_version":1,"argv":["backup","--to=ssd_hot"]}"#,
+        Some("grp-swap"),
+    );
+
+    let orig_backup_path = dir.path().join("orig_backup.db");
+    let outcome = evaluate_and_recover_job_with_hook(
+        &cfg,
+        &lock_dir,
+        &job,
+        false,
+        Some(&|| {
+            std::fs::rename(&db_path, &orig_backup_path).unwrap();
+            std::fs::rename(&foreign_db_path, &db_path).unwrap();
+        }),
+    );
+    match outcome {
+        RecoveryCheckOutcome::Block { code, .. } => assert_eq!(code, "CATALOG_MISMATCH"),
+        RecoveryCheckOutcome::Ready => panic!("swapped catalog must fail closed with CATALOG_MISMATCH"),
+    }
+
+    let swapped_ro = Database::open_read_only(&db_path).unwrap();
+    assert_eq!(
+        swapped_ro.get_journal_entry(foreign_jid).unwrap().unwrap().state,
+        "planned",
+        "swapped foreign catalog journal row must remain untouched"
+    );
+}
+
+#[test]
+fn resume_interrupted_propagates_non_conflict_recovery_attempt_error() {
+    let dir = tempdir().unwrap();
+    let (cfg_path, db_path, _) = seed_vault(dir.path(), false);
+    let cfg = Config::load(&cfg_path).unwrap();
+    let cat_id = Database::open_read_only(&db_path)
+        .unwrap()
+        .catalog_id()
+        .unwrap()
+        .unwrap();
+    let lock_dir = SafetyLockDir::for_catalog_db(&db_path).unwrap();
+    let jobs_db_path = JobsDatabase::default_path_for_catalog(&db_path);
+    let jdb = JobsDatabase::open_or_create(&jobs_db_path).unwrap();
+
+    let job = create_dead_live_job(
+        &jdb,
+        &db_path,
+        &cat_id,
+        &lock_dir,
+        "scan",
+        ResumePolicy::Auto,
+        r#"{"schema_version":1,"argv":["scan","ssd_hot"]}"#,
+        None,
+    );
+    // Transition to Interrupted first so run_resume_interrupted reaches try_start_recovery_attempt.
+    let cat_str = canonical_catalog_path_string(&db_path);
+    let detected = jdb
+        .detect_interrupted_jobs(&cat_str, "host-rec", &lock_dir)
+        .unwrap();
+    assert_eq!(detected, vec![job.job_id.clone()]);
+    drop(jdb);
+
+    // Replace the lock directory with a regular file to force attempt lock creation failure.
+    let lock_path = lock_dir.path().to_path_buf();
+    std::fs::remove_dir_all(&lock_path).unwrap();
+    std::fs::write(&lock_path, b"not-a-directory").unwrap();
+
+    let err = run_resume_interrupted(&cfg_path, &cfg, &jobs_db_path, false, true)
+        .expect_err("lock acquisition failure must propagate as Err instead of skipping");
+    assert!(
+        err.to_string().contains("attempt lock"),
+        "unexpected error: {err}"
+    );
+}

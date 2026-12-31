@@ -15,7 +15,9 @@ use crate::repo::storage::{
 };
 use crate::repo::time::now_utc_ns;
 
-use super::diagnostics::{collect_reference_mismatches, extract_uncleaned_tmp_markers};
+use super::diagnostics::{
+    check_journal_health_scoped, collect_reference_mismatches_scoped, extract_uncleaned_tmp_markers,
+};
 use super::observe::{find_tmp_files, observe_entry_endpoints, parse_tmp_filename};
 use super::plan::plan_entry_recovery;
 use super::precheck::{
@@ -509,8 +511,11 @@ pub(super) fn recover_journal_inner(
     before_apply_entry: Option<&dyn Fn(i64)>,
     force_missing_file_identity: bool,
 ) -> DbResult<RecoverReport> {
-    let consistency = db.verify_journal_pending_consistency()?;
-    let reference_mismatches = collect_reference_mismatches(db)?;
+    let consistency = match req.op_group_id {
+        Some(gid) => db.verify_journal_pending_consistency_for_group(gid)?,
+        None => db.verify_journal_pending_consistency()?,
+    };
+    let reference_mismatches = collect_reference_mismatches_scoped(db, req.op_group_id)?;
 
     let inconsistent_ids: BTreeSet<i64> = consistency
         .only_in_history
@@ -520,19 +525,15 @@ pub(super) fn recover_journal_inner(
         .collect();
     let mismatch_ids: BTreeSet<i64> = reference_mismatches.iter().map(|m| m.journal_id).collect();
 
-    let open_rows: Vec<JournalRow> = db
-        .list_journal_entries(&JournalFilter {
+    let open_rows: Vec<JournalRow> = db.list_journal_entries_for_group(
+        &JournalFilter {
             op_type: None,
             state: None,
             incomplete_only: true,
             limit: req.limit,
-        })?
-        .into_iter()
-        .filter(|row| match req.op_group_id {
-            Some(gid) => row.op_group_id == gid,
-            None => true,
-        })
-        .collect();
+        },
+        req.op_group_id,
+    )?;
 
     let mut entries = Vec::with_capacity(open_rows.len());
     let mut retained_artifacts = Vec::new();
@@ -675,7 +676,7 @@ pub(super) fn recover_journal_inner(
 
     collect_retained_tmp_artifacts(db, req, force_missing_file_identity, &mut retained_artifacts)?;
 
-    let readiness_after = db.check_journal_health()?;
+    let readiness_after = check_journal_health_scoped(db, req.op_group_id)?;
     Ok(RecoverReport {
         dry_run: req.dry_run,
         consistency,

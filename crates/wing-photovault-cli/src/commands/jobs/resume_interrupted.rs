@@ -14,6 +14,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::path::Path;
 #[cfg(not(test))]
 use std::process::{Command, Stdio};
@@ -26,8 +27,8 @@ use wing_photovault_core::config::Config;
 use wing_photovault_core::ipc::IpcEndpoint;
 use wing_photovault_core::safety_lock::{LockMode, LockRequest, SafetyLockDir};
 use wing_photovault_db::{
-    Database, JobFilter, JobRecord, JobState, JobsDatabase, RecoverAction, RecoverRequest,
-    ResourceKind, ResumePolicy,
+    ControlRequest, Database, JobFilter, JobRecord, JobState, JobsDatabase, PauseReason,
+    RecoverAction, RecoverRequest, ResourceKind, ResumePolicy,
 };
 
 use crate::cli::OutputFormat;
@@ -72,6 +73,26 @@ enum RecoveryCheckOutcome {
 }
 
 fn check_job_policy_and_args(job: &JobRecord) -> Option<RecoveryCheckOutcome> {
+    if job.state == JobState::Cancelling || job.control_request == ControlRequest::Cancel {
+        return Some(RecoveryCheckOutcome::Block {
+            code: "CANCEL_REQUESTED",
+            reason: format!(
+                "job '{}' has a pending cancel request; refusing automatic resume",
+                job.job_id
+            ),
+        });
+    }
+    if (job.state == JobState::Pausing || job.control_request == ControlRequest::Pause)
+        && job.pause_reason != Some(PauseReason::Preempted)
+    {
+        return Some(RecoveryCheckOutcome::Block {
+            code: "USER_PAUSE_REQUESTED",
+            reason: format!(
+                "job '{}' has a pending user pause request; refusing automatic resume",
+                job.job_id
+            ),
+        });
+    }
     if job.resume_policy != ResumePolicy::Auto {
         return Some(RecoveryCheckOutcome::Block {
             code: "MANUAL_RESUME_REQUIRED",
@@ -100,25 +121,11 @@ fn check_job_policy_and_args(job: &JobRecord) -> Option<RecoveryCheckOutcome> {
     None
 }
 
-fn check_catalog_identity_ro(cfg: &Config, job: &JobRecord) -> Result<Database, RecoveryCheckOutcome> {
-    if !cfg.general.db_path.exists() {
-        return Err(RecoveryCheckOutcome::Block {
-            code: "CATALOG_MISMATCH",
-            reason: format!(
-                "catalog database does not exist at '{}'",
-                cfg.general.db_path.display()
-            ),
-        });
-    }
-    let cat_ro = Database::open_read_only(&cfg.general.db_path).map_err(|err| {
-        RecoveryCheckOutcome::Block {
-            code: "CATALOG_MISMATCH",
-            reason: format!(
-                "failed to open catalog '{}': {err}",
-                cfg.general.db_path.display()
-            ),
-        }
-    })?;
+fn verify_catalog_identity(
+    db: &Database,
+    cfg: &Config,
+    job: &JobRecord,
+) -> Result<(), RecoveryCheckOutcome> {
     let Some(expected_id) = job
         .catalog_id
         .as_deref()
@@ -130,7 +137,7 @@ fn check_catalog_identity_ro(cfg: &Config, job: &JobRecord) -> Result<Database, 
             reason: "job has no recorded catalog_id to verify catalog identity".to_string(),
         });
     };
-    let actual_id = cat_ro.catalog_id().map_err(|err| RecoveryCheckOutcome::Block {
+    let actual_id = db.catalog_id().map_err(|err| RecoveryCheckOutcome::Block {
         code: "CATALOG_MISMATCH",
         reason: format!("failed to read catalog_id: {err}"),
     })?;
@@ -155,6 +162,29 @@ fn check_catalog_identity_ro(cfg: &Config, job: &JobRecord) -> Result<Database, 
             ),
         });
     }
+    Ok(())
+}
+
+fn open_and_verify_catalog_ro(cfg: &Config, job: &JobRecord) -> Result<Database, RecoveryCheckOutcome> {
+    if !cfg.general.db_path.exists() {
+        return Err(RecoveryCheckOutcome::Block {
+            code: "CATALOG_MISMATCH",
+            reason: format!(
+                "catalog database does not exist at '{}'",
+                cfg.general.db_path.display()
+            ),
+        });
+    }
+    let cat_ro = Database::open_read_only(&cfg.general.db_path).map_err(|err| {
+        RecoveryCheckOutcome::Block {
+            code: "CATALOG_MISMATCH",
+            reason: format!(
+                "failed to open catalog '{}': {err}",
+                cfg.general.db_path.display()
+            ),
+        }
+    })?;
+    verify_catalog_identity(&cat_ro, cfg, job)?;
     Ok(cat_ro)
 }
 
@@ -176,11 +206,21 @@ fn evaluate_and_recover_job(
     job: &JobRecord,
     dry_run: bool,
 ) -> RecoveryCheckOutcome {
+    evaluate_and_recover_job_with_hook(cfg, lock_dir, job, dry_run, None)
+}
+
+fn evaluate_and_recover_job_with_hook(
+    cfg: &Config,
+    lock_dir: &SafetyLockDir,
+    job: &JobRecord,
+    dry_run: bool,
+    before_write_open: Option<&dyn Fn()>,
+) -> RecoveryCheckOutcome {
     if let Some(outcome) = check_job_policy_and_args(job) {
         return outcome;
     }
 
-    let cat_ro = match check_catalog_identity_ro(cfg, job) {
+    let cat_ro = match open_and_verify_catalog_ro(cfg, job) {
         Ok(db) => db,
         Err(outcome) => return outcome,
     };
@@ -262,6 +302,21 @@ fn evaluate_and_recover_job(
         }
     };
 
+    if let Some(hook) = before_write_open {
+        hook();
+    }
+
+    // Re-verify catalog existence, catalog_id, and storage identity on the write handle while
+    // holding the Safety Locks to guard against DB swaps between read-only check and recovery.
+    if !cfg.general.db_path.exists() {
+        return RecoveryCheckOutcome::Block {
+            code: "CATALOG_MISMATCH",
+            reason: format!(
+                "catalog database does not exist at '{}'",
+                cfg.general.db_path.display()
+            ),
+        };
+    }
     let cat_rw = match Database::open(&cfg.general.db_path) {
         Ok(db) => db,
         Err(err) => {
@@ -271,6 +326,26 @@ fn evaluate_and_recover_job(
             };
         }
     };
+    if let Err(outcome) = verify_catalog_identity(&cat_rw, cfg, job) {
+        return outcome;
+    }
+    if let Err(err) = verify_job_storage_resources_for_resume(cfg, &cat_rw, job) {
+        return RecoveryCheckOutcome::Block {
+            code: "STORAGE_UNAVAILABLE",
+            reason: err.to_string(),
+        };
+    }
+    match cat_rw.count_pending_journal_for_group(op_group_id) {
+        Ok(0) => return RecoveryCheckOutcome::Ready,
+        Ok(_) => {}
+        Err(err) => {
+            return RecoveryCheckOutcome::Block {
+                code: "PENDING_JOURNAL",
+                reason: format!("failed to inspect journal_pending for '{op_group_id}': {err}"),
+            };
+        }
+    }
+
     let mut req = RecoverRequest::new(&cfg.host.id);
     req.dry_run = false;
     req.scan_tmp_files = false;
@@ -393,6 +468,7 @@ pub(crate) fn run_resume_interrupted(
         let mut candidates =
             collect_dead_live_jobs_ro(&jdb, &catalog_path, &cfg.host.id, &lock_dir)?;
         report.detected_interrupted = candidates.len();
+        let mut seen_ids: HashSet<String> = candidates.iter().map(|c| c.job_id.clone()).collect();
 
         let existing_interrupted = jdb.list_jobs(&JobFilter {
             catalog_path: Some(catalog_path.clone()),
@@ -400,7 +476,7 @@ pub(crate) fn run_resume_interrupted(
             limit: None,
         })?;
         for job in existing_interrupted {
-            if job.host_id == cfg.host.id && !candidates.iter().any(|c| c.job_id == job.job_id) {
+            if job.host_id == cfg.host.id && seen_ids.insert(job.job_id.clone()) {
                 candidates.push(job);
             }
         }
@@ -453,8 +529,8 @@ pub(crate) fn run_resume_interrupted(
     interrupted.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.job_id.cmp(&b.job_id)));
 
     for job in interrupted {
-        let Ok((att, att_guard)) =
-            jdb.start_recovery_attempt(&job.job_id, std::process::id(), &lock_dir)
+        let Some((att, att_guard)) =
+            jdb.try_start_recovery_attempt(&job.job_id, std::process::id(), &lock_dir)?
         else {
             report.skipped += 1;
             report.items.push(ResumeInterruptedItem {
@@ -469,11 +545,12 @@ pub(crate) fn run_resume_interrupted(
             continue;
         };
 
-        let outcome = evaluate_and_recover_job(cfg, &lock_dir, &job, false);
+        let fresh_job = jdb.get_job(&job.job_id)?.unwrap_or(job);
+        let outcome = evaluate_and_recover_job(cfg, &lock_dir, &fresh_job, false);
         match outcome {
             RecoveryCheckOutcome::Ready => {
                 jdb.finish_attempt_and_transition(
-                    &job.job_id,
+                    &fresh_job.job_id,
                     &att.attempt_id,
                     JobState::Queued,
                     None,
@@ -484,8 +561,8 @@ pub(crate) fn run_resume_interrupted(
                 drop(att_guard);
                 report.recovered_and_queued += 1;
                 report.items.push(ResumeInterruptedItem {
-                    job_id: job.job_id,
-                    op_type: job.op_type,
+                    job_id: fresh_job.job_id,
+                    op_type: fresh_job.op_type,
                     previous_state: "interrupted".to_string(),
                     next_state: "queued".to_string(),
                     disposition: "requeued".to_string(),
@@ -495,7 +572,7 @@ pub(crate) fn run_resume_interrupted(
             }
             RecoveryCheckOutcome::Block { code, reason } => {
                 jdb.finish_attempt_and_transition(
-                    &job.job_id,
+                    &fresh_job.job_id,
                     &att.attempt_id,
                     JobState::Blocked,
                     None,
@@ -506,8 +583,8 @@ pub(crate) fn run_resume_interrupted(
                 drop(att_guard);
                 report.blocked += 1;
                 report.items.push(ResumeInterruptedItem {
-                    job_id: job.job_id,
-                    op_type: job.op_type,
+                    job_id: fresh_job.job_id,
+                    op_type: fresh_job.op_type,
                     previous_state: "interrupted".to_string(),
                     next_state: "blocked".to_string(),
                     disposition: "blocked".to_string(),

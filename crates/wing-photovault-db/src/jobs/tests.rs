@@ -1129,3 +1129,88 @@ fn list_recent_job_summaries_filters_host_before_limit() {
     assert_eq!(host_a_summaries.len(), 1);
     assert_eq!(host_a_summaries[0].job_id, host_a_job.job_id);
 }
+
+#[test]
+fn detect_interrupted_preserves_stop_requests_and_try_start_recovery_distinguishes_conflict() {
+    let dir = tempdir().unwrap();
+    let cat_path = dir.path().join("catalog.db");
+    let cat_str = cat_path.to_string_lossy().into_owned();
+    let lock_dir = SafetyLockDir::for_catalog_db(&cat_path).unwrap();
+    let jdb = JobsDatabase::open_or_create(&dir.path().join("jobs.db")).unwrap();
+
+    // 1. Dead Cancelling job -> preserves control_request='cancel', pause_reason=None
+    let cancel_job = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
+    let (_att, guard) = jdb.start_attempt(&cancel_job.job_id, 101, &lock_dir).unwrap();
+    jdb.request_control(&cancel_job.job_id, ControlRequest::Cancel, None)
+        .unwrap();
+    drop(guard);
+
+    // 2. Dead user Pausing job -> preserves control_request='pause', pause_reason='user'
+    let user_pause_job = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
+    let (_att, guard) = jdb
+        .start_attempt(&user_pause_job.job_id, 102, &lock_dir)
+        .unwrap();
+    jdb.request_control(
+        &user_pause_job.job_id,
+        ControlRequest::Pause,
+        Some(PauseReason::User),
+    )
+    .unwrap();
+    drop(guard);
+
+    // 3. Dead preempted Pausing job -> preserves control_request='pause', pause_reason='preempted'
+    let preempt_job = jdb.create_job(&sample_job_input(&cat_path, None)).unwrap();
+    let (_att, guard) = jdb
+        .start_attempt(&preempt_job.job_id, 103, &lock_dir)
+        .unwrap();
+    jdb.request_control(
+        &preempt_job.job_id,
+        ControlRequest::Pause,
+        Some(PauseReason::Preempted),
+    )
+    .unwrap();
+    drop(guard);
+
+    let detected = jdb
+        .detect_interrupted_jobs(&cat_str, "host-win", &lock_dir)
+        .unwrap();
+    assert_eq!(detected.len(), 3);
+
+    let c = jdb.get_job(&cancel_job.job_id).unwrap().unwrap();
+    assert_eq!(c.state, JobState::Interrupted);
+    assert_eq!(c.control_request, ControlRequest::Cancel);
+    assert_eq!(c.pause_reason, None);
+
+    let up = jdb.get_job(&user_pause_job.job_id).unwrap().unwrap();
+    assert_eq!(up.state, JobState::Interrupted);
+    assert_eq!(up.control_request, ControlRequest::Pause);
+    assert_eq!(up.pause_reason, Some(PauseReason::User));
+
+    let pp = jdb.get_job(&preempt_job.job_id).unwrap().unwrap();
+    assert_eq!(pp.state, JobState::Interrupted);
+    assert_eq!(pp.control_request, ControlRequest::Pause);
+    assert_eq!(pp.pause_reason, Some(PauseReason::Preempted));
+
+    // start_recovery_attempt / try_start_recovery_attempt preserves stop metadata while Recovering
+    let (rec_att, rec_guard) = jdb
+        .try_start_recovery_attempt(&cancel_job.job_id, 200, &lock_dir)
+        .unwrap()
+        .expect("should claim interrupted job");
+    let rec = jdb.get_job(&cancel_job.job_id).unwrap().unwrap();
+    assert_eq!(rec.state, JobState::Recovering);
+    assert_eq!(rec.control_request, ControlRequest::Cancel);
+    // Concurrent claim returns Ok(None) (not Err)
+    assert!(jdb
+        .try_start_recovery_attempt(&cancel_job.job_id, 201, &lock_dir)
+        .unwrap()
+        .is_none());
+    // If recovery itself crashes, subsequent detect_interrupted_jobs still preserves Cancel
+    drop(rec_guard);
+    let redetected = jdb
+        .detect_interrupted_jobs(&cat_str, "host-win", &lock_dir)
+        .unwrap();
+    assert_eq!(redetected, vec![cancel_job.job_id.clone()]);
+    let c2 = jdb.get_job(&cancel_job.job_id).unwrap().unwrap();
+    assert_eq!(c2.control_request, ControlRequest::Cancel);
+    let _ = rec_att;
+}

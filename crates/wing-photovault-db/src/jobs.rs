@@ -421,7 +421,12 @@ impl JobsDatabase {
         pid: u32,
         lock_dir: &SafetyLockDir,
     ) -> DbResult<(JobAttempt, SafetyLockGuard)> {
-        self.start_attempt_for_state(job_id, pid, lock_dir, JobState::Running)
+        self.try_start_attempt_for_state(job_id, pid, lock_dir, JobState::Running)?
+            .ok_or_else(|| {
+                DbError::InvalidInput(format!(
+                    "cannot transition job '{job_id}' to 'running': job missing or state changed"
+                ))
+            })
     }
 
     /// Transition an `Interrupted` job to `Recovering` with a dedicated attempt record and held
@@ -433,16 +438,33 @@ impl JobsDatabase {
         pid: u32,
         lock_dir: &SafetyLockDir,
     ) -> DbResult<(JobAttempt, SafetyLockGuard)> {
-        self.start_attempt_for_state(job_id, pid, lock_dir, JobState::Recovering)
+        self.try_start_recovery_attempt(job_id, pid, lock_dir)?
+            .ok_or_else(|| {
+                DbError::InvalidInput(format!(
+                    "cannot transition job '{job_id}' to 'recovering': job missing or state changed"
+                ))
+            })
     }
 
-    fn start_attempt_for_state(
+    /// Variant of [`Self::start_recovery_attempt`] that returns `Ok(None)` when the job was
+    /// missing or concurrently transitioned out of `Interrupted`, while propagating real lock,
+    /// I/O, and SQLite errors as `Err`.
+    pub fn try_start_recovery_attempt(
+        &self,
+        job_id: &str,
+        pid: u32,
+        lock_dir: &SafetyLockDir,
+    ) -> DbResult<Option<(JobAttempt, SafetyLockGuard)>> {
+        self.try_start_attempt_for_state(job_id, pid, lock_dir, JobState::Recovering)
+    }
+
+    fn try_start_attempt_for_state(
         &self,
         job_id: &str,
         pid: u32,
         lock_dir: &SafetyLockDir,
         target_state: JobState,
-    ) -> DbResult<(JobAttempt, SafetyLockGuard)> {
+    ) -> DbResult<Option<(JobAttempt, SafetyLockGuard)>> {
         let now = now_utc_ns()?;
         let attempt_id = Uuid::now_v7().to_string();
         let worker_token = Uuid::now_v7().to_string();
@@ -457,21 +479,19 @@ impl JobsDatabase {
             })?;
 
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let current_state: String = tx
+        let Some(current_state): Option<String> = tx
             .query_row(
                 "SELECT state FROM jobs WHERE job_id = ?1",
                 params![job_id],
                 |r| r.get(0),
             )
             .optional()?
-            .ok_or_else(|| DbError::InvalidInput(format!("unknown job_id '{job_id}'")))?;
+        else {
+            return Ok(None);
+        };
         let state = JobState::parse(&current_state)?;
         if !state.can_transition_to(target_state) {
-            return Err(DbError::InvalidInput(format!(
-                "cannot transition job '{job_id}' to '{}' from state '{}'",
-                target_state.as_str(),
-                state.as_str()
-            )));
+            return Ok(None);
         }
 
         // Close any stale unfinished prior attempt rows (e.g. if a previous worker crashed
@@ -491,16 +511,29 @@ impl JobsDatabase {
             |r| r.get(0),
         )?;
 
-        tx.execute(
-            "UPDATE jobs
-             SET state = ?1,
-                 pause_reason = NULL,
-                 control_request = 'none',
-                 started_at = COALESCE(started_at, ?2),
-                 updated_at = ?2
-             WHERE job_id = ?3",
-            params![target_state.as_str(), now, job_id],
-        )?;
+        if target_state == JobState::Recovering {
+            // Preserve pending stop requests (cancel / user pause) while recovering so a crash
+            // during recovery never loses them across a subsequent `detect_interrupted_jobs`.
+            tx.execute(
+                "UPDATE jobs
+                 SET state = ?1,
+                     started_at = COALESCE(started_at, ?2),
+                     updated_at = ?2
+                 WHERE job_id = ?3",
+                params![target_state.as_str(), now, job_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE jobs
+                 SET state = ?1,
+                     pause_reason = NULL,
+                     control_request = 'none',
+                     started_at = COALESCE(started_at, ?2),
+                     updated_at = ?2
+                 WHERE job_id = ?3",
+                params![target_state.as_str(), now, job_id],
+            )?;
+        }
         tx.execute(
             "INSERT INTO job_attempts (
                 attempt_id, job_id, attempt_no, worker_token, pid, started_at, heartbeat_at
@@ -509,7 +542,7 @@ impl JobsDatabase {
         )?;
         tx.commit()?;
 
-        Ok((
+        Ok(Some((
             JobAttempt {
                 attempt_id,
                 job_id: job_id.to_string(),
@@ -523,7 +556,7 @@ impl JobsDatabase {
                 error_message: None,
             },
             guard,
-        ))
+        )))
     }
 
     /// Update job progress summary and attempt heartbeat.
@@ -1106,17 +1139,22 @@ impl JobsDatabase {
         let now = now_utc_ns()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
 
-        let current_raw: Option<String> = tx
+        let row: Option<(String, String, Option<String>)> = tx
             .query_row(
-                "SELECT state FROM jobs WHERE job_id = ?1",
+                "SELECT state, control_request, pause_reason FROM jobs WHERE job_id = ?1",
                 params![job_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some(current_raw) = current_raw else {
+        let Some((current_raw, ctrl_raw, pause_raw)) = row else {
             return Ok(false);
         };
         let current = JobState::parse(&current_raw)?;
+        let ctrl = ControlRequest::parse(&ctrl_raw)?;
+        let pause_reason = pause_raw
+            .as_deref()
+            .map(PauseReason::parse)
+            .transpose()?;
         if !current.is_live_worker_state() || !current.can_transition_to(JobState::Interrupted) {
             return Ok(false);
         }
@@ -1144,15 +1182,31 @@ impl JobsDatabase {
             return Ok(false);
         }
 
+        // Preserve pending cancel / pause requests across interruption so auto-resume never
+        // re-queues a job the user had already asked to stop.
+        let (preserved_control, preserved_pause_reason) =
+            if current == JobState::Cancelling || ctrl == ControlRequest::Cancel {
+                ("cancel", None)
+            } else if current == JobState::Pausing || ctrl == ControlRequest::Pause {
+                let reason = match pause_reason {
+                    Some(PauseReason::Preempted) => "preempted",
+                    _ => "user",
+                };
+                ("pause", Some(reason))
+            } else {
+                ("none", None)
+            };
+
         tx.execute(
             "UPDATE jobs
              SET state = 'interrupted',
-                 pause_reason = NULL,
+                 control_request = ?1,
+                 pause_reason = ?2,
                  message = 'worker attempt lock not held; marked interrupted',
                  error_code = 'WORKER_INTERRUPTED',
-                 updated_at = ?1
-             WHERE job_id = ?2",
-            params![now, job_id],
+                 updated_at = ?3
+             WHERE job_id = ?4",
+            params![preserved_control, preserved_pause_reason, now, job_id],
         )?;
         if let Some(att_id) = latest_attempt.as_deref() {
             let updated = tx.execute(
