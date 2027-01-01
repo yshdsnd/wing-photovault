@@ -6,7 +6,7 @@
 
 ---
 
-## Phase 6: 常駐バックグラウンド運用・自動化（仕様検討中 / Proposed）
+## Phase 6: 常駐バックグラウンド運用・自動化（完了）
 
 > **基本設計方針（2026-12 更新）**:
 > - Phase 5 で整備したデータ管理基盤の上に載せる **ジョブ実行・自動運用基盤** として構築し、Phase 7 の高速ビジュアル UI へ接続する。Core の大規模リファクタリングは繰り返さず、既存の CLI・安全確認機構・操作ジャーナル（`journal_history` / `journal_pending`）・ホスト別接続判定（`mount_probe`）を再利用する。
@@ -25,8 +25,8 @@
 | **6-4** | Mini UI・常駐監視 | **完了**（6-4a PR #198 / 6-4b PR #199）。`wingpv-mini-ui` を拡張し（UI/Core 分離原則を維持、`--mini-ui-protocol=2` へ更新）、ジョブ監視・プログレスバー・速度・ETA・安全な協調制御・バックグラウンド投入（6-4a）、タスクトレイ常駐バッジ・OS 標準通知・二重起動防止（6-4b）を実装 | 高 |
 | **6-5** | 中断・復旧・再開 | **完了**（6-5a PR #200 / 6-5b PR #201）。ファイル／バッチ境界での安全な `pause` / `resume` / `cancel` と、`wingpv jobs --resume-interrupted` / `daemon run --resume-interrupted`（`op_group_id` 限定ジャーナル復旧・`scan`/`verify`/`backup` 自動再開・Fail Closed 検証）（6-5a）、OS ログオン時スタートアップ連携（`daemon autostart`）・Mini UI 復旧導線・`docs/CLI.md` 整備（6-5b）を実装 | 高 |
 | **6-6** | 定期実行・時間バジェット・割り込み | **完了**（6-6a PR #202 / 6-6b PR #203 / 6-6c PR #204）。`--max-duration`（`scan` 打ち切り時は `missing` 判定をスキップ、`verify` は残分から継続）・`--ac-power-only`（Fail Closed 電源連動）（6-6a）、定期実行ポリシー・`jobs.db` v2 スケジュール履歴・スリープ復帰集約（6-6b）、協調的割り込み強化・E2E・ドキュメント（6-6c）を実装 | 完了 |
-| **6-7** | NAS ローカルスキャン SSH キック | **完了**（PR 作成中）。`[[storages]].remote_scan` 設定検証と強化 OpenSSH ビルダー（`BatchMode=yes` / `StrictHostKeyChecking=yes` / `ClearAllForwardings=yes` / POSIX クォート / 引数配列）、`wingpv-agent --progress-format jsonl` 構造化進捗、`wingpv manifest remote-scan`（`JobSession` 統合・`-n` プレビュー・Fail Closed 取込）を実装 | 完了 |
-| **6-8** | 統合試験・性能評価 | ストレージ切断・プロセス強制終了の障害注入、競合試験、実データ性能確認、Phase 7 接続要件（検索応答維持・GUI 終了後もジョブ継続）を検証する | 高 |
+| **6-7** | NAS ローカルスキャン SSH キック | **完了**（PR #205）。`[[storages]].remote_scan` 設定検証と強化 OpenSSH ビルダー（`BatchMode=yes` / `StrictHostKeyChecking=yes` / `ClearAllForwardings=yes` / POSIX クォート / 引数配列）、`wingpv-agent --progress-format jsonl` 構造化進捗、`wingpv manifest remote-scan`（`JobSession` 統合・`-n` プレビュー・受信確認 ACK・Fail Closed 取込）を実装 | 完了 |
+| **6-8** | 統合試験・性能評価 | **完了**（PR 作成中）。強制終了復旧・ストレージ切断 Fail Closed・カタログ差し替え再開拒否・IPC 切断再接続・並行検索応答性（[phase6-readiness.md](benchmarks/phase6-readiness.md)）を検証し、[ADR 0013](adr/0013-phase6-job-architecture.md) を `Accepted` 化 | 完了 |
 
 ### 6-1 / 6-2 / 6-4 詳細分割
 

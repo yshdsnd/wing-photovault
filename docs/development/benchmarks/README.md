@@ -16,3 +16,4 @@ DB テスト `pairing_preserves_all_files_and_contents_across_reruns` の合成�
 |データモデル|[アセットと内容](b1-asset-contents.md) ・ [EXIF](b2-exif.md) ・ [時刻](b6-timestamps.md)|
 |媒体・復旧|[媒体 ID](b5-storage-id.md) ・ [接続先](b8-storage.md) ・ [退避履歴](b7-retention.md) ・ [操作履歴](b9-journal.md)|
 |変換試作と比較|[変換](b10-convert.md) ・ [負荷試験](b10-workloads.md) ・ [比較記録](e1-parity.md)|
+|Phase 6 統合・性能|[Phase 6 準備評価](phase6-readiness.md)|
