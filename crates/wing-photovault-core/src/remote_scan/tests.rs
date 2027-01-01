@@ -78,7 +78,6 @@ fn build_ssh_invocation_enforces_hardening_flags_and_wingpv_agent_args() {
     .expect("valid ssh invocation");
 
     for flag in [
-        "-n",
         "-T",
         "-x",
         "-a",
@@ -97,6 +96,12 @@ fn build_ssh_invocation_enforces_hardening_flags_and_wingpv_agent_args() {
     ] {
         assert!(inv.args.iter().any(|a| a == flag), "missing {flag}: {:?}", inv.args);
     }
+    // When remote_state_cache is set, `-n` is omitted so stdin can carry ACK\n.
+    assert!(
+        !inv.args.iter().any(|a| a == "-n"),
+        "expected -n omitted with remote_state_cache: {:?}",
+        inv.args
+    );
 
     let dd_pos = inv.args.iter().position(|a| a == "--").expect("-- separator");
     assert_eq!(inv.args[dd_pos + 1], "wingscan@saturn.local");
@@ -107,7 +112,9 @@ fn build_ssh_invocation_enforces_hardening_flags_and_wingpv_agent_args() {
     assert!(inv.remote_command.contains("'--job-id' 'job-123'"));
     assert!(inv.remote_command.contains("'--native-exif'"));
     assert!(inv.remote_command.contains("'--cooldown-every' '200' '--cooldown-secs' '2'"));
-    assert!(inv.remote_command.contains("'--state-cache' '/var/cache/wing/saturn.tsv'"));
+    assert!(inv
+        .remote_command
+        .contains("'--state-cache' '/var/cache/wing/saturn.tsv' '--wait-cache-ack'"));
     assert!(inv.remote_command.contains("'--changed-since' '7d'"));
     assert!(inv.remote_command.contains("'--max-files' '50'"));
     assert!(inv.remote_command.contains("'--exclude' 'Export'"));
@@ -138,6 +145,8 @@ fn build_ssh_invocation_supports_wingpv_binary_kind() {
         .remote_command
         .starts_with("'wingpv' '--no-pager' '--no-color' 'manifest' 'emit'"));
     assert!(inv.remote_command.contains("'--hash' 'sha256'"));
+    assert!(inv.args.iter().any(|a| a == "-n"), "expected -n without state cache: {:?}", inv.args);
+    assert!(!inv.remote_command.contains("--wait-cache-ack"));
     assert!(!inv.remote_command.contains("--progress-format"));
     assert!(!inv.remote_command.contains("--native-exif"));
 }

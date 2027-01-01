@@ -4,18 +4,29 @@
 //! hardening options via `wing_photovault_core::remote_scan::build_ssh_invocation`, parses
 //! structured `JobEvent` JSONL progress from `stderr`, and streams validated `ScanManifestRecord`
 //! JSONL lines from `stdout` into the local catalog in bounded batches.
+//!
+//! - Uses separate `stdout` and `stderr` reader threads feeding a bounded `sync_channel` polled
+//!   with `recv_timeout`, so `Pause` / `Cancel` and remote `JobEvent` progress remain responsive
+//!   even during long HDD cooldowns or large-file hashing.
+//! - Uses `ResumePolicy::Manual` (pausing stops the remote command; re-run `manifest remote-scan`
+//!   to continue incrementally with `remote_state_cache` / `changed_since`).
+//! - When `remote_state_cache` is configured, sends `"ACK\n"` on piped stdin only after receiving
+//!   [`REMOTE_MANIFEST_EOF_SENTINEL`], flushing all batches cleanly to SQLite, and observing zero
+//!   rejected records.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use tracing::warn;
 use wing_photovault_core::config::Config;
+use wing_photovault_core::manifest_emit::REMOTE_MANIFEST_EOF_SENTINEL;
 use wing_photovault_core::metadata::apply_lens_aliases;
 use wing_photovault_core::model::{
     is_sidecar_extension, FileRole, ScanManifestRecord, StorageStatus,
@@ -35,6 +46,9 @@ const MAX_MANIFEST_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
 const MAX_STDERR_DIAG_LINES: usize = 20;
 const MAX_STDERR_DIAG_CHARS: usize = 512;
+const STDOUT_CHANNEL_CAP: usize = 64;
+const CONTROL_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+const WAIT_POLL_SLICE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Serialize)]
 struct RemoteScanDryRunOutput {
@@ -62,10 +76,17 @@ enum BoundedLine {
     TooLong,
 }
 
+enum StdoutEvent {
+    Line(String),
+    TooLong,
+    Eof,
+    IoError(io::Error),
+}
+
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
     let mut buf = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
-    let n = reader.by_ref().take(limit).read_until(b'\n', &mut buf)?;
+    let n = std::io::Read::take(reader.by_ref(), limit).read_until(b'\n', &mut buf)?;
     if n == 0 {
         return Ok(BoundedLine::Eof);
     }
@@ -124,13 +145,14 @@ pub(crate) fn cmd_remote_scan_manifest(
             config_path.display()
         );
     };
-    if storage.remote_scan.is_none() {
+    let Some(rc) = storage.remote_scan.as_ref() else {
         anyhow::bail!(
             "storage '{}' has no `remote_scan` configuration in {}",
             storage_id,
             config_path.display()
         );
-    }
+    };
+    let use_cache_ack = rc.remote_state_cache.is_some();
 
     let overrides = RemoteScanOverrides {
         max_files,
@@ -183,7 +205,7 @@ pub(crate) fn cmd_remote_scan_manifest(
             op_group_id: Some(op_group_id),
             args_json,
             priority: JobPriority::Low,
-            resume_policy: ResumePolicy::Auto,
+            resume_policy: ResumePolicy::Manual,
             catalog_lock: LockMode::Shared,
             initial_storage_locks: vec![(storage.id.clone(), LockMode::Exclusive)],
             declared_resources,
@@ -209,23 +231,30 @@ pub(crate) fn cmd_remote_scan_manifest(
         job_session,
         db,
         ssh_cmd,
+        use_cache_ack,
         quiet,
         format,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_remote_scan_with_command(
     cfg: &Config,
     storage: &wing_photovault_core::config::StorageConfig,
     mut job_session: JobSession,
     db: wing_photovault_db::Database,
     mut cmd: Command,
+    use_cache_ack: bool,
     quiet: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let job_id = job_session.job_id().to_string();
     let mut child = match cmd
-        .stdin(Stdio::null())
+        .stdin(if use_cache_ack {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -239,6 +268,7 @@ fn run_remote_scan_with_command(
         }
     };
 
+    let mut child_stdin = child.stdin.take();
     let stdout = child
         .stdout
         .take()
@@ -267,6 +297,15 @@ fn run_remote_scan_with_command(
     let mut total_updated: u64 = 0;
     let mut total_rejected: u64 = 0;
     let mut stopped_by_control: Option<ControlRequest> = None;
+    let mut saw_eof_sentinel = false;
+
+    let drain_progress = |session: &mut JobSession| {
+        if let Ok(mut slot) = latest_progress.lock() {
+            if let Some(update) = slot.take() {
+                session.report_progress(update);
+            }
+        }
+    };
 
     let read_res: Result<()> = thread::scope(|scope| {
         let lp_ref = Arc::clone(&latest_progress);
@@ -331,35 +370,73 @@ fn run_remote_scan_with_command(
             }
         });
 
-        let mut out_reader = BufReader::new(stdout);
-        let loop_res: Result<()> = (|| {
+        let (out_tx, out_rx) = mpsc::sync_channel::<StdoutEvent>(STDOUT_CHANNEL_CAP);
+        scope.spawn(move || {
+            let mut out_reader = BufReader::new(stdout);
             loop {
-                if let Ok(mut slot) = latest_progress.lock() {
-                    if let Some(update) = slot.take() {
-                        job_session.report_progress(update);
+                match read_bounded_line(&mut out_reader, MAX_MANIFEST_LINE_BYTES) {
+                    Ok(BoundedLine::Eof) => {
+                        let _ = out_tx.send(StdoutEvent::Eof);
+                        break;
+                    }
+                    Ok(BoundedLine::TooLong) => {
+                        if out_tx.send(StdoutEvent::TooLong).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(BoundedLine::Line(line)) => {
+                        if out_tx.send(StdoutEvent::Line(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = out_tx.send(StdoutEvent::IoError(err));
+                        break;
                     }
                 }
+            }
+        });
+
+        let loop_res: Result<()> = (|| {
+            loop {
+                drain_progress(&mut job_session);
                 let ctrl = job_session.poll_control();
                 if ctrl != ControlRequest::None {
                     stopped_by_control = Some(ctrl);
+                    drop(child_stdin.take());
                     let _ = child.kill();
                     break;
                 }
 
-                match read_bounded_line(&mut out_reader, MAX_MANIFEST_LINE_BYTES) {
-                    Ok(BoundedLine::Eof) => break,
-                    Ok(BoundedLine::TooLong) => {
+                let ev = match out_rx.recv_timeout(CONTROL_POLL_TIMEOUT) {
+                    Ok(ev) => ev,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+
+                match ev {
+                    StdoutEvent::Eof => break,
+                    StdoutEvent::TooLong => {
                         line_no += 1;
                         warn!(line_no, "remote manifest line exceeds size limit; rejecting");
                         total_rejected += 1;
-                        continue;
                     }
-                    Ok(BoundedLine::Line(raw)) => {
+                    StdoutEvent::IoError(err) => {
+                        drop(child_stdin.take());
+                        let _ = child.kill();
+                        return Err(err).context("failed reading remote manifest stdout stream");
+                    }
+                    StdoutEvent::Line(raw) => {
                         line_no += 1;
                         let trimmed = raw.trim();
                         if trimmed.is_empty() {
                             continue;
                         }
+                        if use_cache_ack && trimmed == REMOTE_MANIFEST_EOF_SENTINEL {
+                            saw_eof_sentinel = true;
+                            break;
+                        }
+
                         let mut rec: ScanManifestRecord = match serde_json::from_str(trimmed) {
                             Ok(r) => r,
                             Err(err) => {
@@ -418,28 +495,86 @@ fn run_remote_scan_with_command(
                             total_updated += report.updated;
                         }
                     }
-                    Err(err) => {
-                        let _ = child.kill();
-                        return Err(err).context("failed reading remote manifest stdout stream");
-                    }
                 }
             }
             Ok(())
         })();
 
-        if loop_res.is_err() {
-            let _ = child.kill();
-        }
-        drop(out_reader);
-        loop_res
+        // Disconnect bounded stdout channel BEFORE joining threads so the reader never blocks.
+        drop(out_rx);
+
+        // If waiting for ACK, flush remaining batch now and ACK only on full, clean DB commit.
+        let flush_res: Result<()> = if stopped_by_control.is_none()
+            && loop_res.is_ok()
+            && use_cache_ack
+            && saw_eof_sentinel
+        {
+            if !batch.is_empty() {
+                let to_flush = std::mem::take(&mut batch);
+                match db.upsert_scanned_batch(&to_flush, run_id) {
+                    Ok(report) => {
+                        total_added += report.added;
+                        total_updated += report.updated;
+                        if total_rejected == 0 {
+                            if let Some(mut stdin) = child_stdin.take() {
+                                let _ = stdin.write_all(b"ACK\n");
+                                let _ = stdin.flush();
+                            }
+                        } else {
+                            drop(child_stdin.take());
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        drop(child_stdin.take());
+                        let _ = child.kill();
+                        Err(err.into())
+                    }
+                }
+            } else {
+                if total_rejected == 0 {
+                    if let Some(mut stdin) = child_stdin.take() {
+                        let _ = stdin.write_all(b"ACK\n");
+                        let _ = stdin.flush();
+                    }
+                } else {
+                    drop(child_stdin.take());
+                }
+                Ok(())
+            }
+        } else {
+            drop(child_stdin.take());
+            if loop_res.is_err() || stopped_by_control.is_some() {
+                let _ = child.kill();
+            }
+            Ok(())
+        };
+
+        loop_res.and(flush_res)
     });
 
-    if let Ok(mut slot) = latest_progress.lock() {
-        if let Some(update) = slot.take() {
-            job_session.report_progress(update);
+    drain_progress(&mut job_session);
+
+    // Interruptible wait loop so Cancel/Pause still terminates promptly during EOF/stderr drain.
+    let exit_status = loop {
+        match child.try_wait().context("failed polling ssh process")? {
+            Some(status) => break status,
+            None => {
+                drain_progress(&mut job_session);
+                if stopped_by_control.is_none() {
+                    let ctrl = job_session.poll_control();
+                    if ctrl != ControlRequest::None {
+                        stopped_by_control = Some(ctrl);
+                        let _ = child.kill();
+                        break child.wait().context("failed waiting for killed ssh process")?;
+                    }
+                }
+                thread::sleep(WAIT_POLL_SLICE);
+            }
         }
-    }
-    let exit_status = child.wait().context("failed waiting for ssh process")?;
+    };
+    drain_progress(&mut job_session);
+
     let diag_tail = diag_lines
         .lock()
         .map(|d| d.iter().cloned().collect::<Vec<_>>().join(" | "))
@@ -451,6 +586,14 @@ fn run_remote_scan_with_command(
             total_added += report.added;
             total_updated += report.updated;
         }
+        let reason = match ctrl {
+            ControlRequest::Pause => format!(
+                "paused by job control request; re-run `wingpv manifest remote-scan {}` to continue",
+                storage.id
+            ),
+            ControlRequest::Cancel => "cancelled by job control request".to_string(),
+            ControlRequest::None => "stopped by job control request".to_string(),
+        };
         // Safety invariant: never mark unseen files missing on pause/cancel.
         let summary = ScanRunSummary {
             scan_run_id: run_id,
@@ -467,9 +610,9 @@ fn run_remote_scan_with_command(
             error_count: total_rejected,
             ..Default::default()
         };
-        db.finish_scan_run(&summary, Some("stopped by job control request"))?;
+        db.finish_scan_run(&summary, Some(&reason))?;
         drop(db);
-        job_session.finish_control(ctrl, Some("stopped by job control request"));
+        job_session.finish_control(ctrl, Some(&reason));
         return Ok(());
     }
 
@@ -525,24 +668,14 @@ fn run_remote_scan_with_command(
         total_added += report.added;
         total_updated += report.updated;
     }
-    let pair_rep = db.pair_raw_jpeg_assets(&storage.id)?;
-    let _ = db.link_sidecar_files(&storage.id)?;
-    let run_summary = ScanRunSummary {
-        scan_run_id: run_id,
-        storage_id: storage.id.clone(),
-        mode: "remote-scan".to_string(),
-        status: "completed".to_string(),
-        files_scanned: total_read,
-        files_added: total_added,
-        files_updated: total_updated,
-        raw_jpeg_merged: pair_rep.pairs_merged,
-        error_count: total_rejected,
-        ..Default::default()
+
+    let pairs_merged = if total_added + total_updated > 0 {
+        let pair_rep = db.pair_raw_jpeg_assets(&storage.id)?;
+        let _ = db.link_sidecar_files(&storage.id)?;
+        pair_rep.pairs_merged
+    } else {
+        0
     };
-    db.finish_scan_run(&run_summary, None)?;
-    if total_added + total_updated > 0 {
-        refresh_summaries_with_spinner(&db, quiet);
-    }
 
     let out = RemoteScanSummary {
         storage_id: storage.id.clone(),
@@ -550,16 +683,32 @@ fn run_remote_scan_with_command(
         records_read: total_read,
         files_added: total_added,
         files_updated: total_updated,
-        raw_jpeg_merged: pair_rep.pairs_merged,
+        raw_jpeg_merged: pairs_merged,
         records_rejected: total_rejected,
     };
 
-    drop(db);
     if total_rejected > 0 {
         let msg = format!(
             "remote scan rejected {} invalid/mismatched record(s) ({} valid record(s) imported)",
             total_rejected, total_read
         );
+        let run_summary = ScanRunSummary {
+            scan_run_id: run_id,
+            storage_id: storage.id.clone(),
+            mode: "remote-scan".to_string(),
+            status: "failed".to_string(),
+            files_scanned: total_read,
+            files_added: total_added,
+            files_updated: total_updated,
+            raw_jpeg_merged: pairs_merged,
+            error_count: total_rejected,
+            ..Default::default()
+        };
+        db.finish_scan_run(&run_summary, Some(&msg))?;
+        if total_added + total_updated > 0 {
+            refresh_summaries_with_spinner(&db, quiet);
+        }
+        drop(db);
         job_session.finish_failed(Some(&msg), Some("MANIFEST_REJECTED"));
         match format {
             OutputFormat::Json => print_json(&out)?,
@@ -579,6 +728,23 @@ fn run_remote_scan_with_command(
         anyhow::bail!("{msg}");
     }
 
+    let run_summary = ScanRunSummary {
+        scan_run_id: run_id,
+        storage_id: storage.id.clone(),
+        mode: "remote-scan".to_string(),
+        status: "completed".to_string(),
+        files_scanned: total_read,
+        files_added: total_added,
+        files_updated: total_updated,
+        raw_jpeg_merged: pairs_merged,
+        error_count: 0,
+        ..Default::default()
+    };
+    db.finish_scan_run(&run_summary, None)?;
+    if total_added + total_updated > 0 {
+        refresh_summaries_with_spinner(&db, quiet);
+    }
+    drop(db);
     job_session.finish_completed(Some("remote scan completed"));
     match format {
         OutputFormat::Json => print_json(&out)?,

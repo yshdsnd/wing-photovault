@@ -1,5 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use wing_photovault_core::config::{
@@ -62,7 +63,7 @@ fn setup_remote_env(storage_id: &str) -> (TempDir, Config, StorageConfig, JobSes
             op_group_id: Some("remote-scan-test".to_string()),
             args_json: "{}".to_string(),
             priority: JobPriority::Low,
-            resume_policy: ResumePolicy::Auto,
+            resume_policy: ResumePolicy::Manual,
             catalog_lock: LockMode::Shared,
             initial_storage_locks: vec![(storage.id.clone(), LockMode::Exclusive)],
             declared_resources: JobSessionSpec::declare_resources(
@@ -76,17 +77,40 @@ fn setup_remote_env(storage_id: &str) -> (TempDir, Config, StorageConfig, JobSes
     (tmp, cfg, storage, session, db)
 }
 
-fn find_wingpv_agent_bin() -> Option<PathBuf> {
-    let cur = std::env::current_exe().ok()?;
-    // Test binary lives in target/debug/deps/wingpv-*.exe; wingpv-agent lives in target/debug/
-    let target_profile_dir = cur.parent()?.parent()?;
-    let name = if cfg!(windows) {
+fn find_wingpv_agent_bin() -> PathBuf {
+    let exe_name = if cfg!(windows) {
         "wingpv-agent.exe"
     } else {
         "wingpv-agent"
     };
-    let candidate = target_profile_dir.join(name);
-    candidate.exists().then_some(candidate)
+    if let Some(explicit) = std::env::var_os("WINGPV_AGENT_BIN") {
+        let p = PathBuf::from(explicit);
+        assert!(
+            p.exists(),
+            "WINGPV_AGENT_BIN points to missing file: {}",
+            p.display()
+        );
+        return p;
+    }
+    let cur = std::env::current_exe().expect("current_exe");
+    for anc in cur.ancestors().skip(1) {
+        let direct = anc.join(exe_name);
+        if direct.exists() {
+            return direct;
+        }
+        let debug = anc.join("debug").join(exe_name);
+        if debug.exists() {
+            return debug;
+        }
+        let release = anc.join("release").join(exe_name);
+        if release.exists() {
+            return release;
+        }
+    }
+    panic!(
+        "wingpv-agent binary ({exe_name}) not found from {}; run `cargo build --bin wingpv-agent` or set WINGPV_AGENT_BIN",
+        cur.display()
+    );
 }
 
 #[test]
@@ -102,11 +126,14 @@ fn read_bounded_line_rejects_oversized_line_without_oom() {
     ));
     match read_bounded_line(&mut reader, 32).unwrap() {
         BoundedLine::Line(s) => assert_eq!(s, "ok\n"),
-        other => panic!("expected following line after drain, got {}", match other {
-            BoundedLine::Eof => "Eof",
-            BoundedLine::TooLong => "TooLong",
-            BoundedLine::Line(_) => "Line",
-        }),
+        other => panic!(
+            "expected following line after drain, got {}",
+            match other {
+                BoundedLine::Eof => "Eof",
+                BoundedLine::TooLong => "TooLong",
+                BoundedLine::Line(_) => "Line",
+            }
+        ),
     }
     assert!(matches!(
         read_bounded_line(&mut reader, 32).unwrap(),
@@ -116,10 +143,7 @@ fn read_bounded_line_rejects_oversized_line_without_oom() {
 
 #[test]
 fn remote_scan_streams_real_wingpv_agent_and_imports_catalog() {
-    let Some(agent_bin) = find_wingpv_agent_bin() else {
-        eprintln!("skipping: wingpv-agent binary not built yet (run `cargo build --workspace`)");
-        return;
-    };
+    let agent_bin = find_wingpv_agent_bin();
 
     let (tmp, cfg, storage, session, db) = setup_remote_env("nas_saturn");
     let job_id = session.job_id().to_string();
@@ -142,8 +166,17 @@ fn remote_scan_streams_real_wingpv_agent_and_imports_catalog() {
     ])
     .arg(&remote_src);
 
-    run_remote_scan_with_command(&cfg, &storage, session, db, cmd, true, OutputFormat::Json)
-        .expect("remote scan with real wingpv-agent must succeed");
+    run_remote_scan_with_command(
+        &cfg,
+        &storage,
+        session,
+        db,
+        cmd,
+        false,
+        true,
+        OutputFormat::Json,
+    )
+    .expect("remote scan with real wingpv-agent must succeed");
 
     let jobs_path = JobsDatabase::default_path_for_catalog(&cfg.general.db_path);
     let jobs_db = JobsDatabase::open_existing(&jobs_path).unwrap();
@@ -156,6 +189,190 @@ fn remote_scan_streams_real_wingpv_agent_and_imports_catalog() {
         .stats_filtered_uncached(&wing_photovault_db::StatsFilter::default())
         .unwrap();
     assert_eq!(stats.total_present_files, 2);
+}
+
+#[test]
+fn remote_scan_cancels_promptly_during_agent_cooldown() {
+    let agent_bin = find_wingpv_agent_bin();
+
+    let (tmp, cfg, storage, session, db) = setup_remote_env("nas_cancel");
+    let job_id = session.job_id().to_string();
+    let jobs_path = JobsDatabase::default_path_for_catalog(&cfg.general.db_path);
+    let remote_src = tmp.path().join("remote_photos");
+    std::fs::create_dir_all(remote_src.join("2026")).unwrap();
+    std::fs::write(remote_src.join("2026/IMG_0001.JPG"), b"photo-one").unwrap();
+    std::fs::write(remote_src.join("2026/IMG_0002.JPG"), b"photo-two").unwrap();
+
+    let jobs_path_ctrl = jobs_path.clone();
+    let job_id_ctrl = job_id.clone();
+    let ctrl_handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        let jdb = JobsDatabase::open_existing(&jobs_path_ctrl).unwrap();
+        jdb.request_control(&job_id_ctrl, ControlRequest::Cancel, None)
+            .unwrap();
+    });
+
+    let mut cmd = Command::new(agent_bin);
+    cmd.args([
+        "--storage",
+        "nas_cancel",
+        "--progress-format",
+        "jsonl",
+        "--job-id",
+        &job_id,
+        "--cooldown-every",
+        "1",
+        "--cooldown-secs",
+        "6",
+        "--",
+    ])
+    .arg(&remote_src);
+
+    let started = Instant::now();
+    run_remote_scan_with_command(
+        &cfg,
+        &storage,
+        session,
+        db,
+        cmd,
+        false,
+        true,
+        OutputFormat::Json,
+    )
+    .expect("cancelled remote scan exits cleanly");
+    let elapsed = started.elapsed();
+    ctrl_handle.join().unwrap();
+
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "6s cooldown must cancel promptly (elapsed={elapsed:?})"
+    );
+    let jobs_db = JobsDatabase::open_existing(&jobs_path).unwrap();
+    let job = jobs_db.get_job(&job_id).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Cancelled);
+}
+
+#[test]
+fn remote_scan_state_cache_ack_commits_on_success_and_skips_on_rejection() {
+    let agent_bin = find_wingpv_agent_bin();
+
+    // Case A: Happy path with --state-cache + --wait-cache-ack writes cache on run 1, skips on run 2.
+    let (tmp, cfg, storage, session1, db1) = setup_remote_env("nas_cache_ok");
+    let job_id1 = session1.job_id().to_string();
+    let remote_src = tmp.path().join("remote_photos");
+    let cache_path = tmp.path().join("state.tsv");
+    std::fs::create_dir_all(remote_src.join("2026")).unwrap();
+    std::fs::write(remote_src.join("2026/IMG_0001.JPG"), b"photo-one").unwrap();
+    std::fs::write(remote_src.join("2026/IMG_0002.JPG"), b"photo-two").unwrap();
+
+    let mut cmd1 = Command::new(&agent_bin);
+    cmd1.args([
+        "--storage",
+        "nas_cache_ok",
+        "--progress-format",
+        "jsonl",
+        "--job-id",
+        &job_id1,
+        "--state-cache",
+    ])
+    .arg(&cache_path)
+    .args(["--wait-cache-ack", "--"])
+    .arg(&remote_src);
+
+    run_remote_scan_with_command(
+        &cfg,
+        &storage,
+        session1,
+        db1,
+        cmd1,
+        true,
+        true,
+        OutputFormat::Json,
+    )
+    .expect("first ACKed scan must succeed");
+    assert!(cache_path.exists(), "ACKed run must persist state_cache");
+
+    // Run 2: unchanged -> emits 0 records, skips pairing, succeeds.
+    let (session2, db2) = JobSession::start(
+        &cfg,
+        JobSessionSpec {
+            op_type: "remote-scan".to_string(),
+            op_group_id: Some("remote-scan-cache-2".to_string()),
+            args_json: "{}".to_string(),
+            priority: JobPriority::Low,
+            resume_policy: ResumePolicy::Manual,
+            catalog_lock: LockMode::Shared,
+            initial_storage_locks: vec![(storage.id.clone(), LockMode::Exclusive)],
+            declared_resources: JobSessionSpec::declare_resources(
+                LockMode::Shared,
+                vec![(storage.id.clone(), LockMode::Exclusive)],
+            ),
+            progress_unit: "files".to_string(),
+        },
+    )
+    .unwrap();
+    let mut cmd2 = Command::new(&agent_bin);
+    cmd2.args([
+        "--storage",
+        "nas_cache_ok",
+        "--progress-format",
+        "jsonl",
+        "--job-id",
+        session2.job_id(),
+        "--state-cache",
+    ])
+    .arg(&cache_path)
+    .args(["--wait-cache-ack", "--"])
+    .arg(&remote_src);
+    run_remote_scan_with_command(
+        &cfg,
+        &storage,
+        session2,
+        db2,
+        cmd2,
+        true,
+        true,
+        OutputFormat::Json,
+    )
+    .expect("second unchanged ACKed scan must succeed");
+
+    // Case B: Receiver rejects mismatched storage_id -> does NOT send ACK -> cache file NOT created.
+    let (tmp_b, cfg_b, storage_b, session_b, db_b) = setup_remote_env("nas_expected_b");
+    let cache_b = tmp_b.path().join("state_b.tsv");
+    let remote_b = tmp_b.path().join("remote_b");
+    std::fs::create_dir_all(&remote_b).unwrap();
+    std::fs::write(remote_b.join("IMG_0001.JPG"), b"photo-b").unwrap();
+
+    let mut cmd_b = Command::new(&agent_bin);
+    cmd_b
+        .args([
+            "--storage",
+            "nas_wrong_id",
+            "--progress-format",
+            "jsonl",
+            "--job-id",
+            session_b.job_id(),
+            "--state-cache",
+        ])
+        .arg(&cache_b)
+        .args(["--wait-cache-ack", "--"])
+        .arg(&remote_b);
+    let err = run_remote_scan_with_command(
+        &cfg_b,
+        &storage_b,
+        session_b,
+        db_b,
+        cmd_b,
+        true,
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("rejected 1"), "err={err}");
+    assert!(
+        !cache_b.exists(),
+        "state_cache must NOT be saved when receiver rejects records and withholds ACK"
+    );
 }
 
 #[test]
@@ -173,8 +390,17 @@ fn remote_scan_exit_255_blocks_job_with_ssh_connection_failed() {
         c
     };
 
-    let err = run_remote_scan_with_command(&cfg, &storage, session, db, cmd, true, OutputFormat::Json)
-        .unwrap_err();
+    let err = run_remote_scan_with_command(
+        &cfg,
+        &storage,
+        session,
+        db,
+        cmd,
+        false,
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("255"), "err={err}");
 
     let jobs_path = JobsDatabase::default_path_for_catalog(&cfg.general.db_path);
@@ -229,8 +455,17 @@ fn remote_scan_rejects_mismatched_storage_id_fail_closed() {
         c
     };
 
-    let err = run_remote_scan_with_command(&cfg, &storage, session, db, cmd, true, OutputFormat::Json)
-        .unwrap_err();
+    let err = run_remote_scan_with_command(
+        &cfg,
+        &storage,
+        session,
+        db,
+        cmd,
+        false,
+        true,
+        OutputFormat::Json,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("rejected 1"), "err={err}");
 
     let jobs_path = JobsDatabase::default_path_for_catalog(&cfg.general.db_path);
@@ -239,5 +474,18 @@ fn remote_scan_rejects_mismatched_storage_id_fail_closed() {
     assert_eq!(job.state, JobState::Failed);
     assert_eq!(job.error_code.as_deref(), Some("MANIFEST_REJECTED"));
 
-    let _ = Path::new("");
+    let conn = rusqlite::Connection::open_with_flags(
+        &cfg.general.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (run_status, err_count): (String, i64) = conn
+        .query_row(
+            "SELECT status, error_count FROM scan_runs WHERE mode = 'remote-scan' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(run_status, "failed");
+    assert_eq!(err_count, 1);
 }

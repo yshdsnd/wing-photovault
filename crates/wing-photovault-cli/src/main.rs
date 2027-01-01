@@ -492,6 +492,7 @@ fn run_main() -> Result<()> {
                 state_cache,
                 changed_since,
                 exclude,
+                wait_cache_ack,
             } => cmd_emit_manifest(
                 &config_path,
                 &source,
@@ -505,6 +506,7 @@ fn run_main() -> Result<()> {
                 state_cache,
                 changed_since.as_deref(),
                 exclude,
+                wait_cache_ack,
                 cli.format,
             ),
             ManifestSubcommand::Import { input, storage } => cmd_import_manifest(

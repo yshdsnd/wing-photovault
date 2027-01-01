@@ -5111,6 +5111,7 @@ fn issue7_manifest_reference_syntax_and_options_work() {
         None,
         None,
         vec!["Export".into()],
+        false,
         OutputFormat::Json,
     )
     .unwrap();
@@ -5140,6 +5141,7 @@ fn issue7_manifest_reference_syntax_and_options_work() {
         None,
         None,
         vec![],
+        false,
         OutputFormat::Json,
     )
     .is_err());

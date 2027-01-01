@@ -255,6 +255,7 @@ pub fn build_ssh_invocation(
     if let Some(ref cache) = rc.remote_state_cache {
         remote_tokens.push("--state-cache".to_string());
         remote_tokens.push(cache.clone());
+        remote_tokens.push("--wait-cache-ack".to_string());
     }
     if let Some(spec) = effective_changed_since {
         remote_tokens.push("--changed-since".to_string());
@@ -282,8 +283,12 @@ pub fn build_ssh_invocation(
         .collect();
     let remote_command = quoted_tokens?.join(" ");
 
-    let mut args = vec![
-        "-n".to_string(),
+    let mut args = Vec::new();
+    // Omit `-n` when waiting for a receiver-confirmed state-cache ACK over piped stdin.
+    if rc.remote_state_cache.is_none() {
+        args.push("-n".to_string());
+    }
+    args.extend([
         "-T".to_string(),
         "-x".to_string(),
         "-a".to_string(),
@@ -299,7 +304,7 @@ pub fn build_ssh_invocation(
         "ServerAliveCountMax=3".to_string(),
         "-o".to_string(),
         "ClearAllForwardings=yes".to_string(),
-    ];
+    ]);
 
     if let Some(ref id_file) = rc.identity_file {
         let s = id_file

@@ -101,6 +101,7 @@ pub(crate) fn cmd_emit_manifest(
     state_cache: Option<PathBuf>,
     changed_since: Option<&str>,
     exclude_paths: Vec<String>,
+    wait_cache_ack: bool,
     format: OutputFormat,
 ) -> Result<()> {
     validate_emit_root(source).map_err(|e| anyhow::anyhow!(e))?;
@@ -146,6 +147,7 @@ pub(crate) fn cmd_emit_manifest(
         allowed_exts: Some(cfg.normalized_extensions()),
         state_cache,
         changed_since_ns,
+        wait_cache_ack,
     };
 
     let mut last_report = Instant::now();

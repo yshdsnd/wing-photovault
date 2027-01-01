@@ -43,6 +43,9 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Build wingpv-agent binary
+        run: cargo build --bin wingpv-agent
+
       - name: Run workspace tests
         run: cargo test --workspace
 

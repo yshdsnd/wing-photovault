@@ -363,6 +363,8 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("manifest emit", "state_cache", UiLang::Ja) => Some("未変更ファイルをスキップするための軽量 TSV 状態キャッシュファイル"),
         ("manifest emit", "changed_since", UiLang::Ja) => Some("`max(ctime, mtime)` が指定時刻より古いファイルをスキップ（O(1) RAM、例: `24h` / `7d` / `2026-12-01`）"),
         ("manifest emit", "exclude", UiLang::Ja) => Some("除外する相対パス／ディレクトリ（複数指定可、例: `--exclude Export`）"),
+        ("manifest emit", "wait_cache_ack", UiLang::Ja) => Some("EOF センチネル送信後に標準入力で `ACK` を受信した場合のみ `--state-cache` を保存"),
+        ("manifest emit", "wait_cache_ack", UiLang::En) => Some("Emit EOF sentinel and wait for `ACK` on stdin before saving `--state-cache`"),
 
         // manifest import
         ("manifest import", "input", UiLang::Ja) => Some("取り込む JSONL マニフェストファイルのパス（`-` で標準入力）"),

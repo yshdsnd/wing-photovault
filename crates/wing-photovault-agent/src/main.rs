@@ -85,6 +85,10 @@ struct Cli {
     /// Job ID stamped into structured JSONL progress events
     #[arg(long, default_value = "wingpv-agent")]
     job_id: String,
+
+    /// Emit EOF sentinel and wait for `"ACK\n"` on stdin before saving `--state-cache`
+    #[arg(long)]
+    wait_cache_ack: bool,
 }
 
 fn main() -> Result<()> {
@@ -121,6 +125,7 @@ fn main() -> Result<()> {
         allowed_exts: None,
         state_cache: cli.state_cache,
         changed_since_ns,
+        wait_cache_ack: cli.wait_cache_ack,
     };
 
     let phase = format!("emitting:{storage_id}");

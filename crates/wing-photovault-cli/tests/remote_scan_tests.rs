@@ -55,7 +55,6 @@ cooldown_secs = 2
         .map(|v| v.as_str().unwrap())
         .collect();
     for expected in [
-        "-n",
         "-T",
         "-x",
         "-a",
@@ -74,6 +73,22 @@ cooldown_secs = 2
 
     // Dry-run must never create jobs.db.
     assert!(!jobs_path.exists(), "dry-run must not create jobs.db");
+
+    // Overflowing CLI --changed-since override must fail cleanly without panic.
+    let bad_override = vault.run(&[
+        "manifest",
+        "remote-scan",
+        "nas_remote",
+        "--dry-run",
+        "--changed-since",
+        "1000000000d",
+    ]);
+    assert!(!bad_override.status.success(), "overflowing CLI override must fail");
+    let stderr = String::from_utf8_lossy(&bad_override.stderr);
+    assert!(
+        !stderr.contains("panicked"),
+        "must not panic on overflowing --changed-since: {stderr}"
+    );
 }
 
 #[test]
@@ -106,4 +121,19 @@ remote_root = "/volume1/../etc"
 
     let bad = vault.run(&["manifest", "remote-scan", "nas_bad", "--dry-run"]);
     assert!(!bad.status.success(), "expected failure on traversal path");
+
+    // Overflowing changed_since in TOML must fail cleanly without panic.
+    let mut cfg_overflow = fs::read_to_string(&vault.config_path).unwrap();
+    cfg_overflow = cfg_overflow.replace(
+        "remote_root = \"/volume1/../etc\"",
+        "remote_root = \"/volume1/Photos\"\nchanged_since = \"1000000000d\"",
+    );
+    fs::write(&vault.config_path, cfg_overflow).unwrap();
+    let bad_toml = vault.run(&["manifest", "remote-scan", "nas_bad", "--dry-run"]);
+    assert!(!bad_toml.status.success(), "overflowing TOML changed_since must fail");
+    let stderr = String::from_utf8_lossy(&bad_toml.stderr);
+    assert!(
+        !stderr.contains("panicked"),
+        "must not panic on overflowing TOML changed_since: {stderr}"
+    );
 }
