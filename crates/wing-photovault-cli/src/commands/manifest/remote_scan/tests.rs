@@ -519,7 +519,7 @@ fn remote_scan_cancels_promptly_after_ack_and_when_stderr_stays_open() {
             let mut c = Command::new("sh");
             c.args([
                 "-c",
-                "printf '%s\\n' '{\"_wingpv_eof\":true}'; IFS= read -r _ || true; sleep 6",
+                "printf '%s\\n' '{\"_wingpv_eof\":true}'; IFS= read -r _ || true; exec sleep 6",
             ]);
             c
         };
@@ -571,7 +571,7 @@ fn remote_scan_cancels_promptly_after_ack_and_when_stderr_stays_open() {
             c
         } else {
             let mut c = Command::new("sh");
-            c.args(["-c", "exec 1>&-; sleep 6"]);
+            c.args(["-c", "exec 1>&-; exec sleep 6"]);
             c
         };
 
