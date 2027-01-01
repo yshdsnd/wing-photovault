@@ -6,7 +6,7 @@ use wing_photovault_core::model::{AccessMode, BackupMode, MediaType, StorageTier
 use crate::common::resolve_cli_date_range;
 
 use super::group_online_backup_shards;
-use super::sync::resolve_sync_workers;
+use super::sync::{resolve_sync_workers, BackupDispatchGate};
 
 fn make_backup_storage(
     id: &str,
@@ -258,4 +258,172 @@ failure_domain = "nas-1"
         .expect("backup job recorded");
     assert_eq!(backup_job.state, JobState::Blocked);
     assert_eq!(backup_job.error_code.as_deref(), Some("ON_BATTERY"));
+}
+
+#[test]
+fn backup_dispatch_gate_gates_permits_and_wakes_waiters_on_stop() {
+    use std::sync::{mpsc, Arc, Barrier};
+
+    let workers = 3;
+    for _ in 0..200 {
+        let gate = Arc::new(BackupDispatchGate::new(1));
+        assert!(gate.acquire_permit(), "initial permit must be granted");
+
+        let barrier = Arc::new(Barrier::new(workers + 1));
+        let (done_tx, done_rx) = mpsc::channel();
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let g = Arc::clone(&gate);
+                let b = Arc::clone(&barrier);
+                let tx = done_tx.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let _ = tx.send(g.acquire_permit());
+                })
+            })
+            .collect();
+        drop(done_tx);
+
+        barrier.wait();
+        gate.stop();
+
+        for i in 0..workers {
+            let res = done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap_or_else(|err| panic!("worker {i} hung on BackupDispatchGate::stop: {err}"));
+            assert!(!res, "stopped gate must return false");
+        }
+        for h in handles {
+            h.join().expect("join waiter");
+        }
+    }
+}
+
+#[test]
+fn backup_cooldown_blocks_next_copy_and_interrupts_on_power_loss() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use wing_photovault_core::platform::PowerSourceState;
+    use crate::cli::OutputFormat;
+    use crate::commands::backup::sync::{cmd_sync_backup_with_power_check, SyncBackupOpts};
+    use crate::commands::scan::{cmd_scan, ScanOpts};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("ssd_hot");
+    let dst_dir = tmp.path().join("nas_backup");
+    std::fs::create_dir_all(src_dir.join("2026")).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    for i in 1..=3 {
+        std::fs::write(
+            src_dir.join(format!("2026/IMG_{i:04}.JPG")),
+            format!("cooldown-backup-photo-{i}"),
+        )
+        .unwrap();
+    }
+    let db_path = tmp.path().join("catalog.db");
+    let cfg_path = tmp.path().join("wing-photovault.toml");
+    let cfg_toml = format!(
+        r#"
+[host]
+id = "backup-cooldown-host"
+name = "Backup Cooldown Host"
+
+[general]
+db_path = '{}'
+
+[exif]
+backend = "native"
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-nvme-1"
+
+[[storages]]
+id = "nas_backup"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-managed-1"
+"#,
+        db_path.display(),
+        src_dir.display(),
+        dst_dir.display()
+    );
+    std::fs::write(&cfg_path, cfg_toml).unwrap();
+    drop(wing_photovault_db::Database::create_new(&db_path).unwrap());
+
+    cmd_scan(
+        &cfg_path,
+        ScanOpts {
+            storage_filter: Some("ssd_hot"),
+            full: false,
+            export_jsonl: false,
+            cooldown_every: 0,
+            cooldown_secs: 0,
+            max_files: None,
+            max_duration: None,
+            ac_power_only: false,
+            quiet: true,
+            format: OutputFormat::Json,
+        },
+    )
+    .unwrap();
+
+    // Calls 0 (pre-flight) and 1 (post-plan) return AcOnline; call 2+ (during cooldown after file 1) returns OnBattery.
+    let checks = AtomicUsize::new(0);
+    let started = Instant::now();
+    let err = cmd_sync_backup_with_power_check(
+        &cfg_path,
+        SyncBackupOpts {
+            dst_storage_id: "nas_backup",
+            from_storage_id: Some("ssd_hot"),
+            from_path_prefix: None,
+            path_contains: None,
+            path_regex: None,
+            include_sidecars: true,
+            skip_exported: false,
+            limit: None,
+            cooldown_every: 1,
+            cooldown_secs: 10,
+            ac_power_only: true,
+            dry_run: false,
+            quiet: true,
+            emit_output: false,
+        },
+        OutputFormat::Json,
+        || {
+            if checks.fetch_add(1, Ordering::SeqCst) < 2 {
+                PowerSourceState::AcOnline
+            } else {
+                PowerSourceState::OnBattery
+            }
+        },
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        err.to_string().contains("battery"),
+        "expected battery power error, got: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "10s cooldown must interrupt promptly on power loss (elapsed={elapsed:?})"
+    );
+
+    let copied_on_disk = std::fs::read_dir(dst_dir.join("2026"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .count();
+    assert_eq!(
+        copied_on_disk, 1,
+        "worker must not start file 2 while receiver is paused in cooldown"
+    );
 }

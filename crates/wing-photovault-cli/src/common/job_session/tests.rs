@@ -397,3 +397,21 @@ fn sleep_interruptible_cooldown_interrupts_on_power_loss() {
         "AC power loss must interrupt 30s cooldown promptly"
     );
 }
+
+#[test]
+fn sleep_interruptible_cooldown_rechecks_power_before_resuming() {
+    let mut last_power = Instant::now();
+    let res = sleep_interruptible_cooldown(
+        Duration::from_millis(50),
+        None,
+        true,
+        &mut last_power,
+        Duration::from_secs(10),
+        || ControlRequest::None,
+        || PowerSourceState::OnBattery,
+    );
+    match res {
+        CooldownInterrupt::PowerGateFailed(code, _) => assert_eq!(code, "ON_BATTERY"),
+        other => panic!("expected PowerGateFailed(ON_BATTERY) on resume check, got {other:?}"),
+    }
+}

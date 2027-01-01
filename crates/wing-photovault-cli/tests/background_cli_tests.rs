@@ -1795,7 +1795,7 @@ fn daemon_runs_verify_and_import_concurrently_on_different_storages_without_pree
         "--cooldown-every",
         "1",
         "--cooldown-secs",
-        "2",
+        "3",
         "-b",
     ]);
     let verify_id = verify_submit["job_id"].as_str().expect("verify job_id").to_string();
@@ -1818,11 +1818,24 @@ fn daemon_runs_verify_and_import_concurrently_on_different_storages_without_pree
 
     let verify_detail = vault.run_json(&["jobs", "show", &verify_id]);
     assert_eq!(verify_detail["job"]["state"], "completed", "detail={verify_detail}");
-    let attempts = verify_detail["attempts"].as_array().expect("attempts");
+    let verify_attempts = verify_detail["attempts"].as_array().expect("attempts");
     assert_eq!(
-        attempts.len(),
+        verify_attempts.len(),
         1,
         "verify on ssd_hot must not be preempted by import on separate ssd_warm: {verify_detail}"
+    );
+    let import_detail = vault.run_json(&["jobs", "show", &import_id]);
+    assert_eq!(import_detail["job"]["state"], "completed", "detail={import_detail}");
+    let import_attempts = import_detail["attempts"].as_array().expect("import attempts");
+    assert_eq!(import_attempts.len(), 1, "import detail={import_detail}");
+
+    let v_start = verify_attempts[0]["started_at"].as_i64().expect("verify started_at");
+    let v_end = verify_attempts[0]["finished_at"].as_i64().expect("verify finished_at");
+    let i_start = import_attempts[0]["started_at"].as_i64().expect("import started_at");
+    let i_end = import_attempts[0]["finished_at"].as_i64().expect("import finished_at");
+    assert!(
+        i_start < v_end && v_start < i_end,
+        "verify [{v_start}, {v_end}] and import [{i_start}, {i_end}] must overlap in execution time"
     );
 
     let stats = vault.run_json(&["stats"]);

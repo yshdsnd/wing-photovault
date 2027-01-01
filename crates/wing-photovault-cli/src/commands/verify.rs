@@ -539,6 +539,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
 
         let cooldown_enabled = opts.cooldown_every > 0 && opts.cooldown_secs > 0;
         let base_chunk_size = (workers.max(1) * 4).clamp(4, 64);
+        let db_flush_batch = cfg.performance.db_batch_size.max(1);
         let mut processed_since_cooldown: usize = 0;
 
         let pool = rayon::ThreadPoolBuilder::new()
@@ -657,7 +658,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                 }
             }
 
-            if !opts.dry_run && !ok_ids.is_empty() {
+            if !opts.dry_run && ok_ids.len() >= db_flush_batch {
                 db.record_verify_ok_batch(&ok_ids)?;
                 ok_ids.clear();
             }
@@ -718,6 +719,10 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                             break;
                         }
                     }
+                    if !opts.dry_run && !ok_ids.is_empty() {
+                        db.record_verify_ok_batch(&ok_ids)?;
+                        ok_ids.clear();
+                    }
                     pb.set_message(format!("cooling down {}s", opts.cooldown_secs));
                     match sleep_interruptible_cooldown(
                         Duration::from_secs(opts.cooldown_secs),
@@ -749,6 +754,11 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                     }
                 }
             }
+        }
+
+        if !opts.dry_run && !ok_ids.is_empty() {
+            db.record_verify_ok_batch(&ok_ids)?;
+            ok_ids.clear();
         }
 
         pb.finish_and_clear();

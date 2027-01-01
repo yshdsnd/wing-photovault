@@ -28,47 +28,54 @@ use wing_photovault_db::{
     ControlRequest, JobPriority, JobProgressUpdate, ResumePolicy, ScanRunSummary, UpsertFileInput,
 };
 
+struct PauseGateState {
+    paused: bool,
+    stopped: bool,
+}
+
 pub(crate) struct PauseGate {
-    pub(crate) paused: Mutex<bool>,
-    pub(crate) cvar: Condvar,
-    pub(crate) stop: AtomicBool,
+    state: Mutex<PauseGateState>,
+    cvar: Condvar,
 }
 
 impl PauseGate {
     fn new() -> Self {
         Self {
-            paused: Mutex::new(false),
+            state: Mutex::new(PauseGateState {
+                paused: false,
+                stopped: false,
+            }),
             cvar: Condvar::new(),
-            stop: AtomicBool::new(false),
         }
     }
 
     fn wait_if_paused(&self) -> bool {
-        if self.stop.load(Ordering::Acquire) {
-            return false;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.paused && !st.stopped {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        let mut paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
-        while *paused && !self.stop.load(Ordering::Acquire) {
-            paused = self.cvar.wait(paused).unwrap_or_else(|e| e.into_inner());
-        }
-        !self.stop.load(Ordering::Acquire)
+        !st.stopped
     }
 
     fn pause(&self) {
-        if let Ok(mut paused) = self.paused.lock() {
-            *paused = true;
-        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.paused = true;
     }
 
     fn resume(&self) {
-        if let Ok(mut paused) = self.paused.lock() {
-            *paused = false;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.paused = false;
         }
         self.cvar.notify_all();
     }
 
     fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stopped = true;
+            st.paused = false;
+        }
         self.cvar.notify_all();
     }
 }

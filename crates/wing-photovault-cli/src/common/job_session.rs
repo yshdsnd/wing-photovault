@@ -767,6 +767,12 @@ where
 
         if let Some(end_at) = end {
             if now >= end_at {
+                if ac_power_only {
+                    *last_power_check = now;
+                    if let Err((code, msg)) = evaluate_ac_power_gate(&check_power()) {
+                        return CooldownInterrupt::PowerGateFailed(code, msg);
+                    }
+                }
                 return CooldownInterrupt::Completed;
             }
             let mut slice = end_at.saturating_duration_since(now).min(COOLDOWN_POLL_SLICE);

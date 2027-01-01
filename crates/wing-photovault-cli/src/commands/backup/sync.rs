@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,58 @@ use crate::storage_guard::{
 };
 
 use super::render::render_sync_backup_report;
+
+struct BackupDispatchGateState {
+    permits: usize,
+    stopped: bool,
+}
+
+pub(super) struct BackupDispatchGate {
+    state: Mutex<BackupDispatchGateState>,
+    cvar: Condvar,
+}
+
+impl BackupDispatchGate {
+    pub(super) fn new(initial_permits: usize) -> Self {
+        Self {
+            state: Mutex::new(BackupDispatchGateState {
+                permits: initial_permits,
+                stopped: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub(super) fn acquire_permit(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.permits == 0 && !st.stopped {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.stopped {
+            return false;
+        }
+        st.permits -= 1;
+        true
+    }
+
+    pub(super) fn grant_permits(&self, count: usize) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.stopped {
+                st.permits = st.permits.saturating_add(count);
+            }
+        }
+        self.cvar.notify_all();
+    }
+
+    pub(super) fn stop(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stopped = true;
+        }
+        self.cvar.notify_all();
+    }
+}
 
 pub(crate) struct SyncBackupOpts<'a> {
     pub(crate) dst_storage_id: &'a str,
@@ -552,6 +604,12 @@ where
     let task_queue = Mutex::new(std::collections::VecDeque::from(tasks));
     let dry_run_flag = opts.dry_run;
     let stop_requested = AtomicBool::new(false);
+    let cooldown_enabled = !opts.dry_run && opts.cooldown_every > 0 && opts.cooldown_secs > 0;
+    let dispatch_gate = BackupDispatchGate::new(if cooldown_enabled {
+        opts.cooldown_every
+    } else {
+        usize::MAX
+    });
     let mut stopped_by_control: Option<ControlRequest> = None;
     let mut stopped_by_power: Option<(&'static str, String)> = None;
     let mut last_power_check = Instant::now();
@@ -562,6 +620,7 @@ where
     let ac_power_only = opts.ac_power_only;
 
     let scope_res: Result<()> = thread::scope(|s| {
+        let gate_ref = &dispatch_gate;
         for _ in 0..workers {
             let tx_w = tx.clone();
             let q_ref = &task_queue;
@@ -570,8 +629,14 @@ where
                 if stop_ref.load(Ordering::Acquire) {
                     break;
                 }
+                if cooldown_enabled && !gate_ref.acquire_permit() {
+                    break;
+                }
+                if stop_ref.load(Ordering::Acquire) {
+                    break;
+                }
                 let next_task = {
-                    let mut guard = q_ref.lock().unwrap();
+                    let mut guard = q_ref.lock().unwrap_or_else(|e| e.into_inner());
                     guard.pop_front()
                 };
                 let Some(task) = next_task else {
@@ -591,43 +656,48 @@ where
         }
         drop(tx);
 
-        loop {
-            let recv_msg = rx.recv_timeout(Duration::from_millis(500));
-            let (task, copy_res) = match recv_msg {
-                Ok(item) => item,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(session) = job_session_ref.as_mut() {
-                        if stopped_ref.is_none() && stopped_power_ref.is_none() {
-                            let ctrl = session.poll_control();
-                            if ctrl != ControlRequest::None {
-                                *stopped_ref = Some(ctrl);
+        let drain_res: Result<()> = (|| {
+            loop {
+                let recv_msg = rx.recv_timeout(Duration::from_millis(500));
+                let (task, copy_res) = match recv_msg {
+                    Ok(item) => item,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(session) = job_session_ref.as_mut() {
+                            if stopped_ref.is_none() && stopped_power_ref.is_none() {
+                                let ctrl = session.poll_control();
+                                if ctrl != ControlRequest::None {
+                                    *stopped_ref = Some(ctrl);
+                                    stop_requested.store(true, Ordering::Release);
+                                    if let Ok(mut guard) = task_queue.lock() {
+                                        guard.clear();
+                                    }
+                                    gate_ref.stop();
+                                }
+                            }
+                        }
+                        if ac_power_only
+                            && stopped_ref.is_none()
+                            && stopped_power_ref.is_none()
+                            && last_power_ref.elapsed() >= power_check_interval
+                        {
+                            *last_power_ref = Instant::now();
+                            if let Err((code, msg)) =
+                                wing_photovault_core::platform::evaluate_ac_power_gate(
+                                    &power_check(),
+                                )
+                            {
+                                *stopped_power_ref = Some((code, msg));
                                 stop_requested.store(true, Ordering::Release);
                                 if let Ok(mut guard) = task_queue.lock() {
                                     guard.clear();
                                 }
+                                gate_ref.stop();
                             }
                         }
+                        continue;
                     }
-                    if ac_power_only
-                        && stopped_ref.is_none()
-                        && stopped_power_ref.is_none()
-                        && last_power_ref.elapsed() >= power_check_interval
-                    {
-                        *last_power_ref = Instant::now();
-                        if let Err((code, msg)) =
-                            wing_photovault_core::platform::evaluate_ac_power_gate(&power_check())
-                        {
-                            *stopped_power_ref = Some((code, msg));
-                            stop_requested.store(true, Ordering::Release);
-                            if let Ok(mut guard) = task_queue.lock() {
-                                guard.clear();
-                            }
-                        }
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
             let cand = task.cand;
             pb.inc(1);
             match copy_res.status {
@@ -791,6 +861,7 @@ where
                         if let Ok(mut guard) = task_queue.lock() {
                             guard.clear();
                         }
+                        gate_ref.stop();
                     }
                 }
             }
@@ -809,49 +880,60 @@ where
                     if let Ok(mut guard) = task_queue.lock() {
                         guard.clear();
                     }
+                    gate_ref.stop();
                 }
             }
 
             since_cooldown += 1;
-            if opts.cooldown_every > 0
-                && opts.cooldown_secs > 0
-                && since_cooldown >= opts.cooldown_every
-                && stopped_ref.is_none()
-                && stopped_power_ref.is_none()
-            {
-                match sleep_interruptible_cooldown(
-                    Duration::from_secs(opts.cooldown_secs),
-                    None,
-                    ac_power_only,
-                    last_power_ref,
-                    power_check_interval,
-                    || {
-                        job_session_ref
-                            .as_mut()
-                            .map_or(ControlRequest::None, |s| s.poll_control_now())
-                    },
-                    &power_check,
-                ) {
-                    CooldownInterrupt::Completed | CooldownInterrupt::DeadlineReached => {}
-                    CooldownInterrupt::Control(ctrl) => {
-                        *stopped_ref = Some(ctrl);
-                        stop_requested.store(true, Ordering::Release);
-                        if let Ok(mut guard) = task_queue.lock() {
-                            guard.clear();
+            if cooldown_enabled && since_cooldown >= opts.cooldown_every {
+                since_cooldown = 0;
+                let has_more_tasks = !task_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if !has_more_tasks {
+                    gate_ref.stop();
+                } else if stopped_ref.is_none() && stopped_power_ref.is_none() {
+                    match sleep_interruptible_cooldown(
+                        Duration::from_secs(opts.cooldown_secs),
+                        None,
+                        ac_power_only,
+                        last_power_ref,
+                        power_check_interval,
+                        || {
+                            job_session_ref
+                                .as_mut()
+                                .map_or(ControlRequest::None, |s| s.poll_control_now())
+                        },
+                        &power_check,
+                    ) {
+                        CooldownInterrupt::Completed | CooldownInterrupt::DeadlineReached => {
+                            gate_ref.grant_permits(opts.cooldown_every);
                         }
-                    }
-                    CooldownInterrupt::PowerGateFailed(code, msg) => {
-                        *stopped_power_ref = Some((code, msg));
-                        stop_requested.store(true, Ordering::Release);
-                        if let Ok(mut guard) = task_queue.lock() {
-                            guard.clear();
+                        CooldownInterrupt::Control(ctrl) => {
+                            *stopped_ref = Some(ctrl);
+                            stop_requested.store(true, Ordering::Release);
+                            if let Ok(mut guard) = task_queue.lock() {
+                                guard.clear();
+                            }
+                            gate_ref.stop();
+                        }
+                        CooldownInterrupt::PowerGateFailed(code, msg) => {
+                            *stopped_power_ref = Some((code, msg));
+                            stop_requested.store(true, Ordering::Release);
+                            if let Ok(mut guard) = task_queue.lock() {
+                                guard.clear();
+                            }
+                            gate_ref.stop();
                         }
                     }
                 }
-                since_cooldown = 0;
             }
-        }
-        Ok(())
+            }
+            Ok(())
+        })();
+        gate_ref.stop();
+        drain_res
     });
     pb.finish_and_clear();
     scope_res?;

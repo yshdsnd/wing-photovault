@@ -549,5 +549,5 @@ max_consecutive_failures = 3 # 連続 failed 停止上限（既定 3）
 - **優先度**: `import`（`high`） > `backup` / `move`（`normal`） > `scan` / `verify`（`low`）。
 - **競合しないデバイスの並行実行**: 対象ストレージおよび `io_group` が競合せず `[jobs].max_concurrent_jobs` の上限内であれば、低優先度ジョブを止めずに並行実行します。
 - **競合時の協調的割り込み**: 同一ストレージまたは同一 `io_group` で高優先度ジョブが待機すると、実行中の低優先度ジョブ（`scan` / `verify` / `backup`、かつ再ディスパッチ可能なバックグラウンド/キュージョブ）へ `Pause(preempted)` を要求し、安全境界で一時停止させます。高優先度ジョブの完了後、`Paused(preempted)` ジョブは自動的に再キュー投入・再開されます（ユーザー操作による `Paused(user)` は自動再開しません）。
-- **クールダウン待機中の即時応答**: `scan` / `verify` / `backup` は `--cooldown-secs` による HDD 温度保護待機中でも短い間隔（約 200ms）で制御要求・`--max-duration` 期限・`--ac-power-only` 電源状態を確認し、割り込み時に数十秒待たずに安全に停止します。また `verify` はファイル数単位のチャンク境界で、`scan` はパイプライン待機中（`recv_timeout`）にも制御要求を確認します。
+- **クールダウン待機中の即時応答**: `scan` / `verify` / `backup` は `--cooldown-secs` による HDD 温度保護待機中でも、制御要求および `--max-duration` 期限は約 200ms 間隔で確認し、割り込み時に数十秒待たずに安全に停止します。`--ac-power-only` の AC 電源状態は 10 秒間隔およびクールダウン終了（再開直前）時に再確認します。また `verify` はファイル数単位のチャンク境界（DB 更新は `db_batch_size` 単位にまとめて確定）で、`scan` はパイプライン待機中（`recv_timeout`）にも制御要求を確認します。
 - **割り込み時の安全保証**: `scan` が一時停止（`paused` / `paused_power`）またはキャンセルされた場合、`reconcile_scan`（未走査ファイルの `missing` 判定）は実行せず、既処理バッチのみをコミットして終了します。
