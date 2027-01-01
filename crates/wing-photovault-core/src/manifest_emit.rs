@@ -404,7 +404,7 @@ where
                 let stdin = io::stdin();
                 let mut ack_buf = Vec::new();
                 let _ = io::Read::take(stdin.lock(), 64).read_until(b'\n', &mut ack_buf);
-                if ack_buf.as_slice().trim_ascii() == b"ACK" {
+                if ack_buf.trim_ascii() == b"ACK" {
                     save_state_cache_atomic(cache_path, &ns)?;
                 }
             } else {
