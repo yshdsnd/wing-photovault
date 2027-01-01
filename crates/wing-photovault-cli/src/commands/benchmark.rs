@@ -46,6 +46,7 @@ pub(crate) fn cmd_benchmark(
         io_workers: None,
         io_group: None,
         exclude_paths: Vec::new(),
+        remote_scan: None,
     };
 
     let t0 = Instant::now();

@@ -132,6 +132,7 @@ fn safe_cleanup_owned_tmp_verifies_mount_and_identity() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage_config(&cfg, false).unwrap();
     db.upsert_storage_mount("hot_1", "h1", &root_a).unwrap();

@@ -466,8 +466,39 @@ wingpv missing --status eligible --prune -n
 | サブコマンド | 共通 | 固有オプション・機能 |
 |---|---|---|
 | `manifest export <STORAGE_ID> [OUT_JSONL]` | `[G]` | 既存 DB から指定ストレージの JSONL マニフェストを書き出す（`OUT_JSONL` 省略時は標準出力。`--storage <ID>` / `-o <FILE>` フラグ形式も互換対応） |
-| `manifest emit <SOURCE_DIR>` | `[G]` | SQLite DB を使わずに指定ディレクトリを直接読み取り専用走査し、ハッシュ・EXIF 付きの JSONL マニフェストを生成・出力する（`-o` 省略時は標準出力。固有オプション: `--storage <ID>`, `-o/--output <FILE>`, `--hash <blake3\|sha256>`, `--native-exif`, `--state-cache <FILE>`, `--changed-since <SPEC>`, `--cooldown-every <N>`, `--cooldown-secs <N>`, `--max-files <N>`, `--exclude <PATH>`） |
+| `manifest emit <SOURCE_DIR>` | `[G]` | SQLite DB を使わずに指定ディレクトリを直接読み取り専用走査し、ハッシュ・EXIF 付きの JSONL マニフェストを生成・出力する（`-o` 省略時は標準出力。固有オプション: `--storage <ID>`, `-o/--output <FILE>`, `--hash <blake3\|sha256>`, `--native-exif`, `--state-cache <FILE>`, `--wait-cache-ack`, `--changed-since <SPEC>`, `--cooldown-every <N>`, `--cooldown-secs <N>`, `--max-files <N>`, `--exclude <PATH>`） |
 | `manifest import <IN_JSONL_OR_DASH>` | `[G]` | `--storage <ID>`: JSONL（または `-` 標準入力）を DB へ取り込み（正常行は取り込み、壊れた行／検証不合格行は `stderr` 警告のうえスキップして `rejected > 0` ならサマリー出力後に非 0 終了） |
+| `manifest remote-scan <STORAGE_ID>` | `[G]` | `-n` / `--dry-run`, `--max-files <N>`, `--changed-since <SPEC>`, `--cooldown-every <N>`, `--cooldown-secs <N>`: `[[storages]].remote_scan` 設定に基づき、強化 SSH オプション（`BatchMode=yes`, `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`, `-T`, `-x`, `-a`, `--`）で NAS 上の `wingpv-agent`（または `wingpv manifest emit`）を直接起動し、`stdout` の JSONL を DB へストリーミング取込（`remote_state_cache` 未指定時は `-n` を付与。指定時は `--wait-cache-ack` を付与し、EOF センチネル＋DB 反映成功＋拒否 0 件後に `ACK` を返した場合のみ送信側キャッシュを確定。`stderr` の構造化 `JobEvent` 進捗を `jobs.db` へ反映。`storage_id` 不一致・壊れた行は拒否し `scan_runs` / `jobs.db` ともに `failed`。一時停止は `ResumePolicy::Manual` のため再開時は再実行。終了コード `255` かつ 0 件時は `Blocked(SSH_CONNECTION_FAILED)`）。 |
+
+#### `[[storages]].remote_scan` 設定例（NAS ローカルスキャン SSH キック）
+```toml
+[[storages]]
+id = "nas_saturn"
+root = "//saturn/Photos"
+media = "nas"
+tier = "backup"
+access_mode = "read_only"
+backup_mode = "external"
+
+[storages.remote_scan]
+ssh_host = "saturn.local"
+ssh_port = 22
+ssh_user = "wingscan"
+identity_file = "C:/Users/user/.ssh/id_ed25519"
+known_hosts_file = "C:/Users/user/.ssh/known_hosts"
+binary_kind = "wingpv_agent" # wingpv_agent（既定）| wingpv
+remote_bin = "/opt/wing/bin/wingpv-agent"
+remote_root = "/volume1/Photos"
+remote_state_cache = "/var/cache/wing/saturn.tsv"
+changed_since = "7d"
+native_exif = true
+cooldown_every = 200
+cooldown_secs = 2
+connect_timeout_secs = 15
+```
+
+- `wingpv-agent` は `--progress-format jsonl --job-id <ID>` を指定すると、`stdout` を純粋な `ScanManifestRecord` JSONL のまま維持しつつ、`stderr` に構造化 `JobEvent` JSONL（`running` / `progress` / `completed` / `failed`）を出力します。
+- SSH 引数はローカルシェルを介さず引数配列で渡し、リモートコマンドの全トークンは POSIX シングルクォートでエスケープします（制御文字・先頭 `-`・相対リモートパス・`..` トラバーサルは設定検証で Fail Closed 拒否）。
 
 ### `wingpv benchmark [PATH]`
 ハッシュ・EXIF・大規模合成 DB クエリの性能測定を行います。

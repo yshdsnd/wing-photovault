@@ -24,6 +24,7 @@ fn build_scheduled_job_input_emits_valid_allowlisted_argv() {
                 io_workers: None,
                 io_group: None,
                 exclude_paths: vec![],
+                remote_scan: None,
             },
             StorageConfig {
                 id: "nas_bk".into(),
@@ -41,6 +42,7 @@ fn build_scheduled_job_input_emits_valid_allowlisted_argv() {
                 io_workers: None,
                 io_group: None,
                 exclude_paths: vec![],
+                remote_scan: None,
             },
         ],
         schedule: ScheduleConfig {

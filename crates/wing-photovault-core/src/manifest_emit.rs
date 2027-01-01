@@ -18,6 +18,10 @@ use crate::model::{
 };
 use crate::scanner::walk_storage_files;
 
+/// EOF sentinel emitted after all manifest records when `--wait-cache-ack` is enabled.
+/// The sender persists `--state-cache` only after reading `"ACK\n"` from stdin following this line.
+pub const REMOTE_MANIFEST_EOF_SENTINEL: &str = r#"{"_wingpv_eof":true}"#;
+
 #[derive(Debug, Clone)]
 pub struct EmitManifestOptions {
     pub storage_id: String,
@@ -35,6 +39,9 @@ pub struct EmitManifestOptions {
     pub state_cache: Option<PathBuf>,
     /// Optional Unix timestamp in nanoseconds: skip files whose `max(ctime_ns, mtime_ns) < cutoff` (O(1) RAM).
     pub changed_since_ns: Option<i64>,
+    /// When `true` (and `state_cache` is set with 0 errors), emit [`REMOTE_MANIFEST_EOF_SENTINEL`]
+    /// and wait for `"ACK\n"` on stdin before committing `state_cache`.
+    pub wait_cache_ack: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -78,26 +85,42 @@ pub fn parse_changed_since_ns(raw: &str) -> Result<i64, String> {
         if let Some(m) = mult_secs {
             if let Ok(n) = trimmed[..trimmed.len() - 1].parse::<i64>() {
                 if n > 0 {
-                    let cutoff = Utc::now() - chrono::Duration::seconds(n.saturating_mul(m));
-                    return Ok(cutoff.timestamp().saturating_mul(1_000_000_000));
+                    let total_secs = n.checked_mul(m).ok_or_else(|| {
+                        format!("--changed-since '{raw}' overflows seconds range")
+                    })?;
+                    let delta = chrono::TimeDelta::try_seconds(total_secs).ok_or_else(|| {
+                        format!("--changed-since '{raw}' is out of supported duration range")
+                    })?;
+                    let cutoff = Utc::now().checked_sub_signed(delta).ok_or_else(|| {
+                        format!("--changed-since '{raw}' is out of representable date range")
+                    })?;
+                    return cutoff.timestamp_nanos_opt().ok_or_else(|| {
+                        format!("--changed-since '{raw}' is out of nanosecond timestamp range")
+                    });
                 }
             }
         }
     }
     // 2. RFC3339
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Ok(dt.timestamp().saturating_mul(1_000_000_000));
+        return dt.timestamp_nanos_opt().ok_or_else(|| {
+            format!("--changed-since '{raw}' is out of nanosecond timestamp range")
+        });
     }
     // 3. YYYY-MM-DD (UTC midnight)
     if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         if let Some(ndt) = d.and_hms_opt(0, 0, 0) {
-            return Ok(ndt.and_utc().timestamp().saturating_mul(1_000_000_000));
+            return ndt.and_utc().timestamp_nanos_opt().ok_or_else(|| {
+                format!("--changed-since '{raw}' is out of nanosecond timestamp range")
+            });
         }
     }
     // 4. Plain Unix epoch seconds
     if let Ok(secs) = trimmed.parse::<i64>() {
         if secs >= 0 {
-            return Ok(secs.saturating_mul(1_000_000_000));
+            return secs.checked_mul(1_000_000_000).ok_or_else(|| {
+                format!("--changed-since '{raw}' is out of nanosecond timestamp range")
+            });
         }
     }
     Err(format!(
@@ -210,6 +233,7 @@ where
         io_workers: None,
         io_group: None,
         exclude_paths: opts.exclude_paths.clone(),
+        remote_scan: None,
     };
 
     let mut prev_state: Option<HashMap<String, (u64, i64)>> = match opts.state_cache.as_deref() {
@@ -363,15 +387,30 @@ where
     writer.flush()?;
 
     if let (Some(cache_path), Some(mut ns)) = (opts.state_cache.as_deref(), next_state) {
-        // If truncated early by --max-files, retain previously cached entries we did not reach yet
-        if truncated_by_max {
-            if let Some(prev) = prev_state.take() {
-                for (k, v) in prev {
-                    ns.entry(k).or_insert(v);
+        // Never persist state cache when any file failed to walk/hash; otherwise failed runs
+        // would hide emitted files that the receiver may have rolled back or never committed.
+        if summary.errors == 0 {
+            // If truncated early by --max-files, retain previously cached entries we did not reach yet
+            if truncated_by_max {
+                if let Some(prev) = prev_state.take() {
+                    for (k, v) in prev {
+                        ns.entry(k).or_insert(v);
+                    }
                 }
             }
+            if opts.wait_cache_ack {
+                writeln!(writer, "{REMOTE_MANIFEST_EOF_SENTINEL}")?;
+                writer.flush()?;
+                let stdin = io::stdin();
+                let mut ack_buf = Vec::new();
+                let _ = io::Read::take(stdin.lock(), 64).read_until(b'\n', &mut ack_buf);
+                if ack_buf.trim_ascii() == b"ACK" {
+                    save_state_cache_atomic(cache_path, &ns)?;
+                }
+            } else {
+                save_state_cache_atomic(cache_path, &ns)?;
+            }
         }
-        save_state_cache_atomic(cache_path, &ns)?;
     }
 
     summary.elapsed_ms = started.elapsed().as_millis();

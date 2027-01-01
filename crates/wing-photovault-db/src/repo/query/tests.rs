@@ -496,6 +496,7 @@ fn review_p2_storage_config_add_and_tier_change_invalidate_standard_summary_cach
         io_workers: None,
         io_group: None,
         exclude_paths: Vec::new(),
+        remote_scan: None,
         sealed: false,
     };
     let sk_a = db.upsert_storage_config(&cfg_a, false).unwrap();

@@ -48,6 +48,7 @@ fn seed_storage(
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     let sk = db.upsert_storage_config(&cfg, false).unwrap();
     db.upsert_storage_mount(id, host_id, root).unwrap();

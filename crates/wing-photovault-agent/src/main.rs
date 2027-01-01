@@ -12,11 +12,18 @@ use wing_photovault_core::manifest_emit::{
     EmitProgress,
 };
 use wing_photovault_core::model::HashAlgorithm;
+use wing_photovault_core::progress::{JobEvent, JobEventEmitter, JobEventType};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum HashArg {
     Blake3,
     Sha256,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum ProgressFormat {
+    Text,
+    Jsonl,
 }
 
 /// WING PhotoVault — Ultra-lightweight, DB-less, zero-C-dependency manifest scanner
@@ -70,12 +77,29 @@ struct Cli {
     /// Print progress every N files to stderr (0 = quiet)
     #[arg(long, default_value_t = 1000)]
     progress_every: u64,
+
+    /// Progress format emitted to stderr (`text` or structured `jsonl` JobEvent)
+    #[arg(long, value_enum, default_value_t = ProgressFormat::Text)]
+    progress_format: ProgressFormat,
+
+    /// Job ID stamped into structured JSONL progress events
+    #[arg(long, default_value = "wingpv-agent")]
+    job_id: String,
+
+    /// Emit EOF sentinel and wait for `"ACK\n"` on stdin before saving `--state-cache`
+    #[arg(long)]
+    wait_cache_ack: bool,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if cli.storage.trim().is_empty() {
+    let storage_id = cli.storage.trim().to_string();
+    if storage_id.is_empty() {
         anyhow::bail!("--storage must not be empty");
+    }
+    let job_id = cli.job_id.trim().to_string();
+    if job_id.is_empty() {
+        anyhow::bail!("--job-id must not be empty");
     }
     validate_emit_root(&cli.source).map_err(|e| anyhow::anyhow!(e))?;
 
@@ -85,7 +109,7 @@ fn main() -> Result<()> {
     };
 
     let opts = EmitManifestOptions {
-        storage_id: cli.storage.trim().to_string(),
+        storage_id: storage_id.clone(),
         root: cli.source,
         hash_algo: match cli.hash {
             HashArg::Blake3 => HashAlgorithm::Blake3,
@@ -101,28 +125,61 @@ fn main() -> Result<()> {
         allowed_exts: None,
         state_cache: cli.state_cache,
         changed_since_ns,
+        wait_cache_ack: cli.wait_cache_ack,
     };
 
+    let phase = format!("emitting:{storage_id}");
+    let progress_format = cli.progress_format;
     let progress_every = cli.progress_every;
     let started = Instant::now();
     let mut last_report = Instant::now();
     let mut last_emitted_reported = 0u64;
-    let on_progress = move |p: EmitProgress| {
+
+    let mut jsonl_emitter = (progress_format == ProgressFormat::Jsonl)
+        .then(|| JobEventEmitter::new(io::stderr()));
+    if let Some(emitter) = jsonl_emitter.as_mut() {
+        let mut ev = JobEvent::new(JobEventType::StateChanged, 0, &job_id, "remote-scan");
+        ev.state = Some("running".to_string());
+        ev.phase = Some(phase.clone());
+        ev.storage_id = Some(storage_id.clone());
+        ev.unit = Some("files".to_string());
+        let _ = emitter.emit(ev);
+    }
+
+    let on_progress = |p: EmitProgress| {
         if progress_every == 0 {
             return;
         }
         let hit_count = p.emitted > 0
             && p.emitted.is_multiple_of(progress_every)
             && p.emitted != last_emitted_reported;
-        let hit_time = last_report.elapsed() >= Duration::from_secs(5);
+        let time_threshold = if progress_format == ProgressFormat::Jsonl {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(5)
+        };
+        let hit_time = last_report.elapsed() >= time_threshold;
         if hit_count || hit_time {
             let secs = started.elapsed().as_secs_f64().max(0.001);
-            let mb = p.bytes_hashed as f64 / (1024.0 * 1024.0);
-            let mbps = mb / secs;
-            eprintln!(
-                "[wingpv-agent] scanned={} emitted={} skipped={} ({:.1} MB, {:.1} MB/s, {:.0}s)",
-                p.scanned, p.emitted, p.skipped, mb, mbps, secs
-            );
+            if let Some(emitter) = jsonl_emitter.as_mut() {
+                let mut ev = JobEvent::new(JobEventType::Progress, 0, &job_id, "remote-scan");
+                ev.phase = Some(phase.clone());
+                ev.storage_id = Some(storage_id.clone());
+                ev.done = p.emitted;
+                ev.unit = Some("files".to_string());
+                ev.bytes_done = p.bytes_hashed;
+                ev.rate_bps = (secs > 0.05 && p.bytes_hashed > 0)
+                    .then_some((p.bytes_hashed as f64 / secs) as u64);
+                ev.message = Some(format!("scanned={} skipped={}", p.scanned, p.skipped));
+                let _ = emitter.emit(ev);
+            } else {
+                let mb = p.bytes_hashed as f64 / (1024.0 * 1024.0);
+                let mbps = mb / secs;
+                eprintln!(
+                    "[wingpv-agent] scanned={} emitted={} skipped={} ({:.1} MB, {:.1} MB/s, {:.0}s)",
+                    p.scanned, p.emitted, p.skipped, mb, mbps, secs
+                );
+            }
             last_report = Instant::now();
             last_emitted_reported = p.emitted;
         }
@@ -142,15 +199,35 @@ fn main() -> Result<()> {
         }
     };
 
-    eprintln!(
-        "[wingpv-agent] done: storage={} emitted={} skipped={} bytes={:.2} MB errors={} elapsed={:.2}s",
-        summary.storage_id,
-        summary.files_emitted,
-        summary.files_skipped_unchanged,
-        summary.bytes_hashed as f64 / (1024.0 * 1024.0),
-        summary.errors,
-        summary.elapsed_ms as f64 / 1000.0
-    );
+    if let Some(emitter) = jsonl_emitter.as_mut() {
+        let mut ev = JobEvent::new(JobEventType::StateChanged, 0, &job_id, "remote-scan");
+        ev.phase = Some(phase);
+        ev.storage_id = Some(summary.storage_id.clone());
+        ev.done = summary.files_emitted;
+        ev.unit = Some("files".to_string());
+        ev.bytes_done = summary.bytes_hashed;
+        let secs = (summary.elapsed_ms as f64 / 1000.0).max(0.001);
+        ev.rate_bps = (summary.bytes_hashed > 0)
+            .then_some((summary.bytes_hashed as f64 / secs) as u64);
+        if summary.errors == 0 {
+            ev.state = Some("completed".to_string());
+        } else {
+            ev.state = Some("failed".to_string());
+            ev.error_code = Some("MANIFEST_INCOMPLETE".to_string());
+            ev.message = Some(format!("manifest incomplete ({} errors)", summary.errors));
+        }
+        let _ = emitter.emit(ev);
+    } else {
+        eprintln!(
+            "[wingpv-agent] done: storage={} emitted={} skipped={} bytes={:.2} MB errors={} elapsed={:.2}s",
+            summary.storage_id,
+            summary.files_emitted,
+            summary.files_skipped_unchanged,
+            summary.bytes_hashed as f64 / (1024.0 * 1024.0),
+            summary.errors,
+            summary.elapsed_ms as f64 / 1000.0
+        );
+    }
     anyhow::ensure!(summary.errors == 0, "manifest incomplete ({} errors)", summary.errors);
     Ok(())
 }

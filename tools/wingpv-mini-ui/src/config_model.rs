@@ -197,6 +197,7 @@ impl StorageDraft {
             io_workers,
             io_group: None,
             exclude_paths,
+            remote_scan: None,
         }
     }
 }

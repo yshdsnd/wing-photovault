@@ -427,6 +427,45 @@ impl Default for StatsConfig {
     }
 }
 
+/// Remote CLI binary invoked over SSH for NAS local manifest scanning (Phase 6-7).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteScanBinaryKind {
+    #[default]
+    WingpvAgent,
+    Wingpv,
+}
+
+/// Optional SSH remote local-scan configuration attached to `[[storages]]` (Phase 6-7).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteScanConfig {
+    pub ssh_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_hosts_file: Option<PathBuf>,
+    #[serde(default)]
+    pub binary_kind: RemoteScanBinaryKind,
+    pub remote_bin: String,
+    pub remote_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_state_cache: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_since: Option<String>,
+    #[serde(default = "default_true")]
+    pub native_exif: bool,
+    #[serde(default)]
+    pub cooldown_every: usize,
+    #[serde(default)]
+    pub cooldown_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageConfig {
     pub id: String,
@@ -468,6 +507,9 @@ pub struct StorageConfig {
     pub io_group: Option<String>,
     #[serde(default)]
     pub exclude_paths: Vec<PathBuf>,
+    /// Optional SSH configuration for NAS local manifest scanning (`wingpv manifest remote-scan`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_scan: Option<RemoteScanConfig>,
 }
 
 impl StorageConfig {
@@ -582,6 +624,10 @@ impl Config {
                     "storage '{}' has io_workers = 0; must be >= 1 (or omitted for default)",
                     s.id
                 )));
+            }
+            if let Some(ref rc) = s.remote_scan {
+                crate::remote_scan::validate_remote_scan_config(&s.id, rc)
+                    .map_err(CoreError::ConfigInvalid)?;
             }
         }
         for (name, &price) in &self.stats.camera_prices {

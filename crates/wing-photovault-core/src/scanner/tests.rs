@@ -43,6 +43,7 @@ fn discovers_matching_files_and_skips_excluded_paths() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![skip_dir],
+        remote_scan: None,
     };
     let exts: HashSet<String> = [".jpg", ".cr3"].into_iter().map(String::from).collect();
 

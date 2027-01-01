@@ -29,6 +29,7 @@ fn setup_hot_db() -> (Database, i64) {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&hot, "h1", StorageStatus::Online)
         .unwrap();

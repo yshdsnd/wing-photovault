@@ -595,6 +595,7 @@ impl Database {
             io_workers: None,
             io_group: None,
             exclude_paths: vec![],
+            remote_scan: None,
         };
         let nas = StorageConfig {
             id: "nas_backup_bench".into(),
@@ -612,6 +613,7 @@ impl Database {
             io_workers: None,
             io_group: None,
             exclude_paths: vec![],
+            remote_scan: None,
         };
         self.upsert_storage(&hot, "bench-host", StorageStatus::Online)?;
         self.upsert_storage(&nas, "bench-host", StorageStatus::Online)?;

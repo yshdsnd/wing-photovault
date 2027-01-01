@@ -24,6 +24,7 @@ fn emits_valid_jsonl_manifest_without_db() {
         allowed_exts: None,
         state_cache: None,
         changed_since_ns: None,
+        wait_cache_ack: false,
     };
 
     let mut buf: Vec<u8> = Vec::new();
@@ -64,6 +65,7 @@ fn state_cache_and_changed_since_enable_incremental_emission() {
         allowed_exts: None,
         state_cache: Some(cache_path.clone()),
         changed_since_ns: None,
+        wait_cache_ack: false,
     };
 
     // Run 1: emits both files and persists TSV state cache
@@ -126,6 +128,7 @@ fn changed_since_skip_does_not_poison_state_cache() {
         allowed_exts: None,
         state_cache: Some(cache_path.clone()),
         changed_since_ns: Some(i64::MAX),
+        wait_cache_ack: false,
     };
     let mut buf1 = Vec::new();
     let s1 = emit_manifest_jsonl(&opts_combined, &mut buf1, |_| {}).unwrap();
@@ -139,4 +142,13 @@ fn changed_since_skip_does_not_poison_state_cache() {
     let s2 = emit_manifest_jsonl(&opts_cache_only, &mut buf2, |_| {}).unwrap();
     assert_eq!(s2.files_emitted, 2);
     assert_eq!(s2.files_skipped_unchanged, 0);
+}
+
+#[test]
+fn parse_changed_since_ns_rejects_overflow_without_panic() {
+    assert!(parse_changed_since_ns("1000000000d").is_err());
+    assert!(parse_changed_since_ns("9223372036854775807d").is_err());
+    assert!(parse_changed_since_ns("999999999999999999").is_err());
+    assert!(parse_changed_since_ns("9999-12-31T23:59:59Z").is_err());
+    assert!(parse_changed_since_ns("9999-12-31").is_err());
 }

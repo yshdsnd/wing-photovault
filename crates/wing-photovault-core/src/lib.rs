@@ -14,6 +14,7 @@ pub mod metadata;
 pub mod model;
 pub mod platform;
 pub mod progress;
+pub mod remote_scan;
 pub mod safety_lock;
 pub mod scanner;
 pub mod scheduler;

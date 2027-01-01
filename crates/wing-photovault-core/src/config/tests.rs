@@ -29,6 +29,7 @@ fn rejects_external_backup_with_managed_access_mode() {
             io_workers: None,
             io_group: None,
             exclude_paths: vec![],
+            remote_scan: None,
         }],
     };
     assert!(cfg.validate().is_err());
@@ -52,6 +53,7 @@ fn enforces_read_only_and_backup_invariants() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     assert!(!ext.allows_mutation());
     assert!(!ext.allows_duplicate_quarantine());
@@ -72,6 +74,7 @@ fn enforces_read_only_and_backup_invariants() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     assert!(managed_backup.allows_mutation());
     assert!(!managed_backup.allows_duplicate_quarantine());
@@ -139,6 +142,7 @@ fn per_storage_io_workers_override_and_validation_works() {
         io_workers: Some(6),
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     let saturn = StorageConfig {
         id: "nas_saturn".into(),
@@ -156,6 +160,7 @@ fn per_storage_io_workers_override_and_validation_works() {
         io_workers: Some(1),
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     let default_nas = StorageConfig {
         id: "nas_default".into(),
@@ -173,6 +178,7 @@ fn per_storage_io_workers_override_and_validation_works() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     assert_eq!(perf.workers_for_storage(&eagle), 6);
     assert_eq!(perf.workers_for_storage(&saturn), 1);
@@ -244,6 +250,7 @@ fn validates_jobs_queue_and_concurrency_limits_and_effective_io_group() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     assert_eq!(st.effective_io_group(), "hdd_part1");
     st.io_group = Some("   ".into());
@@ -270,6 +277,7 @@ fn validates_schedule_config_fail_closed() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     let bk_ro = StorageConfig {
         id: "nas_ext".into(),
@@ -287,6 +295,7 @@ fn validates_schedule_config_fail_closed() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     let bk_ok = StorageConfig {
         id: "nas_bk".into(),
@@ -304,6 +313,7 @@ fn validates_schedule_config_fail_closed() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
 
     let base_task = |id: &str, op: &str, every: &str| ScheduleTaskConfig {

@@ -73,6 +73,7 @@ fn path_wildcards_and_regex_work_consistently_across_sql_and_rust() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&st, "h1", StorageStatus::Online).unwrap();
 
@@ -192,6 +193,7 @@ fn links_retouched_jpegs_safely_with_fail_closed_guards() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     let nas = StorageConfig {
         id: "nas_bak".into(),
@@ -209,6 +211,7 @@ fn links_retouched_jpegs_safely_with_fail_closed_guards() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&hot, "h1", StorageStatus::Online)
         .unwrap();
@@ -624,6 +627,7 @@ fn links_lightroom_enhanced_dng_derivatives_and_preserves_native_dng() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&hot, "h1", StorageStatus::Online)
         .unwrap();
@@ -805,6 +809,7 @@ fn computes_yearly_stats_and_chronological_gear_history_ignoring_malformed_dates
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&nas, "eagle", StorageStatus::Online)
         .unwrap();
@@ -951,6 +956,7 @@ fn find_duplicates_protects_backups_and_detects_managed_and_internal_duplicates(
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     let nas = StorageConfig {
         id: "nas_backup".into(),
@@ -968,6 +974,7 @@ fn find_duplicates_protects_backups_and_detects_managed_and_internal_duplicates(
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&hot, "pc", StorageStatus::Online)
         .unwrap();
@@ -1148,6 +1155,7 @@ fn focal_distribution_computes_35mm_equivalent_for_non_full_frame_cameras() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&st, "h1", StorageStatus::Online).unwrap();
     let run = db.start_scan_run("ssd_hot", "full").unwrap();
@@ -1251,6 +1259,7 @@ fn keyset_pagination_traverses_ties_and_nulls_without_duplicates_or_gaps() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&st, "pc", StorageStatus::Online).unwrap();
     let run1 = db.start_scan_run(&st.id, "incremental").unwrap();
@@ -1348,6 +1357,7 @@ fn find_filters_by_focal_iso_aperture_path_asset_unbacked_and_resolves_companion
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     let nas = StorageConfig {
         id: "nas_bak".into(),
@@ -1365,6 +1375,7 @@ fn find_filters_by_focal_iso_aperture_path_asset_unbacked_and_resolves_companion
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&hot, "pc", StorageStatus::Online)
         .unwrap();
@@ -1653,6 +1664,7 @@ fn pairing_preserves_all_files_and_contents_across_reruns() {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&hot, "main-pc", StorageStatus::Online)
         .unwrap();

@@ -223,6 +223,7 @@ fn wizard_add_storage(cfg: &Config) -> Result<Option<StorageConfig>> {
         io_workers,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     }))
 }
 
@@ -255,6 +256,7 @@ fn wizard_edit_storage(cfg: &Config, idx: usize) -> Result<Option<StorageConfig>
         io_workers,
         io_group: orig.io_group.clone(),
         exclude_paths: orig.exclude_paths.clone(),
+        remote_scan: None,
     }))
 }
 

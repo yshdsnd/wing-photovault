@@ -36,6 +36,7 @@ fn seed_db_with_records() -> (tempfile::TempDir, Database, i64, i64) {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage(&cfg, "h1", StorageStatus::Online).unwrap();
     let run = db.start_scan_run("ssd_hot", "full").unwrap();

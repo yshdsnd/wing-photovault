@@ -479,7 +479,6 @@ impl JobSession {
         ))
     }
 
-    #[cfg(test)]
     pub(crate) fn job_id(&self) -> &str {
         &self.job_id
     }

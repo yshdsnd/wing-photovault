@@ -22,6 +22,7 @@ fn mk_storage(id: &str, root: &str, purpose: StoragePurpose, media: MediaType) -
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     }
 }
 
