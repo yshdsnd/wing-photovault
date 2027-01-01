@@ -27,6 +27,25 @@ pub(crate) enum TrayAction {
     QuitApp,
 }
 
+/// Returns the viewport command used to stow the window when closing to the system tray.
+///
+/// On Windows, `eframe 0.29` / `winit 0.30` stops delivering `WM_PAINT` / `RedrawRequested`
+/// when `ViewportCommand::Visible(false)` (`SW_HIDE`) clears `WS_VISIBLE`, which freezes
+/// `App::update()` and prevents tray menu actions (Show / Open Jobs / Quit) from executing.
+/// Minimizing (`SW_MINIMIZE`) keeps `WS_VISIBLE` set so `request_repaint()` continues to wake
+/// `App::update()` reliably without requiring `unsafe` Win32 code.
+pub(crate) fn close_to_tray_command_for(is_windows: bool) -> egui::ViewportCommand {
+    if is_windows {
+        egui::ViewportCommand::Minimized(true)
+    } else {
+        egui::ViewportCommand::Visible(false)
+    }
+}
+
+pub(crate) fn close_to_tray_command() -> egui::ViewportCommand {
+    close_to_tray_command_for(cfg!(target_os = "windows"))
+}
+
 pub(crate) fn should_skip_tray_with<F>(get_env: F, is_test: bool, check_unix_display: bool) -> bool
 where
     F: Fn(&str) -> Option<String>,
@@ -243,6 +262,7 @@ impl TrayController {
                 let _ = tx_menu.send(act);
                 if matches!(act, TrayAction::ShowWindow | TrayAction::OpenJobs) {
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx_menu.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 }
                 ctx_menu.request_repaint();
             }
@@ -263,6 +283,7 @@ impl TrayController {
             if activate {
                 let _ = tx.send(TrayAction::ShowWindow);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.request_repaint();
             }
         }));
