@@ -21,7 +21,9 @@ use wing_photovault_db::{
 };
 
 use crate::cli::OutputFormat;
-use crate::common::job_session::{JobSession, JobSessionSpec};
+use crate::common::job_session::{
+    sleep_interruptible_cooldown, CooldownInterrupt, JobSession, JobSessionSpec,
+};
 use crate::common::{catalog, human_bytes, refresh_summaries_with_spinner};
 use crate::storage_guard::{
     check_storage_policy, ensure_storage_online, verify_storage_volume, StoragePolicy,
@@ -817,7 +819,35 @@ where
                 && stopped_ref.is_none()
                 && stopped_power_ref.is_none()
             {
-                thread::sleep(Duration::from_secs(opts.cooldown_secs));
+                match sleep_interruptible_cooldown(
+                    Duration::from_secs(opts.cooldown_secs),
+                    None,
+                    ac_power_only,
+                    last_power_ref,
+                    power_check_interval,
+                    || {
+                        job_session_ref
+                            .as_mut()
+                            .map_or(ControlRequest::None, |s| s.poll_control_now())
+                    },
+                    &power_check,
+                ) {
+                    CooldownInterrupt::Completed | CooldownInterrupt::DeadlineReached => {}
+                    CooldownInterrupt::Control(ctrl) => {
+                        *stopped_ref = Some(ctrl);
+                        stop_requested.store(true, Ordering::Release);
+                        if let Ok(mut guard) = task_queue.lock() {
+                            guard.clear();
+                        }
+                    }
+                    CooldownInterrupt::PowerGateFailed(code, msg) => {
+                        *stopped_power_ref = Some((code, msg));
+                        stop_requested.store(true, Ordering::Release);
+                        if let Ok(mut guard) = task_queue.lock() {
+                            guard.clear();
+                        }
+                    }
+                }
                 since_cooldown = 0;
             }
         }

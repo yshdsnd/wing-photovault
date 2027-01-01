@@ -300,3 +300,100 @@ fn adopt_queued_job_reuses_row_and_rejects_mismatches() {
     assert!(JobSession::start(&cfg, make_spec("verify", vec![])).is_err());
     clear_adopted_job();
 }
+
+#[test]
+fn sleep_interruptible_cooldown_completes_when_uninterrupted() {
+    let mut last_power = Instant::now();
+    let res = sleep_interruptible_cooldown(
+        Duration::from_millis(50),
+        None,
+        false,
+        &mut last_power,
+        Duration::from_secs(10),
+        || ControlRequest::None,
+        || PowerSourceState::AcOnline,
+    );
+    assert_eq!(res, CooldownInterrupt::Completed);
+}
+
+#[test]
+fn sleep_interruptible_cooldown_interrupts_on_pause_and_cancel() {
+    for req in [ControlRequest::Pause, ControlRequest::Cancel] {
+        let mut last_power = Instant::now();
+        let mut polls = 0usize;
+        let started = Instant::now();
+        let res = sleep_interruptible_cooldown(
+            Duration::from_secs(30),
+            None,
+            false,
+            &mut last_power,
+            Duration::from_secs(10),
+            || {
+                polls += 1;
+                if polls >= 2 {
+                    req
+                } else {
+                    ControlRequest::None
+                }
+            },
+            || PowerSourceState::AcOnline,
+        );
+        assert_eq!(res, CooldownInterrupt::Control(req));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "control request {req:?} must interrupt 30s cooldown promptly"
+        );
+    }
+}
+
+#[test]
+fn sleep_interruptible_cooldown_interrupts_on_deadline() {
+    let mut last_power = Instant::now();
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(120);
+    let res = sleep_interruptible_cooldown(
+        Duration::from_secs(30),
+        Some(deadline),
+        false,
+        &mut last_power,
+        Duration::from_secs(10),
+        || ControlRequest::None,
+        || PowerSourceState::AcOnline,
+    );
+    assert_eq!(res, CooldownInterrupt::DeadlineReached);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "deadline must interrupt 30s cooldown promptly"
+    );
+}
+
+#[test]
+fn sleep_interruptible_cooldown_interrupts_on_power_loss() {
+    let mut last_power = Instant::now() - Duration::from_secs(20);
+    let mut checks = 0usize;
+    let started = Instant::now();
+    let res = sleep_interruptible_cooldown(
+        Duration::from_secs(30),
+        None,
+        true,
+        &mut last_power,
+        Duration::from_millis(100),
+        || ControlRequest::None,
+        || {
+            checks += 1;
+            if checks >= 2 {
+                PowerSourceState::OnBattery
+            } else {
+                PowerSourceState::AcOnline
+            }
+        },
+    );
+    match res {
+        CooldownInterrupt::PowerGateFailed(code, _) => assert_eq!(code, "ON_BATTERY"),
+        other => panic!("expected PowerGateFailed(ON_BATTERY), got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "AC power loss must interrupt 30s cooldown promptly"
+    );
+}
