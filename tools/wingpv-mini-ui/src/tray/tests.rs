@@ -124,3 +124,15 @@ fn should_skip_tray_respects_test_ci_and_opt_out_env() {
     let ci = HashMap::from([("CI", "true")]);
     assert!(should_skip_tray_with(env_fn(&ci), false, false));
 }
+
+#[test]
+fn close_to_tray_command_uses_minimize_on_windows_and_hide_elsewhere() {
+    assert_eq!(
+        close_to_tray_command_for(true),
+        egui::ViewportCommand::Minimized(true)
+    );
+    assert_eq!(
+        close_to_tray_command_for(false),
+        egui::ViewportCommand::Visible(false)
+    );
+}

@@ -536,16 +536,19 @@ impl eframe::App for WingUiApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
                 }
                 TrayAction::OpenJobs => {
                     self.view = ActiveView::Jobs;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
                 }
                 TrayAction::QuitApp => {
                     self.force_quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
                 }
             }
         }
@@ -556,7 +559,7 @@ impl eframe::App for WingUiApp {
             && !self.force_quit
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(tray::close_to_tray_command());
         }
 
         if !self.initial_check_triggered {
