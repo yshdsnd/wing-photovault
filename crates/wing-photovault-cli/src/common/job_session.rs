@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tracing::warn;
 use wing_photovault_core::config::Config;
+use wing_photovault_core::platform::{evaluate_ac_power_gate, PowerSourceState};
 use wing_photovault_core::safety_lock::{LockMode, LockRequest, SafetyLockDir, SafetyLockGuard};
 use wing_photovault_db::{
     ControlRequest, Database, JobAttempt, JobPriority, JobProgressUpdate, JobResourceSpec,
@@ -714,6 +715,82 @@ impl Drop for JobSession {
             _ => {}
         }
         self.finished = true;
+    }
+}
+
+/// Polling interval used while sleeping in thermal cooldown so cooperative pause/cancel,
+/// deadline expiration, and AC power loss are observed promptly.
+pub(crate) const COOLDOWN_POLL_SLICE: Duration = Duration::from_millis(200);
+
+/// Outcome of [`sleep_interruptible_cooldown`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CooldownInterrupt {
+    Completed,
+    Control(ControlRequest),
+    DeadlineReached,
+    PowerGateFailed(&'static str, String),
+}
+
+/// Sleep for `duration` in short slices, checking cooperative job control, optional deadline,
+/// and optional AC power gate before each slice.
+pub(crate) fn sleep_interruptible_cooldown<FControl, FPower>(
+    duration: Duration,
+    deadline: Option<Instant>,
+    ac_power_only: bool,
+    last_power_check: &mut Instant,
+    power_check_interval: Duration,
+    mut poll_control: FControl,
+    mut check_power: FPower,
+) -> CooldownInterrupt
+where
+    FControl: FnMut() -> ControlRequest,
+    FPower: FnMut() -> PowerSourceState,
+{
+    let end = Instant::now().checked_add(duration);
+    loop {
+        let ctrl = poll_control();
+        if ctrl != ControlRequest::None {
+            return CooldownInterrupt::Control(ctrl);
+        }
+
+        let now = Instant::now();
+        if deadline.is_some_and(|dl| now >= dl) {
+            return CooldownInterrupt::DeadlineReached;
+        }
+
+        if ac_power_only && last_power_check.elapsed() >= power_check_interval {
+            *last_power_check = now;
+            if let Err((code, msg)) = evaluate_ac_power_gate(&check_power()) {
+                return CooldownInterrupt::PowerGateFailed(code, msg);
+            }
+        }
+
+        if let Some(end_at) = end {
+            if now >= end_at {
+                if ac_power_only {
+                    *last_power_check = now;
+                    if let Err((code, msg)) = evaluate_ac_power_gate(&check_power()) {
+                        return CooldownInterrupt::PowerGateFailed(code, msg);
+                    }
+                }
+                return CooldownInterrupt::Completed;
+            }
+            let mut slice = end_at.saturating_duration_since(now).min(COOLDOWN_POLL_SLICE);
+            if let Some(dl) = deadline {
+                slice = slice.min(dl.saturating_duration_since(now));
+            }
+            if !slice.is_zero() {
+                std::thread::sleep(slice);
+            }
+        } else {
+            let mut slice = COOLDOWN_POLL_SLICE;
+            if let Some(dl) = deadline {
+                slice = slice.min(dl.saturating_duration_since(now));
+            }
+            if !slice.is_zero() {
+                std::thread::sleep(slice);
+            }
+        }
     }
 }
 

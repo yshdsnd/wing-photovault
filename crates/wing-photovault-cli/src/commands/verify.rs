@@ -3,7 +3,6 @@ use crate::common::*;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -18,7 +17,9 @@ use wing_photovault_core::model::{
     Presence, StorageStatus,
 };
 use wing_photovault_core::safety_lock::LockMode;
-use crate::common::job_session::{JobSession, JobSessionSpec};
+use crate::common::job_session::{
+    sleep_interruptible_cooldown, CooldownInterrupt, JobSession, JobSessionSpec,
+};
 use crate::storage_guard::resolve_expected_volume_id;
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
@@ -537,13 +538,8 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
         let mut anomalies: Vec<VerifyAnomalyRow> = Vec::new();
 
         let cooldown_enabled = opts.cooldown_every > 0 && opts.cooldown_secs > 0;
-        let base_chunk_size = if opts.max_duration.is_some() {
-            64
-        } else if cooldown_enabled {
-            opts.cooldown_every
-        } else {
-            cfg.performance.db_batch_size.max(256)
-        };
+        let base_chunk_size = (workers.max(1) * 4).clamp(4, 64);
+        let db_flush_batch = cfg.performance.db_batch_size.max(1);
         let mut processed_since_cooldown: usize = 0;
 
         let pool = rayon::ThreadPoolBuilder::new()
@@ -662,7 +658,7 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                 }
             }
 
-            if !opts.dry_run && !ok_ids.is_empty() {
+            if !opts.dry_run && ok_ids.len() >= db_flush_batch {
                 db.record_verify_ok_batch(&ok_ids)?;
                 ok_ids.clear();
             }
@@ -723,10 +719,46 @@ pub(crate) fn cmd_verify(config_path: &Path, opts: VerifyOpts<'_>, format: Outpu
                             break;
                         }
                     }
+                    if !opts.dry_run && !ok_ids.is_empty() {
+                        db.record_verify_ok_batch(&ok_ids)?;
+                        ok_ids.clear();
+                    }
                     pb.set_message(format!("cooling down {}s", opts.cooldown_secs));
-                    thread::sleep(Duration::from_secs(opts.cooldown_secs));
+                    match sleep_interruptible_cooldown(
+                        Duration::from_secs(opts.cooldown_secs),
+                        deadline,
+                        opts.ac_power_only,
+                        &mut last_power_check,
+                        Duration::from_secs(10),
+                        || {
+                            job_session
+                                .as_mut()
+                                .map_or(ControlRequest::None, |s| s.poll_control_now())
+                        },
+                        wing_photovault_core::platform::detect_ac_power_state,
+                    ) {
+                        CooldownInterrupt::Completed => {}
+                        CooldownInterrupt::Control(ctrl) => {
+                            stopped_by_control = Some(ctrl);
+                            break;
+                        }
+                        CooldownInterrupt::DeadlineReached => {
+                            storage_truncated_by_budget = true;
+                            budget_exhausted = true;
+                            break;
+                        }
+                        CooldownInterrupt::PowerGateFailed(code, msg) => {
+                            stopped_by_power = Some((code, msg));
+                            break;
+                        }
+                    }
                 }
             }
+        }
+
+        if !opts.dry_run && !ok_ids.is_empty() {
+            db.record_verify_ok_batch(&ok_ids)?;
+            ok_ids.clear();
         }
 
         pb.finish_and_clear();

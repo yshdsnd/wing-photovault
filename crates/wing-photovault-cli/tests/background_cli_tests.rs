@@ -1520,3 +1520,324 @@ target = "ssd_hot"
         "queue slot must alternate fairly across due tasks"
     );
 }
+
+struct DaemonGuard<'a> {
+    vault: &'a TestVault,
+    child: Option<std::process::Child>,
+}
+
+impl<'a> DaemonGuard<'a> {
+    fn spawn(vault: &'a TestVault) -> Self {
+        let cat_path = canonical_path_str(&vault.db_path);
+        let endpoint = IpcEndpoint::for_catalog_path(&cat_path);
+        let child = Command::new(wingpv_bin())
+            .args([
+                "--config",
+                vault.config_path.to_str().unwrap(),
+                "--lang",
+                "en",
+                "--no-pager",
+                "--no-color",
+                "daemon",
+                "run",
+                "--interval-ms",
+                "100",
+                "--idle-interval-ms",
+                "5000",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn daemon run");
+        wait_for_daemon_ready(&endpoint, Duration::from_secs(10));
+        Self {
+            vault,
+            child: Some(child),
+        }
+    }
+
+    fn stop_cleanly(mut self) {
+        let stop = self.vault.run_json(&["daemon", "stop", "--timeout-ms", "5000"]);
+        assert_eq!(stop["stopped"], true, "stop={stop}");
+        if let Some(mut child) = self.child.take() {
+            assert!(child.wait().expect("wait daemon").success());
+        }
+    }
+}
+
+impl Drop for DaemonGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = self.vault.run(&["daemon", "stop", "--timeout-ms", "3000"]);
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+fn wait_for_job_running(vault: &TestVault, job_id: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let jobs = vault.run_json(&["jobs", "--all", "--limit", "20"]);
+        let found = jobs
+            .as_array()
+            .and_then(|arr| arr.iter().find(|j| j["job_id"] == job_id));
+        if let Some(job) = found {
+            let state = job["state"].as_str().unwrap_or("");
+            if state == "running" {
+                return;
+            }
+            if matches!(state, "failed" | "blocked" | "cancelled") {
+                panic!("job '{job_id}' ended in unexpected state '{state}' while waiting for running: {job}");
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for job '{job_id}' to reach running (last jobs={jobs})"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn daemon_preempts_long_verify_in_cooldown_for_background_import_and_resumes_verify() {
+    let vault = TestVault::new("daemon-preempt-verify-cooldown-import");
+    for i in 1..=2 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/2026_05_01/IMG_{i:04}.JPG"),
+            format!("verify-payload-{i}").as_bytes(),
+        );
+    }
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    let card_dir = vault.root_dir.join("import_card");
+    fs::create_dir_all(card_dir.join("DCIM/100EOSR5")).unwrap();
+    fs::write(
+        card_dir.join("DCIM/100EOSR5/IMG_9001.JPG"),
+        b"imported-photo-9001",
+    )
+    .unwrap();
+
+    let daemon = DaemonGuard::spawn(&vault);
+
+    let verify_submit = vault.run_json(&[
+        "verify",
+        "ssd_hot",
+        "--cooldown-every",
+        "1",
+        "--cooldown-secs",
+        "8",
+        "-b",
+    ]);
+    assert_eq!(verify_submit["op_type"], "verify", "submit={verify_submit}");
+    let verify_id = verify_submit["job_id"].as_str().expect("verify job_id").to_string();
+
+    wait_for_job_running(&vault, &verify_id, Duration::from_secs(10));
+    // Give verify time to complete file 1 and enter the 8s thermal cooldown sleep.
+    thread::sleep(Duration::from_millis(400));
+
+    let started = Instant::now();
+    let import_submit = vault.run_json(&[
+        "import",
+        card_dir.to_str().unwrap(),
+        "--to",
+        "ssd_hot",
+        "-b",
+    ]);
+    assert_eq!(import_submit["op_type"], "import", "submit={import_submit}");
+    assert_eq!(import_submit["priority"], "high", "submit={import_submit}");
+    let import_id = import_submit["job_id"].as_str().expect("import job_id").to_string();
+
+    wait_for_job_completed(&vault, &import_id, Duration::from_secs(10));
+    let import_elapsed = started.elapsed();
+    assert!(
+        import_elapsed < Duration::from_secs(4),
+        "8s verify cooldown should have been interrupted promptly for import (import_elapsed={import_elapsed:?})"
+    );
+
+    // Resumed verify finishes the remaining cooldowns (~16s for 3 files with 8s cooldown).
+    wait_for_job_completed(&vault, &verify_id, Duration::from_secs(35));
+
+    daemon.stop_cleanly();
+
+    let verify_detail = vault.run_json(&["jobs", "show", &verify_id]);
+    assert_eq!(verify_detail["job"]["state"], "completed", "detail={verify_detail}");
+    let attempts = verify_detail["attempts"].as_array().expect("attempts");
+    assert!(
+        attempts.len() >= 2,
+        "expected verify to have >= 2 attempts (preempted then resumed): {verify_detail}"
+    );
+
+    let stats = vault.run_json(&["stats"]);
+    assert_eq!(stats["total_present_files"], 3, "stats={stats}");
+}
+
+#[test]
+fn daemon_preempts_long_scan_for_background_backup_without_false_missing_and_resumes() {
+    let vault = TestVault::new("daemon-preempt-scan-backup");
+    for i in 1..=3 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/2026_05_02/INIT_{i:04}.JPG"),
+            format!("init-payload-{i}").as_bytes(),
+        );
+    }
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    // Add 3 new files so scan enters 8s cooldown after committing the first new file.
+    for i in 1..=3 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/2026_05_02/NEW_{i:04}.JPG"),
+            format!("new-payload-{i}").as_bytes(),
+        );
+    }
+
+    let daemon = DaemonGuard::spawn(&vault);
+
+    let scan_submit = vault.run_json(&[
+        "scan",
+        "ssd_hot",
+        "--cooldown-every",
+        "1",
+        "--cooldown-secs",
+        "8",
+        "-b",
+    ]);
+    assert_eq!(scan_submit["op_type"], "scan", "submit={scan_submit}");
+    let scan_id = scan_submit["job_id"].as_str().expect("scan job_id").to_string();
+
+    wait_for_job_running(&vault, &scan_id, Duration::from_secs(10));
+    thread::sleep(Duration::from_millis(400));
+
+    let started = Instant::now();
+    let backup_submit = vault.run_json(&["backup", "ssd_hot", "--to", "nas_backup", "-b"]);
+    assert_eq!(backup_submit["op_type"], "backup", "submit={backup_submit}");
+    assert_eq!(backup_submit["priority"], "normal", "submit={backup_submit}");
+    let backup_id = backup_submit["job_id"].as_str().expect("backup job_id").to_string();
+
+    wait_for_job_completed(&vault, &backup_id, Duration::from_secs(10));
+    let backup_elapsed = started.elapsed();
+    assert!(
+        backup_elapsed < Duration::from_secs(4),
+        "8s scan cooldown should have been interrupted promptly for backup (backup_elapsed={backup_elapsed:?})"
+    );
+
+    // Resumed scan skips already-committed files and finishes the rest.
+    wait_for_job_completed(&vault, &scan_id, Duration::from_secs(35));
+
+    daemon.stop_cleanly();
+
+    let scan_detail = vault.run_json(&["jobs", "show", &scan_id]);
+    assert_eq!(scan_detail["job"]["state"], "completed", "detail={scan_detail}");
+    let attempts = scan_detail["attempts"].as_array().expect("attempts");
+    assert!(
+        attempts.len() >= 2,
+        "expected scan to have >= 2 attempts (preempted then resumed): {scan_detail}"
+    );
+
+    let stats = vault.run_json(&["stats"]);
+    let ssd_hot_stats = stats["by_storage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["storage_id"] == "ssd_hot")
+        .unwrap();
+    assert_eq!(
+        ssd_hot_stats["missing_files"], 0,
+        "preempted scan must never falsely mark unseen files missing: {stats}"
+    );
+    assert_eq!(
+        ssd_hot_stats["present_files"], 6,
+        "resumed scan must index all 6 ssd_hot files: {stats}"
+    );
+    let nas_stats = stats["by_storage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["storage_id"] == "nas_backup")
+        .unwrap();
+    assert!(
+        nas_stats["present_files"].as_u64().unwrap_or(0) >= 3,
+        "backup must have copied initial files to nas_backup: {stats}"
+    );
+}
+
+#[test]
+fn daemon_runs_verify_and_import_concurrently_on_different_storages_without_preemption() {
+    let vault = TestVault::new("daemon-concurrent-different-storages");
+    for i in 1..=2 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/2026_05_03/IMG_{i:04}.JPG"),
+            format!("hot-payload-{i}").as_bytes(),
+        );
+    }
+    vault.run_ok(&["scan", "ssd_hot"]);
+
+    let card_dir = vault.root_dir.join("import_warm_card");
+    fs::create_dir_all(card_dir.join("DCIM/100EOSR5")).unwrap();
+    fs::write(
+        card_dir.join("DCIM/100EOSR5/IMG_9002.JPG"),
+        b"imported-warm-photo-9002",
+    )
+    .unwrap();
+
+    let daemon = DaemonGuard::spawn(&vault);
+
+    let verify_submit = vault.run_json(&[
+        "verify",
+        "ssd_hot",
+        "--cooldown-every",
+        "1",
+        "--cooldown-secs",
+        "3",
+        "-b",
+    ]);
+    let verify_id = verify_submit["job_id"].as_str().expect("verify job_id").to_string();
+
+    wait_for_job_running(&vault, &verify_id, Duration::from_secs(10));
+
+    let import_submit = vault.run_json(&[
+        "import",
+        card_dir.to_str().unwrap(),
+        "--to",
+        "ssd_warm",
+        "-b",
+    ]);
+    let import_id = import_submit["job_id"].as_str().expect("import job_id").to_string();
+
+    wait_for_job_completed(&vault, &import_id, Duration::from_secs(15));
+    wait_for_job_completed(&vault, &verify_id, Duration::from_secs(15));
+
+    daemon.stop_cleanly();
+
+    let verify_detail = vault.run_json(&["jobs", "show", &verify_id]);
+    assert_eq!(verify_detail["job"]["state"], "completed", "detail={verify_detail}");
+    let verify_attempts = verify_detail["attempts"].as_array().expect("attempts");
+    assert_eq!(
+        verify_attempts.len(),
+        1,
+        "verify on ssd_hot must not be preempted by import on separate ssd_warm: {verify_detail}"
+    );
+    let import_detail = vault.run_json(&["jobs", "show", &import_id]);
+    assert_eq!(import_detail["job"]["state"], "completed", "detail={import_detail}");
+    let import_attempts = import_detail["attempts"].as_array().expect("import attempts");
+    assert_eq!(import_attempts.len(), 1, "import detail={import_detail}");
+
+    let v_start = verify_attempts[0]["started_at"].as_i64().expect("verify started_at");
+    let v_end = verify_attempts[0]["finished_at"].as_i64().expect("verify finished_at");
+    let i_start = import_attempts[0]["started_at"].as_i64().expect("import started_at");
+    let i_end = import_attempts[0]["finished_at"].as_i64().expect("import finished_at");
+    assert!(
+        i_start < v_end && v_start < i_end,
+        "verify [{v_start}, {v_end}] and import [{i_start}, {i_end}] must overlap in execution time"
+    );
+
+    let stats = vault.run_json(&["stats"]);
+    assert_eq!(stats["total_present_files"], 3, "stats={stats}");
+}

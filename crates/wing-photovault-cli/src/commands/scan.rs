@@ -19,54 +19,63 @@ use wing_photovault_core::model::{
 };
 use wing_photovault_core::safety_lock::LockMode;
 use wing_photovault_core::scanner::{walk_storage_files, DiscoveredFile};
-use crate::common::job_session::{JobSession, JobSessionSpec};
+use crate::common::job_session::{
+    sleep_interruptible_cooldown, CooldownInterrupt, JobSession, JobSessionSpec,
+};
 use crate::storage_guard::resolve_expected_volume_id;
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
     ControlRequest, JobPriority, JobProgressUpdate, ResumePolicy, ScanRunSummary, UpsertFileInput,
 };
 
+struct PauseGateState {
+    paused: bool,
+    stopped: bool,
+}
+
 pub(crate) struct PauseGate {
-    pub(crate) paused: Mutex<bool>,
-    pub(crate) cvar: Condvar,
-    pub(crate) stop: AtomicBool,
+    state: Mutex<PauseGateState>,
+    cvar: Condvar,
 }
 
 impl PauseGate {
     fn new() -> Self {
         Self {
-            paused: Mutex::new(false),
+            state: Mutex::new(PauseGateState {
+                paused: false,
+                stopped: false,
+            }),
             cvar: Condvar::new(),
-            stop: AtomicBool::new(false),
         }
     }
 
     fn wait_if_paused(&self) -> bool {
-        if self.stop.load(Ordering::Acquire) {
-            return false;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.paused && !st.stopped {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        let mut paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
-        while *paused && !self.stop.load(Ordering::Acquire) {
-            paused = self.cvar.wait(paused).unwrap_or_else(|e| e.into_inner());
-        }
-        !self.stop.load(Ordering::Acquire)
+        !st.stopped
     }
 
     fn pause(&self) {
-        if let Ok(mut paused) = self.paused.lock() {
-            *paused = true;
-        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.paused = true;
     }
 
     fn resume(&self) {
-        if let Ok(mut paused) = self.paused.lock() {
-            *paused = false;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.paused = false;
         }
         self.cvar.notify_all();
     }
 
     fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stopped = true;
+            st.paused = false;
+        }
         self.cvar.notify_all();
     }
 }
@@ -563,7 +572,38 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             let last_power_ref = &mut last_power_check;
 
             let drain_res: Result<()> = (|| {
-                for msg in done_rx {
+                loop {
+                    let msg = match done_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(msg) => msg,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let ctrl = job_session_ref.poll_control();
+                            if ctrl != ControlRequest::None {
+                                *stopped_ref = Some(ctrl);
+                                gate_ref.stop();
+                                break;
+                            }
+                            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                                budget_flag_ref.store(true, Ordering::Release);
+                                gate_ref.stop();
+                                break;
+                            }
+                            if ac_power_only && last_power_ref.elapsed() >= Duration::from_secs(10)
+                            {
+                                *last_power_ref = Instant::now();
+                                if let Err((code, msg)) =
+                                    wing_photovault_core::platform::evaluate_ac_power_gate(
+                                        &wing_photovault_core::platform::detect_ac_power_state(),
+                                    )
+                                {
+                                    *stopped_power_ref = Some((code, msg));
+                                    gate_ref.stop();
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     pending_results_ref.fetch_sub(1, Ordering::AcqRel);
                     match msg {
                         PipelineMsg::DiscoveryError(err) => {
@@ -716,8 +756,32 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
                                 cooldown_secs,
                                 "batch committed; pausing pipeline for cooldown"
                             );
-                            thread::sleep(Duration::from_secs(cooldown_secs));
-                            gate_ref.resume();
+                            match sleep_interruptible_cooldown(
+                                Duration::from_secs(cooldown_secs),
+                                deadline,
+                                ac_power_only,
+                                last_power_ref,
+                                Duration::from_secs(10),
+                                || job_session_ref.poll_control_now(),
+                                wing_photovault_core::platform::detect_ac_power_state,
+                            ) {
+                                CooldownInterrupt::Completed => gate_ref.resume(),
+                                CooldownInterrupt::Control(ctrl) => {
+                                    *stopped_ref = Some(ctrl);
+                                    gate_ref.stop();
+                                    break;
+                                }
+                                CooldownInterrupt::DeadlineReached => {
+                                    budget_flag_ref.store(true, Ordering::Release);
+                                    gate_ref.stop();
+                                    break;
+                                }
+                                CooldownInterrupt::PowerGateFailed(code, msg) => {
+                                    *stopped_power_ref = Some((code, msg));
+                                    gate_ref.stop();
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -736,6 +800,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             if drain_res.is_err() {
                 gate_ref.stop();
             }
+            drop(done_rx);
             drain_res
         });
 
