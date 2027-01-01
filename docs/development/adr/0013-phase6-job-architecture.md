@@ -1,6 +1,6 @@
 # ADR 0013 — Phase 6 ジョブ実行基盤・常駐マネージャー・専用ジョブ台帳の設計
 
-- **Status**: Proposed
+- **Status**: Accepted (2027-01-01)
 - **Date**: 2026-12-22
 - **関連**: [ROADMAP.md（Phase 6）](../ROADMAP.md)、[WING-PhotoVault-spec.md](../WING-PhotoVault-spec.md)、[schema-v11.md](../schema-v11.md)、[ADR 0002](0002-ui-core-separation.md)、[ADR 0004](0004-local-sqlite-catalog.md)、[ADR 0007](0007-security-by-design.md)、[ADR 0008](0008-performance-and-scalability.md)
 
@@ -157,4 +157,4 @@ stateDiagram-v2
 - **6-6（定期実行）**:
   - 定期ジョブ定義と実行履歴の分離、多重登録防止、オフライン／PC 停止中の未実行分を 1 回に集約するポリシー、無制限リトライの禁止。
 - **6-8（統合試験）**:
-  - 排他・強制終了（処理境界での fault injection）・NAS 切断・カタログ復元後再開・GUI 切断再接続・性能回帰の検証を完了したうえで、本 ADR の Status を `Accepted` へ更新する。
+  - 排他・強制終了（`kill`）・ストレージ切断・カタログ差し替え後再開拒否・IPC 切断再接続・並行読み取り性能評価を [phase6-readiness.md](../benchmarks/phase6-readiness.md) および `crates/wing-photovault-cli/tests/phase6_integration_tests.rs` で検証完了したため、本 ADR の Status を `Accepted` へ更新した（実機 USB/NAS 抜去や実 NAS SSH 確認は [Issue #113](https://github.com/yshdsnd/wing-photovault/issues/113) で継続確認）。

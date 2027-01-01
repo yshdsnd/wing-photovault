@@ -296,40 +296,66 @@ impl JobsDatabase {
         parent.join(format!("{stem}-jobs.db"))
     }
 
-    /// Open an existing `jobs.db` or initialize a fresh empty one.
+    /// Open an existing `jobs.db` or atomically initialize a fresh one via a sibling temp file.
     ///
+    /// Initializing into a private temp file and publishing via `hard_link` prevents concurrent
+    /// `open_read_only` readers from ever observing an uninitialized `user_version=0` file.
     /// Fails closed **before** mutating persistent PRAGMAs (such as `journal_mode = WAL`) if
     /// `path` already contains tables or a non-zero `user_version` from an unknown/incompatible
     /// schema (such as a Catalog DB or unrelated SQLite file).
     pub fn open_or_create(path: &Path) -> DbResult<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
+        if !path.exists() {
+            let tmp_path = parent.join(format!(
+                ".jobs-init-{}-{}.tmp",
+                std::process::id(),
+                Uuid::now_v7()
+            ));
+            let init_res = (|| -> DbResult<()> {
+                let tmp_conn = Connection::open_with_flags(
+                    &tmp_path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | OpenFlags::SQLITE_OPEN_CREATE
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                tmp_conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+                tmp_conn.execute_batch(JOBS_SCHEMA_SQL)?;
+                validate_jobs_schema(&tmp_conn)?;
+                drop(tmp_conn);
+                for suffix in ["-journal", "-wal", "-shm"] {
+                    let _ = fs::remove_file(format!("{}{suffix}", tmp_path.display()));
+                }
+                match fs::hard_link(&tmp_path, path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                        if !path.exists() {
+                            fs::rename(&tmp_path, path)?;
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            })();
+            let _ = fs::remove_file(&tmp_path);
+            for suffix in ["-journal", "-wal", "-shm"] {
+                let _ = fs::remove_file(format!("{}{suffix}", tmp_path.display()));
             }
+            init_res?;
         }
+
         let conn = Connection::open_with_flags(
             path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
-
-        let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let table_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
-            [],
-            |r| r.get(0),
-        )?;
-
-        if uv == 0 && table_count == 0 {
-            configure_jobs_conn(&conn)?;
-            conn.execute_batch(JOBS_SCHEMA_SQL)?;
-            validate_jobs_schema(&conn)?;
-        } else {
-            validate_or_migrate_jobs_schema(&conn)?;
-            configure_jobs_conn(&conn)?;
-        }
+        validate_or_migrate_jobs_schema(&conn)?;
+        configure_jobs_conn(&conn)?;
         Ok(Self { conn })
     }
 

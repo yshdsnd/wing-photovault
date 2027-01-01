@@ -978,7 +978,9 @@ fn scan_and_verify_max_duration_enforces_validation_and_skips_missing_marking() 
         "truncated scan must not mark unseen files missing: {stats_after_scan}"
     );
 
-    // Restore IMG_0001.JPG and run verify with --max-duration 1s + cooldown 2s per file.
+    // Restore IMG_0001.JPG and run verify with --max-duration 3s + cooldown 10s per file.
+    // The 3s budget gives busy CI runners ample startup headroom while the 10s cooldown still
+    // guarantees truncation right after file 1 without sleeping.
     vault.write_file("ssd_hot", "2026/IMG_0001.JPG", b"budget-photo-1");
     vault.run_ok(&["scan", "ssd_hot"]);
     let verify_json = vault.run_json(&[
@@ -987,9 +989,9 @@ fn scan_and_verify_max_duration_enforces_validation_and_skips_missing_marking() 
         "--cooldown-every",
         "1",
         "--cooldown-secs",
-        "2",
+        "10",
         "--max-duration",
-        "1s",
+        "3s",
     ]);
     assert_eq!(
         verify_json[0]["truncated_by_budget"], true,

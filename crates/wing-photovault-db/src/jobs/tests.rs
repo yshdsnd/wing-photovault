@@ -1535,3 +1535,42 @@ fn schedule_rejects_missing_catalog_id_and_reconcile_never_inserts() {
     assert_eq!(runs[0].last_outcome.as_deref(), Some("failed"));
     assert_eq!(runs[0].consecutive_failures, 1);
 }
+
+#[test]
+fn concurrent_open_or_create_never_exposes_uninitialized_user_version_zero() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    for _ in 0..20 {
+        let dir = tempdir().unwrap();
+        let jobs_path = dir.path().join("jobs.db");
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let p = jobs_path.clone();
+            let flag = Arc::clone(&done);
+            readers.push(thread::spawn(move || {
+                while !flag.load(Ordering::Acquire) {
+                    if p.exists() {
+                        if let Err(err) = JobsDatabase::open_read_only(&p) {
+                            let msg = err.to_string();
+                            assert!(
+                                !msg.contains("user_version=0"),
+                                "reader observed uninitialized jobs.db: {msg}"
+                            );
+                        }
+                    }
+                    thread::yield_now();
+                }
+            }));
+        }
+
+        let _jdb = JobsDatabase::open_or_create(&jobs_path).unwrap();
+        done.store(true, Ordering::Release);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert!(JobsDatabase::open_read_only(&jobs_path).is_ok());
+    }
+}
