@@ -427,3 +427,133 @@ failure_domain = "nas-managed-1"
         "worker must not start file 2 while receiver is paused in cooldown"
     );
 }
+
+#[test]
+fn backup_flush_error_unblocks_workers_when_channel_is_full() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use wing_photovault_core::platform::PowerSourceState;
+    use crate::cli::OutputFormat;
+    use crate::commands::backup::sync::{cmd_sync_backup_with_hooks, SyncBackupOpts};
+    use crate::commands::scan::{cmd_scan, ScanOpts};
+
+    for (label, cooldown_every, cooldown_secs) in [
+        ("cooldown-enabled", 130usize, 2u64),
+        ("cooldown-disabled", 0usize, 0u64),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("ssd_hot");
+        let dst_dir = tmp.path().join("nas_backup");
+        std::fs::create_dir_all(src_dir.join("2026")).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        for i in 1..=130 {
+            std::fs::write(
+                src_dir.join(format!("2026/IMG_{i:04}.JPG")),
+                format!("flush-err-photo-{i}"),
+            )
+            .unwrap();
+        }
+        let db_path = tmp.path().join("catalog.db");
+        let cfg_path = tmp.path().join("wing-photovault.toml");
+        let cfg_toml = format!(
+            r#"
+[host]
+id = "backup-flush-err-host"
+name = "Backup Flush Err Host"
+
+[general]
+db_path = '{}'
+
+[exif]
+backend = "native"
+
+[performance]
+db_batch_size = 50
+
+[[storages]]
+id = "ssd_hot"
+root = '{}'
+media = "nvme"
+tier = "hot"
+access_mode = "managed"
+backup_mode = "none"
+failure_domain = "pc-nvme-1"
+
+[[storages]]
+id = "nas_backup"
+root = '{}'
+media = "nas"
+tier = "backup"
+access_mode = "managed"
+backup_mode = "managed"
+failure_domain = "nas-managed-1"
+"#,
+            db_path.display(),
+            src_dir.display(),
+            dst_dir.display()
+        );
+        std::fs::write(&cfg_path, cfg_toml).unwrap();
+        drop(wing_photovault_db::Database::create_new(&db_path).unwrap());
+
+        cmd_scan(
+            &cfg_path,
+            ScanOpts {
+                storage_filter: Some("ssd_hot"),
+                full: false,
+                export_jsonl: false,
+                cooldown_every: 0,
+                cooldown_secs: 0,
+                max_files: None,
+                max_duration: None,
+                ac_power_only: false,
+                quiet: true,
+                format: OutputFormat::Json,
+            },
+        )
+        .unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let cfg_path_thread = cfg_path.clone();
+        std::thread::spawn(move || {
+            let res = cmd_sync_backup_with_hooks(
+                &cfg_path_thread,
+                SyncBackupOpts {
+                    dst_storage_id: "nas_backup",
+                    from_storage_id: Some("ssd_hot"),
+                    from_path_prefix: None,
+                    path_contains: None,
+                    path_regex: None,
+                    include_sidecars: true,
+                    skip_exported: false,
+                    limit: None,
+                    cooldown_every,
+                    cooldown_secs,
+                    ac_power_only: false,
+                    dry_run: false,
+                    quiet: true,
+                    emit_output: false,
+                },
+                OutputFormat::Json,
+                || PowerSourceState::AcOnline,
+                Duration::ZERO,
+                || {
+                    // Let workers fill the bounded sync_channel and block on send before failing.
+                    std::thread::sleep(Duration::from_millis(500));
+                    anyhow::bail!("injected flush_batches failure")
+                },
+            );
+            let _ = done_tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|err| {
+                panic!("[{label}] backup deadlocked on flush_batches failure: {err}")
+            });
+        let err_msg = outcome.expect_err(&format!("[{label}] expected flush_batches error"));
+        assert!(
+            err_msg.contains("injected flush_batches failure"),
+            "[{label}] unexpected error: {err_msg}"
+        );
+    }
+}

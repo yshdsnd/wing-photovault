@@ -252,6 +252,28 @@ pub(crate) fn cmd_sync_backup_with_power_check<F>(
 where
     F: Fn() -> wing_photovault_core::platform::PowerSourceState,
 {
+    cmd_sync_backup_with_hooks(
+        config_path,
+        opts,
+        format,
+        power_check,
+        power_check_interval,
+        || Ok(()),
+    )
+}
+
+pub(super) fn cmd_sync_backup_with_hooks<F, FFlush>(
+    config_path: &Path,
+    opts: SyncBackupOpts<'_>,
+    format: OutputFormat,
+    power_check: F,
+    power_check_interval: Duration,
+    mut on_flush: FFlush,
+) -> Result<SyncBackupReport>
+where
+    F: Fn() -> wing_photovault_core::platform::PowerSourceState,
+    FFlush: FnMut() -> Result<()>,
+{
     let started = Instant::now();
     let cfg = Config::load(config_path)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
@@ -578,14 +600,15 @@ where
     let mut since_cooldown = 0usize;
     let copy_started = Instant::now();
 
-    let flush_batches = |db: &mut Database,
-                         scan_run_id: Option<i64>,
-                         pending_journals: &mut Vec<JournalEntryInput>,
-                         pending_db_inputs: &mut Vec<UpsertFileInput>,
-                         total_db_added: &mut u64,
-                         total_db_updated: &mut u64|
+    let mut flush_batches = |db: &mut Database,
+                             scan_run_id: Option<i64>,
+                             pending_journals: &mut Vec<JournalEntryInput>,
+                             pending_db_inputs: &mut Vec<UpsertFileInput>,
+                             total_db_added: &mut u64,
+                             total_db_updated: &mut u64|
      -> Result<()> {
         if !pending_journals.is_empty() || !pending_db_inputs.is_empty() {
+            on_flush()?;
             let rid = scan_run_id.context("backup batch requires a scan run")?;
             let batch = db.upsert_scanned_batch_with_journal(
                 pending_db_inputs,
@@ -600,7 +623,6 @@ where
         Ok(())
     };
 
-    let (tx, rx) = mpsc::sync_channel::<(SyncTask, VerifiedCopyResult)>(workers * 4);
     let task_queue = Mutex::new(std::collections::VecDeque::from(tasks));
     let dry_run_flag = opts.dry_run;
     let stop_requested = AtomicBool::new(false);
@@ -620,6 +642,7 @@ where
     let ac_power_only = opts.ac_power_only;
 
     let scope_res: Result<()> = thread::scope(|s| {
+        let (tx, rx) = mpsc::sync_channel::<(SyncTask, VerifiedCopyResult)>(workers * 4);
         let gate_ref = &dispatch_gate;
         for _ in 0..workers {
             let tx_w = tx.clone();
@@ -932,7 +955,14 @@ where
             }
             Ok(())
         })();
+        if drain_res.is_err() {
+            stop_requested.store(true, Ordering::Release);
+            if let Ok(mut guard) = task_queue.lock() {
+                guard.clear();
+            }
+        }
         gate_ref.stop();
+        drop(rx);
         drain_res
     });
     pb.finish_and_clear();

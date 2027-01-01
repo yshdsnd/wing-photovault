@@ -800,6 +800,7 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             if drain_res.is_err() {
                 gate_ref.stop();
             }
+            drop(done_rx);
             drain_res
         });
 
