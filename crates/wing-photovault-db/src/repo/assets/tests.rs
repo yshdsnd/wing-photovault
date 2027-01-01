@@ -20,6 +20,7 @@ fn seed_storage(db: &Database, id: &str) -> i64 {
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_storage_config(&cfg, false).unwrap()
 }

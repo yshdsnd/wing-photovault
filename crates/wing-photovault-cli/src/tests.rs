@@ -472,6 +472,7 @@ fn check_report_and_default_import_target_work() {
                 io_workers: None,
                 io_group: None,
                 exclude_paths: vec![],
+                remote_scan: None,
             },
             StorageConfig {
                 id: "ssd_hot_j".into(),
@@ -489,6 +490,7 @@ fn check_report_and_default_import_target_work() {
                 io_workers: None,
                 io_group: None,
                 exclude_paths: vec![],
+                remote_scan: None,
             },
             StorageConfig {
                 id: "nas_backup_eagle".into(),
@@ -506,6 +508,7 @@ fn check_report_and_default_import_target_work() {
                 io_workers: Some(4),
                 io_group: None,
                 exclude_paths: vec![],
+                remote_scan: None,
             },
         ],
     };
@@ -659,6 +662,7 @@ fn recover_holds_unverified_entries_and_preserves_unowned_tmp() {
                 io_workers: None,
                 io_group: None,
                 exclude_paths: vec![],
+                remote_scan: None,
             },
             StorageConfig {
                 id: "nas_ro".into(),
@@ -676,6 +680,7 @@ fn recover_holds_unverified_entries_and_preserves_unowned_tmp() {
                 io_workers: None,
                 io_group: None,
                 exclude_paths: vec![],
+                remote_scan: None,
             },
         ],
         ..Default::default()
@@ -997,6 +1002,7 @@ fn db_backup_mirror_and_restore_work_with_read_only_protection() {
                 io_workers: None,
                 io_group: None,
                 exclude_paths: vec![],
+                remote_scan: None,
             },
             StorageConfig {
                 id: "nas_external".into(),
@@ -1014,6 +1020,7 @@ fn db_backup_mirror_and_restore_work_with_read_only_protection() {
                 io_workers: None,
                 io_group: None,
                 exclude_paths: vec![],
+                remote_scan: None,
             },
         ],
         ..Default::default()
@@ -2099,6 +2106,7 @@ fn cli_v2_target_parser_and_subcommand_inference_work() {
             io_workers: None,
             io_group: None,
             exclude_paths: vec![],
+            remote_scan: None,
         },
         StorageConfig {
             id: "ssd_hot_j".into(),
@@ -2116,6 +2124,7 @@ fn cli_v2_target_parser_and_subcommand_inference_work() {
             io_workers: None,
             io_group: None,
             exclude_paths: vec![],
+            remote_scan: None,
         },
     ];
 

@@ -368,6 +368,20 @@ fn localized_subcommand_arg_help(sub: &str, arg_id: &str, lang: UiLang) -> Optio
         ("manifest import", "input", UiLang::Ja) => Some("取り込む JSONL マニフェストファイルのパス（`-` で標準入力）"),
         ("manifest import", "storage", UiLang::Ja) => Some("マニフェスト内の storage_id を設定済みストレージ ID で上書き"),
 
+        // manifest remote-scan
+        ("manifest remote-scan", "storage", UiLang::Ja) => Some("`[[storages]].remote_scan` を設定済みのストレージ ID"),
+        ("manifest remote-scan", "storage", UiLang::En) => Some("Configured storage ID with `[[storages]].remote_scan` settings"),
+        ("manifest remote-scan", "dry_run", UiLang::Ja) => Some("SSH 接続や DB 変更を行わず、実行予定の強化 SSH コマンドのみ表示"),
+        ("manifest remote-scan", "dry_run", UiLang::En) => Some("Preview hardened SSH command without connecting or modifying the database"),
+        ("manifest remote-scan", "max_files", UiLang::Ja) => Some("リモート側スキャンの `--max-files` を上書き"),
+        ("manifest remote-scan", "max_files", UiLang::En) => Some("Override `--max-files` on the remote scanner"),
+        ("manifest remote-scan", "changed_since", UiLang::Ja) => Some("リモート側スキャンの `--changed-since` を上書き（例: `24h` / `7d` / `2026-12-01`）"),
+        ("manifest remote-scan", "changed_since", UiLang::En) => Some("Override `--changed-since` on the remote scanner"),
+        ("manifest remote-scan", "cooldown_every", UiLang::Ja) => Some("リモート側スキャンの `--cooldown-every` を上書き"),
+        ("manifest remote-scan", "cooldown_every", UiLang::En) => Some("Override `--cooldown-every` on the remote scanner"),
+        ("manifest remote-scan", "cooldown_secs", UiLang::Ja) => Some("リモート側スキャンの `--cooldown-secs` を上書き"),
+        ("manifest remote-scan", "cooldown_secs", UiLang::En) => Some("Override `--cooldown-secs` on the remote scanner"),
+
         // db normalize-lenses
         ("db normalize-lenses", "dry_run", UiLang::Ja) => Some("DB を変更せずに変更予定のみプレビュー"),
 
@@ -640,6 +654,8 @@ fn localized_subcommand_about(name: &str, lang: UiLang) -> Option<&'static str> 
         ("manifest emit", UiLang::En) => Some("Emit JSONL manifest directly from a directory without SQLite"),
         ("manifest import", UiLang::Ja) => Some("リモート NAS / wingpv-agent 由来の JSONL マニフェストを取り込む"),
         ("manifest import", UiLang::En) => Some("Import JSONL manifest from remote NAS scan or wingpv-agent"),
+        ("manifest remote-scan", UiLang::Ja) => Some("SSH 経由で NAS ローカルスキャンを起動し JSONL をストリーミング取込"),
+        ("manifest remote-scan", UiLang::En) => Some("Run NAS local manifest scan over hardened SSH and import streamed JSONL"),
         ("derivatives", UiLang::Ja) => Some("[上級] 派生ファイル（JPEG / Enhanced DNG / 動画）の一覧・候補確認・紐付け・紐付け解除"),
         ("derivatives", UiLang::En) => Some("[expert] List, preview, link, or unlink exported/enhanced derivatives (JPEG / DNG / Video)"),
         ("stats", UiLang::Ja) => Some("[上級] 全体統計およびジャンル別集計（storage / gear / photos）"),

@@ -763,6 +763,33 @@ pub(crate) enum ManifestSubcommand {
         #[arg(long)]
         storage: Option<String>,
     },
+
+    /// Kick off a local manifest scan on a remote NAS over hardened SSH and stream records into this host's DB
+    RemoteScan {
+        /// Configured storage ID with `[[storages]].remote_scan` settings
+        #[arg(value_name = "STORAGE_ID")]
+        storage: String,
+
+        /// Preview the hardened SSH command without opening the DB or connecting
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+
+        /// Override `--max-files` on the remote scanner
+        #[arg(long)]
+        max_files: Option<usize>,
+
+        /// Override `--changed-since` on the remote scanner (e.g. `24h`, `7d`, `2026-12-01`)
+        #[arg(long)]
+        changed_since: Option<String>,
+
+        /// Override `--cooldown-every` on the remote scanner
+        #[arg(long)]
+        cooldown_every: Option<usize>,
+
+        /// Override `--cooldown-secs` on the remote scanner
+        #[arg(long)]
+        cooldown_secs: Option<u64>,
+    },
 }
 
 #[derive(Debug, Args)]

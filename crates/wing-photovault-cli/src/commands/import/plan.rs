@@ -88,6 +88,7 @@ pub(super) fn discover_ingest_files(
         io_workers: None,
         io_group: None,
         exclude_paths: Vec::new(),
+        remote_scan: None,
     };
     let allowed_exts = cfg.normalized_extensions();
     let discovery = discover_storage_files(&card_walker_cfg, &allowed_exts, false);

@@ -116,6 +116,7 @@ fn find_paging_across_boundaries_has_no_duplicates_or_omissions_and_handles_empt
         min_free_gb: None,
         volume_id: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     db.upsert_host("host1", "host1", "windows").unwrap();
     db.upsert_storage(&st, "host1", StorageStatus::Online).unwrap();

@@ -47,6 +47,7 @@ fn mk_storage(id: &str, media: MediaType, io_group: Option<&str>) -> StorageConf
         io_workers: None,
         io_group: io_group.map(str::to_string),
         exclude_paths: vec![],
+        remote_scan: None,
     }
 }
 

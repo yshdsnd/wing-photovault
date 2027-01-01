@@ -1,3 +1,6 @@
+mod remote_scan;
+pub(crate) use remote_scan::cmd_remote_scan_manifest;
+
 use crate::cli::*;
 use crate::common::*;
 use std::fs::File;

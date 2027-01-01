@@ -31,6 +31,7 @@ fn make_backup_storage(
         io_workers,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     }
 }
 

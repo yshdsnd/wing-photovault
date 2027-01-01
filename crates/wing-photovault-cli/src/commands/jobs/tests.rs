@@ -761,6 +761,7 @@ volume_id = "vol-expected-001"
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     };
     cat_db
         .upsert_storage(&st_cfg, "host-test", StorageStatus::Online)

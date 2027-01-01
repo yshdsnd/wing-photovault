@@ -210,6 +210,7 @@ where
         io_workers: None,
         io_group: None,
         exclude_paths: opts.exclude_paths.clone(),
+        remote_scan: None,
     };
 
     let mut prev_state: Option<HashMap<String, (u64, i64)>> = match opts.state_cache.as_deref() {

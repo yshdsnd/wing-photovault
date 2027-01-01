@@ -27,6 +27,7 @@ fn mk_storage(id: &str, tier: StorageTier, backup_mode: BackupMode) -> StorageCo
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     }
 }
 

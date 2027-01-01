@@ -43,6 +43,7 @@ fn mk_storage(
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     }
 }
 

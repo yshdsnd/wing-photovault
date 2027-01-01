@@ -46,6 +46,7 @@ fn mk_storage(id: &str, root: PathBuf, tier: StorageTier, volume_id: &str) -> St
         io_workers: None,
         io_group: None,
         exclude_paths: vec![],
+        remote_scan: None,
     }
 }
 
