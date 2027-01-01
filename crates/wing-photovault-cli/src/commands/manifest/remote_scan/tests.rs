@@ -262,6 +262,7 @@ fn remote_scan_state_cache_ack_commits_on_success_and_skips_on_rejection() {
     let remote_src = tmp.path().join("remote_photos");
     let cache_path = tmp.path().join("state.tsv");
     std::fs::create_dir_all(remote_src.join("2026")).unwrap();
+    std::fs::write(remote_src.join("2026/IMG_0001.CR3"), b"raw-one").unwrap();
     std::fs::write(remote_src.join("2026/IMG_0001.JPG"), b"photo-one").unwrap();
     std::fs::write(remote_src.join("2026/IMG_0002.JPG"), b"photo-two").unwrap();
 
@@ -488,4 +489,112 @@ fn remote_scan_rejects_mismatched_storage_id_fail_closed() {
         .unwrap();
     assert_eq!(run_status, "failed");
     assert_eq!(err_count, 1);
+}
+
+#[test]
+fn remote_scan_cancels_promptly_after_ack_and_when_stderr_stays_open() {
+    // Case 1: Child emits EOF sentinel, reads ACK, then sleeps 6s with pipes still open.
+    {
+        let (_tmp, cfg, storage, session, db) = setup_remote_env("nas_hang_post_ack");
+        let job_id = session.job_id().to_string();
+        let jobs_path = JobsDatabase::default_path_for_catalog(&cfg.general.db_path);
+        let jobs_path_ctrl = jobs_path.clone();
+        let job_id_ctrl = job_id.clone();
+        let ctrl_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let jdb = JobsDatabase::open_existing(&jobs_path_ctrl).unwrap();
+            jdb.request_control(&job_id_ctrl, ControlRequest::Cancel, None)
+                .unwrap();
+        });
+
+        let cmd = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::Out.WriteLine('{\"_wingpv_eof\":true}'); [Console]::Out.Flush(); $null = [Console]::In.ReadLine(); Start-Sleep -Seconds 6",
+            ]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                "printf '%s\\n' '{\"_wingpv_eof\":true}'; IFS= read -r _ || true; sleep 6",
+            ]);
+            c
+        };
+
+        let started = Instant::now();
+        run_remote_scan_with_command(
+            &cfg,
+            &storage,
+            session,
+            db,
+            cmd,
+            true,
+            true,
+            OutputFormat::Json,
+        )
+        .expect("cancelled post-ACK remote scan exits cleanly");
+        let elapsed = started.elapsed();
+        ctrl_handle.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "post-ACK hang must cancel promptly (elapsed={elapsed:?})"
+        );
+        let jobs_db = JobsDatabase::open_existing(&jobs_path).unwrap();
+        assert_eq!(jobs_db.get_job(&job_id).unwrap().unwrap().state, JobState::Cancelled);
+    }
+
+    // Case 2: Child closes stdout immediately while keeping stderr open for 6s.
+    {
+        let (_tmp, cfg, storage, session, db) = setup_remote_env("nas_hang_stderr_open");
+        let job_id = session.job_id().to_string();
+        let jobs_path = JobsDatabase::default_path_for_catalog(&cfg.general.db_path);
+        let jobs_path_ctrl = jobs_path.clone();
+        let job_id_ctrl = job_id.clone();
+        let ctrl_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let jdb = JobsDatabase::open_existing(&jobs_path_ctrl).unwrap();
+            jdb.request_control(&job_id_ctrl, ControlRequest::Cancel, None)
+                .unwrap();
+        });
+
+        let cmd = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::Out.Close(); Start-Sleep -Seconds 6",
+            ]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "exec 1>&-; sleep 6"]);
+            c
+        };
+
+        let started = Instant::now();
+        run_remote_scan_with_command(
+            &cfg,
+            &storage,
+            session,
+            db,
+            cmd,
+            false,
+            true,
+            OutputFormat::Json,
+        )
+        .expect("cancelled stderr-open remote scan exits cleanly");
+        let elapsed = started.elapsed();
+        ctrl_handle.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stderr-open hang must cancel promptly (elapsed={elapsed:?})"
+        );
+        let jobs_db = JobsDatabase::open_existing(&jobs_path).unwrap();
+        assert_eq!(jobs_db.get_job(&job_id).unwrap().unwrap().state, JobState::Cancelled);
+    }
 }

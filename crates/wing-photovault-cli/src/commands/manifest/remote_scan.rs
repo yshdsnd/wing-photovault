@@ -298,6 +298,8 @@ fn run_remote_scan_with_command(
     let mut total_rejected: u64 = 0;
     let mut stopped_by_control: Option<ControlRequest> = None;
     let mut saw_eof_sentinel = false;
+    let mut pairs_merged: u64 = 0;
+    let mut paired_done = false;
 
     let drain_progress = |session: &mut JobSession| {
         if let Ok(mut slot) = latest_progress.lock() {
@@ -307,7 +309,8 @@ fn run_remote_scan_with_command(
         }
     };
 
-    let read_res: Result<()> = thread::scope(|scope| {
+    let (read_res, exit_status_res): (Result<()>, io::Result<std::process::ExitStatus>) =
+        thread::scope(|scope| {
         let lp_ref = Arc::clone(&latest_progress);
         let dl_ref = Arc::clone(&diag_lines);
         scope.spawn(move || {
@@ -503,44 +506,45 @@ fn run_remote_scan_with_command(
         // Disconnect bounded stdout channel BEFORE joining threads so the reader never blocks.
         drop(out_rx);
 
-        // If waiting for ACK, flush remaining batch now and ACK only on full, clean DB commit.
+        // If waiting for ACK, flush remaining batch AND complete RAW+JPEG / sidecar pairing
+        // before sending ACK so the sender never caches an unlinked/incomplete catalog state.
         let flush_res: Result<()> = if stopped_by_control.is_none()
             && loop_res.is_ok()
             && use_cache_ack
             && saw_eof_sentinel
         {
-            if !batch.is_empty() {
-                let to_flush = std::mem::take(&mut batch);
-                match db.upsert_scanned_batch(&to_flush, run_id) {
-                    Ok(report) => {
-                        total_added += report.added;
-                        total_updated += report.updated;
-                        if total_rejected == 0 {
-                            if let Some(mut stdin) = child_stdin.take() {
-                                let _ = stdin.write_all(b"ACK\n");
-                                let _ = stdin.flush();
-                            }
-                        } else {
-                            drop(child_stdin.take());
-                        }
-                        Ok(())
-                    }
-                    Err(err) => {
-                        drop(child_stdin.take());
-                        let _ = child.kill();
-                        Err(err.into())
-                    }
+            let pre_ack: Result<()> = (|| {
+                if !batch.is_empty() {
+                    let to_flush = std::mem::take(&mut batch);
+                    let report = db.upsert_scanned_batch(&to_flush, run_id)?;
+                    total_added += report.added;
+                    total_updated += report.updated;
                 }
-            } else {
-                if total_rejected == 0 {
-                    if let Some(mut stdin) = child_stdin.take() {
-                        let _ = stdin.write_all(b"ACK\n");
-                        let _ = stdin.flush();
-                    }
-                } else {
-                    drop(child_stdin.take());
+                if total_added + total_updated > 0 {
+                    let pair_rep = db.pair_raw_jpeg_assets(&storage.id)?;
+                    let _ = db.link_sidecar_files(&storage.id)?;
+                    pairs_merged = pair_rep.pairs_merged;
                 }
+                paired_done = true;
                 Ok(())
+            })();
+            match pre_ack {
+                Ok(()) => {
+                    if total_rejected == 0 {
+                        if let Some(mut stdin) = child_stdin.take() {
+                            let _ = stdin.write_all(b"ACK\n");
+                            let _ = stdin.flush();
+                        }
+                    } else {
+                        drop(child_stdin.take());
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    drop(child_stdin.take());
+                    let _ = child.kill();
+                    Err(err)
+                }
             }
         } else {
             drop(child_stdin.take());
@@ -550,30 +554,32 @@ fn run_remote_scan_with_command(
             Ok(())
         };
 
-        loop_res.and(flush_res)
+        // Wait for child exit INSIDE thread::scope (before joining stdout/stderr reader threads)
+        // so Pause/Cancel can kill a hung remote process even after EOF/ACK or when stderr stays open.
+        let wait_res = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    drain_progress(&mut job_session);
+                    if stopped_by_control.is_none() {
+                        let ctrl = job_session.poll_control();
+                        if ctrl != ControlRequest::None {
+                            stopped_by_control = Some(ctrl);
+                            let _ = child.kill();
+                            break child.wait();
+                        }
+                    }
+                    thread::sleep(WAIT_POLL_SLICE);
+                }
+                Err(err) => break Err(err),
+            }
+        };
+
+        (loop_res.and(flush_res), wait_res)
     });
 
     drain_progress(&mut job_session);
-
-    // Interruptible wait loop so Cancel/Pause still terminates promptly during EOF/stderr drain.
-    let exit_status = loop {
-        match child.try_wait().context("failed polling ssh process")? {
-            Some(status) => break status,
-            None => {
-                drain_progress(&mut job_session);
-                if stopped_by_control.is_none() {
-                    let ctrl = job_session.poll_control();
-                    if ctrl != ControlRequest::None {
-                        stopped_by_control = Some(ctrl);
-                        let _ = child.kill();
-                        break child.wait().context("failed waiting for killed ssh process")?;
-                    }
-                }
-                thread::sleep(WAIT_POLL_SLICE);
-            }
-        }
-    };
-    drain_progress(&mut job_session);
+    let exit_status = exit_status_res.context("failed polling ssh process")?;
 
     let diag_tail = diag_lines
         .lock()
@@ -669,13 +675,11 @@ fn run_remote_scan_with_command(
         total_updated += report.updated;
     }
 
-    let pairs_merged = if total_added + total_updated > 0 {
+    if !paired_done && total_added + total_updated > 0 {
         let pair_rep = db.pair_raw_jpeg_assets(&storage.id)?;
         let _ = db.link_sidecar_files(&storage.id)?;
-        pair_rep.pairs_merged
-    } else {
-        0
-    };
+        pairs_merged = pair_rep.pairs_merged;
+    }
 
     let out = RemoteScanSummary {
         storage_id: storage.id.clone(),
