@@ -26,7 +26,7 @@
 | **6-5** | 中断・復旧・再開 | **完了**（6-5a PR #200 / 6-5b PR #201）。ファイル／バッチ境界での安全な `pause` / `resume` / `cancel` と、`wingpv jobs --resume-interrupted` / `daemon run --resume-interrupted`（`op_group_id` 限定ジャーナル復旧・`scan`/`verify`/`backup` 自動再開・Fail Closed 検証）（6-5a）、OS ログオン時スタートアップ連携（`daemon autostart`）・Mini UI 復旧導線・`docs/CLI.md` 整備（6-5b）を実装 | 高 |
 | **6-6** | 定期実行・時間バジェット・割り込み | **完了**（6-6a PR #202 / 6-6b PR #203 / 6-6c PR #204）。`--max-duration`（`scan` 打ち切り時は `missing` 判定をスキップ、`verify` は残分から継続）・`--ac-power-only`（Fail Closed 電源連動）（6-6a）、定期実行ポリシー・`jobs.db` v2 スケジュール履歴・スリープ復帰集約（6-6b）、協調的割り込み強化・E2E・ドキュメント（6-6c）を実装 | 完了 |
 | **6-7** | NAS ローカルスキャン SSH キック | **完了**（PR #205）。`[[storages]].remote_scan` 設定検証と強化 OpenSSH ビルダー（`BatchMode=yes` / `StrictHostKeyChecking=yes` / `ClearAllForwardings=yes` / POSIX クォート / 引数配列）、`wingpv-agent --progress-format jsonl` 構造化進捗、`wingpv manifest remote-scan`（`JobSession` 統合・`-n` プレビュー・受信確認 ACK・Fail Closed 取込）を実装 | 完了 |
-| **6-8** | 統合試験・性能評価 | **完了**（PR 作成中）。強制終了復旧・ストレージ切断 Fail Closed・カタログ差し替え再開拒否・IPC 切断再接続・並行検索応答性（[phase6-readiness.md](benchmarks/phase6-readiness.md)）を検証し、[ADR 0013](adr/0013-phase6-job-architecture.md) を `Accepted` 化 | 完了 |
+| **6-8** | 統合試験・性能評価 | **完了**（PR #206）。[NAS 実機試験](benchmarks/phase6-nas.md)で実写 1 万件の SMB / SSH 一致と 10 万件の SSH 取込（拒否 0）を確認。全件未変更時の SMB 一時停止は要調査。強制終了復旧・ストレージ切断 Fail Closed・カタログ差し替え再開拒否・IPC 切断再接続・並行検索応答性（[phase6-readiness.md](benchmarks/phase6-readiness.md)）を検証し、[ADR 0013](adr/0013-phase6-job-architecture.md) を `Accepted` 化 | 完了 |
 
 ### 6-1 / 6-2 / 6-4 詳細分割
 
