@@ -58,5 +58,5 @@
 ## 4. 未検証の範囲（リリース前確認）
 
 - 実機 USB / NAS 物理抜去・切断テスト（[Issue #113](https://github.com/yshdsnd/wing-photovault/issues/113)）。
-- 実 NAS（ASUSTOR 等）への実 SSH 接続による `wingpv manifest remote-scan` 運用確認。
+- FreeBSD での SSH 接続は[後続の NAS 実機試験](phase6-nas.md)で確認済み。ASUSTOR 等の他機種は未確認。
 - 動画・THM 実写素材での確認および実大規模ライブラリでの長時間負荷測定。

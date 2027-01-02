@@ -2,11 +2,11 @@
 
 ## 現在のフェーズ
 
-Phase 5（大規模性能改善・Schema v11・[F工程リファクタリング](history/phase5/f23-review.md)・外部移動追従と `missing` 判定）に続き、[ロードマップ](ROADMAP.md) の **Phase 6（常駐バックグラウンド運用・自動化、6-0〜6-8）** を完了した（[ADR 0013](adr/0013-phase6-job-architecture.md) `Accepted`、[Phase 6 統合・性能評価レポート](benchmarks/phase6-readiness.md)、6-8 は PR 作成中）。本体 477 件・Mini UI 45 件・移行ツール 11 件の全テストが通過している。次はリリース前実機確認（[Issue #113](https://github.com/yshdsnd/wing-photovault/issues/113)）および Phase 7（写真ブラウザー・ビジュアル選別 UI）の検討を進める。
+Phase 5（大規模性能改善・Schema v11・[F工程リファクタリング](history/phase5/f23-review.md)・外部移動追従と `missing` 判定）に続き、[ロードマップ](ROADMAP.md) の **Phase 6（常駐バックグラウンド運用・自動化、6-0〜6-8）** を完了した（[ADR 0013](adr/0013-phase6-job-architecture.md) `Accepted`、[Phase 6 統合・性能評価レポート](benchmarks/phase6-readiness.md)、6-8 は PR #206 で統合済み）。本体 477 件・Mini UI 45 件・移行ツール 11 件の全テストが通過している。次はリリース前実機確認（[Issue #113](https://github.com/yshdsnd/wing-photovault/issues/113)）および Phase 7（写真ブラウザー・ビジュアル選別 UI）の検討を進める。
 
 ## リリース前の確認
 
-[実機での手動確認 #113](https://github.com/yshdsnd/wing-photovault/issues/113) は一旦保留し、リリース前に USB と NAS の切断、Mini UI の設定切替と中断を確認する。動画と THM の実写素材での検証も残っている。
+[実機での手動確認 #113](https://github.com/yshdsnd/wing-photovault/issues/113) のうち、[FreeBSD NAS 実機試験](benchmarks/phase6-nas.md)で整合性・障害復旧・ジョブ制御・性能を検証した。実写 1 万件の SMB / SSH 間でハッシュが全件一致し、派生分を含む 10 万件の SSH 取込は 331.239 秒、欠損 0。全件未変更の SMB 走査で一時停止要求が反映されず完了したため、進捗更新とあわせて要調査。リリース前に USB と NAS の切断、Mini UI の設定切替と中断を確認する。動画と THM の実写素材での検証も残っている。
 
 ## 検証範囲
 
