@@ -51,12 +51,21 @@ pub struct SidecarLinkReport {
     pub conflicts: Vec<SidecarConflict>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Relocation {
     pub old_path: String,
     pub new_path: String,
     pub reconciled: bool,
     pub evidence: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    Completed {
+        files_missing: u64,
+        relocations: Vec<Relocation>,
+    },
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

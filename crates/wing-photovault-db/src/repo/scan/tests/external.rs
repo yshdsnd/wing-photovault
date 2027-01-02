@@ -452,3 +452,126 @@ fn missing_status_filters_before_counts_limits_and_deletion() {
         1
     );
 }
+
+#[test]
+fn reconcile_scan_with_control_interrupts_persists_partial_cache_and_resumes() {
+    use crate::ReconcileOutcome;
+    use std::ops::ControlFlow;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = Database::open_in_memory().unwrap();
+    seed_host(&db, "pc");
+    external_storage(&db, "nas", "hot", root);
+
+    // Insert one unseen present file in a preceding completed scan run so we can verify
+    // `sweep` does NOT mark it missing when reconcile is interrupted.
+    let unseen_path = root.join("unseen.jpg");
+    fs::write(&unseen_path, b"unseen-payload").unwrap();
+    let (u_size, u_hash) = hash_file_blake3(&unseen_path).unwrap();
+    let old_run = db.start_scan_run("nas", "full").unwrap();
+    db.upsert_scanned_batch(
+        &[file_input(
+            "nas",
+            "unseen.jpg",
+            "unseen.jpg",
+            "unseen",
+            ".jpg",
+            MediaKind::Image,
+            "jpg",
+            FileRole::Original,
+            &u_hash,
+            u_size,
+            None,
+        )],
+        old_run,
+    )
+    .unwrap();
+    db.finish_scan_run(
+        &crate::ScanRunSummary {
+            scan_run_id: old_run,
+            status: "completed".into(),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    let run = db.start_scan_run("nas", "incremental").unwrap();
+    let mut batch = Vec::new();
+    for i in 0..10 {
+        let name = format!("img_{i:02}.jpg");
+        let path = root.join(&name);
+        fs::write(&path, format!("payload-{i:02}").as_bytes()).unwrap();
+        let (size, hash) = hash_file_blake3(&path).unwrap();
+        batch.push(file_input(
+            "nas",
+            &name,
+            &name,
+            name.trim_end_matches(".jpg"),
+            ".jpg",
+            MediaKind::Image,
+            "jpg",
+            FileRole::Original,
+            &hash,
+            size,
+            None,
+        ));
+    }
+    db.upsert_scanned_batch(&batch, run).unwrap();
+
+    // First reconcile: interrupt after 3 files are cached.
+    let mut seen_totals_1 = Vec::new();
+    let first = db
+        .reconcile_scan_with_control("nas", "pc", run, root, |done, total| {
+            seen_totals_1.push((done, total));
+            if done == 3 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    assert_eq!(first, ReconcileOutcome::Interrupted);
+    assert_eq!(seen_totals_1.first().copied(), Some((0, 10)));
+    assert_eq!(seen_totals_1.last().copied(), Some((3, 10)));
+
+    let cached_after_first: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM scan_identity", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cached_after_first, 3);
+
+    let missing_after_first: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM files WHERE presence = 'missing'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(missing_after_first, 0, "sweep must not run on interrupt");
+
+    // Second reconcile: resumes with only the remaining 7 uncached files.
+    let mut seen_totals_2 = Vec::new();
+    let second = db
+        .reconcile_scan_with_control("nas", "pc", run, root, |done, total| {
+            seen_totals_2.push((done, total));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    match second {
+        ReconcileOutcome::Completed { files_missing, .. } => {
+            assert_eq!(files_missing, 1, "unseen.jpg should be swept on completion");
+        }
+        ReconcileOutcome::Interrupted => panic!("expected Completed on second reconcile"),
+    }
+    assert_eq!(seen_totals_2.first().copied(), Some((0, 7)));
+    assert_eq!(seen_totals_2.last().copied(), Some((7, 7)));
+
+    let cached_after_second: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM scan_identity", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cached_after_second, 10);
+}

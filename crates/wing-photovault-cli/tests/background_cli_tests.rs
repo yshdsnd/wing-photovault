@@ -1843,3 +1843,126 @@ fn daemon_runs_verify_and_import_concurrently_on_different_storages_without_pree
     let stats = vault.run_json(&["stats"]);
     assert_eq!(stats["total_present_files"], 3, "stats={stats}");
 }
+
+#[test]
+fn unchanged_scan_after_manifest_import_honors_pause_and_resumes_same_job_id() {
+    let vault = TestVault::new("unchanged-scan-pause");
+    for i in 0..6 {
+        vault.write_file(
+            "ssd_hot",
+            &format!("2026/IMG_{i:04}.JPG"),
+            format!("unchanged-photo-{i:04}").as_bytes(),
+        );
+    }
+
+    // Seed a fresh catalog via manifest export -> import so all 6 files are registered as
+    // present with matching (byte_size, mtime_ns) and 0 `scan_identity` cache rows, matching
+    // the `remote-scan` -> local SMB `scan` condition from Issue #209.
+    vault.run_ok(&["scan", "ssd_hot"]);
+    let seed_jsonl = vault.root_dir.join("seed.jsonl");
+    let seed_str = seed_jsonl.to_string_lossy().into_owned();
+    vault.run_ok_text(&["manifest", "export", "ssd_hot", &seed_str]);
+
+    let jobs_path = wing_photovault_db::JobsDatabase::default_path_for_catalog(&vault.db_path);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", vault.db_path.display()));
+        let _ = fs::remove_file(format!("{}{suffix}", jobs_path.display()));
+    }
+    vault.run_ok(&["db", "init"]);
+    vault.run_ok(&["manifest", "import", &seed_str, "--storage", "ssd_hot"]);
+
+    let mut child = Command::new(wingpv_bin())
+        .args([
+            "--mini-ui-protocol=2",
+            "--config",
+            vault.config_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "-f",
+            "scan",
+            "ssd_hot",
+            "--cooldown-every",
+            "1",
+            "--cooldown-secs",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn foreground unchanged scan");
+
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stderr_thread = thread::spawn(move || {
+        use std::io::BufRead;
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(id) = line.strip_prefix("WINGPV_MINI_UI_JOB_ID=") {
+                let _ = tx.send(id.trim().to_string());
+            }
+        }
+    });
+
+    let job_id = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("receive WINGPV_MINI_UI_JOB_ID marker from unchanged scan");
+
+    let pause_out = vault.run(&["jobs", "pause", &job_id]);
+    assert!(
+        pause_out.status.success(),
+        "pause stderr={}",
+        String::from_utf8_lossy(&pause_out.stderr)
+    );
+    let _ = stderr_thread.join();
+
+    let out = child.wait_with_output().expect("wait paused unchanged scan");
+    assert!(
+        out.status.success(),
+        "paused unchanged scan failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let show_paused = vault.run_json(&["jobs", "show", &job_id]);
+    assert_eq!(show_paused["job"]["state"], "paused", "show={show_paused}");
+    assert_eq!(
+        show_paused["job"]["pause_reason"], "user",
+        "show={show_paused}"
+    );
+    assert_eq!(
+        show_paused["job"]["resumable"], true,
+        "show={show_paused}"
+    );
+
+    let stats_paused = vault.run_json(&["stats"]);
+    assert_eq!(stats_paused["total_present_files"], 6, "stats={stats_paused}");
+    let hot_paused = stats_paused["by_storage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["storage_id"] == "ssd_hot")
+        .unwrap();
+    assert_eq!(hot_paused["missing_files"], 0, "stats={stats_paused}");
+
+    let resume_json = vault.run_json(&["jobs", "resume", &job_id]);
+    assert_eq!(resume_json["state"], "queued", "resume={resume_json}");
+    assert_eq!(
+        resume_json["dispatch_mode"], "standalone_worker",
+        "resume={resume_json}"
+    );
+
+    wait_for_job_completed(&vault, &job_id, Duration::from_secs(30));
+
+    let show_done = vault.run_json(&["jobs", "show", &job_id]);
+    assert_eq!(show_done["job"]["state"], "completed", "show={show_done}");
+    assert_eq!(show_done["job"]["progress_done"], 6, "show={show_done}");
+
+    let stats_done = vault.run_json(&["stats"]);
+    assert_eq!(stats_done["total_present_files"], 6, "stats={stats_done}");
+    let hot_done = stats_done["by_storage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["storage_id"] == "ssd_hot")
+        .unwrap();
+    assert_eq!(hot_done["missing_files"], 0, "stats={stats_done}");
+}

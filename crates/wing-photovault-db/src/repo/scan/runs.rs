@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use wing_photovault_core::model::HashAlgorithm;
 
 use crate::error::{DbError, DbResult};
-use crate::model::{ExistingFileSig, ScanRunSummary};
+use crate::model::{ExistingFileSig, ReconcileOutcome, Relocation, ScanRunSummary};
 use crate::repo::assets::bump_catalog_generation;
 use crate::repo::storage::require_storage_key;
 use crate::repo::time::now_utc_ns;
@@ -287,15 +288,47 @@ impl Database {
     }
 
     /// Called only after successful, untruncated discovery and live mount verification.
+    pub fn reconcile_scan_with_control<F>(
+        &self,
+        storage_id: &str,
+        host_id: &str,
+        scan_run_id: i64,
+        root: &std::path::Path,
+        on_progress: F,
+    ) -> DbResult<ReconcileOutcome>
+    where
+        F: FnMut(u64, u64) -> ControlFlow<()>,
+    {
+        if !self.cache_scan_identities_with_control(host_id, scan_run_id, root, on_progress)? {
+            return Ok(ReconcileOutcome::Interrupted);
+        }
+        let (files_missing, relocations) =
+            self.sweep(storage_id, host_id, scan_run_id, Some(root))?;
+        Ok(ReconcileOutcome::Completed {
+            files_missing,
+            relocations,
+        })
+    }
+
+    /// Called only after successful, untruncated discovery and live mount verification.
     pub fn reconcile_scan(
         &self,
         storage_id: &str,
         host_id: &str,
         scan_run_id: i64,
         root: &std::path::Path,
-    ) -> DbResult<(u64, Vec<crate::Relocation>)> {
-        self.cache_scan_identities(host_id, scan_run_id, root)?;
-        self.sweep(storage_id, host_id, scan_run_id, Some(root))
+    ) -> DbResult<(u64, Vec<Relocation>)> {
+        match self.reconcile_scan_with_control(storage_id, host_id, scan_run_id, root, |_, _| {
+            ControlFlow::Continue(())
+        })? {
+            ReconcileOutcome::Completed {
+                files_missing,
+                relocations,
+            } => Ok((files_missing, relocations)),
+            ReconcileOutcome::Interrupted => {
+                unreachable!("non-interrupting reconcile callback must not return Interrupted")
+            }
+        }
     }
 
     fn sweep(

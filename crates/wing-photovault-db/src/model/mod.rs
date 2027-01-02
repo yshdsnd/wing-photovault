@@ -28,8 +28,8 @@ pub use find::{
 };
 pub use journal::{JournalEntryInput, JournalFilter, JournalOpType, JournalRow, JournalState};
 pub use scan::{
-    Relocation, ExistingFileSig, PairReport, ScanRunSummary, SidecarConflict, SidecarLinkReport,
-    UpsertFileInput,
+    ExistingFileSig, PairReport, ReconcileOutcome, Relocation, ScanRunSummary, SidecarConflict,
+    SidecarLinkReport, UpsertFileInput,
 };
 pub use stats::{
     BucketCount, CameraCropSummary, DuplicateFileRow, DuplicateFilter, DuplicateGroup,
