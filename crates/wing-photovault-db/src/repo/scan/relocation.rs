@@ -4,7 +4,10 @@ use crate::error::{DbError, DbResult};
 use crate::repo::{file_ops, schema::IDENTITY_CACHE, storage};
 use crate::{Database, Relocation};
 use rusqlite::{params, Transaction, TransactionBehavior};
+use std::ops::ControlFlow;
 use std::path::Path;
+
+const IDENTITY_CACHE_BATCH_SIZE: usize = 256;
 
 // A link count other than one cannot identify which directory entry was renamed.
 fn token(path: &Path) -> Option<String> {
@@ -37,9 +40,42 @@ fn token(path: &Path) -> Option<String> {
 }
 
 impl Database {
+    fn flush_scan_identity_batch(
+        &self,
+        host: &str,
+        sk: i64,
+        run: i64,
+        batch: &mut Vec<(i64, String, i64, i64, Option<String>)>,
+    ) -> DbResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        validate_scan_run_for_write_in_tx(&tx, run)?;
+        {
+            let mut insert=tx.prepare("INSERT OR REPLACE INTO scan_identity
+                SELECT id,?1,?2,content_id,last_verified_at,rel_path,storage_key FROM files
+                WHERE id=?3 AND storage_key=?4 AND rel_path=?5 AND last_verified_at=?6 AND content_id=?7 AND last_seen_scan_id=?8")?;
+            for (id, rel, verified, cid, identity) in batch.drain(..) {
+                insert.execute(params![host, identity, id, sk, rel, verified, cid, run])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // Seed existing catalogs on their first complete scan. Only open uncached or
     // re-hashed files. No write lock is held while walking the observed paths.
-    pub(super) fn cache_scan_identities(&self, host: &str, run: i64, root: &Path) -> DbResult<()> {
+    pub(super) fn cache_scan_identities_with_control<F>(
+        &self,
+        host: &str,
+        run: i64,
+        root: &Path,
+        mut on_progress: F,
+    ) -> DbResult<bool>
+    where
+        F: FnMut(u64, u64) -> ControlFlow<()>,
+    {
         let (sk, _) = validate_scan_run_for_write_in_tx(&self.conn, run)?;
         let valid:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM storage_mounts m JOIN mount_probe p USING(storage_key,host_id)
             WHERE storage_key=?1 AND host_id=?2 AND root_path=?3 AND p.state='online')",params![sk,host,root.to_string_lossy()],|r|r.get(0))?;
@@ -47,7 +83,7 @@ impl Database {
             return Err(DbError::InvalidInput("scan mount changed".into()));
         }
         self.conn.execute_batch(IDENTITY_CACHE)?;
-        let mut observations = Vec::new();
+        let mut candidates = Vec::new();
         {
             let mut stmt=self.conn.prepare("SELECT f.id,f.rel_path,f.last_verified_at,f.content_id
                 FROM files f LEFT JOIN scan_identity i ON i.file_id=f.id
@@ -57,33 +93,41 @@ impl Database {
                   OR i.content_id<>f.content_id OR i.rel_path<>f.rel_path OR i.storage_key<>f.storage_key)")?;
             let mut rows = stmt.query(params![sk, run, host])?;
             while let Some(row) = rows.next()? {
-                let rel: String = row.get(1)?;
-                let identity = storage::validate_safe_rel_path(&rel)
-                    .ok()
-                    .and_then(|_| token(&root.join(&rel)));
-                observations.push((
+                candidates.push((
                     row.get::<_, i64>(0)?,
-                    rel,
+                    row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
-                    identity,
                 ));
             }
         }
-        if observations.is_empty() {
-            return Ok(());
+        let total = candidates.len() as u64;
+        if total == 0 {
+            return Ok(true);
         }
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        validate_scan_run_for_write_in_tx(&tx, run)?;
-        {
-            let mut insert=tx.prepare("INSERT OR REPLACE INTO scan_identity
-                SELECT id,?1,?2,content_id,last_verified_at,rel_path,storage_key FROM files
-                WHERE id=?3 AND storage_key=?4 AND rel_path=?5 AND last_verified_at=?6 AND content_id=?7 AND last_seen_scan_id=?8")?;
-            for (id, rel, verified, cid, identity) in observations {
-                insert.execute(params![host, identity, id, sk, rel, verified, cid, run])?;
+        let mut batch = Vec::with_capacity(IDENTITY_CACHE_BATCH_SIZE);
+        let mut done: u64 = 0;
+        for (id, rel, verified, cid) in candidates {
+            if on_progress(done, total).is_break() {
+                self.flush_scan_identity_batch(host, sk, run, &mut batch)?;
+                return Ok(false);
+            }
+            let identity = storage::validate_safe_rel_path(&rel)
+                .ok()
+                .and_then(|_| token(&root.join(&rel)));
+            batch.push((id, rel, verified, cid, identity));
+            done += 1;
+            if batch.len() >= IDENTITY_CACHE_BATCH_SIZE {
+                self.flush_scan_identity_batch(host, sk, run, &mut batch)?;
             }
         }
-        tx.commit()?;
+        self.flush_scan_identity_batch(host, sk, run, &mut batch)?;
+        Ok(!on_progress(done, total).is_break())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn cache_scan_identities(&self, host: &str, run: i64, root: &Path) -> DbResult<()> {
+        self.cache_scan_identities_with_control(host, run, root, |_, _| ControlFlow::Continue(()))?;
         Ok(())
     }
 }

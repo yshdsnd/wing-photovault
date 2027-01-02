@@ -25,7 +25,8 @@ use crate::common::job_session::{
 use crate::storage_guard::resolve_expected_volume_id;
 use wing_photovault_core::volume::{verify_volume_identity, VolumeCheck};
 use wing_photovault_db::{
-    ControlRequest, JobPriority, JobProgressUpdate, ResumePolicy, ScanRunSummary, UpsertFileInput,
+    ControlRequest, JobPriority, JobProgressUpdate, ReconcileOutcome, ResumePolicy, ScanRunSummary,
+    UpsertFileInput,
 };
 
 struct PauseGateState {
@@ -807,6 +808,17 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
         scan_pb.finish_and_clear();
         pipeline_result?;
         summary.files_scanned = discovered_counter.load(Ordering::Relaxed);
+        job_session.force_report_progress(JobProgressUpdate {
+            phase: Some(format!("scanning:{}", storage.id)),
+            progress_done: summary.files_scanned,
+            progress_total: None,
+            progress_unit: Some("files".to_string()),
+            bytes_done: summary.bytes_hashed,
+            bytes_total: None,
+            rate_bps: None,
+            eta_secs: None,
+            message: None,
+        });
 
         // Re-check control requests, AC power, and deadline after the pipeline drains so an
         // empty/slow share walk or trailing DB flush never falls through into `reconcile_scan`.
@@ -863,17 +875,169 @@ pub(crate) fn cmd_scan(config_path: &Path, opts: ScanOpts<'_>) -> Result<()> {
             deadline_reached,
         ) {
             use wing_photovault_db::{IdentityRequirement, StoragePolicy};
-            anyhow::ensure!(std::fs::read(config_path)? == config_bytes, "configuration changed during scan");
+            anyhow::ensure!(
+                std::fs::read(config_path)? == config_bytes,
+                "configuration changed during scan"
+            );
             let live = db.verify_live_for_operation(
-                &storage.id, &cfg.host.id, StoragePolicy::ReadSource,
-                IdentityRequirement::AllowUnregistered, storage.sealed, false,
+                &storage.id,
+                &cfg.host.id,
+                StoragePolicy::ReadSource,
+                IdentityRequirement::AllowUnregistered,
+                storage.sealed,
+                false,
             )?;
-            anyhow::ensure!(live.root_path.as_ref() == Some(&storage.root), "mount changed during scan");
-            (summary.files_missing, summary.relocations) =
-                db.reconcile_scan(&storage.id, &cfg.host.id, scan_run_id, &storage.root)?;
-            let moved = summary.relocations.iter().filter(|r| r.reconciled).count() as u64;
-            summary.files_added = summary.files_added.saturating_sub(moved);
-            summary.files_updated += moved;
+            anyhow::ensure!(
+                live.root_path.as_ref() == Some(&storage.root),
+                "mount changed during scan"
+            );
+            let mut reconcile_since_cooldown: usize = 0;
+            let mut last_reconcile_emit = Instant::now();
+            let outcome = db.reconcile_scan_with_control(
+                &storage.id,
+                &cfg.host.id,
+                scan_run_id,
+                &storage.root,
+                |cached_done, cached_total| {
+                    job_session.report_progress(JobProgressUpdate {
+                        phase: Some(format!("indexing:{}", storage.id)),
+                        progress_done: cached_done,
+                        progress_total: Some(cached_total),
+                        progress_unit: Some("files".to_string()),
+                        bytes_done: summary.bytes_hashed,
+                        bytes_total: None,
+                        rate_bps: None,
+                        eta_secs: None,
+                        message: None,
+                    });
+                    if !quiet
+                        && !stderr_is_tty
+                        && last_reconcile_emit.elapsed() >= Duration::from_secs(2)
+                    {
+                        last_reconcile_emit = Instant::now();
+                        eprintln!(
+                            "[scan {storage_pos}/{total_targets}] {}: ファイル識別キャッシュ {cached_done}/{cached_total} 件",
+                            storage.id
+                        );
+                    }
+                    let ctrl = if cached_done == cached_total {
+                        job_session.poll_control_now()
+                    } else {
+                        job_session.poll_control()
+                    };
+                    if ctrl != ControlRequest::None {
+                        stopped_by_control = Some(ctrl);
+                        return ControlFlow::Break(());
+                    }
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        truncated_by_budget.store(true, Ordering::Release);
+                        budget_exhausted = true;
+                        return ControlFlow::Break(());
+                    }
+                    if ac_power_only && last_power_check.elapsed() >= Duration::from_secs(10) {
+                        last_power_check = Instant::now();
+                        if let Err((code, msg)) =
+                            wing_photovault_core::platform::evaluate_ac_power_gate(
+                                &wing_photovault_core::platform::detect_ac_power_state(),
+                            )
+                        {
+                            stopped_by_power = Some((code, msg));
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    if cooldown_enabled && cached_done > 0 && cached_done < cached_total {
+                        reconcile_since_cooldown += 1;
+                        if reconcile_since_cooldown >= cooldown_every {
+                            reconcile_since_cooldown = 0;
+                            if let Some(dl) = deadline {
+                                let now = Instant::now();
+                                if now >= dl
+                                    || dl.saturating_duration_since(now)
+                                        <= Duration::from_secs(cooldown_secs)
+                                {
+                                    truncated_by_budget.store(true, Ordering::Release);
+                                    budget_exhausted = true;
+                                    return ControlFlow::Break(());
+                                }
+                            }
+                            match sleep_interruptible_cooldown(
+                                Duration::from_secs(cooldown_secs),
+                                deadline,
+                                ac_power_only,
+                                &mut last_power_check,
+                                Duration::from_secs(10),
+                                || job_session.poll_control_now(),
+                                wing_photovault_core::platform::detect_ac_power_state,
+                            ) {
+                                CooldownInterrupt::Completed => {}
+                                CooldownInterrupt::Control(ctrl) => {
+                                    stopped_by_control = Some(ctrl);
+                                    return ControlFlow::Break(());
+                                }
+                                CooldownInterrupt::DeadlineReached => {
+                                    truncated_by_budget.store(true, Ordering::Release);
+                                    budget_exhausted = true;
+                                    return ControlFlow::Break(());
+                                }
+                                CooldownInterrupt::PowerGateFailed(code, msg) => {
+                                    stopped_by_power = Some((code, msg));
+                                    return ControlFlow::Break(());
+                                }
+                            }
+                        }
+                    }
+                    ControlFlow::Continue(())
+                },
+            )?;
+            match outcome {
+                ReconcileOutcome::Completed {
+                    files_missing,
+                    relocations,
+                } => {
+                    summary.files_missing = files_missing;
+                    summary.relocations = relocations;
+                    let moved = summary.relocations.iter().filter(|r| r.reconciled).count() as u64;
+                    summary.files_added = summary.files_added.saturating_sub(moved);
+                    summary.files_updated += moved;
+                    job_session.force_report_progress(JobProgressUpdate {
+                        phase: Some(format!("scanning:{}", storage.id)),
+                        progress_done: summary.files_scanned,
+                        progress_total: None,
+                        progress_unit: Some("files".to_string()),
+                        bytes_done: summary.bytes_hashed,
+                        bytes_total: None,
+                        rate_bps: None,
+                        eta_secs: None,
+                        message: None,
+                    });
+                }
+                ReconcileOutcome::Interrupted => {
+                    // Safety invariant: never run sweep / pair / sidecar link on interrupted reconcile.
+                    if let Some(ctrl) = stopped_by_control {
+                        summary.status = match ctrl {
+                            ControlRequest::Pause => "paused".into(),
+                            ControlRequest::Cancel => "cancelled".into(),
+                            ControlRequest::None => "failed".into(),
+                        };
+                        db.finish_scan_run(&summary, Some("stopped by job control request"))?;
+                        summaries.push(summary);
+                        break;
+                    }
+                    if let Some((_, ref msg)) = stopped_by_power {
+                        summary.status = "paused_power".into();
+                        db.finish_scan_run(&summary, Some(msg))?;
+                        summaries.push(summary);
+                        break;
+                    }
+                    budget_exhausted = true;
+                    db.finish_scan_run(
+                        &summary,
+                        Some("truncated by --max-duration; missing sweep skipped"),
+                    )?;
+                    summaries.push(summary);
+                    break;
+                }
+            }
         }
         let needs_post_sweep =
             mode == "full" || summary.files_added > 0 || summary.files_updated > 0;
