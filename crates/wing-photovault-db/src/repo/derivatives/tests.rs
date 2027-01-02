@@ -341,3 +341,230 @@ fn jpeg_to_jpeg_and_video_to_video_ranking_and_duration_guards_hold() {
             && m.match_reason == "video_to_video:same_dir+stem"
     }));
 }
+
+#[test]
+fn link_derivatives_resolves_unique_thm_sidecars_for_avi_and_mov_and_preserves_dry_run_and_ambiguity()
+{
+    let (mut db, run) = setup_hot_db();
+    let mk_thm = |rel_path: &str, hash: &str| {
+        let mut item = mk_item(
+            rel_path,
+            MediaKind::Other,
+            "thm",
+            hash,
+            40_000,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        item.role = FileRole::Sidecar;
+        item
+    };
+
+    db.upsert_scanned_batch(
+        &[
+            // 1. AVI + derived MP4 + THM
+            mk_item(
+                "2026/avi_clip/MVI_4001.AVI",
+                MediaKind::Video,
+                "avi",
+                "h_4001_avi",
+                60_000_000,
+                Some("2026-03-01T10:00:00"),
+                None,
+                Some("Canon EOS R5"),
+                None,
+                Some(1920),
+                Some(1080),
+                Some(10_000),
+            ),
+            mk_item(
+                "2026/avi_clip/MVI_4001.mp4",
+                MediaKind::Video,
+                "mp4",
+                "h_4001_mp4",
+                12_000_000,
+                None,
+                None,
+                Some("Canon EOS R5"),
+                None,
+                Some(1920),
+                Some(1080),
+                Some(10_100),
+            ),
+            mk_thm("2026/avi_clip/MVI_4001.THM", "h_4001_thm"),
+            // 2. MOV + derived MP4 + THM
+            mk_item(
+                "2026/mov_clip/MVI_4002.MOV",
+                MediaKind::Video,
+                "mov",
+                "h_4002_mov",
+                80_000_000,
+                Some("2026-03-02T10:00:00"),
+                None,
+                Some("Canon EOS R5"),
+                None,
+                Some(3840),
+                Some(2160),
+                Some(15_000),
+            ),
+            mk_item(
+                "2026/mov_clip/MVI_4002.mp4",
+                MediaKind::Video,
+                "mp4",
+                "h_4002_mp4",
+                18_000_000,
+                None,
+                None,
+                Some("Canon EOS R5"),
+                None,
+                Some(1920),
+                Some(1080),
+                Some(15_100),
+            ),
+            mk_thm("2026/mov_clip/MVI_4002.THM", "h_4002_thm"),
+            // 3. Ambiguous: two incompatible originals remain in the same dir with same stem
+            mk_item(
+                "2026/ambig/MVI_4003.AVI",
+                MediaKind::Video,
+                "avi",
+                "h_4003_avi",
+                60_000_000,
+                Some("2026-03-03T10:00:00"),
+                None,
+                Some("Canon EOS R5"),
+                Some("SER-A"),
+                Some(1920),
+                Some(1080),
+                Some(12_000),
+            ),
+            mk_item(
+                "2026/ambig/MVI_4003.MOV",
+                MediaKind::Video,
+                "mov",
+                "h_4003_mov",
+                70_000_000,
+                Some("2026-03-03T10:00:00"),
+                None,
+                Some("Canon EOS R5"),
+                Some("SER-B"),
+                Some(1920),
+                Some(1080),
+                Some(12_000),
+            ),
+            mk_item(
+                "2026/ambig/MVI_4003.mp4",
+                MediaKind::Video,
+                "mp4",
+                "h_4003_mp4",
+                10_000_000,
+                None,
+                None,
+                Some("Canon EOS R5"),
+                None,
+                Some(1920),
+                Some(1080),
+                Some(12_100),
+            ),
+            mk_thm("2026/ambig/MVI_4003.THM", "h_4003_thm"),
+        ],
+        run,
+    )
+    .unwrap();
+
+    let file_row = |db: &Database, rel_path: &str| -> (Option<i64>, String, i64) {
+        db.conn
+            .query_row(
+                "SELECT asset_id, role, content_id FROM files WHERE rel_path = ?1",
+                [rel_path],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    let content_asset = |db: &Database, content_id: i64| -> Option<i64> {
+        db.conn
+            .query_row(
+                "SELECT asset_id FROM asset_contents WHERE content_id = ?1",
+                [content_id],
+                |r| r.get(0),
+            )
+            .ok()
+    };
+
+    // Simulate post-scan state: all three THM sidecars are ambiguous and stay unlinked.
+    let initial = db.link_sidecar_files("ssd_hot").unwrap();
+    assert_eq!(initial.linked, 0);
+    for thm_path in [
+        "2026/avi_clip/MVI_4001.THM",
+        "2026/mov_clip/MVI_4002.THM",
+        "2026/ambig/MVI_4003.THM",
+    ] {
+        let (aid, role, cid) = file_row(&db, thm_path);
+        assert_eq!(role, "sidecar");
+        assert!(aid.is_none(), "{thm_path} must start unlinked");
+        assert!(content_asset(&db, cid).is_none());
+    }
+
+    // Dry-run must plan AVI/MOV links without mutating files or asset_contents.
+    let dry = db
+        .link_derivative_jpegs(&DerivativeLinkOptions {
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.linked_assets, 2);
+    for thm_path in [
+        "2026/avi_clip/MVI_4001.THM",
+        "2026/mov_clip/MVI_4002.THM",
+        "2026/ambig/MVI_4003.THM",
+    ] {
+        let (aid, _, cid) = file_row(&db, thm_path);
+        assert!(aid.is_none(), "dry-run must not link {thm_path}");
+        assert!(content_asset(&db, cid).is_none());
+    }
+
+    // Applying derivative links must immediately resolve THM sidecars whose parent became unique.
+    let applied = db
+        .link_derivative_jpegs(&DerivativeLinkOptions {
+            dry_run: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!applied.dry_run);
+    assert_eq!(applied.linked_assets, 2);
+
+    // AVI group: AVI, MP4 (exported), THM (sidecar) share the same Asset + asset_contents row.
+    let (avi_aid, avi_role, _) = file_row(&db, "2026/avi_clip/MVI_4001.AVI");
+    let (avi_mp4_aid, avi_mp4_role, _) = file_row(&db, "2026/avi_clip/MVI_4001.mp4");
+    let (avi_thm_aid, avi_thm_role, avi_thm_cid) = file_row(&db, "2026/avi_clip/MVI_4001.THM");
+    let avi_aid = avi_aid.expect("AVI asset_id");
+    assert_eq!(avi_role, "original");
+    assert_eq!(avi_mp4_aid, Some(avi_aid));
+    assert_eq!(avi_mp4_role, "exported");
+    assert_eq!(avi_thm_aid, Some(avi_aid));
+    assert_eq!(avi_thm_role, "sidecar");
+    assert_eq!(content_asset(&db, avi_thm_cid), Some(avi_aid));
+
+    // MOV group: MOV, MP4 (exported), THM (sidecar) share the same Asset + asset_contents row.
+    let (mov_aid, mov_role, _) = file_row(&db, "2026/mov_clip/MVI_4002.MOV");
+    let (mov_mp4_aid, mov_mp4_role, _) = file_row(&db, "2026/mov_clip/MVI_4002.mp4");
+    let (mov_thm_aid, mov_thm_role, mov_thm_cid) = file_row(&db, "2026/mov_clip/MVI_4002.THM");
+    let mov_aid = mov_aid.expect("MOV asset_id");
+    assert_eq!(mov_role, "original");
+    assert_eq!(mov_mp4_aid, Some(mov_aid));
+    assert_eq!(mov_mp4_role, "exported");
+    assert_eq!(mov_thm_aid, Some(mov_aid));
+    assert_eq!(mov_thm_role, "sidecar");
+    assert_eq!(content_asset(&db, mov_thm_cid), Some(mov_aid));
+
+    // Ambiguous group: multiple originals remain, so THM must remain unlinked (Fail Closed).
+    let (ambig_thm_aid, ambig_thm_role, ambig_thm_cid) = file_row(&db, "2026/ambig/MVI_4003.THM");
+    assert_eq!(ambig_thm_role, "sidecar");
+    assert!(ambig_thm_aid.is_none());
+    assert!(content_asset(&db, ambig_thm_cid).is_none());
+}

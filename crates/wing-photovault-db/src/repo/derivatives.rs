@@ -6,6 +6,8 @@ mod report;
 mod unlink;
 mod video_to_video;
 
+use std::collections::BTreeSet;
+
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
@@ -129,7 +131,27 @@ impl Database {
             tx.execute("UPDATE retained SET restore_role='exported' WHERE asset_id=?1 AND restore_role<>'sidecar'",[m.derivative_asset_id])?;
             crate::Database::merge_in_tx(&tx, m.derivative_asset_id, m.target_asset_id)?;
         }
+        let mut affected_storage_ids = BTreeSet::new();
+        if !report.matches.is_empty() {
+            let target_asset_ids: BTreeSet<i64> =
+                report.matches.iter().map(|m| m.target_asset_id).collect();
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT sc.id
+                 FROM files f
+                 JOIN storage_config sc ON sc.storage_key = f.storage_key
+                 WHERE f.asset_id = ?1 AND f.presence = 'present'",
+            )?;
+            for aid in target_asset_ids {
+                let rows = stmt.query_map([aid], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    affected_storage_ids.insert(row?);
+                }
+            }
+        }
         tx.commit()?;
+        for storage_id in affected_storage_ids {
+            let _ = self.link_sidecar_files(&storage_id)?;
+        }
         Ok(report)
     }
 }
